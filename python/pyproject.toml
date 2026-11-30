@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["uv_build>=0.11.1,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "mnemic"
+version = "0.1.0"
+description = "The Python client for Mnemic: MQL over Mnemic's wire protocol, synchronous and asynchronous."
+readme = "README.md"
+license = "Apache-2.0"
+# Copies of the repository's, so that the wheel and the sdist carry the licence and its notice.
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "Mnemic contributors" }]
+keywords = ["mnemic", "mql", "database", "client"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+mnemic-codegen = "mnemic.codegen:main"
+
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.30"]
+
+[project.urls]
+Homepage = "https://mnemic.io"
+Documentation = "https://github.com/mnemic/docs"
+Source = "https://github.com/mnemic/clients"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170",
+    "mypy>=2.4",
+    "opentelemetry-api>=1.30",
+    "opentelemetry-sdk>=1.30",
+    "pytest>=9.2",
+    "ruff>=0.17",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.build-backend]
+module-name = "mnemic"
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not integration"]
+xfail_strict = true
+markers = [
+    "integration: needs a running Mnemic server named by MNEMIC_TEST_URL, MNEMIC_TEST_TLS_URL and MNEMIC_TEST_TLS_FINGERPRINT (run with -m integration)",
+]
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.per-file-target-version]
+"tests/py314/**" = "py314"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors, E701 and E702 among them: no statement after a colon or a semicolon
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # import order
+    "B",    # bugbear
+    "UP",   # pyupgrade
+    "SIM",  # simplify
+    "RUF",  # ruff's own rules
+    "PL",   # pylint subset
+    "PT",   # pytest style
+    "C4",   # comprehensions
+    "PERF", # performance
+    "ASYNC", # asyncio pitfalls
+    "S",    # bandit subset
+]
+ignore = [
+    "PLR0911", # too many returns: decoders return per type
+    "PLR0912", # too many branches: decoders branch per type and flag
+    "PLR0913", # too many arguments
+    "PLR0915", # too many statements
+    "PLR0917", # too many positional arguments
+    "PLR2004", # magic values: the protocol is made of them
+    "S101",    # assert: used for internal invariants and in tests
+    "SIM108",  # ternaries are not always clearer
+]
+preview = false
+
+[tool.ruff.lint.per-file-ignores]
+# A request's own timeout carries the committed-outcome rule, which asyncio.timeout around the call cannot: a write
+# that completed is returned instead of a timeout. Everything else is bounded with asyncio.timeout.
+"src/mnemic/_async.py" = ["ASYNC109"]
+"src/mnemic/_async_pool.py" = ["ASYNC109"]
+# Tests read rows inside pytest.raises: the iteration is the statement under test.
+"tests/**" = ["S", "PLC0415", "PLR0124", "PT012"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src", "tests"]
+mypy_path = ["src", "tests"]
+# Python 3.14's t-string tests are checked by `mypy --python-version 3.14 tests/py314`.
+exclude = ["^tests/py314/"]
+explicit_package_bases = true
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]

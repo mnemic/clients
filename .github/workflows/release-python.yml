@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Python
+
+# A python-v* tag the tag-releases workflow made for the mnemic distribution: the Python workflow runs at the tag, the
+# wheel and the sdist are built once and attested with their SBOM, PyPI receives them through Trusted Publishing with a
+# PEP 740 attestation of each, and the draft GitHub release is published with the files. To release a tag again, run
+# this workflow on the tag.
+on:
+  push:
+    tags:
+      - 'python-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Read the version from the tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != tag ] || [[ "$TAG" != python-v* ]]; then
+            echo "::error::A release runs on its tag; run this workflow on a python-v* tag." >&2
+            exit 1
+          fi
+          version=${TAG#python-v}
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG does not end in a version MAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Python workflow at the tag
+    needs: tag
+    uses: ./.github/workflows/python.yml
+    permissions:
+      contents: read
+      packages: read
+
+  build:
+    name: Build, SBOM and attest
+    needs: [tag, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.7
+          python-version: '3.14'
+          # A release builds from the lock file alone, never from a cache another run wrote.
+          enable-cache: false
+      - name: The distribution's versions are the tag's
+        run: |
+          set -euo pipefail
+          declared=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$declared" != "$VERSION" ]; then
+            echo "::error file=python/pyproject.toml::pyproject.toml declares $declared, the tag $VERSION." >&2
+            exit 1
+          fi
+          # The distribution ships the repository's licence and notice, copied beside pyproject.toml.
+          cmp ../LICENSE LICENSE
+          cmp ../NOTICE NOTICE
+      - name: Build the wheel and the sdist, and write their CycloneDX SBOM
+        id: build
+        run: |
+          set -euo pipefail
+          uv build --no-sources --out-dir "$RUNNER_TEMP/dist"
+          ls "$RUNNER_TEMP/dist/mnemic-$VERSION-py3-none-any.whl" "$RUNNER_TEMP/dist/mnemic-$VERSION.tar.gz"
+          # The installed wheel, not the source tree, says which version it is.
+          uv run --isolated --no-project --python 3.14 --with "$RUNNER_TEMP/dist/mnemic-$VERSION-py3-none-any.whl" -- \
+            python -c 'import mnemic, sys; sys.exit(mnemic.__version__ != sys.argv[1])' "$VERSION"
+          mkdir -p "$RUNNER_TEMP/sbom"
+          sbom="$RUNNER_TEMP/sbom/mnemic-$VERSION.cdx.json"
+          # The distribution has no runtime dependency; its SBOM is uv's export of the lock, a preview feature of uv.
+          uv export --format cyclonedx1.5 --preview-features sbom-export --frozen --no-dev > "$sbom"
+          test "$(jq -r '.metadata.component.name + "@" + .metadata.component.version' "$sbom")" = "mnemic@$VERSION"
+          echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
+      - name: Attest the distributions' build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+      - name: Attest their SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+          sbom-path: ${{ steps.build.outputs.sbom }}
+      # PyPI takes only distributions from the directory it publishes, so the SBOM travels as an artifact of its own.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: ${{ runner.temp }}/sbom/
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mnemic/${{ needs.tag.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      # Trusted Publishing: PyPI takes this job's OIDC token in place of a credential, and the action signs a PEP 740
+      # attestation of each file with the same identity.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          attestations: true
+
+  github-release:
+    name: GitHub release
+    needs: pypi
+    uses: ./.github/workflows/github-release.yml
+    permissions:
+      contents: write

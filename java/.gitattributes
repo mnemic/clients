@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# The Windows wrapper script keeps CRLF, which cmd.exe expects of a batch file; the wrapper jar is binary.
+*.bat text eol=crlf
+*.jar binary

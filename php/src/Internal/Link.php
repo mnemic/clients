@@ -1,0 +1,734 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Internal;
+
+use Mnemic\CancelHandle;
+use Mnemic\ConnectionOptions;
+use Mnemic\Exception\ConnectionClosedException;
+use Mnemic\Exception\ConnectionLostException;
+use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\TimeoutException;
+use Mnemic\Protocol\ChangeNotification;
+use Mnemic\Protocol\ClientProtocol;
+use Mnemic\Protocol\ConnectionState;
+use Mnemic\Protocol\ConnectOk;
+use Mnemic\Protocol\ErrorFrame;
+use Mnemic\Protocol\Event\ConnectionClosed;
+use Mnemic\Protocol\Event\Event;
+use Mnemic\Protocol\Event\RequestFailed;
+use Mnemic\Protocol\Event\RouteClosed;
+use Mnemic\Protocol\Event\RowReceived;
+use Mnemic\Protocol\Event\SchemaReceived;
+use Mnemic\Protocol\MqlOk;
+use Mnemic\Protocol\PluginNotification;
+use Mnemic\Protocol\Pong;
+use Mnemic\Protocol\RequestKind;
+use Mnemic\Protocol\RequestOptions;
+use Mnemic\Protocol\ResetOk;
+use Mnemic\Protocol\ResultEnd;
+use Mnemic\Protocol\SubscriptionEnded;
+use Mnemic\Subscription;
+use Mnemic\Transport\Waiter;
+
+/**
+ * One connection's I/O over its protocol core: it writes what the core queues, reads what the server sends and routes
+ * each event to the request, subscription or Ping it belongs to.
+ *
+ * Nothing reads in the background. A call that needs the connection to progress runs it until its own answer, row
+ * or notification arrived, routing everything else it reads on the way; under a waiter that runs other fibers, one
+ * fiber at a time runs it and the others wait for what it routes, so a slow reader of rows makes the server wait
+ * rather than the memory fill. While a request awaits its answer it reads on past a subscription's bound, which
+ * otherwise stops it reading. It sends a Ping once it sent nothing for the heartbeat interval: while a call waits, and
+ * on a waiter with timers while nothing does. A cancelled or abandoned request whose answer does not end within the
+ * grace, and one whose undelivered rows pass the cancelled-row bound, close the connection. A destructor or a
+ * generator's cleanup reads nothing: it writes its request and leaves the answer to whatever runs the connection next,
+ * whose grace starts then, and whose owner learns its end through the request's settle hook.
+ *
+ * @internal
+ */
+final class Link
+{
+    private const int READ_STEP = 1_048_576;
+    private const int WRITE_CHUNK = 1_048_576;
+
+    public readonly ClientProtocol $core;
+    public readonly Waiter $waiter;
+    private string $out = '';
+    private int $outOffset = 0;
+    /** @var array<int, Pending> the requests still awaiting their terminal frame */
+    private array $pending = [];
+    /** @var array<array-key, Subscription> */
+    private array $subscriptions = [];
+    /** @var \SplQueue<PingWait> */
+    private readonly \SplQueue $pings;
+    private bool $pumping = false;
+    private bool $open = true;
+    private ?MnemicException $end = null;
+    private float $lastSend;
+    private float $lastReceive;
+    private ?string $heartbeat = null;
+    /** Wakes the fiber running the connection, to write what another fiber queued. */
+    private readonly object $runner;
+    /** Wakes the fibers waiting for what the running fiber routes. */
+    private readonly object $waiting;
+    /** @var list<\Closure(): void> what must run once the running fiber let go, such as giving a lease back */
+    private array $after = [];
+    private int $dispatching = 0;
+    private bool $runningAfter = false;
+
+    public function __construct(
+        private readonly Socket $socket,
+        public readonly ConnectionOptions $options,
+    ) {
+        $this->core = new ClientProtocol();
+        $this->waiter = $options->waiter;
+        $this->pings = new \SplQueue();
+        $this->runner = new \stdClass();
+        $this->waiting = new \stdClass();
+        $this->lastSend = $this->lastReceive = $this->waiter->now();
+        $interval = $options->heartbeatInterval;
+        if ($interval > 0) {
+            $link = \WeakReference::create($this);
+            $this->heartbeat = $this->waiter->repeat(max(0.05, $interval / 4), static function () use ($link): void {
+                $link->get()?->idleTick();
+            });
+        }
+    }
+
+    public function __destruct()
+    {
+        if ($this->heartbeat !== null) {
+            $this->waiter->cancelRepeat($this->heartbeat);
+        }
+    }
+
+    /** The server as a URL's authority writes it. */
+    public function address(): string
+    {
+        return $this->socket->address;
+    }
+
+    /**
+     * Whether the stream is still open; a connection whose session the server ended is not.
+     */
+    public function isOpen(): bool
+    {
+        return $this->open;
+    }
+
+    /** Why the connection ended, when a failure ended it. */
+    public function end(): ?MnemicException
+    {
+        return $this->end ?? $this->core->error();
+    }
+
+    /** Whether a request on the connection still awaits its terminal frame. */
+    public function isBusy(): bool
+    {
+        return $this->pending !== [] || $this->core->pendingRequests() > 0;
+    }
+
+    /** How long ago the server last sent anything, in seconds. */
+    public function quietFor(): float
+    {
+        return $this->waiter->now() - $this->lastReceive;
+    }
+
+    /**
+     * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read.
+     *
+     * @param array<array-key, mixed> $parameters
+     */
+    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true): Pending
+    {
+        $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
+        $pending->discard = $discard;
+        $pending->subscribe = $subscribe;
+        return $this->track($pending, $read);
+    }
+
+    public function connect(string $database, string $user, #[\SensitiveParameter] string $password): Pending
+    {
+        return $this->track(new Pending($this->core->connect($database, $user, $password), RequestKind::Connect));
+    }
+
+    /** Send a ResetSession; unless `$read`, it is written as far as the stream takes it now and nothing is read. */
+    public function reset(bool $read = true): Pending
+    {
+        return $this->track(new Pending($this->core->resetSession(), RequestKind::ResetSession), $read);
+    }
+
+    /** Send a Ping, whose Pong the returned wait records. */
+    public function ping(): PingWait
+    {
+        $wait = new PingWait($this->waiter->now());
+        $this->core->ping(pack('J', hrtime(true)));
+        $this->pings->enqueue($wait);
+        $this->flush();
+        return $wait;
+    }
+
+    /**
+     * Cancel a request: one still waiting for room in the window is withdrawn and never sent, a written one gets one
+     * CancelRequest, and its answer then must end within the grace. Its answer decides what it reports. Unless
+     * `$read`, the CancelRequest is written as far as the stream takes it now and nothing is read.
+     */
+    public function cancel(Pending $pending, string $why, bool $read = true): void
+    {
+        if ($pending->isSettled() || $pending->cancelled !== null) {
+            return;
+        }
+        $pending->cancelled = $why;
+        if ($this->core->withdraw($pending->id)) {
+            $pending->withdrawn = true;
+            $pending->failure = new ConnectionClosedException('The statement was withdrawn before it was written.');
+            unset($this->pending[$pending->id]);
+            $this->settled($pending);
+            return;
+        }
+        $pending->graceDeadline ??= $this->waiter->now() + $this->options->cancelGrace;
+        try {
+            $sent = $this->core->cancel($pending->id);
+        } catch (MnemicException) {
+            $sent = false;
+        }
+        if ($sent && $read) {
+            $this->flush();
+        } elseif ($sent) {
+            $this->send();
+        }
+    }
+
+    /**
+     * Leave an answer to whoever runs the connection next, reading nothing, as a destructor and a generator's cleanup
+     * do: its rows are dropped as they arrive, it is cancelled when `$why` says why, and it may take `$within` seconds,
+     * the cancellation grace by default, from when the connection is next run, after which the connection closes.
+     */
+    public function leave(Pending $pending, ?string $why, ?float $within = null): void
+    {
+        $pending->discard = true;
+        if ($why !== null) {
+            $this->cancel($pending, $why, false);
+        }
+        if (!$pending->isSettled()) {
+            $pending->leftFor = $within ?? $this->options->cancelGrace;
+            $pending->graceDeadline = null;
+        }
+    }
+
+    /**
+     * Read an answer nobody will take to its terminal frame within the grace, dropping its rows, so the connection
+     * serves the requests behind it; its outcome is lost to the caller.
+     */
+    public function abandon(Pending $pending): void
+    {
+        $pending->discard = true;
+        while (!$pending->rows->isEmpty()) {
+            $pending->rows->dequeue();
+        }
+        $pending->heldBytes = 0;
+        if (!$pending->isSettled() && $pending->graceDeadline === null) {
+            $pending->graceDeadline = $this->waiter->now() + $this->options->cancelGrace;
+        }
+    }
+
+    /** Take a row the answer holds undelivered, or null when none is waiting. */
+    public function takeRow(Pending $pending): ?\Mnemic\Protocol\Row
+    {
+        if ($pending->rows->isEmpty()) {
+            return null;
+        }
+        [$row, $size] = $pending->rows->dequeue();
+        $pending->heldBytes -= $size;
+        return $row;
+    }
+
+    /** A subscription stops being routed, as once its UNSUBSCRIBE was answered. */
+    public function release(Subscription $subscription): void
+    {
+        unset($this->subscriptions[$subscription->id()]);
+        $this->core->releaseSubscription($subscription->id());
+        $this->readsMayResume();
+    }
+
+    /**
+     * Wake the fiber that runs the connection, so it decides again whether to read: a request awaiting its answer, or
+     * a subscription with room below its bound, lets one whose reads paused read on.
+     */
+    public function readsMayResume(): void
+    {
+        if ($this->pumping) {
+            $this->waiter->notify($this->runner);
+        }
+    }
+
+    /**
+     * Run `$task` once nothing runs the connection or routes its events, at once when nothing does: a task that uses
+     * the connection, such as giving a lease back, never runs inside the routing of an event.
+     */
+    public function afterwards(\Closure $task): void
+    {
+        $this->after[] = $task;
+        $this->runAfter();
+    }
+
+    /**
+     * Run the connection until `$done` holds, `$deadline` passes or `$cancel` is cancelled; whether `$done` holds.
+     *
+     * @param \Closure(): bool $done
+     */
+    public function await(\Closure $done, ?float $deadline = null, ?CancelHandle $cancel = null): bool
+    {
+        while (true) {
+            if (self::holds($done) || !$this->isOpen()) {
+                return self::holds($done);
+            }
+            $this->startGraces();
+            $this->expireGraces();
+            if (self::holds($done) || !$this->isOpen()) {
+                return self::holds($done);
+            }
+            if (($deadline !== null && $this->waiter->now() >= $deadline) || $cancel?->isCancelled() === true) {
+                return false;
+            }
+            if ($this->pumping) {
+                try {
+                    // Another fiber runs the connection; what it routes wakes this one.
+                    $this->waiter->wait(null, 0, $this->wakeAt($deadline), $cancel, $this->waiting);
+                } catch (\FiberError) {
+                    // A destructor on PHP 8.3 cannot let the fiber that runs the connection go on, so it runs the
+                    // connection itself, blocking, while that fiber stays suspended in its wait.
+                    $this->step($deadline, $cancel);
+                    $this->waiter->notify($this->waiting);
+                    $this->waiter->notify($this->runner);
+                }
+                continue;
+            }
+            $this->pumping = true;
+            try {
+                $this->step($deadline, $cancel);
+            } finally {
+                $this->pumping = false;
+                $this->waiter->notify($this->waiting);
+                $this->runAfter();
+            }
+        }
+    }
+
+    /**
+     * Close the connection here: every request still awaiting its answer fails, the subscriptions end, quietly or
+     * with `$why` when a failure closed it, and the stream closes after a TLS close_notify.
+     */
+    public function close(?MnemicException $why = null): void
+    {
+        if ($why !== null) {
+            $this->end ??= $why;
+            foreach ($this->subscriptions as $subscription) {
+                $subscription->end($why);
+            }
+            $this->subscriptions = [];
+        }
+        if ($this->core->state() === ConnectionState::Open || $this->core->state() === ConnectionState::Terminated) {
+            $this->dispatch($this->core->close($why));
+        }
+        $this->shut();
+        $this->runAfter();
+    }
+
+    /** Hand the core's queued frames to the stream, after reading what already arrived, which may be its end. */
+    public function flush(): void
+    {
+        if (!$this->open) {
+            return;
+        }
+        // A stream the server already ended fails the requests not written yet as never sent, rather than unknown.
+        $this->readAvailable();
+        if (!$this->open) {
+            return;
+        }
+        $this->take();
+        $this->writeSome();
+        if ($this->pumping && $this->hasOutput()) {
+            $this->waiter->notify($this->runner);
+        }
+        $this->runAfter();
+    }
+
+    /**
+     * @param \Closure(): bool $done
+     */
+    private static function holds(\Closure $done): bool
+    {
+        return $done();
+    }
+
+    private function track(Pending $pending, bool $read = true): Pending
+    {
+        $this->pending[$pending->id] = $pending;
+        if ($read) {
+            $this->flush();
+        } else {
+            $this->send();
+        }
+        $this->readsMayResume();
+        return $pending;
+    }
+
+    /** A left answer's grace starts once the connection is run again. */
+    private function startGraces(): void
+    {
+        foreach ($this->pending as $pending) {
+            if ($pending->leftFor !== null && $pending->graceDeadline === null) {
+                $pending->graceDeadline = $this->waiter->now() + $pending->leftFor;
+            }
+        }
+    }
+
+    /**
+     * Close the connection as a left statement's Error is routed, before any answer behind it is delivered: every
+     * request still awaiting its answer fails, those whose answers came in the same read included, with an unknown
+     * outcome, since the session's end undoes what they did.
+     */
+    private function closeBehind(ConnectionClosedException $why): void
+    {
+        $this->close($why);
+        foreach ($this->pending as $id => $pending) {
+            unset($this->pending[$id]);
+            $pending->written = true;
+            $pending->failure = new ConnectionClosedException('The connection was closed before the request was answered, so its outcome is unknown.', 0, $why);
+            $this->settled($pending);
+        }
+    }
+
+    /** A request settled: what waits for its end runs once nothing runs the connection or routes its events. */
+    private function settled(Pending $pending): void
+    {
+        $hook = $pending->whenSettled;
+        if ($hook === null) {
+            return;
+        }
+        $pending->whenSettled = null;
+        $this->afterwards(static function () use ($hook, $pending): void {
+            $hook($pending);
+        });
+    }
+
+    private function take(): void
+    {
+        $data = $this->core->dataToSend();
+        if ($data === '') {
+            return;
+        }
+        if ($this->outOffset > 0 && $this->outOffset >= \strlen($this->out)) {
+            $this->out = $data;
+            $this->outOffset = 0;
+            return;
+        }
+        $this->out .= $data;
+    }
+
+    /** Hand the core's queued frames to the stream, as far as it takes them now, reading nothing. */
+    private function send(): void
+    {
+        if (!$this->open) {
+            return;
+        }
+        $this->take();
+        $this->writeSome();
+        if ($this->pumping && $this->hasOutput()) {
+            $this->waiter->notify($this->runner);
+        }
+    }
+
+    private function hasOutput(): bool
+    {
+        return $this->outOffset < \strlen($this->out);
+    }
+
+    private function writeSome(): void
+    {
+        while ($this->open && $this->hasOutput()) {
+            try {
+                $written = $this->socket->write(substr($this->out, $this->outOffset, self::WRITE_CHUNK));
+            } catch (\RuntimeException $error) {
+                $this->lost($error);
+                return;
+            }
+            if ($written <= 0) {
+                return;
+            }
+            $this->outOffset += $written;
+            $this->lastSend = $this->waiter->now();
+        }
+        if (!$this->hasOutput()) {
+            $this->out = '';
+            $this->outOffset = 0;
+        }
+    }
+
+    private function readAvailable(): void
+    {
+        $read = 0;
+        while ($this->open && $read < self::READ_STEP) {
+            try {
+                $data = $this->socket->read();
+            } catch (\RuntimeException $error) {
+                $this->lost($error);
+                return;
+            }
+            if ($data === null) {
+                $this->dispatch($this->core->receiveEof());
+                $this->shut();
+                return;
+            }
+            if ($data === '') {
+                return;
+            }
+            $read += \strlen($data);
+            $this->lastReceive = $this->waiter->now();
+            $this->dispatch($this->core->receiveData($data));
+            if ($this->core->state() !== ConnectionState::Open) {
+                // A client that faulted, read SessionTerminated or saw its reset fail reads nothing more.
+                $this->shut();
+                return;
+            }
+        }
+    }
+
+    /** One wait for the stream, its writes and reads, and the heartbeat. */
+    private function step(?float $deadline, ?CancelHandle $cancel): void
+    {
+        $this->take();
+        $this->writeSome();
+        if (!$this->open) {
+            return;
+        }
+        $wake = $this->wakeAt($deadline);
+        $heartbeat = null;
+        if ($this->options->heartbeatInterval > 0) {
+            $heartbeat = $this->lastSend + $this->options->heartbeatInterval;
+            $wake = $wake === null ? $heartbeat : min($wake, $heartbeat);
+        }
+        $events = ($this->readPaused() ? 0 : Waiter::READ) | ($this->hasOutput() ? Waiter::WRITE : 0);
+        $ready = $this->waiter->wait($events === 0 ? null : $this->socket->stream(), $events, $wake, $cancel, $this->runner);
+        if (($ready & Waiter::WRITE) !== 0) {
+            $this->writeSome();
+        }
+        if (($ready & Waiter::READ) !== 0) {
+            $this->readAvailable();
+        }
+        if ($heartbeat !== null && $this->open && $this->waiter->now() >= $heartbeat && $this->core->state() === ConnectionState::Open) {
+            $this->ping();
+        }
+    }
+
+    /** A heartbeat of a waiter with timers: a Ping once the connection sent nothing for the interval, when nothing runs it. */
+    private function idleTick(): void
+    {
+        if (!$this->open || $this->pumping || $this->core->state() !== ConnectionState::Open) {
+            return;
+        }
+        if ($this->waiter->now() - $this->lastSend >= $this->options->heartbeatInterval) {
+            $this->ping();
+        }
+    }
+
+    /** The earlier of a deadline and the end of the first grace still running. */
+    private function wakeAt(?float $deadline): ?float
+    {
+        $wake = $deadline;
+        foreach ($this->pending as $pending) {
+            if ($pending->graceDeadline !== null) {
+                $wake = $wake === null ? $pending->graceDeadline : min($wake, $pending->graceDeadline);
+            }
+        }
+        return $wake;
+    }
+
+    /**
+     * Whether the connection stops reading: a subscription holds its bound of notifications unread while no request
+     * awaits its answer, which the notifications would hold up otherwise.
+     */
+    private function readPaused(): bool
+    {
+        if ($this->core->pendingRequests() > 0) {
+            return false;
+        }
+        foreach ($this->subscriptions as $subscription) {
+            if ($subscription->unread() >= $this->options->subscriptionBuffer) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A cancelled or abandoned request whose answer did not end within the grace closes the connection. */
+    private function expireGraces(): void
+    {
+        $now = $this->waiter->now();
+        foreach ($this->pending as $pending) {
+            if ($pending->graceDeadline !== null && $now >= $pending->graceDeadline) {
+                $grace = $pending->leftFor ?? $this->options->cancelGrace;
+                $pending->written = true;
+                $pending->failure = new ConnectionLostException(
+                    \sprintf('The statement\'s answer did not end within the cancellation grace of %.3F s, so the connection is closed and the statement\'s outcome is unknown.', $grace),
+                    0,
+                    new TimeoutException(\sprintf('The cancellation grace of %.3F s passed.', $grace)),
+                );
+                unset($this->pending[$pending->id]);
+                $this->settled($pending);
+                $this->close($pending->failure);
+                return;
+            }
+        }
+    }
+
+    /**
+     * @param list<Event> $events
+     */
+    private function dispatch(array $events): void
+    {
+        $this->dispatching++;
+        try {
+            $this->route($events);
+        } finally {
+            $this->dispatching--;
+        }
+    }
+
+    /**
+     * @param list<Event> $events
+     */
+    private function route(array $events): void
+    {
+        foreach ($events as $event) {
+            if ($event instanceof RowReceived) {
+                $this->row($event);
+            } elseif ($event instanceof SchemaReceived) {
+                $pending = $this->pending[$event->requestId] ?? null;
+                if ($pending !== null) {
+                    $pending->schema = $event->schema;
+                }
+            } elseif ($event instanceof ConnectOk || $event instanceof ResetOk || $event instanceof ResultEnd || $event instanceof ErrorFrame || $event instanceof MqlOk) {
+                $pending = $this->pending[$event->requestId] ?? null;
+                if ($pending === null) {
+                    continue;
+                }
+                unset($this->pending[$event->requestId]);
+                $pending->terminal = $event;
+                $this->settled($pending);
+                if ($event instanceof ErrorFrame && $pending->closesOnError !== null) {
+                    $error = $event->toException();
+                    if ($pending->tolerates === null || !($pending->tolerates)($error)) {
+                        $this->closeBehind(new ConnectionClosedException($pending->closesOnError, 0, $error));
+                        return;
+                    }
+                }
+                if ($event instanceof MqlOk && $pending->subscribe && $event->subscriptionId !== null && $event->subscriptionKind !== null) {
+                    // Routed before the next event: the subscription's first push can follow at once.
+                    $subscription = new Subscription($this, $event->subscriptionId, $event->subscriptionKind);
+                    $this->subscriptions[$event->subscriptionId] = $subscription;
+                    $pending->subscription = $subscription;
+                }
+            } elseif ($event instanceof RequestFailed) {
+                $pending = $this->pending[$event->requestId] ?? null;
+                if ($pending === null) {
+                    continue;
+                }
+                unset($this->pending[$event->requestId]);
+                $pending->failure = $event->error;
+                $pending->written = $event->written;
+                $this->settled($pending);
+            } elseif ($event instanceof ChangeNotification || $event instanceof PluginNotification) {
+                ($this->subscriptions[$event->subscriptionId] ?? null)?->deliver($event);
+            } elseif ($event instanceof SubscriptionEnded) {
+                $subscription = $this->subscriptions[$event->subscriptionId] ?? null;
+                unset($this->subscriptions[$event->subscriptionId]);
+                $subscription?->end($event->toException());
+            } elseif ($event instanceof RouteClosed) {
+                $subscription = $this->subscriptions[$event->subscriptionId] ?? null;
+                unset($this->subscriptions[$event->subscriptionId]);
+                $subscription?->end($event->error);
+            } elseif ($event instanceof Pong) {
+                if (!$this->pings->isEmpty()) {
+                    $this->pings->dequeue()->answered($this->waiter->now());
+                }
+            } elseif ($event instanceof ConnectionClosed) {
+                $this->end ??= $event->error;
+                $this->shut();
+            }
+        }
+    }
+
+    private function row(RowReceived $event): void
+    {
+        $pending = $this->pending[$event->requestId] ?? null;
+        if ($pending === null) {
+            return;
+        }
+        $pending->rowCount++;
+        if ($pending->discard) {
+            return;
+        }
+        if ($pending->cancelled !== null && $pending->heldBytes + $event->size > $this->options->cancelledRowBytes) {
+            // The bound counts the bodies of the rows received and not delivered, until the terminal frame.
+            unset($this->pending[$pending->id]);
+            $pending->written = true;
+            $pending->failure = new ConnectionLostException(\sprintf(
+                'The rows of the cancelled statement\'s answer passed the %d bytes the client holds before its terminal frame, so the connection is closed and the statement\'s outcome is unknown.',
+                $this->options->cancelledRowBytes,
+            ));
+            $this->settled($pending);
+            $this->close($pending->failure);
+            return;
+        }
+        $pending->rows->enqueue([$event->row, $event->size]);
+        $pending->heldBytes += $event->size;
+    }
+
+    private function lost(\RuntimeException $error): void
+    {
+        $this->dispatch($this->core->connectionLost($error));
+        $this->shut();
+    }
+
+    private function shut(): void
+    {
+        if (!$this->open) {
+            return;
+        }
+        $this->open = false;
+        $this->socket->close();
+        $this->out = '';
+        $this->outOffset = 0;
+        if ($this->heartbeat !== null) {
+            $this->waiter->cancelRepeat($this->heartbeat);
+            $this->heartbeat = null;
+        }
+        while (!$this->pings->isEmpty()) {
+            $this->pings->dequeue();
+        }
+        $this->waiter->notify($this->waiting);
+        $this->waiter->notify($this->runner);
+    }
+
+    private function runAfter(): void
+    {
+        if ($this->pumping || $this->dispatching > 0 || $this->runningAfter) {
+            return;
+        }
+        $this->runningAfter = true;
+        try {
+            while ($this->after !== []) {
+                $task = array_shift($this->after);
+                $task();
+            }
+        } finally {
+            $this->runningAfter = false;
+        }
+    }
+}

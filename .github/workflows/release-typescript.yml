@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release TypeScript
+
+# A tag the tag-releases workflow made for @mnemic/client or @mnemic/codegen: the TypeScript workflow runs at the tag,
+# the package is packed once and attested with its SBOM, npm receives that tarball through trusted publishing and JSR
+# the package's source through its OIDC publishing, and the draft GitHub release is published with both files. To
+# release a tag again, run this workflow on the tag.
+on:
+  push:
+    tags:
+      - 'typescript-client-v*'
+      - 'typescript-codegen-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Read the package and version from the tag
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.tag.outputs.package }}
+      name: ${{ steps.tag.outputs.name }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != tag ]; then
+            echo "::error::A release runs on its tag; run this workflow on a typescript-client-v* or typescript-codegen-v* tag." >&2
+            exit 1
+          fi
+          case "$TAG" in
+            typescript-client-v*)
+              package=client
+              ;;
+            typescript-codegen-v*)
+              package=codegen
+              ;;
+            *)
+              echo "::error::$TAG is not a TypeScript release tag." >&2
+              exit 1
+              ;;
+          esac
+          version=${TAG#"typescript-$package-v"}
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG does not end in a version MAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          {
+            echo "package=$package"
+            echo "name=@mnemic/$package"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: TypeScript workflow at the tag
+    needs: tag
+    uses: ./.github/workflows/typescript.yml
+    permissions:
+      contents: read
+      packages: read
+
+  build:
+    name: Pack, SBOM and attest
+    needs: [tag, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      client: ${{ steps.versions.outputs.client }}
+    env:
+      PACKAGE: ${{ needs.tag.outputs.package }}
+      NAME: ${{ needs.tag.outputs.name }}
+      VERSION: ${{ needs.tag.outputs.version }}
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          # A release builds from the lock file alone, never from a cache another run wrote.
+          package-manager-cache: false
+      - run: npm ci
+      - name: The package's npm and JSR versions are the tag's
+        id: versions
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          const { PACKAGE, NAME, VERSION, GITHUB_OUTPUT } = process.env;
+          const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+          const npm = read(`packages/${PACKAGE}/package.json`);
+          const jsr = read(`packages/${PACKAGE}/jsr.json`);
+          const failures = [];
+          for (const [file, manifest] of [['package.json', npm], ['jsr.json', jsr]]) {
+            if (manifest.name !== NAME || manifest.version !== VERSION) {
+              failures.push(`${file} names ${manifest.name}@${manifest.version}, the tag ${NAME}@${VERSION}`);
+            }
+          }
+          let client = '';
+          if (PACKAGE === 'codegen') {
+            client = npm.dependencies['@mnemic/client'];
+            const imported = jsr.imports['@mnemic/client'];
+            if (imported !== `jsr:@mnemic/client@^${client}`) {
+              failures.push(`jsr.json imports ${imported}, while package.json depends on @mnemic/client ${client}`);
+            }
+          }
+          for (const failure of failures) {
+            console.error(`::error::${failure}`);
+          }
+          if (failures.length > 0) {
+            process.exit(1);
+          }
+          appendFileSync(GITHUB_OUTPUT, `client=${client}\n`);
+          EOF
+      - name: Pack the package and write its CycloneDX SBOM
+        id: pack
+        run: |
+          set -euo pipefail
+          # The code generator compiles against the client's declarations, so every workspace builds first; npm pack
+          # then builds the package again in its prepack, beside the licence and notice it copies in.
+          npm run build
+          release="$RUNNER_TEMP/release"
+          mkdir -p "$release"
+          npm pack --workspace "packages/$PACKAGE" --pack-destination "$release" --json > "$RUNNER_TEMP/pack.json"
+          tarball=$(jq -r '.[0].filename' "$RUNNER_TEMP/pack.json")
+          test -f "$release/$tarball"
+          # npm writes a workspace's SBOM from the workspace root, which has no version of its own: the root is given
+          # one for the run, and the package is made the SBOM's subject.
+          npm pkg set version=0.0.0
+          npm sbom --workspace "packages/$PACKAGE" --omit dev --package-lock-only --sbom-format cyclonedx --sbom-type library > "$RUNNER_TEMP/sbom.json"
+          sbom="${tarball%.tgz}.cdx.json"
+          jq --arg ref "$NAME@$VERSION" '
+            .metadata.component."bom-ref" as $workspace
+            | ((.components // [])[] | select(."bom-ref" == $ref)) as $package
+            | .metadata.component = $package
+            | .components = ((.components // []) | map(select(."bom-ref" != $ref)))
+            | .dependencies = ((.dependencies // []) | map(select(.ref != $workspace)))
+          ' "$RUNNER_TEMP/sbom.json" > "$release/$sbom"
+          test "$(jq -r '.metadata.component."bom-ref"' "$release/$sbom")" = "$NAME@$VERSION"
+          {
+            echo "tarball=$release/$tarball"
+            echo "sbom=$release/$sbom"
+          } >> "$GITHUB_OUTPUT"
+      - name: Attest the tarball's build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.pack.outputs.tarball }}
+      - name: Attest its SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.pack.outputs.tarball }}
+          sbom-path: ${{ steps.pack.outputs.sbom }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  npm:
+    name: Publish to npm
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ needs.tag.outputs.name }}/v/${{ needs.tag.outputs.version }}
+    permissions:
+      id-token: write
+    env:
+      NAME: ${{ needs.tag.outputs.name }}
+      VERSION: ${{ needs.tag.outputs.version }}
+      CLIENT: ${{ needs.build.outputs.client }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # Trusted publishing needs npm 11.5.1 and staging a new package 11.15.0; Node.js 24 may bundle an older one.
+      - name: Use npm 12.2.2
+        run: |
+          set -euo pipefail
+          npm install --global npm@12.2.2
+          npm --version
+      - name: Wait until npm has the @mnemic/client release the code generator depends on
+        if: needs.build.outputs.client != ''
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            if npm view "@mnemic/client@$CLIENT" version > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::npm has no @mnemic/client $CLIENT after 30 minutes; release it first." >&2
+          exit 1
+      - name: Publish the tarball the build attested
+        env:
+          NPM_STAGE_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          tarball=$(find "$RUNNER_TEMP/release" -name '*.tgz')
+          if lookup=$(npm view "$NAME" name 2>&1); then
+            # Trusted publishing: npm takes this job's OIDC token in place of a credential and signs the provenance.
+            npm publish "$tarball" --access public --provenance
+          elif grep -q E404 <<< "$lookup"; then
+            # npm trusts a workflow only for a package that exists, so a package's first version is staged with a
+            # stage-only token, and becomes installable once a maintainer approves it on npmjs.com.
+            if [ -z "$NPM_STAGE_TOKEN" ]; then
+              echo "::error::$NAME is not on npm yet, and its first version is staged with the npm environment's NPM_STAGE_TOKEN, which is not set." >&2
+              exit 1
+            fi
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_STAGE_TOKEN" > "$RUNNER_TEMP/npmrc"
+            npm stage publish "$tarball" --access public --provenance --userconfig "$RUNNER_TEMP/npmrc"
+            echo "::notice::$NAME@$VERSION is staged: approve it on npmjs.com, then trust this workflow (Design/Decisions/releases.md)."
+          else
+            echo "$lookup" >&2
+            exit 1
+          fi
+
+  jsr:
+    name: Publish to JSR
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    environment:
+      name: jsr
+      url: https://jsr.io/${{ needs.tag.outputs.name }}@${{ needs.tag.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CLIENT: ${{ needs.build.outputs.client }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: 2.9.6
+      - name: Wait until JSR has the @mnemic/client release the code generator imports
+        if: needs.build.outputs.client != ''
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            if curl -fsS https://jsr.io/@mnemic/client/meta.json | jq -e --arg v "$CLIENT" '.versions[$v]' > /dev/null; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::JSR has no @mnemic/client $CLIENT after 30 minutes; release it first." >&2
+          exit 1
+      # JSR publishes TypeScript source, which it type-checks itself; with this job's OIDC token it records the
+      # package's provenance in Sigstore's transparency log. Deno reads the package as JSR resolves it, by jsr.json
+      # alone: the npm workspace's package.json and tsconfig.json take their types from a node_modules JSR never has.
+      - name: Publish the package's source
+        working-directory: typescript/packages/${{ needs.tag.outputs.package }}
+        env:
+          DENO_NO_PACKAGE_JSON: '1'
+        run: deno publish
+
+  github-release:
+    name: GitHub release
+    needs: [npm, jsr]
+    uses: ./.github/workflows/github-release.yml
+    permissions:
+      contents: write

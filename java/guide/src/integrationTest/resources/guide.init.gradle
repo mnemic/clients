@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The guide test's addition to a reader's Gradle project, which leaves the project's files as its page wrote them:
+// javac compiles with -Xlint:all -Werror and the Kotlin compiler with every warning an error, as the guide's examples
+// are held to, and mnemicGuideClasspath prints the class paths the main source set compiles against and runs on, which
+// the programs of a page that runs in the README's project are compiled against and run on.
+allprojects {
+    tasks.withType(JavaCompile).configureEach {
+        options.compilerArgs.addAll(['-Xlint:all', '-Werror'])
+    }
+    tasks.matching { it.name == 'compileKotlin' }.configureEach {
+        compilerOptions.allWarningsAsErrors.set(true)
+    }
+    pluginManager.withPlugin('java') {
+        tasks.register('mnemicGuideClasspath') {
+            def compile = configurations.compileClasspath
+            def runtime = configurations.runtimeClasspath
+            doLast {
+                println 'mnemic.compile=' + compile.asPath
+                println 'mnemic.runtime=' + runtime.asPath
+            }
+        }
+    }
+}

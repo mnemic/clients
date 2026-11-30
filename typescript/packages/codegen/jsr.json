@@ -1,0 +1,16 @@
+{
+  "name": "@mnemic/codegen",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "exports": "./src/index.ts",
+  "imports": {
+    "@mnemic/client": "jsr:@mnemic/client@^0.1.0"
+  },
+  "publish": {
+    "include": [
+      "src/**/*.ts",
+      "jsr.json",
+      "README.md"
+    ]
+  }
+}

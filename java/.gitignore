@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# What Gradle and the IDEs make in the Java build.
+build/
+# The build logic's own package is named build, and it is source.
+!/build-logic/src/main/kotlin/io/mnemic/build/
+.gradle/
+.kotlin/
+out/
+*.iml

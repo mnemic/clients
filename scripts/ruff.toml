@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The release scripts follow the Python client's style: 120 columns, and never a statement after a colon (E701, E702).
+line-length = 120
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]

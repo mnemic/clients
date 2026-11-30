@@ -1,0 +1,1021 @@
+{
+  "serverVersion": "1.0.0",
+  "database": "odd_names",
+  "schemaLevel": 1,
+  "collections": [
+    {
+      "Name": "[Breaks].[Customers\n\r  ‮]",
+      "PrimaryKey": "Id",
+      "IsTemporal": true,
+      "Discriminator": null,
+      "SubTypes": [],
+      "Fields": [
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[Breaks].[Orders\n\r  ‮]",
+      "PrimaryKey": "Id",
+      "IsTemporal": false,
+      "Discriminator": null,
+      "SubTypes": [],
+      "Fields": [
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Mood",
+          "SubType": null,
+          "FieldName": "Mood",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": "[Breaks].[Mood\n\r  ‮]",
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Total",
+          "SubType": null,
+          "FieldName": "Total",
+          "FieldType": "OBJECT",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": "[Breaks].[Money\n\r  ‮]",
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Total.Amount",
+          "SubType": null,
+          "FieldName": "Amount",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Address\n\r  ‮",
+          "SubType": null,
+          "FieldName": "Address\n\r  ‮",
+          "FieldType": "OBJECT",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Address\n\r  ‮.City\n\r  ‮",
+          "SubType": null,
+          "FieldName": "City\n\r  ‮",
+          "FieldType": "STRING",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Lines\n\r  ‮",
+          "SubType": null,
+          "FieldName": "Lines\n\r  ‮",
+          "FieldType": "ARRAY",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": "OBJECT",
+          "ArrayDimensions": 1,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Lines\n\r  ‮[].Sku",
+          "SubType": null,
+          "FieldName": "Sku",
+          "FieldType": "STRING",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Part\n\r  ‮",
+          "SubType": null,
+          "FieldName": "Part\n\r  ‮",
+          "FieldType": "OBJECT",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": true,
+          "DiscriminatorFieldName": "_type",
+          "SubTypes": [
+            "solar\n\r  ‮"
+          ],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Part\n\r  ‮.Power",
+          "SubType": null,
+          "FieldName": "Power",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Part\n\r  ‮._type",
+          "SubType": null,
+          "FieldName": "_type",
+          "FieldType": "STRING",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Part\n\r  ‮.Efficiency",
+          "SubType": "solar\n\r  ‮",
+          "FieldName": "Efficiency",
+          "FieldType": "DECIMAL",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Customer",
+          "SubType": null,
+          "FieldName": "Customer",
+          "FieldType": "INT64",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": "[Breaks].[Customers\n\r  ‮]",
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Pins",
+          "SubType": null,
+          "FieldName": "Pins",
+          "FieldType": "ARRAY",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": "INT64",
+          "ArrayDimensions": 1,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": "[Breaks].[Customers\n\r  ‮]",
+          "IsPinned": true,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Pin",
+          "SubType": null,
+          "FieldName": "Pin",
+          "FieldType": "INT64",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": "[Breaks].[Customers\n\r  ‮]",
+          "IsPinned": true,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Kra",
+          "SubType": null,
+          "FieldName": "Kra",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": "[ĸ]",
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Area m²",
+          "SubType": null,
+          "FieldName": "Area m²",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Ⓐ½ x",
+          "SubType": null,
+          "FieldName": "Ⓐ½ x",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Ⅰ ｉｄ",
+          "SubType": null,
+          "FieldName": "Ⅰ ｉｄ",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[Breaks].[Vehicles\n\r  ‮]",
+      "PrimaryKey": "Id",
+      "IsTemporal": false,
+      "Discriminator": "_type",
+      "SubTypes": [
+        "Car\n\r  ‮"
+      ],
+      "Fields": [
+        {
+          "FieldPath": "_type",
+          "SubType": null,
+          "FieldName": "_type",
+          "FieldType": "STRING",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Doors",
+          "SubType": "Car\n\r  ‮",
+          "FieldName": "Doors",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": "4"
+        }
+      ]
+    },
+    {
+      "Name": "[Mnemic].[Migrations]",
+      "PrimaryKey": "Level",
+      "IsTemporal": false,
+      "Discriminator": null,
+      "SubTypes": [],
+      "Fields": [
+        {
+          "FieldPath": "Level",
+          "SubType": null,
+          "FieldName": "Level",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Statements",
+          "SubType": null,
+          "FieldName": "Statements",
+          "FieldType": "STRING",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Timestamp",
+          "SubType": null,
+          "FieldName": "Timestamp",
+          "FieldType": "DATETIME",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[Prelude].[Kinds\" */ /* \\ ` //]",
+      "PrimaryKey": "Id",
+      "IsTemporal": false,
+      "Discriminator": "_type",
+      "SubTypes": [
+        "Self"
+      ],
+      "Fields": [
+        {
+          "FieldPath": "_type",
+          "SubType": null,
+          "FieldName": "_type",
+          "FieldType": "STRING",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "super",
+          "SubType": "Self",
+          "FieldName": "super",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": "1"
+        }
+      ]
+    },
+    {
+      "Name": "[Prelude].[Texts]",
+      "PrimaryKey": "Id",
+      "IsTemporal": false,
+      "Discriminator": null,
+      "SubTypes": [],
+      "Fields": [
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Text",
+          "SubType": null,
+          "FieldName": "Text",
+          "FieldType": "OBJECT",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": "[String]",
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Text.Some",
+          "SubType": null,
+          "FieldName": "Some",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[Prelude].[Values]",
+      "PrimaryKey": "Id",
+      "IsTemporal": false,
+      "Discriminator": null,
+      "SubTypes": [],
+      "Fields": [
+        {
+          "FieldPath": "Id",
+          "SubType": null,
+          "FieldName": "Id",
+          "FieldType": "INT64",
+          "IsNullable": false,
+          "IsPrimaryKey": true,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Self",
+          "SubType": null,
+          "FieldName": "Self",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": "[Self]",
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Kinds",
+          "SubType": null,
+          "FieldName": "Kinds",
+          "FieldType": "ARRAY",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": "[Vec]",
+          "TypeName": null,
+          "ArrayElementType": "INT32",
+          "ArrayDimensions": 1,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Wrapped",
+          "SubType": null,
+          "FieldName": "Wrapped",
+          "FieldType": "OBJECT",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": "[Option]",
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Wrapped.Vec",
+          "SubType": null,
+          "FieldName": "Vec",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "crate",
+          "SubType": null,
+          "FieldName": "crate",
+          "FieldType": "STRING",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        },
+        {
+          "FieldPath": "Marks\" */ /* \\ ` //",
+          "SubType": null,
+          "FieldName": "Marks\" */ /* \\ ` //",
+          "FieldType": "STRING",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": "'Marks\" */ /* \\ ` //'"
+        }
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "Name": "[Breaks].[Mood\n\r  ‮]",
+      "UnderlyingType": "INT32",
+      "Values": [
+        {
+          "Value": "1",
+          "Description": "Calm\n\r  ‮"
+        }
+      ]
+    },
+    {
+      "Name": "[Self]",
+      "UnderlyingType": "INT32",
+      "Values": [
+        {
+          "Value": "1",
+          "Description": "Self"
+        },
+        {
+          "Value": "2",
+          "Description": "None"
+        }
+      ]
+    },
+    {
+      "Name": "[Vec]",
+      "UnderlyingType": "INT32",
+      "Values": [
+        {
+          "Value": "1",
+          "Description": "Some"
+        }
+      ]
+    },
+    {
+      "Name": "[ĸ]",
+      "UnderlyingType": "INT32",
+      "Values": [
+        {
+          "Value": "1",
+          "Description": "One"
+        }
+      ]
+    }
+  ],
+  "types": [
+    {
+      "Name": "[Breaks].[Money\n\r  ‮]",
+      "Fields": [
+        {
+          "FieldPath": "Amount",
+          "SubType": null,
+          "FieldName": "Amount",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[Option]",
+      "Fields": [
+        {
+          "FieldPath": "Vec",
+          "SubType": null,
+          "FieldName": "Vec",
+          "FieldType": "INT32",
+          "IsNullable": false,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    },
+    {
+      "Name": "[String]",
+      "Fields": [
+        {
+          "FieldPath": "Some",
+          "SubType": null,
+          "FieldName": "Some",
+          "FieldType": "INT32",
+          "IsNullable": true,
+          "IsPrimaryKey": false,
+          "EnumName": null,
+          "TypeName": null,
+          "ArrayElementType": null,
+          "ArrayDimensions": null,
+          "VectorDimensions": null,
+          "IsPolymorphic": false,
+          "DiscriminatorFieldName": null,
+          "SubTypes": [],
+          "ReferencedCollection": null,
+          "IsPinned": false,
+          "IsComputed": false,
+          "IsStoredComputed": false,
+          "DefaultValue": null
+        }
+      ]
+    }
+  ]
+}

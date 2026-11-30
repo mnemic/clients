@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# PHPStan at its strictest: level max, the strict, deprecation and PHPUnit rules, bleeding edge, and every supported
+# PHP release; the disallowed calls keep the client off the extensions a PHP build may leave out and off case
+# functions whose answers depend on the runtime's Unicode tables.
+includes:
+    - phar://phpstan.phar/conf/bleedingEdge.neon
+    - vendor/phpstan/phpstan-strict-rules/rules.neon
+    - vendor/phpstan/phpstan-deprecation-rules/rules.neon
+    - vendor/phpstan/phpstan-phpunit/extension.neon
+    - vendor/phpstan/phpstan-phpunit/rules.neon
+    - vendor/spaze/phpstan-disallowed-calls/extension.neon
+    - vendor/spaze/phpstan-disallowed-calls/disallowed-dangerous-calls.neon
+    - vendor/spaze/phpstan-disallowed-calls/disallowed-loose-calls.neon
+
+parameters:
+    level: max
+    phpVersion:
+        min: 80300
+        max: 80699
+    paths:
+        - src
+        - tests
+        - scripts
+        - bin/mnemic-codegen
+        - .php-cs-fixer.dist.php
+    checkUninitializedProperties: true
+    checkBenevolentUnionTypes: true
+    checkTooWideReturnTypesInProtectedAndPublicMethods: true
+    reportAnyTypeWideningInVarTag: true
+    reportPossiblyNonexistentConstantArrayOffset: true
+    reportUnmatchedIgnoredErrors: true
+    treatPhpDocTypesAsCertain: false
+    # A connection's state changes while a call waits on its stream, by what the server sends and other fibers do, so
+    # no getter's answer is remembered across a call.
+    rememberPossiblyImpureFunctionValues: false
+    disallowedFunctionCalls:
+        -
+            function:
+                - 'mb_*()'
+                - 'iconv*()'
+                - 'grapheme_*()'
+                - 'intl*()'
+                - 'normalizer_*()'
+                - 'utf8_encode()'
+                - 'utf8_decode()'
+            message: 'the client needs no mbstring, iconv or intl, which a PHP build may leave out, and its text rules are its own: strict UTF-8 through PCRE, names by the Unicode 16.0 table'
+        -
+            function:
+                - 'setlocale()'
+            message: 'the client sets no locale, and no locale changes its text rules'
+            allowIn:
+                - tests/Unit/LocaleTest.php
+        -
+            function:
+                - 'var_dump()'
+                - 'print_r()'
+                - 'error_log()'
+                - 'printf()'
+            message: 'the library writes nothing on its own'
+            allowIn:
+                - tests/*
+                - scripts/*
+    disallowedStaticCalls:
+        -
+            method:
+                - 'Normalizer::*()'
+                - 'IntlChar::*()'
+            message: 'the client needs no intl, and its text rules are its own'

@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Transactions and batches against the scripted server, through both APIs (`conventions.md#retrying-transactions`,
+//! `requests.md#pipelining-and-transactions`): a transaction function commits, runs again by the class of its first
+//! failed statement, first by the order the statements were sent, so a query's rows that fail before a later statement
+//! decide however late the work reads them or whether it reads them at all, and an error a dropped query is answered
+//! with decides in place of its cancellation, and without one by the class of the work's own failure, never after a
+//! written and unanswered
+//! `COMMIT`, rolls back on the work's failure only while the session holds the transaction, reports a retryable error
+//! after which the session ended, since a connection has no other to run it on, and stops when a written `ROLLBACK`
+//! fails, a `COMMIT` that never ran included; a handle commits only after every statement succeeded and rolls back when
+//! dropped, while a statement dropped before it was written keeps nothing from committing; a batch follows the recipe,
+//! stops at its first failure and sends nothing when empty.
+
+mod support;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Waker};
+use std::time::Duration;
+
+use mnemic::{BatchStep, Config, Error, ErrorClass, RequestOutcome, RetryPolicy, ServerError, TransactionOptions};
+use support::{CANCEL, EXECUTE, Peer, serve};
+
+const CONFLICT: u8 = 2;
+const RESOURCE_PRESSURE: u8 = 5;
+const TRANSIENT: u8 = 1;
+const USER: u8 = 0;
+const VALIDATION: u8 = 4;
+const IN_TRANSACTION: u8 = 0x01;
+
+fn config(url: &str) -> Config {
+    Config::parse(url).unwrap().with_connect_timeout(Duration::from_secs(10))
+}
+
+fn fast() -> TransactionOptions {
+    TransactionOptions::default().with_retry(RetryPolicy::default().with_initial_delay(Duration::from_millis(1)))
+}
+
+/// Expects a statement of this text and returns its identifier.
+fn expect(peer: &mut Peer, text: &str) -> u32 {
+    let (id, got) = peer.statement();
+    assert_eq!(got, text);
+    id
+}
+
+/// One attempt of an update whose `COMMIT` meets a conflict, then one that commits.
+fn conflict_then_commit(peer: &mut Peer) {
+    peer.accept_connect();
+    for conflict in [true, false] {
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+        peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+        let id = expect(peer, "COMMIT");
+        if conflict {
+            peer.error_state(id, 0, CONFLICT, "TX_CONFLICT_FWW");
+        } else {
+            peer.mql_ok(id, None);
+        }
+    }
+    peer.drain();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_conflicted_commit_runs_the_function_again() {
+    let (url, server) = serve(conflict_then_commit);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let runs = AtomicUsize::new(0);
+    let affected = conn
+        .transaction(fast(), async |tx| -> mnemic::Result<Option<i64>> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await?.affected_count())
+        })
+        .await
+        .unwrap();
+    assert_eq!((affected, runs.load(Ordering::Relaxed)), (Some(1), 2));
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_a_conflicted_commit_runs_the_function_again() {
+    let (url, server) = serve(conflict_then_commit);
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let mut runs = 0;
+    let affected = conn
+        .transaction(fast(), |tx| -> mnemic::Result<Option<i64>> {
+            runs += 1;
+            Ok(tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)")?.affected_count())
+        })
+        .unwrap();
+    assert_eq!((affected, runs), (Some(1), 2));
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_failed_statement_decides_whatever_the_work_returned() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        // A conflict the work turns into its own error runs again; a user error does not.
+        for (class, code) in [(CONFLICT, "TX_CONFLICT_FWW"), (USER, "UNIQUE_VIOLATION")] {
+            let id = expect(peer, "BEGIN TRANSACTION");
+            peer.begun(id);
+            let id = expect(peer, "INSERT INTO [Shop].[Orders] ([Id]: 1)");
+            peer.error_state(id, IN_TRANSACTION, class, code);
+            let id = expect(peer, "ROLLBACK");
+            peer.mql_ok(id, None);
+        }
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let runs = AtomicUsize::new(0);
+    let failure = conn
+        .transaction(fast(), async |tx| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            if tx.execute("INSERT INTO [Shop].[Orders] ([Id]: 1)").await.is_err() {
+                return Err("the order exists".into());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((failure.to_string().as_str(), runs.load(Ordering::Relaxed)), ("the order exists", 2));
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// Two attempts of a query and an update written behind it. In the first, the query's rows end in a conflict, which
+/// the server answers once the update arrived, and the update then fails as the aborted transaction's statement; the
+/// second commits. The query was sent first, so its conflict decides the first attempt, however late the work reads
+/// it, and runs it again.
+fn rows_fail_before_a_later_statement(peer: &mut Peer) {
+    peer.accept_connect();
+    for first in [true, false] {
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let query = expect(peer, "FROM [Shop].[Orders]");
+        peer.schema(query);
+        peer.row(query, &support::order_row(1, "pen", 2));
+        let update = expect(peer, "UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+        if first {
+            peer.error_state(query, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
+            peer.error_state(update, IN_TRANSACTION, USER, "TX_ABORTED");
+            let id = expect(peer, "ROLLBACK");
+            peer.mql_ok(id, None);
+        } else {
+            peer.end(query, false);
+            peer.mql_ok_state(update, IN_TRANSACTION, Some(1));
+            let id = expect(peer, "COMMIT");
+            peer.mql_ok(id, None);
+        }
+    }
+    peer.drain();
+}
+
+/// How the work meets the query's failure: by reading its rows after the update failed, or never, returning the
+/// update's failure while the rows are still unread.
+const ROWS_READ_AFTER: [bool; 2] = [true, false];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_querys_rows_failure_read_after_a_later_statements_decides_by_sending_order() {
+    for read_after in ROWS_READ_AFTER {
+        let (url, server) = serve(rows_fail_before_a_later_statement);
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let runs = AtomicUsize::new(0);
+        let result = conn
+            .transaction(fast(), async |tx| -> mnemic::Result<()> {
+                runs.fetch_add(1, Ordering::Relaxed);
+                let mut rows = tx.query("FROM [Shop].[Orders]").await?;
+                let updated = tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await;
+                if !read_after {
+                    updated?;
+                }
+                while let Some(row) = rows.next().await {
+                    row?;
+                }
+                Ok(())
+            })
+            .await;
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "read after {read_after}: {result:?}");
+        result.unwrap();
+        conn.close().await.unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_a_querys_rows_failure_read_after_a_later_statements_decides_by_sending_order() {
+    for read_after in ROWS_READ_AFTER {
+        let (url, server) = serve(rows_fail_before_a_later_statement);
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let mut runs = 0;
+        let result = conn.transaction(fast(), |tx| -> mnemic::Result<()> {
+            runs += 1;
+            let mut rows = tx.query("FROM [Shop].[Orders]")?;
+            let updated = tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+            if !read_after {
+                updated?;
+            }
+            for row in rows.by_ref() {
+                row?;
+            }
+            Ok(())
+        });
+        assert_eq!(runs, 2, "read after {read_after}: {result:?}");
+        result.unwrap();
+        conn.close().unwrap();
+        server.join().unwrap();
+    }
+}
+
+/// Two attempts of a query. In the first, the work drops the query's rows before their end and fails of its own; the
+/// query, cancelled, is answered with the conflict it had already met, which decides the attempt in place of the
+/// cancellation and runs it again. The second reads the rows and commits.
+fn dropped_rows_answered_with_a_conflict(peer: &mut Peer) {
+    peer.accept_connect();
+    for first in [true, false] {
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let query = expect(peer, "FROM [Shop].[Orders]");
+        peer.schema(query);
+        if first {
+            let cancelled = peer.expect(CANCEL);
+            assert_eq!(u32::from_le_bytes(cancelled[..4].try_into().unwrap()), query);
+            peer.error_state(query, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
+            let id = expect(peer, "ROLLBACK");
+            peer.mql_ok(id, None);
+        } else {
+            peer.row(query, &support::order_row(1, "pen", 2));
+            peer.end(query, false);
+            let id = expect(peer, "COMMIT");
+            peer.mql_ok(id, None);
+        }
+    }
+    peer.drain();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_the_error_a_dropped_query_is_answered_with_decides_in_place_of_its_cancellation() {
+    let (url, server) = serve(dropped_rows_answered_with_a_conflict);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let runs = AtomicUsize::new(0);
+    let rows = conn
+        .transaction(fast(), async |tx| -> mnemic::Result<usize> {
+            let rows = tx.query("FROM [Shop].[Orders]").await?;
+            if runs.fetch_add(1, Ordering::Relaxed) == 0 {
+                drop(rows);
+                return Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")));
+            }
+            Ok(rows.collect().await?.len())
+        })
+        .await;
+    assert_eq!(runs.load(Ordering::Relaxed), 2, "{rows:?}");
+    assert_eq!(rows.unwrap(), 1);
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_the_error_a_dropped_query_is_answered_with_decides_in_place_of_its_cancellation() {
+    let (url, server) = serve(dropped_rows_answered_with_a_conflict);
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let mut runs = 0;
+    let rows = conn.transaction(fast(), |tx| -> mnemic::Result<usize> {
+        runs += 1;
+        let rows = tx.query("FROM [Shop].[Orders]")?;
+        if runs == 1 {
+            drop(rows);
+            return Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")));
+        }
+        Ok(rows.collect::<mnemic::Result<Vec<_>>>()?.len())
+    });
+    assert_eq!(runs, 2, "{rows:?}");
+    assert_eq!(rows.unwrap(), 1);
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_written_commit_without_its_answer_never_runs_again() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        expect(peer, "COMMIT");
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let runs = AtomicUsize::new(0);
+    let failure = conn
+        .transaction(fast(), async |_tx| -> mnemic::Result<()> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failure.outcome(), Some(RequestOutcome::Unknown), "{failure}");
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_rollback_stops_and_closes_the_connection() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "ROLLBACK");
+        peer.error_state(id, IN_TRANSACTION, 9, "INTERNAL_ERROR");
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let failure = conn
+        .transaction(fast(), async |_tx| -> mnemic::Result<()> { Err(Error::Server(server_error())) })
+        .await
+        .unwrap_err();
+    let Error::RollbackFailed(failed) = &failure else {
+        panic!("a failed ROLLBACK is reported with the attempt's failure: {failure:?}");
+    };
+    assert_eq!(failed.rollback().code(), Some("INTERNAL_ERROR"));
+    assert!(failed.failure().to_string().contains("TX_CONFLICT_FWW"), "{failure}");
+    assert_reads_the_attempt(&failure, "TX_CONFLICT_FWW", ErrorClass::Conflict);
+    assert!(!conn.is_open(), "a failed ROLLBACK closes the connection");
+    server.join().unwrap();
+}
+
+/// A server error to return from the work, as one a statement could have failed with.
+fn server_error() -> mnemic::ServerError {
+    server_error_of(CONFLICT, "TX_CONFLICT_FWW")
+}
+
+/// A server error of this class and code, as one a statement on another connection could have failed with.
+fn server_error_of(class: u8, code: &str) -> mnemic::ServerError {
+    let mut body = 7u32.to_le_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(&7u16.to_le_bytes());
+    body.extend_from_slice(b"refused");
+    body.push(class);
+    body.push(u8::try_from(code.len()).unwrap());
+    body.extend_from_slice(code.as_bytes());
+    mnemic::protocol::ErrorFrame::parse(&body).unwrap().to_error()
+}
+
+/// The classes of an error the work returns of its own, with no statement failed, and how many runs it makes: one of
+/// a retryable class runs it again, any other ends the call.
+const OWN_FAILURES: [(u8, &str, usize); 5] = [
+    (TRANSIENT, "BUSY", 2),
+    (CONFLICT, "TX_CONFLICT_FWW", 2),
+    (RESOURCE_PRESSURE, "MEMORY_BUDGET_EXCEEDED", 2),
+    (USER, "UNIQUE_VIOLATION", 1),
+    (VALIDATION, "CHECK_VIOLATION", 1),
+];
+
+/// `runs` attempts on one connection whose work fails of its own before sending anything, each rolled back, the
+/// second, when there is one, committing.
+fn own_failure_then_commit(peer: &mut Peer, runs: usize) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let id = expect(peer, "ROLLBACK");
+    peer.mql_ok(id, None);
+    if runs == 2 {
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "COMMIT");
+        peer.mql_ok(id, None);
+    }
+    peer.drain();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_the_works_own_failure_decides_by_its_class() {
+    for (class, code, expected) in OWN_FAILURES {
+        let (url, server) = serve(move |peer| own_failure_then_commit(peer, expected));
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let runs = AtomicUsize::new(0);
+        let result = conn
+            .transaction(fast(), async |_tx| -> mnemic::Result<()> {
+                if runs.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(Error::Server(server_error_of(class, code)));
+                }
+                Ok(())
+            })
+            .await;
+        assert_eq!(runs.load(Ordering::Relaxed), expected, "{code}: {result:?}");
+        match expected {
+            2 => result.unwrap(),
+            _ => assert_eq!(result.unwrap_err().code(), Some(code)),
+        }
+        conn.close().await.unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_the_works_own_failure_decides_by_its_class() {
+    for (class, code, expected) in OWN_FAILURES {
+        let (url, server) = serve(move |peer| own_failure_then_commit(peer, expected));
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let mut runs = 0;
+        let result = conn.transaction(fast(), |_tx| -> mnemic::Result<()> {
+            runs += 1;
+            if runs == 1 {
+                return Err(Error::Server(server_error_of(class, code)));
+            }
+            Ok(())
+        });
+        assert_eq!(runs, expected, "{code}: {result:?}");
+        match expected {
+            2 => result.unwrap(),
+            _ => assert_eq!(result.unwrap_err().code(), Some(code)),
+        }
+        conn.close().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_commits_only_after_every_statement_succeeded_and_rolls_back_when_dropped() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "INSERT INTO [Shop].[Orders] ([Id]: 1)");
+        peer.error_state(id, IN_TRANSACTION, USER, "UNIQUE_VIOLATION");
+        // The caller handled the failure and commits: the client rolls back instead.
+        let id = expect(peer, "ROLLBACK");
+        peer.mql_ok(id, None);
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        // Dropped while open.
+        let id = expect(peer, "ROLLBACK");
+        peer.mql_ok(id, None);
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let tx = conn.begin().await.unwrap();
+    assert!(tx.id().is_some());
+    assert!(tx.execute("INSERT INTO [Shop].[Orders] ([Id]: 1)").await.is_err());
+    assert_eq!(tx.commit().await.unwrap_err().code(), Some("UNIQUE_VIOLATION"));
+    drop(conn.begin().await.unwrap());
+    conn.ping().await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// A batch of two statements: both are written before either is answered, and `COMMIT` follows their answers.
+fn recipe(peer: &mut Peer) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION ISOLATION SERIALIZABLE");
+    peer.begun(id);
+    let first = expect(peer, "INSERT INTO [Shop].[Orders] ([Id]: 1)");
+    let second = expect(peer, "INSERT INTO [Shop].[Orders] ([Id]: 2)");
+    peer.mql_ok_state(first, IN_TRANSACTION, Some(1));
+    peer.mql_ok_state(second, IN_TRANSACTION, Some(1));
+    let id = expect(peer, "COMMIT");
+    peer.mql_ok(id, None);
+    peer.drain();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_batch_follows_the_recipe() {
+    let (url, server) = serve(recipe);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let outcomes = conn
+        .batch_with(
+            ["INSERT INTO [Shop].[Orders] ([Id]: 1)", "INSERT INTO [Shop].[Orders] ([Id]: 2)"],
+            mnemic::Isolation::Serializable,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcomes.iter().map(mnemic::Outcome::affected_count).collect::<Vec<_>>(), [Some(1), Some(1)]);
+    assert!(conn.batch(Vec::<&str>::new()).await.unwrap().is_empty());
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_a_batch_follows_the_recipe() {
+    let (url, server) = serve(recipe);
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let outcomes = conn
+        .batch_with(
+            ["INSERT INTO [Shop].[Orders] ([Id]: 1)", "INSERT INTO [Shop].[Orders] ([Id]: 2)"],
+            mnemic::Isolation::Serializable,
+        )
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(conn.batch(Vec::<&str>::new()).unwrap().is_empty());
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+/// A batch of three whose second statement fails: the third is cancelled and the transaction rolled back.
+fn stops_at_the_first_failure(peer: &mut Peer) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let ids: Vec<u32> = (1..=3).map(|n| expect(peer, &format!("INSERT INTO [Shop].[Orders] ([Id]: {n})"))).collect();
+    peer.mql_ok_state(ids[0], IN_TRANSACTION, Some(1));
+    peer.error_state(ids[1], IN_TRANSACTION, USER, "UNIQUE_VIOLATION");
+    let cancelled = peer.expect(CANCEL);
+    assert_eq!(u32::from_le_bytes(cancelled[..4].try_into().unwrap()), ids[2]);
+    let rollback = expect(peer, "ROLLBACK");
+    peer.error_state(ids[2], IN_TRANSACTION, 3, "CANCELLED");
+    peer.mql_ok(rollback, None);
+    peer.drain();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_batch_stops_at_its_first_failure() {
+    let (url, server) = serve(stops_at_the_first_failure);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let statements: Vec<String> = (1..=3).map(|n| format!("INSERT INTO [Shop].[Orders] ([Id]: {n})")).collect();
+    let failure = conn.batch(statements).await.unwrap_err();
+    let Error::Batch(batch) = &failure else {
+        panic!("a batch failure names its step: {failure:?}");
+    };
+    assert_eq!((batch.step(), batch.outcomes().len()), (BatchStep::Statement(1), 1));
+    assert_eq!(failure.code(), Some("UNIQUE_VIOLATION"));
+    conn.ping().await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_a_batch_stops_at_its_first_failure() {
+    let (url, server) = serve(stops_at_the_first_failure);
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let statements: Vec<String> = (1..=3).map(|n| format!("INSERT INTO [Shop].[Orders] ([Id]: {n})")).collect();
+    let failure = conn.batch(statements).unwrap_err();
+    assert!(matches!(&failure, Error::Batch(b) if b.step() == BatchStep::Statement(1)), "{failure:?}");
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_refuses_a_statement_before_sending_anything() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&seen);
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        while let Some((opcode, _)) = peer.read() {
+            if opcode == EXECUTE {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let bad = mnemic::Statement::new("INSERT INTO [Shop].[Orders] ([V]: @v)").bind("v", &vec![f32::NAN]);
+    let failure = conn.batch([mnemic::Statement::new("FROM [Shop].[Orders]"), bad]).await.unwrap_err();
+    assert!(matches!(&failure, Error::Batch(b) if b.step() == BatchStep::Statement(1)), "{failure:?}");
+    conn.close().await.unwrap();
+    server.join().unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), 0, "nothing of a refused batch is sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_the_work_catches_decides_nothing() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "COMMIT");
+        peer.mql_ok(id, None);
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    conn.transaction(fast(), async |tx| -> mnemic::Result<()> {
+        let bad = mnemic::Statement::new("INSERT INTO [Shop].[Orders] ([V]: @v)").bind("v", &vec![f32::NAN]);
+        assert!(matches!(tx.execute(bad).await, Err(Error::Refused(_))));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// One attempt whose statement meets a conflict and whose session the server ends right after it: no `ROLLBACK`
+/// follows, since the session's end rolled the transaction back, and nothing runs again on the ended connection.
+fn conflict_then_session_end(peer: &mut Peer) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let id = expect(peer, "UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+    peer.error_then_terminate(id, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
+    assert!(peer.read().is_none(), "nothing is sent once the session ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_retryable_error_the_session_ended_after_is_reported_without_a_rollback() {
+    for caught in [true, false] {
+        let (url, server) = serve(conflict_then_session_end);
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let runs = AtomicUsize::new(0);
+        let failure = conn
+            .transaction(fast(), async |tx| -> mnemic::Result<()> {
+                runs.fetch_add(1, Ordering::Relaxed);
+                match (caught, tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await) {
+                    (false, Err(e)) => Err(e),
+                    _ => Ok(()),
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), Some("TX_CONFLICT_FWW"), "caught {caught}: {failure:?}");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        conn.close().await.unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_a_retryable_error_the_session_ended_after_is_reported_without_a_rollback() {
+    for caught in [true, false] {
+        let (url, server) = serve(conflict_then_session_end);
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let mut runs = 0;
+        let failure = conn
+            .transaction(fast(), |tx| -> mnemic::Result<()> {
+                runs += 1;
+                match (caught, tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)")) {
+                    (false, Err(e)) => Err(e),
+                    _ => Ok(()),
+                }
+            })
+            .unwrap_err();
+        assert_eq!(failure.code(), Some("TX_CONFLICT_FWW"), "caught {caught}: {failure:?}");
+        assert_eq!(runs, 1);
+        conn.close().unwrap();
+        server.join().unwrap();
+    }
+}
+
+/// A `COMMIT` that never ran, refused with the transaction still held, and the `ROLLBACK` that follows it failing.
+fn commit_never_ran_then_rollback_fails(peer: &mut Peer) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let id = expect(peer, "COMMIT");
+    peer.error_state(id, IN_TRANSACTION, TRANSIENT, "BUSY");
+    let id = expect(peer, "ROLLBACK");
+    peer.error_state(id, IN_TRANSACTION, 9, "INTERNAL_ERROR");
+    peer.drain();
+}
+
+fn assert_rollback_failed(failure: &Error) {
+    let Error::RollbackFailed(failed) = failure else {
+        panic!("a written ROLLBACK that failed stops the function: {failure:?}");
+    };
+    assert_eq!(failed.rollback().code(), Some("INTERNAL_ERROR"));
+    assert!(failed.failure().to_string().contains("BUSY"), "{failure}");
+    assert_reads_the_attempt(failure, "BUSY", ErrorClass::Transient);
+}
+
+/// A failed `ROLLBACK` reports the attempt's failure with the rollback's attached, the attempt's first
+/// (`conventions.md#retrying-transactions`): its server error, code, class and retryability are the attempt's, as its
+/// `error.type` is, never the rollback's.
+fn assert_reads_the_attempt(failure: &Error, code: &str, class: ErrorClass) {
+    assert_eq!(failure.server_error().map(ServerError::code), Some(code), "{failure:?}");
+    assert_eq!((failure.code(), failure.class()), (Some(code), Some(class)), "{failure:?}");
+    assert_eq!(failure.is_retryable(), class.is_retryable(), "{failure:?}");
+    let (kind, status) = mnemic::telemetry::error_type(failure);
+    assert_eq!((kind.as_ref(), status.as_deref()), (format!("{}/{code}", class.as_str()).as_str(), Some(code)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_failed_rollback_after_a_commit_that_never_ran_stops_and_closes_the_connection() {
+    let (url, server) = serve(commit_never_ran_then_rollback_fails);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let runs = AtomicUsize::new(0);
+    let failure = conn
+        .transaction(fast(), async |_tx| -> mnemic::Result<()> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_rollback_failed(&failure);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    assert!(!conn.is_open(), "a failed ROLLBACK closes the connection");
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_a_failed_rollback_after_a_commit_that_never_ran_stops_and_closes_the_connection() {
+    let (url, server) = serve(commit_never_ran_then_rollback_fails);
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let mut runs = 0;
+    let failure = conn
+        .transaction(fast(), |_tx| -> mnemic::Result<()> {
+            runs += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_rollback_failed(&failure);
+    assert_eq!(runs, 1);
+    assert!(!conn.is_open(), "a failed ROLLBACK closes the connection");
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_dropped_before_it_was_written_keeps_nothing_from_committing() {
+    // The statements fill the pending window, so one more waits to be written: dropped there, it is withdrawn and
+    // never reaches the server, and the transaction commits.
+    const WINDOW: usize = 64;
+    const UPDATE: &str = "UPDATE [Shop].[Orders] SET ([Qty]: 2)";
+    let (dropped, wait_for_drop) = std::sync::mpsc::channel::<()>();
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let ids: Vec<u32> = (0..WINDOW).map(|_| expect(peer, UPDATE)).collect();
+        wait_for_drop.recv().unwrap();
+        for id in ids {
+            peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+        }
+        let id = expect(peer, "COMMIT");
+        peer.mql_ok(id, None);
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    conn.transaction(fast(), async |tx| -> mnemic::Result<()> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut written: Vec<_> = (0..WINDOW).map(|_| Box::pin(tx.execute(UPDATE))).collect();
+        for statement in &mut written {
+            assert!(statement.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut waiting = Box::pin(tx.execute(UPDATE));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(waiting);
+        dropped.send(()).unwrap();
+        for statement in written {
+            statement.await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}

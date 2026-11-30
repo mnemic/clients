@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Unit, kit and fuzz tests, none of which needs a server, run by default; the integration suite, run by name, needs the
+     servers MNEMIC_TEST_URL, MNEMIC_TEST_TLS_URL and MNEMIC_TEST_TLS_FINGERPRINT name, and runs the guide's examples
+     from the pinned manual's Clients/PHP/ or the folder MNEMIC_GUIDE_DIR names. Every notice, warning and deprecation
+     fails the run. -->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         cacheDirectory=".phpunit.cache"
+         colors="false"
+         executionOrder="defects"
+         defaultTestSuite="unit,kit,fuzz"
+         requireCoverageMetadata="false"
+         beStrictAboutOutputDuringTests="true"
+         beStrictAboutChangesToGlobalState="true"
+         failOnRisky="true"
+         failOnWarning="true"
+         failOnNotice="true"
+         failOnDeprecation="true"
+         failOnPhpunitDeprecation="false"
+         failOnEmptyTestSuite="true"
+         displayDetailsOnTestsThatTriggerDeprecations="true"
+         displayDetailsOnTestsThatTriggerErrors="true"
+         displayDetailsOnTestsThatTriggerNotices="true"
+         displayDetailsOnTestsThatTriggerWarnings="true">
+    <testsuites>
+        <testsuite name="unit">
+            <directory>tests/Unit</directory>
+        </testsuite>
+        <testsuite name="kit">
+            <directory>tests/Kit</directory>
+        </testsuite>
+        <testsuite name="fuzz">
+            <directory>tests/Fuzz</directory>
+        </testsuite>
+        <testsuite name="integration">
+            <directory>tests/Integration</directory>
+            <directory>tests/Guide</directory>
+        </testsuite>
+    </testsuites>
+    <source>
+        <include>
+            <directory>src</directory>
+        </include>
+    </source>
+    <php>
+        <ini name="error_reporting" value="-1"/>
+        <ini name="zend.assertions" value="1"/>
+        <ini name="assert.exception" value="1"/>
+        <ini name="memory_limit" value="512M"/>
+    </php>
+</phpunit>

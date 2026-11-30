@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mnemic-protocol = { path = "../protocol" }
+mnemic = { path = "../mnemic", default-features = false, features = ["ring"] }
+
+# The targets are a workspace of their own: they build on nightly only.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "connection"
+path = "fuzz_targets/connection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "result_schema"
+path = "fuzz_targets/result_schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "row"
+path = "fuzz_targets/row.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parameter"
+path = "fuzz_targets/parameter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url"
+path = "fuzz_targets/url.rs"
+test = false
+doc = false
+bench = false

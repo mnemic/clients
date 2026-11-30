@@ -1,0 +1,91 @@
+{
+  "name": "@mnemic/client",
+  "version": "0.1.0",
+  "description": "The Mnemic client for Node.js, Bun, Deno and Cloudflare Workers: MQL over Mnemic's wire protocol, with exact values.",
+  "license": "Apache-2.0",
+  "author": "Mnemic contributors",
+  "homepage": "https://mnemic.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mnemic/clients.git",
+    "directory": "typescript/packages/client"
+  },
+  "bugs": {
+    "url": "https://github.com/mnemic/clients/issues"
+  },
+  "keywords": [
+    "mnemic",
+    "mql",
+    "database",
+    "client",
+    "driver"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.12"
+  },
+  "exports": {
+    ".": {
+      "workerd": {
+        "types": "./dist/workers.d.ts",
+        "default": "./dist/workers.js"
+      },
+      "worker": {
+        "types": "./dist/workers.d.ts",
+        "default": "./dist/workers.js"
+      },
+      "node": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "bun": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "deno": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "default": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./workers": {
+      "types": "./dist/workers.d.ts",
+      "default": "./dist/workers.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:bun": "bun --bun ../../node_modules/vitest/vitest.mjs run --pool=threads",
+    "test:deno": "deno run -A ../../node_modules/vitest/vitest.mjs run --pool=threads",
+    "test:integration": "npm run build && vitest run --config vitest.integration.config.ts",
+    "test:integration:bun": "bun --bun ../../node_modules/vitest/vitest.mjs run --config vitest.integration.config.ts --pool=threads --exclude test/integration/workers.test.ts",
+    "test:integration:deno": "deno run -A ../../node_modules/vitest/vitest.mjs run --config vitest.integration.config.ts --pool=threads --exclude test/integration/workers.test.ts",
+    "prepack": "npm run build && node -e \"for (const f of ['LICENSE', 'NOTICE']) require('node:fs').copyFileSync('../../../' + f, f)\"",
+    "generate:name-case": "node scripts/generate-name-case.ts"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    }
+  }
+}

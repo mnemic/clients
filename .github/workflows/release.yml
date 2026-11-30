@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release pull request
+
+# Opens the pull request that releases the packages a maintainer names: scripts/release.py gives each its next version
+# in versions.json and every file that declares it, moves the packages that must move with it, and opens a changelog
+# entry for each, which the author fills in on the pull request before it merges. Its title, a plain-prose headline that
+# names every package and version, is the commit message the merge lands with. The merge is tagged by tag-releases.yml.
+# The same script runs anywhere: `python3 scripts/release.py <package>... --bump minor`.
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'The packages to release, separated by spaces: typescript-client, typescript-codegen, python, go, go/otel, java, rust, php.'
+        type: string
+        required: true
+      bump:
+        description: The part of each package's version to raise, unless a version is given.
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: The version every named package is released at, in place of the bump.
+        type: string
+        required: false
+      mnemic-major:
+        description: The new Mnemic major, only when Mnemic's major changed.
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: release-pull-request
+  cancel-in-progress: false
+
+jobs:
+  pull-request:
+    name: Prepare the release and open its pull request
+    runs-on: ubuntu-latest
+    # The app's key is a secret of this environment, which only main may use.
+    environment: release
+    steps:
+      - name: The release starts from main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::Run this workflow on main; it ran on $REF." >&2
+            exit 1
+          fi
+      # A pull request GITHUB_TOKEN opens runs no checks, so the app opens it: its token holds contents, to push the
+      # branch, and pull requests, to open it.
+      - name: Mint a token of the release app
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the release
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+          MNEMIC_MAJOR: ${{ inputs.mnemic-major }}
+        run: |
+          set -euo pipefail
+          read -r -a packages <<< "$PACKAGES"
+          options=()
+          if [ -n "$VERSION" ]; then
+            options+=(--version "$VERSION")
+          else
+            options+=(--bump "$BUMP")
+          fi
+          if [ -n "$MNEMIC_MAJOR" ]; then
+            options+=(--mnemic-major "$MNEMIC_MAJOR")
+          fi
+          python3 scripts/release.py "${options[@]}" --title-file "$RUNNER_TEMP/title" -- "${packages[@]}"
+      - name: Commit the release to a branch and open its pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          title=$(cat "$RUNNER_TEMP/title")
+          branch="release/$(date -u +%Y%m%d-%H%M%S)"
+          user_id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git add --all
+          git commit --quiet --message "$title"
+          # The token reaches git for this push alone, never the checkout's configuration.
+          authorization=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$authorization"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --quiet origin "HEAD:refs/heads/$branch"
+          {
+            echo "This pull request releases what its title names. Before it merges, replace the line each changelog entry it opens holds with what the release changes for the people who use the package:"
+            echo
+            git diff --name-only HEAD~1 -- '*CHANGELOG.md' | sed 's/^/- /'
+            echo
+            echo "Its merge is tagged in release order by the tag-releases workflow, and each tag runs its package's release workflow (Design/Decisions/releases.md)."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"

@@ -1,0 +1,70 @@
+{
+    "name": "mnemic/client",
+    "description": "The PHP client for Mnemic: exact values, strict decoders, pipelined statements, transactions that retry, a connection pool, subscriptions and typed models, written by hand or generated from a database's catalog, blocking or on fibers, without runtime dependencies.",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": [
+        "mnemic",
+        "mql",
+        "database",
+        "client",
+        "sans-io"
+    ],
+    "homepage": "https://mnemic.io",
+    "support": {
+        "issues": "https://github.com/mnemic/clients/issues",
+        "source": "https://github.com/mnemic/clients/tree/main/php"
+    },
+    "require": {
+        "php": "^8.3",
+        "ext-hash": "*",
+        "ext-json": "*",
+        "ext-pcre": "*"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.95",
+        "open-telemetry/api": "^1.12",
+        "phpstan/phpstan": "^2.3",
+        "phpstan/phpstan-deprecation-rules": "^2.0",
+        "phpstan/phpstan-phpunit": "^2.1",
+        "phpstan/phpstan-strict-rules": "^2.1",
+        "phpunit/phpunit": "^12.5 || ^13.4",
+        "revolt/event-loop": "^1.0",
+        "spaze/phpstan-disallowed-calls": "^4.15"
+    },
+    "suggest": {
+        "ext-openssl": "Needed for tcps:// connections, the TLS a Mnemic server uses by default.",
+        "ext-sockets": "Resolves a host name to every IPv6 and IPv4 address in the resolver's order and tries each without blocking an event loop; the lookup itself still waits for the resolver.",
+        "open-telemetry/api": "Spans and metrics of every statement and pool through Mnemic\\Telemetry\\OpenTelemetry.",
+        "revolt/event-loop": "Runs statements on fibers of an event loop, as AMPHP and ReactPHP do, through Mnemic\\Transport\\RevoltWaiter."
+    },
+    "bin": [
+        "bin/mnemic-codegen"
+    ],
+    "autoload": {
+        "psr-4": {
+            "Mnemic\\": "src/"
+        },
+        "files": [
+            "src/bootstrap.php"
+        ]
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Mnemic\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": false
+    },
+    "scripts": {
+        "lint": "php-cs-fixer check --diff",
+        "analyse": "phpstan analyse",
+        "test": "phpunit",
+        "generate": [
+            "@php scripts/generate-name-case.php",
+            "@php scripts/generate-lower-case.php"
+        ]
+    }
+}

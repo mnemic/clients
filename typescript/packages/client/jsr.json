@@ -1,0 +1,22 @@
+{
+  "name": "@mnemic/client",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./workers": "./src/workers.ts"
+  },
+  "compilerOptions": {
+    "lib": [
+      "esnext",
+      "dom"
+    ]
+  },
+  "publish": {
+    "include": [
+      "src/**/*.ts",
+      "jsr.json",
+      "README.md"
+    ]
+  }
+}

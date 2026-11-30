@@ -1,0 +1,16 @@
+# Text is committed with LF and leaves as LF: git archive of this tree, as the release check and GitHub make it, reads
+# these attributes alone, never the repository root's, so without this rule core.autocrlf=true would write CRLF.
+* text=auto eol=lf
+
+# What the Composer archive of mnemic/client holds. Packagist serves GitHub's archive of a release tag of the mirror
+# mnemic/client-php, whose tree is this directory, and that archive leaves out every path export-ignore marks: here
+# everything at the top but the code, the manifest, the licence, the notice, the README and the changelog. A file added
+# for development never ships, and one the package needs at run time is named below.
+/* export-ignore
+/bin -export-ignore
+/src -export-ignore
+/composer.json -export-ignore
+/CHANGELOG.md -export-ignore
+/LICENSE -export-ignore
+/NOTICE -export-ignore
+/README.md -export-ignore

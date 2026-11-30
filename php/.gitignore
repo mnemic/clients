@@ -1,0 +1,7 @@
+# Composer's install and lock: the package is a library, and each PHP resolves its own dev tools
+/vendor/
+/composer.lock
+
+# Caches of PHPUnit, PHPStan and PHP-CS-Fixer
+/.phpunit.cache/
+/.php-cs-fixer.cache

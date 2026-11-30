@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a statement's answer reports.
+
+use std::sync::Arc;
+
+use mnemic_protocol::{MqlOk, ResultEnd, ResultKind, ResultSchema, SessionState, SubscriptionRef, Uuid};
+
+use crate::decode::Row;
+
+/// What a statement reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    /// It changed this many documents, possibly none.
+    Affected(i64),
+    /// It is done, with no count.
+    Done,
+    /// It answered with this many rows.
+    Rows(u64),
+}
+
+/// The whole answer to a statement: what it reports, what the session holds afterwards, the transaction or
+/// subscription it names, and, from [`execute`](crate::Connection::execute), its rows.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub(crate) kind: OutcomeKind,
+    pub(crate) session_state: SessionState,
+    pub(crate) message: String,
+    pub(crate) transaction_id: Option<Uuid>,
+    pub(crate) subscription: Option<SubscriptionRef>,
+    pub(crate) total_count: Option<i64>,
+    pub(crate) completed: bool,
+    pub(crate) schema: Option<Arc<ResultSchema>>,
+    pub(crate) rows: Vec<Row>,
+}
+
+impl Outcome {
+    pub(crate) fn from_ok(ok: MqlOk) -> Self {
+        Self {
+            kind: match ok.result_kind {
+                ResultKind::Affected => OutcomeKind::Affected(ok.affected_count),
+                ResultKind::Done => OutcomeKind::Done,
+            },
+            session_state: ok.session_state,
+            message: ok.message,
+            transaction_id: ok.transaction_id,
+            subscription: ok.subscription,
+            total_count: None,
+            completed: true,
+            schema: None,
+            rows: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_end(end: &ResultEnd, schema: Arc<ResultSchema>, count: u64, rows: Vec<Row>) -> Self {
+        Self {
+            kind: OutcomeKind::Rows(count),
+            session_state: end.session_state,
+            message: String::new(),
+            transaction_id: None,
+            subscription: None,
+            total_count: (end.total_count >= 0).then_some(end.total_count),
+            completed: end.statement_outcome,
+            schema: Some(schema),
+            rows,
+        }
+    }
+
+    /// What the statement reports.
+    #[must_use]
+    pub fn kind(&self) -> OutcomeKind {
+        self.kind
+    }
+
+    /// The documents the statement changed, for a statement that counts them.
+    #[must_use]
+    pub fn affected_count(&self) -> Option<i64> {
+        match self.kind {
+            OutcomeKind::Affected(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// What the session holds once the statement settled.
+    #[must_use]
+    pub fn session_state(&self) -> SessionState {
+        self.session_state
+    }
+
+    /// The server's message, for people; empty for an answer with rows.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The transaction `BEGIN TRANSACTION` began or `JOIN TRANSACTION` joined.
+    #[must_use]
+    pub fn transaction_id(&self) -> Option<Uuid> {
+        self.transaction_id
+    }
+
+    /// The subscription `SUBSCRIBE` made, by its identifier and kind.
+    #[must_use]
+    pub fn subscription(&self) -> Option<&SubscriptionRef> {
+        self.subscription.as_ref()
+    }
+
+    /// The number of rows the statement returns, when the statement asked for it with its total count.
+    #[must_use]
+    pub fn total_count(&self) -> Option<i64> {
+        self.total_count
+    }
+
+    /// Whether the rows are the outcome of a statement that ran to completion, such as a write's `RETURNING`,
+    /// rather than a query's.
+    #[must_use]
+    pub fn is_statement_outcome(&self) -> bool {
+        self.completed
+    }
+
+    /// The schema of the answer's rows, for an answer with rows.
+    #[must_use]
+    pub fn schema(&self) -> Option<&Arc<ResultSchema>> {
+        self.schema.as_ref()
+    }
+
+    /// The rows [`execute`](crate::Connection::execute) read; empty for an outcome of a stream of rows.
+    #[must_use]
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The rows, taken.
+    #[must_use]
+    pub fn into_rows(self) -> Vec<Row> {
+        self.rows
+    }
+}

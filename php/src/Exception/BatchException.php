@@ -1,0 +1,29 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Exception;
+
+use Mnemic\Outcome;
+
+/**
+ * A batch that stopped: the statement at `$index` failed or was cancelled, and nothing the batch sent committed, unless
+ * `$index` is the statement count and its `COMMIT`'s outcome is unknown. `$index` is -1 when `BEGIN TRANSACTION`
+ * failed; `getPrevious()` is the failure.
+ */
+final class BatchException extends \RuntimeException implements MnemicException
+{
+    /**
+     * @param list<Outcome> $outcomes the outcomes of the statements before the one that stopped the batch
+     */
+    public function __construct(
+        public readonly int $index,
+        public readonly array $outcomes,
+        \Throwable $failure,
+    ) {
+        $at = $index < 0 ? 'BEGIN TRANSACTION' : 'statement ' . $index;
+        parent::__construct(\sprintf('The batch stopped at %s: %s', $at, $failure->getMessage()), 0, $failure);
+    }
+}

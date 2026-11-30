@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What transactions, retried transactions and batches share between the two APIs, without I/O."""
+
+from __future__ import annotations
+
+import enum
+import random
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, TypeAlias
+
+from mnemic._client import PendingAnswer, sent_failure
+from mnemic._statement import Statement, compile_statement, statement_text
+from mnemic.errors import (
+    ConnectionClosedError,
+    ErrorClass,
+    InterfaceError,
+    MnemicError,
+    ProtocolError,
+    RollbackFailedError,
+    ServerError,
+    SessionTerminatedError,
+    TransportError,
+)
+from mnemic.protocol.frames import encode_execute_mql
+from mnemic.protocol.framing import MAX_FRAME_LENGTH
+from mnemic.types import SessionState
+
+__all__ = [
+    "Attempt",
+    "BatchStatement",
+    "Isolation",
+    "Rerun",
+    "RetryPolicy",
+    "batch_texts",
+    "begin_statement",
+    "compile_batch",
+    "reports_the_end",
+    "transaction_not_active",
+]
+
+
+class Isolation(enum.Enum):
+    """The isolation a transaction begins with."""
+
+    SNAPSHOT = "SNAPSHOT"
+    """Snapshot isolation, the default: writers conflict first-writer-wins."""
+    SERIALIZABLE = "SERIALIZABLE"
+    """Commit-time validation of what the transaction read; `COMMIT` can fail with a `Conflict` to retry."""
+
+
+def begin_statement(isolation: Isolation | None) -> str:
+    if isolation is None:
+        return "BEGIN TRANSACTION"
+    return f"BEGIN TRANSACTION ISOLATION {isolation.value}"
+
+
+COMMIT: Final = "COMMIT"
+ROLLBACK: Final = "ROLLBACK"
+UNSUBSCRIBE: Final = "UNSUBSCRIBE @id"
+"""Ends a subscription, naming it by the identifier the server gave it, as the parameter `id`."""
+DEFAULT_UNSUBSCRIBE_TIMEOUT: Final = 10.0
+"""Seconds a subscription's `UNSUBSCRIBE` may take when it is closed."""
+
+
+def holds_transaction(state: SessionState) -> bool:
+    return bool(state & SessionState.TRANSACTION)
+
+
+RETRYABLE_CLASSES: Final = frozenset({ErrorClass.TRANSIENT, ErrorClass.CONFLICT, ErrorClass.RESOURCE_PRESSURE})
+"""The error classes whose remedy is to run the transaction again, as the errors page names them."""
+
+
+@dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    """When `run_transaction` runs its function again, and how long it waits first.
+
+    A failure is retried when the server answered it with an error of one of `error_classes`, by default exactly the
+    retryable classes `Transient`, `Conflict` and `ResourcePressure`: whether a failure is worth retrying is decided by
+    its class alone. Anything else is never retried, and neither is a `COMMIT` whose outcome is unknown, since it may
+    have committed. The wait before attempt n is drawn uniformly from zero to
+    `min(max_delay, initial_delay * multiplier ** (n - 2))`, full jitter.
+    """
+
+    attempts: int = 5
+    """Attempts in all, the first included."""
+    initial_delay: float = 0.02
+    max_delay: float = 1.0
+    multiplier: float = 2.0
+    error_classes: frozenset[ErrorClass] = field(default=RETRYABLE_CLASSES)
+
+    def __post_init__(self) -> None:
+        if self.attempts < 1:
+            raise ValueError("A retry policy makes at least one of its attempts.")
+        if self.initial_delay < 0 or self.max_delay < 0:
+            raise ValueError("A retry policy's delays are zero or a positive number of seconds.")
+        if self.multiplier < 1:
+            raise ValueError("A retry policy's multiplier is at least 1.")
+
+    def retries(self, error: BaseException) -> bool:
+        """Whether a failure is one to run the transaction again for: a `RollbackFailedError` answers as the
+        transaction's failure it holds, though the transaction that raised it runs nothing again."""
+        return isinstance(error, (ServerError, RollbackFailedError)) and error.error_class in self.error_classes
+
+    def delay(self, attempt: int) -> float:
+        """Seconds to wait after the failed attempt `attempt` (counted from 1) before the next one."""
+        ceiling = min(self.max_delay, self.initial_delay * self.multiplier ** (attempt - 1))
+        # Jitter spreads retries apart; it needs no cryptographic randomness.
+        return random.uniform(0.0, ceiling)  # noqa: S311
+
+
+NO_RETRY: Final = RetryPolicy(attempts=1)
+
+ROLLBACK_CLEANUP_FAILED: Final = "ROLLBACK_CLEANUP_FAILED"
+"""The code after which the database refuses ordinary statements until it is reopened, so no attempt follows it."""
+
+
+def transaction_not_active() -> InterfaceError:
+    """The refusal of a statement on a transaction that is not active, since it ended or never began: a handle the
+    application finished, which runs no statement, and not the connection's end."""
+    return InterfaceError("The transaction is not active, so it runs no statement.")
+
+
+def reports_the_end(error: BaseException) -> bool:
+    """Whether a failure reports the end of its connection: the connection lost, faulted or closed under a request, a
+    SessionTerminated notice, or a request the client refused, unwritten, because the connection had ended already.
+
+    The class alone says so, which is why the client refused a statement, never whether the connection had ended when
+    the statement was sent: a value refused for what it holds, or a misuse such as beginning a transaction twice, is
+    the function's own failure, whatever became of the connection meanwhile.
+    """
+    return isinstance(error, (TransportError, ProtocolError, SessionTerminatedError, ConnectionClosedError))
+
+
+class Rerun(enum.Enum):
+    """What follows a failed attempt of a retried transaction, as its deciding failure says."""
+
+    NOTHING = "nothing runs the attempt again"
+    SAME_CONNECTION = "the attempt runs again on the same connection"
+    NEW_CONNECTION = "the attempt runs again on another connection, since its own ended"
+
+
+def reached_the_session(error: BaseException) -> bool:
+    """Whether a written statement's failure reached the session, and so fails its transaction: an error the server
+    answered, a cancellation it answered included, or the connection's end under it; a cancellation the client settled
+    without an error of the server's, as it does a query whose rows the server marked a prefix, aborted nothing."""
+    if isinstance(error, ServerError) and error.answered:
+        return True
+    return isinstance(error, MnemicError) and reports_the_end(error)
+
+
+def note_rollback(error: BaseException, rollback: Exception | None) -> None:
+    """Note on `error` the failure of the ROLLBACK written after it, where no `RollbackFailedError` holds the two: a
+    batch's, and an exception that is no `Exception`, which no group holds."""
+    if rollback is not None:
+        error.add_note(f"The rollback that followed failed too, so the connection is closed: {rollback}")
+
+
+def _cleanup_failed(error: BaseException | None) -> bool:
+    return isinstance(error, ServerError) and error.code == ROLLBACK_CLEANUP_FAILED
+
+
+class Attempt:
+    """What one attempt of a retried transaction ran into, which decides whether the function runs again, and where.
+
+    The conventions page's retrying transactions: the attempt is decided by the first failure, in the order the client
+    sent them, of a statement it sent while the function ran, caught or not, read or not, an error the server answered
+    or the end of the connection under it, before its answer or while its rows arrived, which `settle` finds once each
+    of them reached its terminal frame. When none failed, the failure that ended the attempt decides, its `BEGIN
+    TRANSACTION`'s, the function's own or its `COMMIT`'s, so a statement the client refused before sending it decides
+    only when the function lets it out, as the connection's end when the client refused it because the connection had
+    ended (`reports_the_end`), and otherwise as the function's own failure. `follows` says what that failure leads to.
+    """
+
+    __slots__ = ("_seen", "cleanup_failed", "inside", "rollback_error", "started", "working")
+
+    def __init__(self) -> None:
+        self.working = False
+        """Whether the function runs: the statements sent meanwhile are the attempt's own."""
+        self.started: dict[int, PendingAnswer] = {}
+        """The answers of the statements the client sent while the function ran, by request in the order it sent
+        them, but for those the application read to an end that is no failure, which decide nothing, so a function of
+        many statements holds only those still answering, unread or failed."""
+        self._seen: dict[int, MnemicError] = {}
+        """The failures the application read, by request, so the one that decides is the very one it saw."""
+        self.cleanup_failed = False
+        """Whether a statement of the attempt, its `BEGIN TRANSACTION` and `COMMIT` included, failed with
+        `ROLLBACK_CLEANUP_FAILED`."""
+        self.inside: MnemicError | None = None
+        """The first failure of a statement the client sent while the function ran, once `settle` found it."""
+        self.rollback_error: BaseException | None = None
+        """The failure of the written `ROLLBACK` that ended the attempt, whose connection was then closed."""
+
+    def sent(self, answer: PendingAnswer) -> None:
+        """The client wrote, or queued to write, a statement, whose answer is the attempt's while the function runs."""
+        if self.working:
+            self.started[answer.request_id] = answer
+
+    def ended(self, answer: PendingAnswer, error: BaseException | None) -> None:
+        """The application stopped reading a statement's answer: at its end, at its failure, or before either, as a
+        result closed early does.
+
+        A failure is kept when it reached the session, an error the server answered or the connection's end under it,
+        before its answer or while its rows arrived, a SessionTerminated notice that failed it included; an answer
+        read to an end that is no failure, or one the connection's end kept from being written, decides nothing.
+        """
+        if _cleanup_failed(error):
+            self.cleanup_failed = True
+        if answer.request_id not in self.started:
+            return
+        if answer.unsent or (error is None and answer.done and sent_failure(answer) is None):
+            self.started.pop(answer.request_id, None)
+        elif isinstance(error, MnemicError) and reached_the_session(error):
+            self._seen.setdefault(answer.request_id, error)
+
+    def settle(self) -> None:
+        """Find the failure that decides, once the answer of every statement in `started` reached its terminal event:
+        the first in sending order that failed, whenever its failure arrived and whether or not anyone read it."""
+        for answer in list(self.started.values()):
+            error = self._seen.get(answer.request_id)
+            if error is None:
+                error = sent_failure(answer)
+            if error is None:
+                continue
+            if _cleanup_failed(error):
+                self.cleanup_failed = True
+            if self.inside is None:
+                self.inside = error
+
+    def _final(self, error: BaseException) -> bool:
+        """Whether nothing may run the attempt that ended with `error` again: its `ROLLBACK` failed, or it met
+        `ROLLBACK_CLEANUP_FAILED`."""
+        return self.rollback_error is not None or self.cleanup_failed or _cleanup_failed(error)
+
+    def follows(self, policy: RetryPolicy, error: BaseException, *, ended: bool, commit_unknown: bool) -> Rerun:
+        """What follows the attempt that ended with `error` under `policy`, its attempts left aside, on a connection
+        that has `ended` or not, as its deciding failure says.
+
+        An error of a class the policy retries runs it again, on the same connection, or on another once the
+        connection ended; the connection's end before the `COMMIT` was written runs it again on another, since a
+        session that ends rolls its transaction back; any other failure runs nothing again, also when the connection
+        ended after it. Nothing runs it again once its `COMMIT` was written and the connection ended before its answer
+        (`commit_unknown`), since that `COMMIT` may have committed, once its written `ROLLBACK` failed, or once it met
+        `ROLLBACK_CLEANUP_FAILED`.
+        """
+        if commit_unknown or self._final(error):
+            return Rerun.NOTHING
+        deciding = self.inside or error
+        if policy.retries(deciding):
+            return Rerun.NEW_CONNECTION if ended else Rerun.SAME_CONNECTION
+        if ended and reports_the_end(deciding):
+            return Rerun.NEW_CONNECTION
+        return Rerun.NOTHING
+
+    def report(self, error: Exception) -> Exception:
+        """What the attempt raises: its failure, or, when its `ROLLBACK` failed too, a `RollbackFailedError` of both,
+        which answers as the attempt's failure; a `COMMIT` that raised one already holds the rollback's failure."""
+        rollback = self.rollback_error
+        if rollback is None or not isinstance(rollback, Exception):
+            return error
+        if isinstance(error, RollbackFailedError) and error.rollback is rollback:
+            return error
+        return RollbackFailedError(error, rollback)
+
+
+BatchStatement: TypeAlias = "Statement | tuple[str, Mapping[str, object] | None]"
+"""A statement of a batch: text, a t-string, or text with its named parameters."""
+
+
+def compile_batch(statements: Sequence[BatchStatement]) -> list[tuple[str, Mapping[str, object] | None]]:
+    """Each statement's text and parameters, refusing one the client could not send before anything is sent."""
+    if isinstance(statements, (str, bytes)):
+        raise TypeError("A batch is a sequence of statements, not one statement.")
+    compiled: list[tuple[str, Mapping[str, object] | None]] = []
+    for index, statement in enumerate(statements):
+        if isinstance(statement, tuple):
+            text, parameters = statement
+            mql, bound = compile_statement(text, parameters)
+        else:
+            mql, bound = compile_statement(statement, None)
+        try:
+            body = encode_execute_mql(1, mql, bound)
+        except (TypeError, ValueError) as error:
+            raise type(error)(f"Statement {index} of the batch: {error}") from error
+        if len(body) + 1 > MAX_FRAME_LENGTH:
+            raise ValueError(f"Statement {index} of the batch does not fit a frame.")
+        compiled.append((mql, bound))
+    return compiled
+
+
+def batch_texts(statements: Sequence[BatchStatement]) -> list[str]:
+    """The text of each statement of a batch the client refused or could not send, for its telemetry: a statement's
+    text as written, or the text a t-string compiles to."""
+    if isinstance(statements, (str, bytes)):
+        return []
+    texts: list[str] = []
+    for statement in statements:
+        text = statement[0] if isinstance(statement, tuple) else statement_text(statement)
+        texts.append(text if isinstance(text, str) else "")
+    return texts

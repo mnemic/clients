@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The client's one error type.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mnemic_protocol::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionState};
+
+use crate::outcome::Outcome;
+
+/// What is known about a request that failed without its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestOutcome {
+    /// The client never wrote the request, so it had no effect.
+    NotSent,
+    /// The client wrote the request and its answer never arrived: a write it carried may have committed.
+    Unknown,
+}
+
+impl fmt::Display for RequestOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSent => "not sent",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// Why a request was cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CancelReason {
+    /// Its timeout passed.
+    Timeout(Duration),
+    /// The application stopped waiting for it, by dropping its future or its rows.
+    Abandoned,
+}
+
+impl fmt::Display for CancelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(d) => write!(f, "its timeout of {d:?} passed"),
+            Self::Abandoned => f.write_str("the application stopped waiting for it"),
+        }
+    }
+}
+
+/// A server that broke the protocol, which faulted the connection.
+#[derive(Clone, Debug)]
+pub struct ProtocolFault {
+    pub(crate) fault: ProtocolError,
+    pub(crate) outcome: Option<RequestOutcome>,
+}
+
+impl ProtocolFault {
+    /// The rule the frame broke, in the conformance kit's terms.
+    #[must_use]
+    pub fn category(&self) -> FaultCategory {
+        self.fault.category()
+    }
+
+    /// Which frame and which field.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        self.fault.message()
+    }
+
+    /// What is known of the request the fault failed, when it failed one.
+    #[must_use]
+    pub fn outcome(&self) -> Option<RequestOutcome> {
+        self.outcome
+    }
+}
+
+/// A failure of the transport: the socket, TLS, the end of the server's stream, or a connection the client closed.
+#[derive(Clone, Debug)]
+pub struct ConnectionError {
+    pub(crate) message: String,
+    pub(crate) outcome: RequestOutcome,
+    pub(crate) timeout: bool,
+    pub(crate) source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl ConnectionError {
+    pub(crate) fn new(message: impl Into<String>, outcome: RequestOutcome) -> Self {
+        Self { message: message.into(), outcome, timeout: false, source: None }
+    }
+
+    pub(crate) fn timed_out(mut self) -> Self {
+        self.timeout = true;
+        self
+    }
+
+    pub(crate) fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.source = Some(Arc::new(source));
+        self
+    }
+
+    /// What happened.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Whether the request it failed was written, in which case what it did is unknown.
+    #[must_use]
+    pub fn outcome(&self) -> RequestOutcome {
+        self.outcome
+    }
+
+    /// Whether a bound of the client's passed: opening the connection, its TLS handshake, the `Connect`'s answer, a
+    /// cancelled request's grace, a pool's probe or a pool's reset.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        self.timeout
+    }
+}
+
+/// A request the client cancelled whose answer the cancellation table reports as cancellation, or one withdrawn
+/// before it was written.
+#[derive(Clone, Debug)]
+pub struct Cancelled {
+    pub(crate) reason: CancelReason,
+    pub(crate) sent: bool,
+    pub(crate) server: Option<ServerError>,
+    pub(crate) session_state: Option<SessionState>,
+}
+
+impl Cancelled {
+    /// Why it was cancelled.
+    #[must_use]
+    pub fn reason(&self) -> CancelReason {
+        self.reason
+    }
+
+    /// Whether the request had been written; one withdrawn before it was written never reached the server.
+    #[must_use]
+    pub fn was_sent(&self) -> bool {
+        self.sent
+    }
+
+    /// The `Cancellation`-class error the server answered with, when it answered with one.
+    #[must_use]
+    pub fn server_error(&self) -> Option<&ServerError> {
+        self.server.as_ref()
+    }
+
+    /// What the session held once the request settled, when the server answered it.
+    #[must_use]
+    pub fn session_state(&self) -> Option<SessionState> {
+        self.session_state
+    }
+}
+
+/// Something the client refused to do, before it sent anything for it, for what it holds, for a limit or on a handle
+/// the application finished: a malformed URL or certificate fingerprint, a value it cannot bind, a statement whose
+/// values would not be parameters, a conversion that would change a value, a frame over the limit in force, a statement
+/// on a connection that used every request identifier, which has not ended but takes no further request, or on a
+/// closed pool. A statement on a connection that ended fails with that end instead (`conventions.md#telemetry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub(crate) message: String,
+    pub(crate) rule: Option<&'static str>,
+}
+
+impl Refusal {
+    /// Why.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The rule a refusal breaks, as the conformance kit names it: for a connection URL the rule of the grammar
+    /// `urls.json` names (`scheme`, `query`, `fragment`, `path`, `at`, `user`, `percent`, `utf8`, `host`, `ipv6` or
+    /// `port`), and for a name MQL reads as no name the rule `names.json` names (`empty`, `white-space` or `nul`).
+    #[must_use]
+    pub fn rule(&self) -> Option<&'static str> {
+        self.rule
+    }
+}
+
+/// A pool that leased no connection within its wait: every connection it may hold was leased all along, so nothing
+/// reached the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolExhausted {
+    pub(crate) address: String,
+    pub(crate) database: String,
+    pub(crate) max_connections: usize,
+    pub(crate) waited: Duration,
+}
+
+impl PoolExhausted {
+    /// The server's host and port.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// The database the pool's connections are bound to.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// The most connections the pool holds.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// How long the lease waited.
+    #[must_use]
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+}
+
+/// Where a batch stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BatchStep {
+    /// Its `BEGIN TRANSACTION`, before any of its statements was sent.
+    Begin,
+    /// The statement at this position.
+    Statement(usize),
+    /// Its `COMMIT`, after every statement succeeded.
+    Commit,
+}
+
+/// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
+/// batch committed nothing, unless it stopped at a `COMMIT` whose outcome is unknown.
+#[derive(Clone, Debug)]
+pub struct BatchError {
+    pub(crate) step: BatchStep,
+    pub(crate) outcomes: Vec<Outcome>,
+    pub(crate) error: Error,
+}
+
+impl BatchError {
+    /// Where the batch stopped.
+    #[must_use]
+    pub fn step(&self) -> BatchStep {
+        self.step
+    }
+
+    /// The outcomes of the statements that succeeded before it stopped.
+    #[must_use]
+    pub fn outcomes(&self) -> &[Outcome] {
+        &self.outcomes
+    }
+
+    /// The failure that stopped it.
+    #[must_use]
+    pub fn error(&self) -> &Error {
+        &self.error
+    }
+}
+
+/// A transaction attempt that failed and whose `ROLLBACK` failed after it: the session may still hold the
+/// transaction, so the connection was closed and nothing ran again.
+#[derive(Clone, Debug)]
+pub struct RollbackFailed {
+    pub(crate) failure: Arc<dyn std::error::Error + Send + Sync>,
+    pub(crate) rollback: Error,
+}
+
+impl RollbackFailed {
+    /// The attempt's failure.
+    #[must_use]
+    pub fn failure(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        &*self.failure
+    }
+
+    /// The `ROLLBACK`'s failure.
+    #[must_use]
+    pub fn rollback(&self) -> &Error {
+        &self.rollback
+    }
+
+    /// The attempt's failure as the client's [`Error`], when it is one, which the error reports first: its server
+    /// error, code, class and `error.type` are the failure's (`conventions.md#retrying-transactions`).
+    pub(crate) fn attempt(&self) -> Option<&Error> {
+        self.failure.downcast_ref::<Error>()
+    }
+}
+
+/// Every failure the client reports.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The server answered the request with an Error frame, or ended the session (`Cancellation /
+    /// SESSION_TERMINATED`); decide what to do from its class and code, never its message.
+    Server(ServerError),
+    /// The server broke the protocol and the connection faulted; it is never reused.
+    Protocol(ProtocolFault),
+    /// The transport failed, the server's stream ended, or the connection was closed.
+    Connection(ConnectionError),
+    /// The request was cancelled.
+    Cancelled(Cancelled),
+    /// The client refused before sending anything.
+    Refused(Refusal),
+    /// A pool leased no connection within its wait.
+    PoolExhausted(PoolExhausted),
+    /// A batch stopped at its first failure.
+    Batch(Box<BatchError>),
+    /// A transaction's `ROLLBACK` failed after its attempt failed.
+    RollbackFailed(Box<RollbackFailed>),
+}
+
+impl Error {
+    /// A refusal, `Error::Refused` with `message` and no rule: what a type of the application's own returns from its
+    /// [`FromValue`](crate::FromValue) for a value it cannot hold, such as one no member of its enum names, or from
+    /// its [`ToParameter`](crate::ToParameter) for one it cannot bind, as the client's own types refuse theirs. A
+    /// model's field that reads the type refuses its row with the message, after the model's and the field's names.
+    #[must_use]
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::Refused(Refusal { message: message.into(), rule: None })
+    }
+
+    pub(crate) fn connection(message: impl Into<String>, outcome: RequestOutcome) -> Self {
+        Self::Connection(ConnectionError::new(message, outcome))
+    }
+
+    /// The server's error, when the server reported one: a cancellation the server answered included, a batch's
+    /// failure, and the failure of a transaction attempt whose `ROLLBACK` failed after it, when that failure is a
+    /// client error, since the error reports the attempt's failure first. A connection's failure has none, also when a
+    /// refusal of the server's ended it.
+    #[must_use]
+    pub fn server_error(&self) -> Option<&ServerError> {
+        match self {
+            Self::Server(e) => Some(e),
+            Self::Cancelled(c) => c.server.as_ref(),
+            Self::Batch(b) => b.error.server_error(),
+            Self::RollbackFailed(r) => r.attempt().and_then(Self::server_error),
+            Self::Protocol(_) | Self::Connection(_) | Self::Refused(_) | Self::PoolExhausted(_) => None,
+        }
+    }
+
+    /// The [server error](Self::server_error)'s class.
+    #[must_use]
+    pub fn class(&self) -> Option<ErrorClass> {
+        self.server_error().map(ServerError::class)
+    }
+
+    /// The [server error](Self::server_error)'s code, such as `UNIQUE_VIOLATION`.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        self.server_error().map(ServerError::code)
+    }
+
+    /// Whether the [server error](Self::server_error) is of a class a retried transaction runs again on: `Transient`,
+    /// `Conflict` or `ResourcePressure`, by the class alone.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.server_error().is_some_and(ServerError::is_retryable)
+    }
+
+    /// What is known of the request, for a failure without its answer; for a batch, of the request it stopped at.
+    #[must_use]
+    pub fn outcome(&self) -> Option<RequestOutcome> {
+        match self {
+            Self::Protocol(p) => p.outcome,
+            Self::Connection(c) => Some(c.outcome),
+            Self::Cancelled(c) if !c.sent => Some(RequestOutcome::NotSent),
+            Self::Refused(_) | Self::PoolExhausted(_) => Some(RequestOutcome::NotSent),
+            Self::Batch(b) => b.error.outcome(),
+            _ => None,
+        }
+    }
+
+    /// Whether the failure ended the connection or its session before the answer arrived: the connection failed,
+    /// faulted or was closed, or the server ended the session, which rolls a transaction it held back.
+    pub(crate) fn ended_connection(&self) -> bool {
+        match self {
+            Self::Connection(_) | Self::Protocol(_) => true,
+            Self::Server(e) => e.code() == "SESSION_TERMINATED" && e.class() == ErrorClass::Cancellation,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(e) => write!(f, "mnemic: {e}"),
+            Self::Protocol(p) => {
+                write!(f, "mnemic: {}", p.fault)?;
+                if let Some(outcome) = p.outcome {
+                    write!(f, " (the request's outcome is {outcome})")?;
+                }
+                Ok(())
+            }
+            Self::Connection(c) => {
+                write!(f, "mnemic: {} (the request's outcome is {})", c.message, c.outcome)?;
+                if let Some(source) = &c.source {
+                    write!(f, ": {source}")?;
+                }
+                Ok(())
+            }
+            Self::Cancelled(c) => {
+                write!(f, "mnemic: the request was cancelled: {}", c.reason)?;
+                if !c.sent {
+                    f.write_str("; it was withdrawn before it was written")?;
+                }
+                Ok(())
+            }
+            Self::Refused(r) => write!(f, "mnemic: {}", r.message),
+            Self::PoolExhausted(p) => write!(
+                f,
+                "mnemic: the pool of {} connections to {}/{} leased none within {:?}: every one was leased",
+                p.max_connections, p.address, p.database, p.waited
+            ),
+            Self::Batch(b) => {
+                let at = match b.step {
+                    BatchStep::Begin => "its BEGIN TRANSACTION".to_owned(),
+                    BatchStep::Statement(i) => format!("statement {i}"),
+                    BatchStep::Commit => "its COMMIT".to_owned(),
+                };
+                let error = b.error.to_string();
+                write!(f, "mnemic: the batch stopped at {at}: {}", error.strip_prefix("mnemic: ").unwrap_or(&error))
+            }
+            Self::RollbackFailed(r) => {
+                let rollback = r.rollback.to_string();
+                write!(
+                    f,
+                    "mnemic: the transaction failed ({}), and its ROLLBACK failed too ({}), so the connection was closed",
+                    r.failure,
+                    rollback.strip_prefix("mnemic: ").unwrap_or(&rollback)
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Server(e) => Some(e),
+            Self::Protocol(p) => Some(&p.fault),
+            Self::Connection(c) => c.source.as_deref().map(|s| s as &(dyn std::error::Error + 'static)),
+            Self::Cancelled(c) => c.server.as_ref().map(|s| s as &(dyn std::error::Error + 'static)),
+            Self::Refused(_) | Self::PoolExhausted(_) => None,
+            Self::Batch(b) => Some(&b.error),
+            Self::RollbackFailed(r) => Some(&*r.failure),
+        }
+    }
+}
+
+impl From<mnemic_protocol::ValueError> for Error {
+    fn from(e: mnemic_protocol::ValueError) -> Self {
+        Self::refused(e.message())
+    }
+}
+
+/// A result of the client.
+pub type Result<T, E = Error> = std::result::Result<T, E>;

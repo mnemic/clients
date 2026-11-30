@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-integration"
+description = "The Rust client's integration tests against a running Mnemic server; they fail, never skip, without one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mnemic = { workspace = true, features = ["tokio", "blocking", "aws-lc-rs"] }
+# The certificate a TLS server presents, which the TLS and guide tests read.
+rustls.workspace = true
+
+# Only the tests read the kit and speak raw frames; a path-only dev-dependency also leaves `cargo package --workspace`
+# nothing to resolve from crates.io for this unpublished crate.
+[dev-dependencies]
+mnemic-codegen.workspace = true
+mnemic-kit.workspace = true
+mnemic-opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+rcgen.workspace = true
+mnemic-protocol.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+# The memory test counts allocations through a global allocator, which needs `unsafe impl GlobalAlloc`; every other
+# rule is the workspace's.
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"

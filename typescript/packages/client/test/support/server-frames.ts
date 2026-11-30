@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+// Server frames for tests, written the way the protocol pages lay them out. The client never builds these.
+import { ByteWriter } from '../../src/protocol/bytes.ts';
+import { Opcode } from '../../src/protocol/constants.ts';
+import { guidToBytes } from '../../src/protocol/guid.ts';
+import { subscriptionKindByte, type SubscriptionKind } from '../../src/protocol/server-frames.ts';
+import { ERROR_CLASSES, type ErrorClass } from '../../src/errors.ts';
+
+/** A whole frame: the length prefix, the opcode and the body. */
+export function frame(opcode: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(5 + payload.length);
+  new DataView(out.buffer).setInt32(0, 1 + payload.length, true);
+  out[4] = opcode;
+  out.set(payload, 5);
+  return out;
+}
+
+export function connectOk(requestId: number, schemaLevel = 0, serverVersion = '1.0.0'): Uint8Array {
+  return new ByteWriter().u32(requestId).i32(schemaLevel).u16(1).text16(serverVersion, 'version').finish();
+}
+
+export function resetOk(requestId: number, schemaLevel = 0): Uint8Array {
+  return new ByteWriter().u32(requestId).i32(schemaLevel).finish();
+}
+
+export function errorBody(requestId: number, sessionState: number, message: string, errorClass: ErrorClass, code: string): Uint8Array {
+  const writer = new ByteWriter().u32(requestId).u8(sessionState).text16(message, 'message').u8(ERROR_CLASSES.indexOf(errorClass));
+  const encoded = new TextEncoder().encode(code);
+  return writer.u8(encoded.length).bytes(encoded).finish();
+}
+
+export interface MqlOkOptions {
+  readonly sessionState?: number;
+  readonly affectedCount?: bigint | null;
+  readonly message?: string;
+  readonly txId?: string | null;
+  readonly subscriptionId?: string | null;
+  /** The kind of the subscription named; `change` by default. */
+  readonly subscriptionKind?: SubscriptionKind;
+}
+
+export function mqlOk(requestId: number, options: MqlOkOptions = {}): Uint8Array {
+  const affected = options.affectedCount ?? null;
+  const writer = new ByteWriter()
+    .u32(requestId)
+    .u8(options.sessionState ?? 0)
+    .u8(affected === null ? 2 : 1)
+    .i64(affected ?? 0n)
+    .text16(options.message ?? '', 'message');
+  if (options.txId === undefined || options.txId === null) {
+    writer.u8(0);
+  } else {
+    writer.u8(1).bytes(guidToBytes(options.txId));
+  }
+  if (options.subscriptionId === undefined || options.subscriptionId === null) {
+    writer.u8(0);
+  } else {
+    writer
+      .u8(1)
+      .text16(options.subscriptionId, 'subscription')
+      .u8(subscriptionKindByte(options.subscriptionKind ?? 'change'));
+  }
+  return writer.finish();
+}
+
+export function resultEnd(requestId: number, sessionState = 0, statementOutcome = false, totalCount = -1n): Uint8Array {
+  return new ByteWriter()
+    .u32(requestId)
+    .u8(sessionState)
+    .u8(statementOutcome ? 1 : 0)
+    .i64(totalCount)
+    .finish();
+}
+
+/** A ResultSchema body: the request id and a schema payload. */
+export function resultSchema(requestId: number, schema: Uint8Array): Uint8Array {
+  return new ByteWriter().u32(requestId).bytes(schema).finish();
+}
+
+/** A Row body: the request id and a row document. */
+export function row(requestId: number, document: Uint8Array): Uint8Array {
+  return new ByteWriter().u32(requestId).bytes(document).finish();
+}
+
+/** The schema of one `INT32` primary key named `Id`. */
+export const ID_SCHEMA: Uint8Array = Uint8Array.from([
+  0xff, 0x01, 0x01, 0, 0, 0, 0, 0, 0x01, 0x00, 0x01, 0x02, 0x00, 0x02, 0x00, 0x49, 0x64,
+]);
+
+/** A row of `ID_SCHEMA`. */
+export function idRow(id: number): Uint8Array {
+  return new ByteWriter().u8(0).i32(id).finish();
+}
+
+export function changeNotification(
+  subscriptionId: string,
+  key: number,
+  changeType = 'Insert',
+  source?: { collection: string; key: number },
+): Uint8Array {
+  const writer = new ByteWriter()
+    .text16(subscriptionId, 'sub')
+    .text16('[Kit].[Things]', 'collection')
+    .u8(2)
+    .i32(key)
+    .text16(changeType, 'type')
+    .i64(638540370000000000n);
+  if (source === undefined) {
+    writer.u8(0);
+  } else {
+    writer.u8(1).text16(source.collection, 'source').u8(2).i32(source.key);
+  }
+  return writer.finish();
+}
+
+export function pluginNotification(subscriptionId: string, payload: Uint8Array = new Uint8Array()): Uint8Array {
+  return new ByteWriter()
+    .text16(subscriptionId, 'sub')
+    .bytes(guidToBytes('3d9a6e21-5c47-4f0b-8e2a-91b7c4d05f13'))
+    .text16('events', 'channel')
+    .i32(payload.length)
+    .bytes(payload)
+    .finish();
+}
+
+export function subscriptionEnded(subscriptionId: string): Uint8Array {
+  const code = new TextEncoder().encode('COLLECTION_NOT_FOUND');
+  return new ByteWriter().text16(subscriptionId, 'sub').text16('dropped', 'message').u8(0).u8(code.length).bytes(code).finish();
+}
+
+export function sessionTerminated(message = 'The server is shutting down.'): Uint8Array {
+  const code = new TextEncoder().encode('SESSION_TERMINATED');
+  return new ByteWriter().text16(message, 'message').u8(3).u8(code.length).bytes(code).finish();
+}
+
+export function schemaChanged(level: number): Uint8Array {
+  return new ByteWriter().i32(level).finish();
+}
+
+export { Opcode };

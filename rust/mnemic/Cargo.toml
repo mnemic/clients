@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic"
+description = "The Mnemic client: async (tokio) and blocking connections over TCP and TLS, exact values, statements whose values are always parameters, and streamed rows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["mnemic", "database", "client", "async", "mql"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["tokio", "blocking", "aws-lc-rs"]
+# The async API on tokio: `mnemic::Connection`.
+tokio = ["dep:tokio", "dep:tokio-rustls", "dep:futures-core"]
+# The blocking API over std::net and rustls's synchronous connection: `mnemic::blocking::Connection`.
+blocking = []
+# The TLS crypto provider: aws-lc-rs (the default, with post-quantum key exchange) or ring.
+aws-lc-rs = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+ring = ["rustls/ring"]
+# Conversions to and from other crates' types, each refusing a value it would change.
+jiff = ["dep:jiff"]
+time = ["dep:time"]
+uuid = ["dep:uuid"]
+rust_decimal = ["dep:rust_decimal"]
+bytes = ["dep:bytes"]
+# A row, or a value, deserialized into any `Deserialize` type through the exact values: `Row::deserialize`.
+serde = ["dep:serde"]
+
+[dependencies]
+mnemic-protocol.workspace = true
+mnemic-macros.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+socket2.workspace = true
+futures-core = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "time", "sync", "io-util"] }
+tokio-rustls = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+mnemic-kit.workspace = true
+proptest.workspace = true
+rcgen.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time", "sync", "io-util", "macros"] }
+tokio-rustls = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

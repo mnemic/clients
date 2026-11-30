@@ -1,0 +1,638 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What the synchronous and asynchronous connections share above the protocol core, still without I/O.
+
+`Session` routes the core's events to the request each belongs to, and the pushes of each subscription made through
+a transport's `subscribe` to its `Feed`; each transport waits on a request or a feed in its own way, a thread on a
+condition or a task on a future, and does its own reads and writes.
+"""
+
+from __future__ import annotations
+
+import enum
+import struct
+import threading
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Final, NoReturn
+
+from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
+from mnemic.errors import (
+    CancellationError,
+    ConnectionClosedError,
+    ErrorClass,
+    InterfaceError,
+    MnemicError,
+    RequestTimeoutError,
+)
+from mnemic.protocol.connection import ClientProtocol, ConnectionState
+from mnemic.protocol.events import (
+    Answer,
+    ConnectionClosed,
+    Event,
+    RequestFailed,
+    RouteClosed,
+    RowReceived,
+    SchemaReceived,
+)
+from mnemic.protocol.frames import (
+    ChangeNotification,
+    ConnectOk,
+    ErrorFrame,
+    MqlOk,
+    PluginNotification,
+    Pong,
+    RequestOptions,
+    ResetOk,
+    ResultEnd,
+    ResultKind,
+    SessionTerminated,
+    SubscriptionEnded,
+    SubscriptionKind,
+)
+from mnemic.protocol.rows import Row
+from mnemic.protocol.schema import ResultSchema
+from mnemic.types import SessionState
+
+__all__ = [
+    "CancelHandle",
+    "CancelReason",
+    "Feed",
+    "Notification",
+    "Outcome",
+    "OutcomeKind",
+    "PendingAnswer",
+    "Session",
+]
+
+Notification = ChangeNotification | PluginNotification
+"""What a subscription delivers: a change or dependency notification, or a plugin's event."""
+
+
+_PING: Final = struct.Struct(">Q")
+
+TERMINAL: Final = (ConnectOk, ResetOk, ResultEnd, MqlOk, ErrorFrame, RequestFailed)
+
+
+class OutcomeKind(enum.Enum):
+    """What `execute` read as a statement's answer."""
+
+    AFFECTED = "affected"
+    """An MqlOk with the number of documents the statement changed, zero included."""
+    DONE = "done"
+    """An MqlOk with no count."""
+    ROWS = "rows"
+    """Rows, which `execute` read and discarded: use `query` to read them."""
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """The answer to a statement `execute` ran."""
+
+    kind: OutcomeKind
+    affected_count: int | None
+    """The documents the statement changed, for `AFFECTED`; `None` otherwise."""
+    message: str
+    """The server's message, for people; never parse it."""
+    session_state: SessionState
+    """What the session holds now that the statement settled."""
+    tx_id: uuid.UUID | None = None
+    """The transaction `BEGIN TRANSACTION` began or `JOIN TRANSACTION` joined."""
+    subscription_id: str | None = None
+    """The subscription `SUBSCRIBE` created."""
+    row_count: int | None = None
+    """The rows of a `ROWS` answer."""
+    total_count: int | None = None
+    """The total count of a `ROWS` answer that asked for one."""
+    statement_outcome: bool = False
+    subscription_kind: SubscriptionKind | None = None
+    """The kind of the subscription `SUBSCRIBE` created: what its identifier's pushes carry."""
+    """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
+
+    @classmethod
+    def of_mql_ok(cls, ok: MqlOk) -> Outcome:
+        if ok.result_kind is ResultKind.AFFECTED_COUNT:
+            return cls(
+                OutcomeKind.AFFECTED,
+                ok.affected_count,
+                ok.message,
+                ok.session_state,
+                ok.tx_id,
+                ok.subscription_id,
+                subscription_kind=ok.subscription_kind,
+            )
+        return cls(
+            OutcomeKind.DONE,
+            None,
+            ok.message,
+            ok.session_state,
+            ok.tx_id,
+            ok.subscription_id,
+            subscription_kind=ok.subscription_kind,
+        )
+
+    @classmethod
+    def of_rows(cls, end: ResultEnd, row_count: int) -> Outcome:
+        return cls(
+            OutcomeKind.ROWS,
+            None,
+            "",
+            end.session_state,
+            row_count=row_count,
+            total_count=None if end.total_count < 0 else end.total_count,
+            statement_outcome=end.statement_outcome,
+        )
+
+
+class CancelReason(enum.Enum):
+    """Why a request was cancelled, which decides what its cancellation is reported as."""
+
+    TIMEOUT = "timeout"
+    """Its timeout passed: a cancellation is a `RequestTimeoutError`."""
+    REQUESTED = "requested"
+    """A cancel handle or the rows' `cancel()`: a cancellation is a `CancellationError`."""
+    ABANDONED = "abandoned"
+    """Nothing reads it any more: a closed or collected result, or a cancelled asyncio task."""
+
+
+class PendingAnswer:
+    """The answer to one request as it arrives: its events in order, until the terminal one."""
+
+    __slots__ = (
+        "abandoned",
+        "deadline",
+        "done",
+        "events",
+        "held",
+        "operation",
+        "reason",
+        "request_id",
+        "settler",
+        "terminal",
+        "timer",
+        "unsent",
+        "waiter",
+    )
+
+    def __init__(self, request_id: int) -> None:
+        self.request_id = request_id
+        self.events: deque[Answer | Pong] = deque()
+        self.held = 0
+        """Bytes of rows queued unread since the request was cancelled, which its connection bounds."""
+        self.done = False
+        self.terminal: Answer | None = None
+        """The terminal event once it arrived, kept also when the answer is abandoned and its events dropped."""
+        self.abandoned = False
+        self.waiter: object = None
+        """Whatever the transport parks a waiting caller on."""
+        self.settler: object = None
+        """Whatever the transport parks a caller waiting for the terminal event on, leaving every event to the
+        answer's reader: a retried transaction settling the statements its function sent."""
+        self.deadline: float | None = None
+        """When the request's timeout passes, on the transport's clock."""
+        self.reason: CancelReason | None = None
+        """Why the request was cancelled; `None` while it was not."""
+        self.timer: object = None
+        """The transport's cancellation-grace timer, armed once the request is cancelled."""
+        self.operation: object = None
+        """The request's OpenTelemetry operation, when it is instrumented."""
+        self.unsent = False
+        """Whether the connection's end failed the request before the transport took it to write: it never ran."""
+
+    def take(self) -> Answer | Pong:
+        """The answer's next event, which the caller reads, releasing what a row of it held."""
+        event = self.events.popleft()
+        if isinstance(event, RowReceived) and self.held:
+            self.held = max(self.held - event.size, 0)
+        return event
+
+
+class Feed:
+    """The notifications of one subscription as they arrive, in order, until it ends.
+
+    `end` says why it ended: `None` when the application ended it, by its `UNSUBSCRIBE`, a reset or a rebinding
+    Connect of the session, or closing the connection, which also drops the notifications still unread; the server's
+    `User / COLLECTION_NOT_FOUND` after a SubscriptionEnded, and the connection's failure after it faulted, ended or
+    was terminated, both delivered after the notifications that arrived before them (the conventions page's
+    subscriptions).
+    """
+
+    __slots__ = ("closing", "end", "ended", "events", "id", "kind", "waiter")
+
+    def __init__(self, subscription_id: str, kind: SubscriptionKind) -> None:
+        self.id = subscription_id
+        self.kind = kind
+        self.events: deque[Notification] = deque()
+        self.ended = False
+        self.end: MnemicError | None = None
+        self.closing = False
+        """An `UNSUBSCRIBE` is on its way: what arrives before its answer is dropped."""
+        self.waiter: object = None
+        """Whatever the transport parks a caller waiting for a notification on."""
+
+    def ready(self) -> bool:
+        """Whether a caller waiting for the next notification has an answer: one arrived, or the end did."""
+        return bool(self.events) or self.ended
+
+    def finish(self, end: MnemicError | None) -> None:
+        """End the subscription: with `None` the application ended it, and what it had not read is dropped."""
+        if not self.ended:
+            self.ended = True
+            self.end = end
+            if end is None:
+                self.events.clear()
+
+
+class CancelHandle:
+    """Cancels the requests it is passed to, from any thread; once cancelled it stays cancelled.
+
+    `handle.cancel()` sends a CancelRequest for every request still answering that was given `cancel=handle`; each
+    such request then ends as its answer says, so a write that completed is still reported as completed. A request
+    given a handle already cancelled is not sent at all.
+    """
+
+    __slots__ = ("_callbacks", "_cancelled", "_lock", "_next")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._callbacks: dict[int, Callable[[], None]] = {}
+        self._next = 0
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def cancel(self) -> None:
+        """Cancel every request given this handle that is still answering."""
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks.values())
+            self._callbacks.clear()
+        for callback in callbacks:
+            callback()
+
+    def register(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Run `callback` on cancellation, at once when already cancelled; returns the function that unregisters it."""
+        with self._lock:
+            if not self._cancelled:
+                key = self._next
+                self._next += 1
+                self._callbacks[key] = callback
+                return lambda: self._unregister(key)
+        callback()
+        return nothing
+
+    def _unregister(self, key: int) -> None:
+        with self._lock:
+            self._callbacks.pop(key, None)
+
+
+def nothing() -> None:
+    """The unregistering function of a request given no cancel handle."""
+    return None
+
+
+def batch_cancelled() -> CancellationError:
+    return CancellationError(
+        "The batch was cancelled, so nothing was committed.",
+        error_class=ErrorClass.CANCELLATION,
+        code="CANCELLED",
+        answered=False,
+    )
+
+
+def cancelled_before_sending() -> CancellationError:
+    return CancellationError(
+        "The request was cancelled before it was sent.",
+        error_class=ErrorClass.CANCELLATION,
+        code="CANCELLED",
+        answered=False,
+    )
+
+
+class GraceExpired(TimeoutError):
+    """The cause of a connection's end when a cancelled request's answer did not arrive within the grace."""
+
+
+RESET_UNANSWERED: Final = "The server did not answer the reset in time; the connection is closed."
+"""Why the client closed a connection whose reset was not answered within its bound."""
+PROBE_UNANSWERED: Final = "The server did not answer the probe in time; the connection is closed."
+"""Why a pool closed a connection whose probe was not answered within its bound."""
+
+
+def lease_released() -> InterfaceError:
+    """The refusal of a call on a lease the application gave back, whose connection may already be the next holder's:
+    a call on a handle the application finished, refused before anything is sent, and not the connection's end."""
+    return InterfaceError("The lease was released; its connection belongs to the pool again.")
+
+
+class Session:
+    """The core of one connection, with the answers still arriving for its requests."""
+
+    def __init__(
+        self,
+        notify: Callable[[PendingAnswer | Feed], None] | None = None,
+        *,
+        unread_limit: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
+        cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
+    ) -> None:
+        self.unread_limit = unread_limit
+        """Notifications a subscription holds unread before the transport stops reading for it."""
+        self.unread_resume = unread_limit // 4
+        """Unread notifications at which a transport that stopped reading for a subscription reads on."""
+        self.cancel_row_bytes = cancel_row_bytes
+        """Bytes of rows a cancelled request may hold unread until its terminal frame before the connection closes."""
+        self._past_row_bound: PendingAnswer | None = None
+        self.protocol = ClientProtocol()
+        self.last_received = 0.0
+        """When the transport last read bytes, on its clock; a pool skips its health check right after."""
+        self.answers: dict[int, PendingAnswer] = {}
+        self.closed: ConnectionClosed | None = None
+        self.terminated: SessionTerminated | None = None
+        self.abandoned: deque[int] = deque()
+        """Answers a garbage-collected result no longer reads; appended from finalizers, so without a lock."""
+        self._notify = notify
+        self._ping_counter = 0
+        self._ping_waiters: dict[bytes, object] = {}
+        self.feeds: dict[str, Feed] = {}
+        """The subscriptions made through `subscribe`, by identifier, while they last."""
+        self._feed_requests: set[int] = set()
+
+    @property
+    def usable(self) -> bool:
+        return self.protocol.state is ConnectionState.OPEN
+
+    def check_open(self) -> None:
+        """Raise what a request on this connection would fail with, when it can no longer be sent: the notice of a
+        terminated session, or a `ConnectionClosedError` caused by how the connection ended."""
+        if self.protocol.state is ConnectionState.OPEN:
+            return
+        if self.terminated is not None:
+            raise self.terminated.to_exception()
+        error = self.protocol.error
+        raise ConnectionClosedError("The connection is closed.") from error
+
+    def connect(self, db_name: str, user: str, password: str) -> PendingAnswer:
+        return self._track(self.protocol.connect(db_name, user, password))
+
+    def reset_session(self) -> PendingAnswer:
+        return self._track(self.protocol.reset_session())
+
+    def execute(
+        self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
+    ) -> PendingAnswer:
+        return self._track(self.protocol.execute(mql, parameters, options))
+
+    def subscribe(
+        self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
+    ) -> PendingAnswer:
+        """An ExecuteMql whose MqlOk, when it names a subscription, opens a `Feed` for it before the next event."""
+        answer = self.execute(mql, parameters, options)
+        self._feed_requests.add(answer.request_id)
+        return answer
+
+    def release_feed(self, feed: Feed) -> None:
+        """Stop routing a subscription once its `UNSUBSCRIBE` was answered, or was refused for one already gone."""
+        self.protocol.release_subscription(feed.id)
+        if self.feeds.get(feed.id) is feed:
+            del self.feeds[feed.id]
+        feed.finish(None)
+        self._wake(feed)
+
+    @property
+    def backed_up(self) -> bool:
+        """Whether a subscription holds `unread_limit` unread notifications while no request awaits an answer.
+
+        A transport then stops reading the socket until the application takes them, so the server waits for a slow
+        reader instead of the application's memory filling.
+        """
+        return not self.answers and any(len(feed.events) >= self.unread_limit for feed in self.feeds.values())
+
+    def _wake(self, target: PendingAnswer | Feed) -> None:
+        if self._notify is not None:
+            self._notify(target)
+
+    def _track(self, request_id: int) -> PendingAnswer:
+        answer = PendingAnswer(request_id)
+        self.answers[request_id] = answer
+        return answer
+
+    def ping(self) -> bytes:
+        """Queue a Ping with a payload of its own; returns the payload its Pong echoes."""
+        self._ping_counter += 1
+        payload = _PING.pack(self._ping_counter)
+        self.protocol.ping(payload)
+        return payload
+
+    def wait_for_pong(self, payload: bytes, waiter: object) -> None:
+        self._ping_waiters[payload] = waiter
+
+    def forget_pong(self, payload: bytes) -> None:
+        """Stop waiting for a Pong; when it arrives the core still checks it against its Ping."""
+        self._ping_waiters.pop(payload, None)
+
+    def cancel(self, answer: PendingAnswer, reason: CancelReason) -> bool:
+        """Cancel a request still answering: queue its CancelRequest and remember why.
+
+        Returns whether it was cancelled now, when the transport arms the cancellation grace: an answer that does not
+        reach its terminal frame within it closes the connection.
+        """
+        if answer.done or answer.reason is not None:
+            return False
+        answer.reason = reason
+        answer.held = sum(event.size for event in answer.events if isinstance(event, RowReceived))
+        if self.usable and self.protocol.authenticated:
+            self.protocol.cancel(answer.request_id)
+        return True
+
+    def discard(self, answer: PendingAnswer) -> None:
+        """Drop an answer's events as they arrive, without cancelling its request, which must run."""
+        answer.abandoned = True
+        answer.events.clear()
+
+    def abandon(self, answer: PendingAnswer) -> bool:
+        """Stop reading an answer: cancel it if it is still running, and drop its events as they arrive."""
+        answer.abandoned = True
+        answer.events.clear()
+        return self.cancel(answer, CancelReason.ABANDONED)
+
+    def release_abandoned(self) -> list[PendingAnswer]:
+        """Abandon the answers collected results left; returns those whose cancellation grace the transport arms."""
+        cancelled = []
+        while self.abandoned:
+            request_id = self.abandoned.popleft()
+            answer = self.answers.get(request_id)
+            if answer is not None and self.abandon(answer):
+                cancelled.append(answer)
+        return cancelled
+
+    def grace_expired(self, answer: PendingAnswer) -> list[Event]:
+        """The cancellation grace passed: unless the answer settled, the connection ends, its outcome unknown."""
+        if answer.done or not self.usable:
+            return []
+        return self.protocol.connection_lost(
+            GraceExpired(
+                "the cancelled request was not answered within the cancellation grace, so the connection was closed"
+            )
+        )
+
+    @property
+    def busy(self) -> bool:
+        """Whether a request still awaits its terminal answer."""
+        return bool(self.answers)
+
+    def receive(self, events: list[Event]) -> list[tuple[bytes, object, Pong]]:
+        """Route events to their answers; returns the ping waiters their Pongs resolve.
+
+        A cancelled request whose unread rows pass `cancel_row_bytes` before its terminal frame ends the connection
+        here, so every request on it fails with its outcome unknown (the conventions page's cancellation).
+        """
+        pongs = self._route(events)
+        crowded, self._past_row_bound = self._past_row_bound, None
+        if crowded is not None and not crowded.done and self.usable:
+            pongs.extend(
+                self._route(
+                    self.protocol.connection_lost(
+                        ConnectionAbortedError(
+                            f"a cancelled request's answer held more than {self.cancel_row_bytes} bytes of rows "
+                            "before its terminal frame, so the connection was closed"
+                        )
+                    )
+                )
+            )
+        return pongs
+
+    def _route(self, events: list[Event]) -> list[tuple[bytes, object, Pong]]:
+        pongs: list[tuple[bytes, object, Pong]] = []
+        for event in events:
+            if isinstance(
+                event, (ConnectOk, ResetOk, SchemaReceived, RowReceived, ResultEnd, MqlOk, ErrorFrame, RequestFailed)
+            ):
+                if isinstance(event, (MqlOk, ErrorFrame, RequestFailed)) and event.request_id in self._feed_requests:
+                    self._feed_requests.discard(event.request_id)
+                    if isinstance(event, MqlOk) and event.subscription_id is not None:
+                        assert event.subscription_kind is not None
+                        self.feeds[event.subscription_id] = Feed(event.subscription_id, event.subscription_kind)
+                self._answer(event.request_id, event)
+            elif isinstance(event, (ChangeNotification, PluginNotification)):
+                feed = self.feeds.get(event.subscription_id)
+                if feed is not None and not feed.closing:
+                    feed.events.append(event)
+                    self._wake(feed)
+            elif isinstance(event, SubscriptionEnded):
+                feed = self.feeds.pop(event.subscription_id, None)
+                if feed is not None:
+                    feed.finish(event.to_exception())
+                    self._wake(feed)
+            elif isinstance(event, RouteClosed):
+                feed = self.feeds.pop(event.subscription_id, None)
+                if feed is not None:
+                    # No error: a reset, a rebinding Connect or a close here, all the application's own doing.
+                    feed.finish(None if feed.closing else event.error)
+                    self._wake(feed)
+            elif isinstance(event, Pong):
+                waiter = self._ping_waiters.pop(event.echo, None)
+                if waiter is not None:
+                    pongs.append((event.echo, waiter, event))
+            elif isinstance(event, SessionTerminated):
+                self.terminated = event
+            elif isinstance(event, ConnectionClosed):
+                self.closed = event
+                pongs.extend((payload, waiter, Pong(b"")) for payload, waiter in self._ping_waiters.items())
+                self._ping_waiters.clear()
+        return pongs
+
+    def _answer(self, request_id: int, event: Answer) -> None:
+        answer = self.answers.get(request_id)
+        if answer is None:
+            return
+        if isinstance(event, TERMINAL):
+            answer.done = True
+            answer.terminal = event
+            del self.answers[request_id]
+            if isinstance(event, RequestFailed) and not event.written:
+                answer.unsent = True
+        if not answer.abandoned:
+            answer.events.append(event)
+            if answer.reason is not None and isinstance(event, RowReceived):
+                answer.held += event.size
+                if answer.held > self.cancel_row_bytes:
+                    self._past_row_bound = answer
+            if self._notify is not None:
+                self._notify(answer)
+        elif answer.done and self._notify is not None:
+            # Nobody reads an abandoned answer's events, but a transaction settling its statements waits for its end.
+            self._notify(answer)
+
+    def failure(self) -> MnemicError:
+        """The error a request fails with once the connection closed under it, caused by how the connection ended."""
+        if self.terminated is not None:
+            return self.terminated.to_exception()
+        closed = ConnectionClosedError("The connection is closed.")
+        closed.__cause__ = self.protocol.error
+        return closed
+
+
+def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | MqlOk:
+    """The first event of an ExecuteMql's answer: its schema, or its MqlOk, which a cancel never hides."""
+    if isinstance(event, SchemaReceived):
+        return event.schema
+    if isinstance(event, MqlOk):
+        return event
+    raise failure(answer, event)
+
+
+def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
+    """The exception an answer's failure is reported as: a cancellation its timeout caused is a timeout."""
+    if isinstance(event, ErrorFrame):
+        if answer.reason is CancelReason.TIMEOUT and event.error_class is ErrorClass.CANCELLATION:
+            return RequestTimeoutError(
+                event.message, error_class=event.error_class, code=event.code, session_state=event.session_state
+            )
+        return event.to_exception()
+    if isinstance(event, RequestFailed):
+        return event.error
+    return InterfaceError(f"The answer {type(event).__name__} was not expected here.")
+
+
+def sent_failure(answer: PendingAnswer) -> MnemicError | None:
+    """How a written request failed, as its terminal event says whether or not anyone read it: the Error the server
+    answered, a cancellation it answered included, or the connection's end before its answer or while its rows
+    arrived; `None` while no terminal event arrived, for an answer that ended well, for a cancelled query whose rows
+    the server marked a prefix, which the client settles without an error of the server's, and for a request the
+    connection's end kept from being written, which never reached the session."""
+    terminal = answer.terminal
+    if answer.unsent or not isinstance(terminal, (ErrorFrame, RequestFailed)):
+        return None
+    return failure(answer, terminal)
+
+
+def raise_for(event: Answer | Pong) -> NoReturn:
+    """Raise the failure an answer to a request that was not cancelled reports."""
+    raise failure(PendingAnswer(0), event)
+
+
+def row_of(answer: PendingAnswer, event: Answer | Pong) -> Row | ResultEnd:
+    """A streamed answer's next event: a row, or its ResultEnd.
+
+    A cancelled request whose ResultEnd marks its rows a query's raises its cancellation, since those rows are a
+    prefix nothing may take for the result; rows marked a completed statement's outcome are its result.
+    """
+    if isinstance(event, RowReceived):
+        return event.row
+    if isinstance(event, ResultEnd):
+        if answer.reason is not None and not event.statement_outcome:
+            kind = RequestTimeoutError if answer.reason is CancelReason.TIMEOUT else CancellationError
+            raise kind(
+                "Statement cancelled; the rows read before the cancel are no result.",
+                error_class=ErrorClass.CANCELLATION,
+                code="CANCELLED",
+                session_state=event.session_state,
+                answered=False,
+            )
+        return event
+    raise failure(answer, event)

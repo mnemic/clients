@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+packages/client/LICENSE
+packages/client/NOTICE
+packages/codegen/LICENSE
+packages/codegen/NOTICE

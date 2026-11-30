@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-protocol"
+description = "The sans-I/O protocol core of the Mnemic client: frames, values, result schemas, rows and the connection state machine, with no I/O and no dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["mnemic", "database", "protocol", "sans-io"]
+categories = ["database", "network-programming", "parser-implementations"]
+
+# The core depends on nothing: it is the standard library and the protocol pages.
+[dependencies]
+
+[dev-dependencies]
+mnemic-kit.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

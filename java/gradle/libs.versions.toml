@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# Every version the Java build uses. The client has no runtime dependency; its OpenTelemetry artifact depends on the
+# OpenTelemetry API and its Kotlin artifact on the Kotlin standard library and kotlinx-coroutines-core. Everything else
+# here builds, checks or tests them.
+
+[versions]
+java = "21"
+errorprone = "2.53.0"
+nullaway = "0.14.4"
+jspecify = "1.0.1"
+checkstyle = "14.4.0"
+palantir-java-format = "2.103.0"
+junit = "5.14.4"
+jqwik = "1.10.2"
+opentelemetry = "1.68.0"
+kotlin = "2.4.21"
+kotlinx-coroutines = "1.11.0"
+ktfmt = "0.64"
+
+[libraries]
+errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }
+nullaway = { module = "com.uber.nullaway:nullaway", version.ref = "nullaway" }
+jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
+opentelemetry-bom = { module = "io.opentelemetry:opentelemetry-bom", version.ref = "opentelemetry" }
+opentelemetry-api = { module = "io.opentelemetry:opentelemetry-api", version.ref = "opentelemetry" }
+opentelemetry-sdk = { module = "io.opentelemetry:opentelemetry-sdk" }
+opentelemetry-sdk-testing = { module = "io.opentelemetry:opentelemetry-sdk-testing" }
+kotlin-compiler-embeddable = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version.ref = "kotlin" }
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
+
+# The plugins the convention plugin in build-logic applies, as libraries of that build.
+spotless-gradle = { module = "com.diffplug.spotless:spotless-plugin-gradle", version = "8.11.0" }
+errorprone-gradle = { module = "net.ltgt.gradle:gradle-errorprone-plugin", version = "5.2.0" }
+kotlin-gradle = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
+dokka-gradle = { module = "org.jetbrains.dokka:dokka-gradle-plugin", version = "2.3.0" }

@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package mnemic
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"time"
+
+	"mnemic.io/go/protocol"
+)
+
+// Isolation is a transaction's isolation (transactions.md#isolation-levels).
+type Isolation string
+
+// The isolations: the default, snapshot, which the server applies when BEGIN names none, and serializable.
+const (
+	IsolationDefault      Isolation = ""
+	IsolationSnapshot     Isolation = "SNAPSHOT"
+	IsolationSerializable Isolation = "SERIALIZABLE"
+)
+
+// beginOperation is the operation of BEGIN TRANSACTION in the isolation asked for, which names it in its text even
+// when it is none and the statement is refused.
+func (cfg *Config) beginOperation(isolation Isolation) Operation {
+	text, err := beginText(isolation)
+	if err != nil {
+		text = "BEGIN TRANSACTION ISOLATION " + string(isolation)
+	}
+	return cfg.operation("BEGIN", text)
+}
+
+func beginText(isolation Isolation) (string, error) {
+	switch isolation {
+	case IsolationDefault:
+		return "BEGIN TRANSACTION", nil
+	case IsolationSnapshot, IsolationSerializable:
+		return "BEGIN TRANSACTION ISOLATION " + string(isolation), nil
+	}
+	return "", fmt.Errorf("mnemic: %q is no isolation; use IsolationSnapshot or IsolationSerializable", string(isolation))
+}
+
+// RetryPolicy says how often, and how patiently, a transaction runs again after a failure a retry can cure. A zero
+// field takes its default.
+type RetryPolicy struct {
+	// MaxAttempts is the most times the work runs, the first included: 5 by default, 1 for no retry.
+	MaxAttempts int
+	// InitialDelay is the ceiling of the first backoff, 20 ms by default; each later ceiling doubles.
+	InitialDelay time.Duration
+	// MaxDelay is the largest backoff ceiling, 1 s by default.
+	MaxDelay time.Duration
+}
+
+// Defaults of a RetryPolicy, the conventions' (conventions.md#defaults).
+const (
+	DefaultRetryAttempts     = 5
+	DefaultRetryInitialDelay = 20 * time.Millisecond
+	DefaultRetryMaxDelay     = time.Second
+)
+
+func (p RetryPolicy) resolved() RetryPolicy {
+	if p.MaxAttempts <= 0 {
+		p.MaxAttempts = DefaultRetryAttempts
+	}
+	if p.InitialDelay <= 0 {
+		p.InitialDelay = DefaultRetryInitialDelay
+	}
+	if p.MaxDelay <= 0 {
+		p.MaxDelay = DefaultRetryMaxDelay
+	}
+	return p
+}
+
+// backoff is a full-jitter wait: a random time below a ceiling that doubles with each attempt up to MaxDelay.
+func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
+	ceiling := p.InitialDelay << min(attempt-1, 30)
+	if ceiling <= 0 || ceiling > p.MaxDelay {
+		ceiling = p.MaxDelay
+	}
+	timer := time.NewTimer(time.Duration(rand.Int64N(int64(ceiling) + 1)))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// TxOptions are a transaction's isolation and its retries.
+type TxOptions struct {
+	Isolation Isolation
+	Retry     RetryPolicy
+}
+
+// ErrTxDone refuses a statement on a transaction that already ended.
+var ErrTxDone = errors.New("mnemic: the transaction has ended; its handle runs no statement")
+
+// Tx is one transaction's statements, on the connection it runs on (requests.md#pipelining-and-transactions):
+// they are sent only behind the successful BEGIN, and COMMIT only once every one of them succeeded, so a statement
+// that failed, even one the caller handled, makes Commit roll back. A Tx is safe for concurrent use; it ends with
+// Commit or Rollback, and a Tx begun on a Lease also when the lease is released (conventions.md#connection-pools):
+// the pool's reset rolls it back, and its connection may already be the next holder's, so its statements and its
+// Commit are refused with ErrLeaseReleased, and its Rollback sends nothing and returns ErrTxDone.
+type Tx struct {
+	c *Conn
+	// lease is the lease the transaction was begun on, whose release ends it; nil on a connection.
+	lease *Lease
+	id    UUID
+	hasID bool
+	mu    sync.Mutex
+	// failure is the first failure of a statement the transaction sent, failureID that statement's request
+	// identifier; cleanup is set once any of its statements failed with ROLLBACK_CLEANUP_FAILED; ends are the failures
+	// of statements refused unsent because the connection had ended, which report that end when the work returns one
+	// (conventions.md#retrying-transactions).
+	failure   error
+	failureID uint32
+	cleanup   bool
+	ends      []error
+	rows      []*request
+	ended     bool
+}
+
+// Begin sends BEGIN TRANSACTION, with the isolation asked for, and returns the transaction once it was answered.
+func (c *Conn) Begin(ctx context.Context, isolation Isolation) (*Tx, error) {
+	return c.begin(ctx, isolation, nil)
+}
+
+// begin is Begin through the lease via when it is not nil, whose release ends the transaction it returns.
+func (c *Conn) begin(ctx context.Context, isolation Isolation, via *Lease) (*Tx, error) {
+	text, err := beginText(isolation)
+	if err != nil {
+		return nil, c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), err)
+	}
+	result, _, err := c.exec(ctx, text, nil, via)
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID}, nil
+}
+
+// ID is the transaction's identity, which JOIN TRANSACTION names.
+func (tx *Tx) ID() (UUID, bool) {
+	return tx.id, tx.hasID
+}
+
+// record keeps what the failure of a statement, the request r, tells the transaction
+// (conventions.md#retrying-transactions). The first failure of a statement written to the stream decides it: an error
+// the server answered, a Cancellation error included, or the connection's end under it, before its answer or while
+// its rows arrived, a SessionTerminated notice that failed it included. First is by the order the statements were
+// written, which their request identifiers follow, not by when each failure is recorded: a query's rows that end in an
+// error are recorded once the query settles, which may be after a statement written behind it failed. A statement
+// never written aborted nothing, and why the client failed it says what it is: refused for what it holds, or with a
+// *RefusedError on a connection that had not ended, it is nothing here, and refused or failed unwritten because the
+// connection had ended, it reports that end, kept so the work's returning it decides as that end does. Rows the server ended as a prefix of a
+// cancelled query failed nothing in the session.
+func (tx *Tx) record(err error, r *request) {
+	if err == nil {
+		return
+	}
+	sent := r.wasSent()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if cleanupFailed(err) {
+		tx.cleanup = true
+	}
+	var canceled *CanceledError
+	switch {
+	case !sent:
+		if endedSession(err) {
+			tx.ends = append(tx.ends, err)
+		}
+	case errors.As(err, &canceled) && canceled.Server == nil:
+	case tx.failure == nil || r.id < tx.failureID:
+		tx.failure, tx.failureID = err, r.id
+	}
+}
+
+// endReported reports whether err is, or wraps, the failure of one of the transaction's statements that the
+// connection's end failed unsent.
+func (tx *Tx) endReported(err error) bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return slices.ContainsFunc(tx.ends, func(end error) bool { return errors.Is(err, end) })
+}
+
+// done reports whether the transaction ended, by Commit, Rollback or RunTx.
+func (tx *Tx) done() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.ended
+}
+
+// givenBack reports whether the lease the transaction was begun on was released, which ended the transaction.
+func (tx *Tx) givenBack() bool {
+	return tx.lease != nil && tx.lease.isReleased()
+}
+
+// open refuses a statement on a transaction that ended with ErrTxDone, and on one whose lease was released with
+// ErrLeaseReleased, before it is sent, recorded as an operation of its own (conventions.md#telemetry).
+func (tx *Tx) open(ctx context.Context, mql string) error {
+	if tx.done() {
+		return tx.c.cfg.refuse(ctx, tx.c.cfg.operation(operationName(mql), mql), ErrTxDone)
+	}
+	if tx.givenBack() {
+		return tx.c.cfg.refuse(ctx, tx.c.cfg.operation(operationName(mql), mql), ErrLeaseReleased)
+	}
+	return nil
+}
+
+// end marks the transaction ended without sending anything, as a release of its lease ends it.
+func (tx *Tx) end() {
+	tx.mu.Lock()
+	tx.ended = true
+	tx.mu.Unlock()
+}
+
+// rollback ends the transaction's session with ROLLBACK when it holds the transaction (rollback), and sends nothing
+// once the lease it was begun on was released, whose pool's reset rolled it back.
+func (tx *Tx) rollback() error {
+	if tx.givenBack() {
+		return nil
+	}
+	if err := rollback(tx.c, tx.lease); !errors.Is(err, ErrLeaseReleased) {
+		return err
+	}
+	return nil
+}
+
+// Exec runs a statement of the transaction.
+func (tx *Tx) Exec(ctx context.Context, mql string, args ...any) (Result, error) {
+	if err := tx.open(ctx, mql); err != nil {
+		return Result{RowsAffected: -1, TotalCount: -1}, err
+	}
+	result, r, err := tx.c.exec(ctx, mql, args, tx.lease)
+	tx.record(err, r)
+	return result, err
+}
+
+// Query runs a statement of the transaction and streams its rows; rows still unread at Commit stay readable after it.
+func (tx *Tx) Query(ctx context.Context, mql string, args ...any) (*Rows, error) {
+	if err := tx.open(ctx, mql); err != nil {
+		return nil, err
+	}
+	rows, r, err := tx.c.query(ctx, mql, args, tx.lease)
+	if err != nil {
+		tx.record(err, r)
+		return nil, err
+	}
+	tx.mu.Lock()
+	tx.rows = append(tx.rows, r)
+	tx.mu.Unlock()
+	return rows, nil
+}
+
+// settle ends the handle: it waits for every statement it started to answer, rows unread included, and returns the
+// first failure of a statement it sent (Tx.record).
+func (tx *Tx) settle() error {
+	tx.mu.Lock()
+	tx.ended = true
+	rows := tx.rows
+	tx.rows = nil
+	tx.mu.Unlock()
+	for _, r := range rows {
+		r.unbind()
+		<-r.finishedCh
+		r.mu.Lock()
+		_, err := r.outcome()
+		r.mu.Unlock()
+		tx.record(err, r)
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.failure
+}
+
+// cleanupFailed reports whether a statement of the transaction failed with ROLLBACK_CLEANUP_FAILED.
+func (tx *Tx) cleanupFailed() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.cleanup
+}
+
+// Commit sends COMMIT once every statement of the transaction answered successfully; after a failed statement it
+// rolls back instead and returns that failure. A COMMIT the server answers with an Error committed nothing. The
+// Commit of a transaction whose lease was released is refused with ErrLeaseReleased, and ends it.
+//
+// A ROLLBACK Commit writes after a failed statement or a failed COMMIT that then fails closes the connection, and
+// Commit returns the failure joined with the rollback's (conventions.md#retrying-transactions), so the failure still
+// answers errors.As and ErrorType for its class and code.
+func (tx *Tx) Commit(ctx context.Context) error {
+	if err := tx.open(ctx, "COMMIT"); err != nil {
+		if errors.Is(err, ErrLeaseReleased) {
+			tx.end()
+		}
+		return err
+	}
+	if failure := tx.settle(); failure != nil {
+		return withRollback(failure, tx.rollback())
+	}
+	if _, _, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease); err != nil {
+		return withRollback(err, tx.rollback())
+	}
+	return nil
+}
+
+// withRollback is failure, joined with the failure of the ROLLBACK written after it when that ROLLBACK failed.
+func withRollback(failure, rollbackErr error) error {
+	if rollbackErr != nil {
+		return errors.Join(failure, rollbackErr)
+	}
+	return failure
+}
+
+// Rollback ends the transaction with ROLLBACK when the session still holds it. Once the transaction ended, or its
+// lease was released, whose pool's reset rolled it back, it sends nothing and returns ErrTxDone, and measures no
+// operation, since it is the cleanup a deferred Rollback runs after every Commit rather than a statement refused.
+func (tx *Tx) Rollback(ctx context.Context) error {
+	if tx.done() {
+		return ErrTxDone
+	}
+	if tx.givenBack() {
+		tx.end()
+		return ErrTxDone
+	}
+	_ = tx.settle()
+	if err := rollbackWith(ctx, tx.c, tx.lease); !errors.Is(err, ErrLeaseReleased) {
+		return err
+	}
+	// The lease was released while the ROLLBACK was on its way, and refused it unsent: the pool's reset rolled back.
+	return ErrTxDone
+}
+
+func holdsTransaction(c *Conn) bool {
+	return c.SessionState()&SessionTransaction != 0
+}
+
+// rollback sends ROLLBACK when the session holds a transaction; a ROLLBACK that fails or does not answer within the
+// connection's grace closes the connection, whose end rolls the session back. Made through the lease via, it is
+// refused unsent with ErrLeaseReleased once via was released, whose pool's reset rolled the session back.
+func rollback(c *Conn, via *Lease) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*c.cfg.cancelGrace())
+	defer cancel()
+	return rollbackWith(ctx, c, via)
+}
+
+// rollbackWith is rollback within ctx (conventions.md#retrying-transactions). It sends ROLLBACK only while the session
+// holds the transaction, as the answer read last reports: a refused COMMIT ended it already, and a session that ended
+// before the ROLLBACK was written, its connection faulted, closed or terminated, rolled it back with it, so nothing is
+// sent and nothing failed; a ROLLBACK the client could not write for another reason closes the connection, whose end
+// rolls the session back. A ROLLBACK written and failed, whatever failed it, answered with an error, cut short by the
+// connection's end or failed by a SessionTerminated notice, is a failed ROLLBACK: it is returned, and the connection
+// closed, since the session may still hold the transaction. Made through the lease via, a ROLLBACK the lease refused
+// once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased and touches
+// the connection no further.
+func rollbackWith(ctx context.Context, c *Conn, via *Lease) error {
+	if c.ended() || !holdsTransaction(c) {
+		return nil
+	}
+	_, r, err := c.exec(ctx, "ROLLBACK", nil, via)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrLeaseReleased):
+		return err
+	case !r.wasSent():
+		if !endedSession(err) {
+			_ = c.closeWith(&ConnectionError{Message: "the transaction's ROLLBACK could not be sent, so the connection is closed", Err: err})
+		}
+		return nil
+	}
+	_ = c.closeWith(&ConnectionError{Message: "the transaction's ROLLBACK failed, so the connection is closed", Err: err})
+	return err
+}
+
+// ended reports whether the connection's session ended: the connection faulted, closed, reached the end of its stream
+// or read SessionTerminated, so it runs no further statement.
+func (c *Conn) ended() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.core.Phase() != protocol.PhaseReady
+}
+
+// attemptFailure is one attempt's failure: whether it certainly committed nothing, whether its decisive failure is of
+// a class a retry may cure or ended the session, and whether nothing may run again, as after a failed ROLLBACK.
+type attemptFailure struct {
+	err              error
+	committedNothing bool
+	retryable        bool
+	sessionEnded     bool
+	final            bool
+}
+
+func retryable(err error) bool {
+	var server *Error
+	return errors.As(err, &server) && server.Retryable()
+}
+
+// cleanupFailed reports a ROLLBACK_CLEANUP_FAILED: the database refuses ordinary statements until it is reopened.
+func cleanupFailed(errs ...error) bool {
+	for _, err := range errs {
+		var server *Error
+		if errors.As(err, &server) && server.Code == "ROLLBACK_CLEANUP_FAILED" {
+			return true
+		}
+	}
+	return false
+}
+
+// ended is an attempt's failure, reported as failure, once its ROLLBACK ran (conventions.md#retrying-transactions):
+// decisive is the failure that decides what follows, a retry when it is of a retryable class or, with sessionEnded,
+// when it is the end of the session before COMMIT was written. A ROLLBACK written and failed stops the retries,
+// reported joined with the attempt's failure, since the session may still hold the transaction, and so does a
+// ROLLBACK_CLEANUP_FAILED from any statement of the attempt, cleanup, or from the failures themselves.
+func ended(failure, decisive error, sessionEnded bool, rollbackErr error, committedNothing, cleanup bool) *attemptFailure {
+	if rollbackErr != nil {
+		return &attemptFailure{err: withRollback(failure, rollbackErr), committedNothing: committedNothing, final: true}
+	}
+	if cleanup || cleanupFailed(failure, decisive) {
+		return &attemptFailure{err: failure, committedNothing: committedNothing, final: true}
+	}
+	return &attemptFailure{err: failure, committedNothing: committedNothing, retryable: retryable(decisive), sessionEnded: sessionEnded}
+}
+
+// endedSession reports whether a failure ended the session: the connection failed, faulted or ended, or the server
+// ended the session, whose end rolled its transaction back.
+func endedSession(err error) bool {
+	var (
+		connection *ConnectionError
+		fault      *ProtocolError
+	)
+	return errors.As(err, &connection) || errors.As(err, &fault) || sessionTerminated(err)
+}
+
+// sessionTerminated reports whether a failure is the SessionTerminated notice that ended its session, the error
+// SESSION_TERMINATED without a session state, which an Error frame of that code always carries
+// (connection.md#session-termination).
+func sessionTerminated(err error) bool {
+	var server *Error
+	return errors.As(err, &server) && !server.HasSessionState && server.Code == "SESSION_TERMINATED"
+}
+
+// mayHaveCommitted reports whether a failed COMMIT, sent when it was written to the stream, may have committed: one
+// written whose answer never came. An Error answering it, a SessionTerminated notice failing it, which fails only
+// requests the session never started, a cancellation the server reported and a COMMIT never written, refused or
+// withdrawn, committed nothing.
+func mayHaveCommitted(err error, sent bool) bool {
+	var (
+		canceled   *CanceledError
+		connection *ConnectionError
+		fault      *ProtocolError
+		server     *Error
+	)
+	switch {
+	case !sent:
+		return false
+	case errors.As(err, &canceled):
+		return false
+	case errors.As(err, &connection):
+		return connection.Outcome != OutcomeNotSent
+	case errors.As(err, &fault):
+		return fault.Outcome != OutcomeNotSent
+	case errors.As(err, &server):
+		return false
+	}
+	return true
+}
+
+// attempt runs one attempt of a transaction on a connection (conventions.md#retrying-transactions). One failure
+// decides what follows it: the first failure of a statement the transaction sent, one the work caught included,
+// whatever the work returned; without one, the failure that ended the attempt, its BEGIN's, the work's own or its
+// COMMIT's. Its class decides a retry, and so does whether it is the end of the session, which a statement refused
+// because the connection had ended reports when the work returns it. On a lease's connection, the lease's release
+// ends the attempt's transaction (conventions.md#connection-pools): its BEGIN and COMMIT are refused then, and no
+// ROLLBACK is sent.
+func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, work func(*Tx) error) *attemptFailure {
+	if lease != nil && lease.isReleased() {
+		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), ErrLeaseReleased), committedNothing: true, final: true}
+	}
+	tx, err := c.begin(ctx, isolation, lease)
+	if err != nil {
+		return ended(err, err, endedSession(err), nil, true, false)
+	}
+	failure := runWork(tx, work)
+	statement := tx.settle()
+	if failure == nil {
+		failure = statement
+	}
+	if failure == nil && ctx.Err() != nil {
+		failure = &CanceledError{Cause: context.Cause(ctx)}
+	}
+	if failure != nil {
+		decisive, sessionEnded := statement, endedSession(statement)
+		if statement == nil {
+			decisive, sessionEnded = failure, tx.endReported(failure)
+		}
+		return ended(failure, decisive, sessionEnded, tx.rollback(), true, tx.cleanupFailed())
+	}
+	if tx.givenBack() {
+		// The work released the lease: the pool's reset rolled the transaction back.
+		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.operation("COMMIT", "COMMIT"), ErrLeaseReleased), committedNothing: true, final: true}
+	}
+	if _, r, err := c.exec(ctx, "COMMIT", nil, lease); err != nil {
+		return ended(err, err, endedSession(err), tx.rollback(), !mayHaveCommitted(err, r.wasSent()), false)
+	}
+	return nil
+}
+
+// runWork runs the caller's work, rolling the transaction back before a panic goes on.
+func runWork(tx *Tx, work func(*Tx) error) (err error) {
+	panicking := true
+	defer func() {
+		if panicking {
+			_ = tx.settle()
+			_ = tx.rollback()
+		}
+	}()
+	err = work(tx)
+	panicking = false
+	return err
+}
+
+// runTx runs a transaction with retries (conventions.md#retrying-transactions), as the failure that decides each
+// attempt says: one of a retryable class runs the attempt again on the same connection, or on another once that
+// connection ended; the end of the session before COMMIT was written runs it again on another connection; nothing
+// runs again after any other failure, nor after a COMMIT whose outcome is unknown. Another connection is the next one
+// open supplies when reconnects is set; without it the failure is reported instead.
+//
+// An attempt that sends no BEGIN, refused, withdrawn or given no connection, is measured as that BEGIN, as a statement
+// that finds no connection is (conventions.md#telemetry). On the connection of the application's lease, released while
+// the work runs, no attempt runs again: the lease has no connection to run one on (conventions.md#connection-pools).
+func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, open func() (*Conn, func(), error), work func(*Tx) error, lease *Lease) error {
+	if _, err := beginText(opts.Isolation); err != nil {
+		return cfg.refuse(ctx, cfg.beginOperation(opts.Isolation), err)
+	}
+	if ctx.Err() != nil {
+		err := &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeNotSent}
+		cfg.failedOperation(ctx, cfg.beginOperation(opts.Isolation), err)
+		return err
+	}
+	c, release, err := open()
+	if err != nil {
+		cfg.failedOperation(ctx, cfg.beginOperation(opts.Isolation), err)
+		return err
+	}
+	defer func() { release() }()
+	policy := opts.Retry.resolved()
+	for number := 1; ; number++ {
+		failure := attempt(ctx, c, lease, opts.Isolation, work)
+		if failure == nil {
+			return nil
+		}
+		curable := !failure.final && failure.committedNothing && (failure.retryable || failure.sessionEnded)
+		if !curable || ctx.Err() != nil || number >= policy.MaxAttempts || (lease != nil && lease.isReleased()) {
+			return failure.err
+		}
+		elsewhere := failure.sessionEnded || c.ended()
+		if elsewhere && !reconnects {
+			return failure.err
+		}
+		if elsewhere {
+			// The connection that ended goes back first, so the pool replaces it while the attempt waits.
+			release()
+			release = func() {}
+		}
+		if err := policy.backoff(ctx, number); err != nil {
+			return failure.err
+		}
+		if elsewhere {
+			if c, release, err = open(); err != nil {
+				release = func() {}
+				cfg.failedOperation(ctx, cfg.beginOperation(opts.Isolation), err)
+				return err
+			}
+		}
+	}
+}
+
+// RunTx runs work inside one transaction on this connection and commits it, running it again after a failure of a
+// retryable class, Transient, Conflict or ResourcePressure, within opts.Retry; a COMMIT written and not answered has
+// an unknown outcome and is never retried, and a connection that ended is not replaced: a failure that would run the
+// work again on another connection is returned. work may run more than once, so effects outside the database belong
+// after RunTx returns; a statement that failed inside it, even one work handled, rolls the transaction back.
+func (c *Conn) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) error) error {
+	return runTx(ctx, &c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, nil)
+}
+
+// BatchStatement is one statement of a batch: MQL text and its arguments, as Exec takes them.
+type BatchStatement struct {
+	MQL  string
+	Args []any
+}
+
+// BatchError is a batch that stopped: the statement at Index failed or was cancelled, and nothing the batch sent
+// committed, unless Index is len(statements) and its COMMIT's outcome is unknown. Index is -1 when BEGIN TRANSACTION
+// failed and the number of statements when COMMIT did; Results are the answers before it.
+type BatchError struct {
+	Index   int
+	Results []Result
+	Err     error
+}
+
+func (e *BatchError) Error() string {
+	at := "statement " + fmt.Sprint(e.Index)
+	if e.Index < 0 {
+		at = "BEGIN TRANSACTION"
+	}
+	return "mnemic: the batch stopped at " + at + ": " + e.Err.Error()
+}
+
+// Unwrap returns the failure that stopped the batch.
+func (e *BatchError) Unwrap() error {
+	return e.Err
+}
+
+var errBatchStopped = errors.New("mnemic: the batch stopped at an earlier statement")
+
+// Batch runs statements as one atomic batch by the batch recipe of the requests page: BEGIN TRANSACTION and its
+// answer; every statement sent behind it as the pending window has room and answered in order; COMMIT once every
+// answer succeeded. At the first failure, or when ctx ends, it withdraws the statements not written yet, sends one
+// CancelRequest for each written and unanswered, reads their answers, rolls back when the session still holds the
+// transaction and returns a *BatchError. Every statement is checked before anything is sent. A batch does not retry,
+// and is one operation for telemetry, BATCH, its own statements none.
+func (c *Conn) Batch(ctx context.Context, statements []BatchStatement, opts BatchOptions) ([]Result, error) {
+	return c.runBatch(ctx, statements, opts, nil)
+}
+
+// runBatch is Batch, on the connection of lease when it is not nil, whose release refuses the statement or the COMMIT
+// the batch would send next and leaves its ROLLBACK to the pool's reset (conventions.md#connection-pools).
+func (c *Conn) runBatch(ctx context.Context, statements []BatchStatement, opts BatchOptions, lease *Lease) ([]Result, error) {
+	measured := c.cfg.startOperation(ctx, c.cfg.batchOperation(statements))
+	end := func(results []Result, err error) ([]Result, error) {
+		if measured != nil {
+			measured(err)
+		}
+		return results, err
+	}
+	begin, err := beginText(opts.Isolation)
+	if err != nil {
+		return end(nil, refused(err))
+	}
+	// An empty batch sends nothing, not even its BEGIN TRANSACTION (conventions.md#batches).
+	if len(statements) == 0 {
+		return end([]Result{}, nil)
+	}
+	compiled := make([]protocol.ExecuteMql, len(statements))
+	for i, st := range statements {
+		req, err := compile(st.MQL, st.Args)
+		if err == nil {
+			err = protocol.CheckExecute(req)
+		}
+		if err != nil {
+			return end(nil, &BatchError{Index: i, Err: refused(err)})
+		}
+		compiled[i] = req
+	}
+	return end(c.batch(ctx, begin, compiled, lease))
+}
+
+// batchOperation is a batch's operation for telemetry.
+func (cfg *Config) batchOperation(statements []BatchStatement) Operation {
+	texts := make([]string, len(statements))
+	for i, st := range statements {
+		texts[i] = st.MQL
+	}
+	name, text, batch, size := batchOperation(texts)
+	op := cfg.operation(name, text)
+	op.Batch, op.BatchSize = batch, size
+	return op
+}
+
+// BatchOptions are a batch's isolation.
+type BatchOptions struct {
+	Isolation Isolation
+}
+
+func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.ExecuteMql, lease *Lease) ([]Result, error) {
+	released := func() bool { return lease != nil && lease.isReleased() }
+	if released() {
+		return nil, &BatchError{Index: -1, Err: ErrLeaseReleased}
+	}
+	if _, err := c.untraced(ctx, begin, lease); err != nil {
+		return nil, &BatchError{Index: -1, Err: err}
+	}
+	// Every statement is queued at once: the core writes each as the pending window has room.
+	requests := make([]*request, 0, len(statements))
+	failedAt := -1
+	var failure error
+	if released() {
+		failedAt, failure, statements = 0, ErrLeaseReleased, nil
+	}
+	c.mu.Lock()
+	if err := c.admitLocked(lease); err != nil && len(statements) > 0 {
+		failedAt, failure, statements = 0, err, nil
+	}
+	for i, req := range statements {
+		id, err := c.core.Execute(req)
+		if err != nil {
+			failedAt, failure = i, err
+			break
+		}
+		requests = append(requests, c.track(id, protocol.RequestExecute, true))
+	}
+	c.flushLocked()
+	events := c.core.TakeEvents()
+	c.mu.Unlock()
+	c.dispatch(events)
+	for _, r := range requests {
+		r.watch(ctx)
+	}
+	results := make([]Result, 0, len(statements))
+	for i, r := range requests {
+		<-r.finishedCh
+		r.mu.Lock()
+		result, err := r.outcome()
+		r.mu.Unlock()
+		if err != nil {
+			failedAt, failure = i, err
+			break
+		}
+		results = append(results, result)
+	}
+	if failure != nil {
+		// One CancelRequest for each statement written and unanswered, the unwritten ones withdrawn, their answers
+		// read, and the transaction rolled back.
+		rest := requests[min(failedAt+1, len(requests)):]
+		for _, r := range rest {
+			r.cancel(errBatchStopped)
+		}
+		for _, r := range rest {
+			<-r.finishedCh
+		}
+		if !released() {
+			_ = rollback(c, lease)
+		}
+		return nil, &BatchError{Index: failedAt, Results: results, Err: failure}
+	}
+	if released() {
+		return nil, &BatchError{Index: len(statements), Results: results, Err: ErrLeaseReleased}
+	}
+	if _, err := c.untraced(ctx, "COMMIT", lease); err != nil {
+		if !released() {
+			_ = rollback(c, lease)
+		}
+		return nil, &BatchError{Index: len(statements), Results: results, Err: err}
+	}
+	return results, nil
+}
+
+// untraced runs a statement without measuring it, as a batch's own statements are, made through the lease via when
+// it is not nil.
+func (c *Conn) untraced(ctx context.Context, mql string, via *Lease) (Result, error) {
+	r, err := c.submit(ctx, mql, nil, submitOptions{discard: true, via: via})
+	if err != nil {
+		return Result{RowsAffected: -1, TotalCount: -1}, err
+	}
+	<-r.finishedCh
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.outcome()
+}

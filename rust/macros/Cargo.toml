@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-macros"
+description = "The mql! statement macro of the Mnemic client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+proc-macro = true
+
+# The scanner of MQL text the client's builder reads templates with, so mql! checks them by the same rules.
+[dependencies]
+mnemic-protocol.workspace = true
+
+[lints]
+workspace = true

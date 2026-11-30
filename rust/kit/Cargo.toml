@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-kit"
+description = "Test support: the pinned conformance kit's loader, canonical values and session replay."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mnemic-protocol.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

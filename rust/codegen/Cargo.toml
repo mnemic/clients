@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-codegen"
+description = "Generates Rust types of a Mnemic database's collections from its catalog, read through MQL: rows, objects, enums and descriptors that decode exactly."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["mnemic", "database", "codegen", "cli"]
+categories = ["database", "command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "mnemic-codegen"
+path = "src/main.rs"
+
+[dependencies]
+mnemic = { workspace = true, features = ["blocking", "aws-lc-rs"] }
+mnemic-protocol.workspace = true
+# Which characters a Rust identifier is made of, and its NFKC form, as the compiler reads and lints identifiers.
+unicode-ident.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+mnemic-kit.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

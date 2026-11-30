@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "mnemic-opentelemetry"
+description = "OpenTelemetry for the Mnemic client: a span and a duration for every statement and batch, and the connections of each pool, by the semantic conventions for database clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["mnemic", "database", "opentelemetry", "tracing", "metrics"]
+categories = ["database", "development-tools::debugging"]
+
+[dependencies]
+mnemic.workspace = true
+opentelemetry.workspace = true
+
+[dev-dependencies]
+mnemic = { workspace = true, features = ["tokio", "aws-lc-rs"] }
+opentelemetry_sdk.workspace = true
+
+[lints]
+workspace = true

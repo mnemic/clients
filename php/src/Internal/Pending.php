@@ -1,0 +1,168 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Internal;
+
+use Mnemic\ErrorClass;
+use Mnemic\Exception\CancellationException;
+use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Outcome;
+use Mnemic\Protocol\ConnectOk;
+use Mnemic\Protocol\ErrorFrame;
+use Mnemic\Protocol\MqlOk;
+use Mnemic\Protocol\RequestKind;
+use Mnemic\Protocol\ResetOk;
+use Mnemic\Protocol\ResultEnd;
+use Mnemic\Protocol\Row;
+use Mnemic\Protocol\Schema\ResultSchema;
+use Mnemic\SessionState;
+use Mnemic\Subscription;
+
+/**
+ * One request's answer as it arrives: its result schema, the rows not delivered yet, its terminal frame or the
+ * failure that ended it, and whether and why it was cancelled, from which `outcome` reports it by the requests page's
+ * cancellation table.
+ *
+ * @internal
+ */
+final class Pending
+{
+    public const string TIMEOUT = 'timeout';
+    public const string HANDLE = 'handle';
+    public const string STOPPED = 'stopped';
+    public const string BATCH = 'batch';
+
+    public ?ResultSchema $schema = null;
+    /** @var \SplQueue<array{Row, int}> each undelivered row and the length of its frame's body */
+    public readonly \SplQueue $rows;
+    /** The bodies of the undelivered rows, which a cancelled request holds only up to its bound. */
+    public int $heldBytes = 0;
+    /** The rows the answer carried, delivered or dropped. */
+    public int $rowCount = 0;
+    public ConnectOk|ResetOk|MqlOk|ResultEnd|ErrorFrame|null $terminal = null;
+    public ?MnemicException $failure = null;
+    /** Whether the request's frame was taken to be written: from its answer, or from the failure that ended it. */
+    public bool $written = false;
+    /** Why the request was cancelled, one of the constants, or null while it is not. */
+    public ?string $cancelled = null;
+    /** Whether a cancelled request was withdrawn before it was written, so it never reached the server. */
+    public bool $withdrawn = false;
+    /** When a cancelled or abandoned request's answer must have ended, or the connection closes. */
+    public ?float $graceDeadline = null;
+    /**
+     * For an answer a destructor or a generator's cleanup left, which nothing reads there, how long it may take once
+     * the connection is next run: its grace starts then.
+     */
+    public ?float $leftFor = null;
+    /**
+     * What runs once the request settled, outside the routing of its answer, as a left answer's owner learns its end;
+     * it reads nothing.
+     *
+     * @var ?\Closure(self): void
+     */
+    public ?\Closure $whenSettled = null;
+    /**
+     * For a statement nobody awaits, such as a dropped transaction's ROLLBACK: why an Error answering it closes the
+     * connection, as the Error is routed, before any answer behind it is delivered; null for one that closes nothing.
+     */
+    public ?string $closesOnError = null;
+    /**
+     * Which Errors answering it leave the connection serving, as an UNSUBSCRIBE's UNKNOWN_OBJECT does.
+     *
+     * @var ?\Closure(ServerException): bool
+     */
+    public ?\Closure $tolerates = null;
+    /** Rows nobody will read are counted and dropped as they arrive. */
+    public bool $discard = false;
+    /** A SUBSCRIBE whose MqlOk makes `$subscription`. */
+    public bool $subscribe = false;
+    public ?Subscription $subscription = null;
+    private ?ServerException $serverError = null;
+
+    public function __construct(
+        public readonly int $id,
+        public readonly RequestKind $kind,
+    ) {
+        $this->rows = new \SplQueue();
+    }
+
+    public function isSettled(): bool
+    {
+        return $this->terminal !== null || $this->failure !== null;
+    }
+
+    /**
+     * Whether the request reached the stream: an answer arrived, or the failure of a written request ended it.
+     */
+    public function wasSent(): bool
+    {
+        return $this->written || $this->terminal !== null || $this->schema !== null;
+    }
+
+    /**
+     * The settled answer by the committed-outcome rule: an MqlOk, or rows a ResultEnd marks a statement's outcome, are
+     * the result even when the request was cancelled; the rows of a cancelled query, a `Cancellation`-class error
+     * answering a cancelled request and a request withdrawn before it was written are a `CancelledException`, a
+     * `RequestTimeoutException` when a timeout cancelled it; any other error is that error.
+     *
+     * @throws MnemicException
+     */
+    public function outcome(): Outcome
+    {
+        $terminal = $this->terminal;
+        if ($terminal instanceof MqlOk) {
+            return Outcome::ofMqlOk($terminal);
+        }
+        if ($terminal instanceof ResultEnd) {
+            if ($this->cancelled !== null && !$terminal->statementOutcome) {
+                throw $this->cancellation(true, null, $terminal->sessionState);
+            }
+            return Outcome::ofRows($terminal, $this->rowCount);
+        }
+        if ($terminal instanceof ErrorFrame) {
+            $error = $this->serverError ??= $terminal->toException();
+            if ($this->cancelled !== null && $error instanceof CancellationException && $terminal->errorClass === ErrorClass::Cancellation) {
+                throw $this->cancellation(true, $error, $terminal->sessionState);
+            }
+            throw $error;
+        }
+        if ($this->withdrawn) {
+            throw $this->cancellation(false, null, null);
+        }
+        if ($this->failure !== null) {
+            throw $this->failure;
+        }
+        throw new \LogicException('The request has not settled.');
+    }
+
+    /** The server's error answering the request, when one did. */
+    public function serverError(): ?ServerException
+    {
+        if ($this->terminal instanceof ErrorFrame) {
+            return $this->serverError ??= $this->terminal->toException();
+        }
+        return null;
+    }
+
+    private function cancellation(bool $written, ?CancellationException $server, ?SessionState $state): CancelledException
+    {
+        $what = match ($this->cancelled) {
+            self::TIMEOUT => 'its timeout passed',
+            self::STOPPED => 'its rows were closed before their end',
+            self::BATCH => 'its batch stopped at an earlier statement',
+            default => 'its cancel handle was cancelled',
+        };
+        $message = $written
+            ? \sprintf('The statement was cancelled: %s.', $what)
+            : \sprintf('The statement was withdrawn before it was sent, so it had no effect: %s.', $what);
+        return $this->cancelled === self::TIMEOUT
+            ? new RequestTimeoutException($message, $written, $server, $state)
+            : new CancelledException($message, $written, $server, $state);
+    }
+}

@@ -1,0 +1,12 @@
+# Editors and operating systems
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local server data from integration runs
+.mnemic-test/
+
+# Python bytecode from the release scripts
+__pycache__/

@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package protocol
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"time"
+	"unicode/utf8"
+)
+
+// ProtocolVersion is the one version of the protocol (connection.md#protocol-version).
+const ProtocolVersion = 1
+
+// MaxPingEcho is how many bytes of a Ping's payload its Pong echoes.
+const MaxPingEcho = 64
+
+// Page asks for rows [Offset, Offset+Limit) of a statement's result.
+type Page struct {
+	// Offset is the page's first row, 0 to 2,147,483,647.
+	Offset int32
+	// Limit is the number of rows, 1 to 2,147,483,647.
+	Limit int32
+}
+
+// RequestOptions say how a statement's result is delivered (requests.md#flags); none changes what it computes.
+type RequestOptions struct {
+	// IncludeTotalCount asks the ResultEnd to carry the number of rows the statement returns.
+	IncludeTotalCount bool
+	// ReadSources asks the result schema to carry the read sources of its columns.
+	ReadSources bool
+	// Page asks for one page of the result.
+	Page *Page
+}
+
+// Flags is the flags byte of an ExecuteMql carrying these options.
+func (o RequestOptions) Flags() uint8 {
+	var flags uint8
+	if o.IncludeTotalCount {
+		flags |= 0x01
+	}
+	if o.ReadSources {
+		flags |= 0x02
+	}
+	if o.Page != nil {
+		flags |= 0x04
+	}
+	return flags
+}
+
+// ExecuteMql is one statement: its text, its parameters and its request options.
+type ExecuteMql struct {
+	MQL     string
+	Params  []Parameter
+	Options RequestOptions
+}
+
+func appendRequestID(b []byte, id uint32) []byte {
+	return binary.LittleEndian.AppendUint32(b, id)
+}
+
+func appendText16(b []byte, text, what string) ([]byte, error) {
+	if !utf8.ValidString(text) {
+		return nil, fmt.Errorf("mnemic: %s is not strict UTF-8", what)
+	}
+	if len(text) > math.MaxUint16 {
+		return nil, fmt.Errorf("mnemic: %s is %d bytes of UTF-8, more than the 65,535 its length allows", what, len(text))
+	}
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(text)))
+	return append(b, text...), nil
+}
+
+// connectBody is a Connect's body: protocol version 1, then the database name, the user name and the password.
+func connectBody(id uint32, database, user, password string) ([]byte, error) {
+	b := appendRequestID(make([]byte, 0, 16+len(database)+len(user)+len(password)), id)
+	b = binary.LittleEndian.AppendUint16(b, ProtocolVersion)
+	var err error
+	if b, err = appendText16(b, database, "the database name"); err != nil {
+		return nil, err
+	}
+	if b, err = appendText16(b, user, "the user name"); err != nil {
+		return nil, err
+	}
+	return appendText16(b, password, "the password")
+}
+
+// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the text and the parameters.
+func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
+	if !utf8.ValidString(req.MQL) {
+		return nil, fmt.Errorf("mnemic: the statement's text is not strict UTF-8")
+	}
+	if len(req.MQL) > math.MaxInt32 {
+		return nil, fmt.Errorf("mnemic: the statement's text is longer than its 32-bit length holds")
+	}
+	b := appendRequestID(make([]byte, 0, 16+len(req.MQL)+16*len(req.Params)), id)
+	b = append(b, req.Options.Flags())
+	if page := req.Options.Page; page != nil {
+		if page.Offset < 0 {
+			return nil, fmt.Errorf("mnemic: a page's offset lies from 0 to 2147483647, not %d", page.Offset)
+		}
+		if page.Limit < 1 {
+			return nil, fmt.Errorf("mnemic: a page's limit lies from 1 to 2147483647, not %d", page.Limit)
+		}
+		b = binary.LittleEndian.AppendUint32(b, uint32(page.Offset))
+		b = binary.LittleEndian.AppendUint32(b, uint32(page.Limit))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(req.MQL)))
+	b = append(b, req.MQL...)
+	return appendParameters(b, req.Params)
+}
+
+// AppendConnect appends a whole Connect frame.
+func AppendConnect(dst []byte, id uint32, database, user, password string) ([]byte, error) {
+	body, err := connectBody(id, database, user, password)
+	if err != nil {
+		return nil, err
+	}
+	return AppendFrame(dst, OpConnect, body), nil
+}
+
+// AppendExecuteMql appends a whole ExecuteMql frame.
+func AppendExecuteMql(dst []byte, id uint32, req ExecuteMql) ([]byte, error) {
+	body, err := executeBody(id, req)
+	if err != nil {
+		return nil, err
+	}
+	return AppendFrame(dst, OpExecuteMql, body), nil
+}
+
+// AppendResetSession appends a whole ResetSession frame.
+func AppendResetSession(dst []byte, id uint32) []byte {
+	return AppendFrame(dst, OpResetSession, appendRequestID(nil, id))
+}
+
+// AppendCancelRequest appends a whole CancelRequest frame naming the ExecuteMql to cancel.
+func AppendCancelRequest(dst []byte, target uint32) []byte {
+	return AppendFrame(dst, OpCancelRequest, appendRequestID(nil, target))
+}
+
+// AppendPing appends a whole Ping frame with an opaque payload.
+func AppendPing(dst []byte, payload []byte) []byte {
+	return AppendFrame(dst, OpPing, payload)
+}
+
+// ConnectOk is the Ok frame answering a successful Connect.
+type ConnectOk struct {
+	RequestID       uint32
+	SchemaLevel     int32
+	ProtocolVersion uint16
+	ServerVersion   string
+}
+
+// ResetOk is the Ok frame answering a successful ResetSession.
+type ResetOk struct {
+	RequestID   uint32
+	SchemaLevel int32
+}
+
+// ErrorFrame is an Error frame: a request failed or was refused.
+type ErrorFrame struct {
+	RequestID    uint32
+	SessionState SessionState
+	Message      string
+	Class        ErrorClass
+	Code         string
+}
+
+// Err is the frame as a *ServerError.
+func (f ErrorFrame) Err() *ServerError {
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, SessionState: f.SessionState, HasSessionState: true}
+}
+
+// ResultEnd ends an answer with rows.
+type ResultEnd struct {
+	RequestID    uint32
+	SessionState SessionState
+	// StatementOutcome is false for the rows of a query and true for the rows of a statement that ran to completion,
+	// such as a write's RETURNING, which are its outcome even when the request was cancelled.
+	StatementOutcome bool
+	// TotalCount is the statement's row count when the request asked for it, and -1 otherwise.
+	TotalCount int64
+}
+
+// ResultKind is what an MqlOk reports.
+type ResultKind uint8
+
+// The result kinds.
+const (
+	// ResultAffected is a count of the documents a statement changed, which may be zero.
+	ResultAffected ResultKind = 1
+	// ResultDone is done, with no count.
+	ResultDone ResultKind = 2
+)
+
+// SubscriptionKind is what a subscription receives, as the MqlOk answering its SUBSCRIBE names it (push.md).
+type SubscriptionKind uint8
+
+// The subscription kinds.
+const (
+	SubscriptionChange     SubscriptionKind = 1
+	SubscriptionDependency SubscriptionKind = 2
+	SubscriptionPlugin     SubscriptionKind = 3
+)
+
+// String names the kind.
+func (k SubscriptionKind) String() string {
+	switch k {
+	case SubscriptionChange:
+		return "change"
+	case SubscriptionDependency:
+		return "dependency"
+	case SubscriptionPlugin:
+		return "plugin"
+	}
+	return fmt.Sprintf("SubscriptionKind(%d)", uint8(k))
+}
+
+// MqlOk answers a statement that returns no rows.
+type MqlOk struct {
+	RequestID     uint32
+	SessionState  SessionState
+	Kind          ResultKind
+	AffectedCount int64
+	Message       string
+	// TxID names the transaction BEGIN TRANSACTION began or JOIN TRANSACTION joined.
+	TxID    UUID
+	HasTxID bool
+	// SubscriptionID names the subscription SUBSCRIBE made, with its kind; empty when the frame names none.
+	SubscriptionID   string
+	SubscriptionKind SubscriptionKind
+}
+
+// Pong answers a Ping, echoing its payload's first 64 bytes.
+type Pong struct {
+	Echo []byte
+}
+
+// Key is a document's primary key in a change notification: its type and its value.
+type Key struct {
+	Type  Type
+	Value any
+}
+
+// ChangeType is the kind of change a change notification reports.
+type ChangeType string
+
+// The change types, by their exact names.
+const (
+	ChangeInsert           ChangeType = "Insert"
+	ChangeUpdate           ChangeType = "Update"
+	ChangeDelete           ChangeType = "Delete"
+	ChangeTemporalEnd      ChangeType = "TemporalEnd"
+	ChangeInsertVersion    ChangeType = "InsertVersion"
+	ChangeVersionActivated ChangeType = "VersionActivated"
+	ChangeVersionExpired   ChangeType = "VersionExpired"
+	ChangeSeal             ChangeType = "Seal"
+	ChangeUnseal           ChangeType = "Unseal"
+)
+
+func isChangeType(name string) bool {
+	switch ChangeType(name) {
+	case ChangeInsert, ChangeUpdate, ChangeDelete, ChangeTemporalEnd, ChangeInsertVersion, ChangeVersionActivated,
+		ChangeVersionExpired, ChangeSeal, ChangeUnseal:
+		return true
+	}
+	return false
+}
+
+// ChangeNotification reports one committed change to a document a subscription watches: its key, never its contents.
+type ChangeNotification struct {
+	SubscriptionID string
+	Collection     string
+	Key            Key
+	ChangeType     ChangeType
+	// Timestamp is the commit's instant, or the temporal boundary's, in ticks since 0001-01-01T00:00:00Z.
+	Timestamp int64
+	// HasSource is set for a dependency subscription's push, naming the referenced document whose change reached it.
+	HasSource        bool
+	SourceCollection string
+	SourceKey        Key
+}
+
+// Time is the notification's instant as a time.Time in UTC.
+func (n ChangeNotification) Time() time.Time {
+	return timeOf(n.Timestamp, 0)
+}
+
+// SchemaChanged reports that a committed migration raised the bound database's schema level.
+type SchemaChanged struct {
+	SchemaLevel int32
+}
+
+// PluginNotification carries an event a plugin emitted on a channel a plugin subscription watches.
+type PluginNotification struct {
+	SubscriptionID string
+	PluginID       UUID
+	Channel        string
+	Payload        []byte
+}
+
+// SubscriptionEnded reports that the server ended a change subscription while the session continues.
+type SubscriptionEnded struct {
+	SubscriptionID string
+	Message        string
+	Class          ErrorClass
+	Code           string
+}
+
+// Err is the frame as a *ServerError.
+func (f SubscriptionEnded) Err() *ServerError {
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message}
+}
+
+// SessionTerminated is the last frame of a connection whose session the server ended.
+type SessionTerminated struct {
+	Message string
+	Class   ErrorClass
+	Code    string
+}
+
+// Err is the frame as a *ServerError.
+func (f SessionTerminated) Err() *ServerError {
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message}
+}
+
+func parseSessionState(r *reader) SessionState {
+	v := r.u8("the session state")
+	if v&^0x1F != 0 || bitsSet(v&0x07) > 1 {
+		r.failf("0x%02x is no session state", v)
+	}
+	return SessionState(v)
+}
+
+func bitsSet(v uint8) int {
+	n := 0
+	for ; v != 0; v &= v - 1 {
+		n++
+	}
+	return n
+}
+
+func subscriptionID(r *reader) string {
+	n := r.u16("the subscription identifier's length")
+	if r.ok() && (n < 1 || n > 255) {
+		r.failf("a subscription identifier is %d bytes, outside 1 to 255", n)
+		return ""
+	}
+	return r.text(int(n), "the subscription identifier")
+}
+
+func errorClass(r *reader) ErrorClass {
+	v := r.u8("the error class")
+	if v > uint8(ClassInternal) {
+		r.failf("%d is no error class", v)
+	}
+	return ErrorClass(v)
+}
+
+func errorCode(r *reader) string {
+	n := r.u8("the error code's length")
+	if r.ok() && n == 0 {
+		r.failf("its error code is empty")
+		return ""
+	}
+	return r.text(int(n), "the error code")
+}
+
+// ParseConnectOk parses the body of an Ok frame answering a Connect.
+func ParseConnectOk(body []byte) (ConnectOk, error) {
+	r := newReader(body, "a Connect-Ok")
+	f := ConnectOk{RequestID: r.u32("the request identifier"), SchemaLevel: r.i32("the schema level")}
+	if f.SchemaLevel < 0 {
+		r.failf("it reports the negative schema level %d", f.SchemaLevel)
+	}
+	f.ProtocolVersion = r.u16("the protocol version")
+	if r.ok() && f.ProtocolVersion != ProtocolVersion {
+		r.failf("it reports protocol version %d; this client speaks only version 1", f.ProtocolVersion)
+	}
+	f.ServerVersion = r.textU16("the server version")
+	r.finish()
+	if r.ok() && IsBlank(f.ServerVersion) {
+		r.failf("its server version is empty or white space")
+	}
+	return f, r.result()
+}
+
+// ParseResetOk parses the body of an Ok frame answering a ResetSession.
+func ParseResetOk(body []byte) (ResetOk, error) {
+	r := newReader(body, "a Reset-Ok")
+	f := ResetOk{RequestID: r.u32("the request identifier"), SchemaLevel: r.i32("the schema level")}
+	if f.SchemaLevel < 0 {
+		r.failf("it reports the negative schema level %d", f.SchemaLevel)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParseError parses the body of an Error frame.
+func ParseError(body []byte) (ErrorFrame, error) {
+	r := newReader(body, "an Error")
+	f := ErrorFrame{RequestID: r.u32("the request identifier")}
+	f.SessionState = parseSessionState(r)
+	f.Message = r.textU16("the message")
+	f.Class = errorClass(r)
+	f.Code = errorCode(r)
+	r.finish()
+	return f, r.result()
+}
+
+// ParseResultEnd parses the body of a ResultEnd frame.
+func ParseResultEnd(body []byte) (ResultEnd, error) {
+	r := newReader(body, "a ResultEnd")
+	f := ResultEnd{RequestID: r.u32("the request identifier")}
+	f.SessionState = parseSessionState(r)
+	outcome := r.u8("the statement outcome")
+	if outcome > 1 {
+		r.failf("it has the statement outcome %d", outcome)
+	}
+	f.StatementOutcome = outcome == 1
+	f.TotalCount = r.i64("the total count")
+	if f.TotalCount < -1 {
+		r.failf("it has the total count %d", f.TotalCount)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParseMqlOk parses the body of an MqlOk frame.
+func ParseMqlOk(body []byte) (MqlOk, error) {
+	r := newReader(body, "an MqlOk")
+	f := MqlOk{RequestID: r.u32("the request identifier")}
+	f.SessionState = parseSessionState(r)
+	kind := r.u8("the result kind")
+	if r.ok() && kind != uint8(ResultAffected) && kind != uint8(ResultDone) {
+		r.failf("it has the result kind %d", kind)
+	}
+	f.Kind = ResultKind(kind)
+	f.AffectedCount = r.i64("the affected count")
+	if f.AffectedCount < 0 {
+		r.failf("it has the negative affected count %d", f.AffectedCount)
+	}
+	if r.ok() && f.Kind == ResultDone && f.AffectedCount != 0 {
+		r.failf("it is of kind done with a nonzero count")
+	}
+	f.Message = r.textU16("the message")
+	if r.marker("the transaction marker") {
+		f.HasTxID = true
+		f.TxID = r.guid("the transaction identifier")
+	}
+	if r.marker("the subscription marker") {
+		f.SubscriptionID = subscriptionID(r)
+		kind := r.u8("the subscription kind")
+		if r.ok() && (kind < 1 || kind > 3) {
+			r.failf("it names the subscription kind %d, which is none of 1, 2 and 3", kind)
+		}
+		f.SubscriptionKind = SubscriptionKind(kind)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParsePong parses the body of a Pong frame, whose echo holds at most 64 bytes.
+func ParsePong(body []byte) (Pong, error) {
+	if len(body) > MaxPingEcho {
+		return Pong{}, faultf(FaultBody, "a Pong echoes %d bytes, more than the 64 the server keeps", len(body))
+	}
+	return Pong{Echo: append([]byte{}, body...)}, nil
+}
+
+func documentKey(r *reader, what string) Key {
+	tag := Tag(r.u8(what + "'s tag"))
+	switch tag {
+	case TagInt8, TagInt16, TagInt32, TagInt64, TagGUID, TagString, TagBytes:
+	default:
+		if r.ok() {
+			r.failf("%s has the tag %d, which names no primary-key type", what, tag)
+		}
+		return Key{}
+	}
+	return Key{Type: tag.Type(), Value: decodeValue(tag, r)}
+}
+
+// ParseChangeNotification parses the body of a ChangeNotification frame.
+func ParseChangeNotification(body []byte) (ChangeNotification, error) {
+	r := newReader(body, "a ChangeNotification")
+	f := ChangeNotification{SubscriptionID: subscriptionID(r)}
+	f.Collection = r.textU16("the collection")
+	f.Key = documentKey(r, "the document key")
+	change := r.textU16("the change type")
+	if r.ok() && !isChangeType(change) {
+		r.failf("%q is no change type", change)
+	}
+	f.ChangeType = ChangeType(change)
+	f.Timestamp = r.i64("the timestamp")
+	if r.ok() && (f.Timestamp < 0 || f.Timestamp > MaxTicks) {
+		r.failf("its timestamp %d lies outside 0 to %d ticks", f.Timestamp, int64(MaxTicks))
+	}
+	if r.marker("the source marker") {
+		f.HasSource = true
+		f.SourceCollection = r.textU16("the source collection")
+		f.SourceKey = documentKey(r, "the source key")
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParseSchemaChanged parses the body of a SchemaChanged frame.
+func ParseSchemaChanged(body []byte) (SchemaChanged, error) {
+	r := newReader(body, "a SchemaChanged")
+	f := SchemaChanged{SchemaLevel: r.i32("the schema level")}
+	if f.SchemaLevel < 0 {
+		r.failf("it reports the negative schema level %d", f.SchemaLevel)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParsePluginNotification parses the body of a PluginNotification frame.
+func ParsePluginNotification(body []byte) (PluginNotification, error) {
+	r := newReader(body, "a PluginNotification")
+	f := PluginNotification{SubscriptionID: subscriptionID(r)}
+	f.PluginID = r.guid("the plugin identity")
+	f.Channel = r.textU16("the channel")
+	if payload := r.take(r.lengthI32("the payload's length"), "the payload"); payload != nil {
+		f.Payload = append([]byte{}, payload...)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// ParseSubscriptionEnded parses the body of a SubscriptionEnded frame, which only ever carries User/COLLECTION_NOT_FOUND.
+func ParseSubscriptionEnded(body []byte) (SubscriptionEnded, error) {
+	r := newReader(body, "a SubscriptionEnded")
+	f := SubscriptionEnded{SubscriptionID: subscriptionID(r)}
+	f.Message = r.textU16("the message")
+	f.Class = errorClass(r)
+	f.Code = errorCode(r)
+	r.finish()
+	if r.ok() && (f.Class != ClassUser || f.Code != "COLLECTION_NOT_FOUND") {
+		r.failf("it carries %s/%s, not User/COLLECTION_NOT_FOUND", f.Class, f.Code)
+	}
+	return f, r.result()
+}
+
+// ParseSessionTerminated parses the body of a SessionTerminated frame, which only ever carries
+// Cancellation/SESSION_TERMINATED.
+func ParseSessionTerminated(body []byte) (SessionTerminated, error) {
+	r := newReader(body, "a SessionTerminated")
+	f := SessionTerminated{Message: r.textU16("the message")}
+	f.Class = errorClass(r)
+	f.Code = errorCode(r)
+	r.finish()
+	if r.ok() && (f.Class != ClassCancellation || f.Code != "SESSION_TERMINATED") {
+		r.failf("it carries %s/%s, not Cancellation/SESSION_TERMINATED", f.Class, f.Code)
+	}
+	return f, r.result()
+}

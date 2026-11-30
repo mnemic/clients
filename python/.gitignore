@@ -1,0 +1,13 @@
+# Environments and caches of uv, pytest, mypy, Ruff and Hypothesis
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Builds
+dist/
+build/
+*.egg-info/

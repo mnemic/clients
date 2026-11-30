@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+resolver = "3"
+members = ["protocol", "mnemic", "macros", "opentelemetry", "codegen", "kit", "integration"]
+# The fuzz targets build on nightly with cargo-fuzz, as a workspace of their own.
+exclude = ["fuzz"]
+# The integration tests need a running server, so a plain `cargo test` leaves them out: they run only when asked for
+# with `cargo test -p mnemic-integration`, and then fail when the environment names no server.
+default-members = ["protocol", "mnemic", "macros", "opentelemetry", "codegen", "kit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/mnemic/clients"
+homepage = "https://mnemic.io"
+authors = ["Mnemic"]
+
+[workspace.dependencies]
+mnemic-protocol = { path = "protocol", version = "=0.1.0" }
+mnemic-macros = { path = "macros", version = "=0.1.0" }
+mnemic = { path = "mnemic", version = "=0.1.0", default-features = false }
+mnemic-opentelemetry = { path = "opentelemetry", version = "=0.1.0" }
+mnemic-kit = { path = "kit" }
+mnemic-codegen = { path = "codegen" }
+
+futures-core = { version = "0.3.31", default-features = false, features = ["std"] }
+rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12"] }
+rustls-platform-verifier = "0.7"
+socket2 = "0.6"
+tokio = { version = "1.47", default-features = false }
+tokio-rustls = { version = "0.26.2", default-features = false }
+
+# mnemic-opentelemetry's, whose API it implements; the SDK only in its tests.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "testing"] }
+
+bytes = "1.10"
+unicode-ident = "1.0.18"
+unicode-normalization = "0.1.24"
+serde = { version = "1.0.219", default-features = false, features = ["std"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
+rust_decimal = { version = "1.37", default-features = false, features = ["std"] }
+time = { version = "0.3.41", default-features = false, features = ["std"] }
+uuid = { version = "1.17", default-features = false, features = ["std"] }
+
+proptest = { version = "1.7", default-features = false, features = ["std"] }
+rcgen = "0.14"
+serde_json = { version = "1.0.140", features = ["preserve_order"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Every fallible public function returns this workspace's one error type per crate, whose kinds its documentation
+# lists; a `# Errors` section on each would repeat it.
+missing_errors_doc = "allow"
+# Types are named for what they are inside their module, as the protocol pages name them (protocol::schema::Field).
+module_name_repetitions = "allow"
+
+[profile.dev.package."*"]
+opt-level = 1

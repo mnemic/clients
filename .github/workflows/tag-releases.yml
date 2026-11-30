@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Tag releases
+
+# A release lands on main as a commit that raises packages' versions in versions.json (release.yml prepares it). For a
+# push to main, scripts/tag_releases.py works out the tags the commit calls for and refuses a release the rules refuse:
+# a version not of the Mnemic major, not above the package's last tag or tagged at another commit, a changelog without a
+# filled-in entry for it, a version file that disagrees with versions.json, a Java release whose pinned manual's guide
+# (spec/Clients/Java/) states another version, or a package released before the version of another that it names (the
+# go module before the OpenTelemetry module, the client before the code generator). The tags
+# are then created in that order, each with a draft GitHub release of its changelog entry, and each tag starts its
+# package's release workflow. For a pull request, the same script checks what its merge would release, so a refusal
+# shows on the pull request rather than after the merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  check:
+    name: Versions, changelogs and release order
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: tag-releases-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # The whole history and every tag: the merge's first parent is what it is compared with, the tags what it must
+      # be above; and the pinned manual, whose Java guide must state a Java release's version.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: true
+      - name: The release scripts' tests
+        run: python3 -m unittest discover --start-directory scripts --pattern 'test_*.py'
+      - name: What the merge would release
+        run: python3 scripts/tag_releases.py --base HEAD^1
+
+  tag:
+    name: Tag what the commit releases
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # The app's key is a secret of this environment, which only main may use.
+    environment: release
+    permissions:
+      contents: read
+    concurrency:
+      group: tag-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: true
+      - name: Work out the tags
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # The push is compared with the main it moved, or with its parent when that is not in the history.
+          base=$BEFORE
+          if ! git cat-file -e "$base^{commit}" 2> /dev/null; then
+            base=HEAD^1
+          fi
+          python3 scripts/tag_releases.py --base "$base" --plan "$RUNNER_TEMP/plan.json"
+          echo "count=$(jq length "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+      # A tag GITHUB_TOKEN makes starts no workflow, so the release app makes them; its token holds contents alone.
+      - name: Mint a token of the release app
+        id: app
+        if: steps.plan.outputs.count != '0'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Create the tags and their draft releases, in release order
+        if: steps.plan.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t entries < <(jq -c '.[]' "$RUNNER_TEMP/plan.json")
+          for entry in "${entries[@]}"; do
+            tag=$(jq -r .tag <<< "$entry")
+            title=$(jq -r .title <<< "$entry")
+            jq -r .notes <<< "$entry" > "$RUNNER_TEMP/notes.md"
+            # A tag already at this commit is a rerun's: it is kept, and its draft release made if it is missing.
+            if [ "$(jq -r .exists <<< "$entry")" != true ]; then
+              gh api "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$COMMIT" --silent
+              echo "Tagged $tag."
+            fi
+            if ! gh release view "$tag" > /dev/null 2>&1; then
+              gh release create "$tag" --draft --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+            fi
+          done

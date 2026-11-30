@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Java
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'java/**'
+      - 'spec'
+      - 'unicode/**'
+      - '.github/workflows/java.yml'
+  pull_request:
+    paths:
+      - 'java/**'
+      - 'spec'
+      - 'unicode/**'
+      - '.github/workflows/java.yml'
+  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: java-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: java
+
+jobs:
+  check:
+    name: Build, lint, unit, kit and fuzz tests of the Java, OpenTelemetry, Kotlin and code generation artifacts (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [21, 25]
+    steps:
+      # The kit tests read the pinned manual's Protocol/Conformance/ at test time, and the name-case test the shared
+      # unicode/ table.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      # JDK 21 compiles, under Error Prone, for every matrix entry; the matrix names the JDK the tests run on. Gradle
+      # finds both through JAVA_HOME_21_X64 and JAVA_HOME_25_X64 (gradle.properties).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            25
+            21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Format checks, Checkstyle and the Kotlin source rules, Error Prone with NullAway, Javadoc and Dokka, jars, and the tests
+        run: ./gradlew build -PtestJdk=${{ matrix.java }}
+      - name: Write the publication to the local staging repository
+        if: matrix.java == 21
+        run: |
+          ./gradlew publish
+          for artifact in mnemic-client mnemic-client-opentelemetry mnemic-client-kotlin mnemic-codegen; do
+            ls "build/staging-deploy/io/mnemic/$artifact/"*/
+          done
+
+  integration:
+    name: Integration tests (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [21, 25]
+    env:
+      ROOT_PASSWORD: ci-root-password-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            25
+            21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # The engine publishes each of its main commits' images under the manual commit it pins, so this is a server
+      # that speaks the protocol of the manual spec/ pins.
+      - name: Name the server image of the pinned manual
+        id: image
+        working-directory: .
+        run: echo "name=ghcr.io/mnemic/mnemic:docs-$(git rev-parse HEAD:spec)" >> "$GITHUB_OUTPUT"
+      - name: Sign in to the container registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Start a plaintext server and a TLS server
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+          # The listener is not loopback inside the container, so plain TCP also needs MNEMIC_UNSAFE_ALLOW_REMOTE_PLAINTEXT;
+          # the published port binds only the runner's loopback.
+          docker run -d --name mnemic-plain -p 127.0.0.1:15250:5150 \
+            -e MNEMIC_ROOT_PASSWORD="$ROOT_PASSWORD" -e MNEMIC_TLS=off \
+            -e MNEMIC_ACCEPT_PLAINTEXT_CREDENTIALS=true -e MNEMIC_UNSAFE_ALLOW_REMOTE_PLAINTEXT=true \
+            "$IMAGE"
+          docker run -d --name mnemic-tls -p 127.0.0.1:15252:5150 \
+            -e MNEMIC_ROOT_PASSWORD="$ROOT_PASSWORD" -e MNEMIC_TLS=auto \
+            "$IMAGE"
+          for name in mnemic-plain mnemic-tls; do
+            for attempt in $(seq 1 60); do
+              if docker exec "$name" dotnet Mnemic.Server.dll --check-ready --diagnostics-port 5151; then
+                break
+              fi
+              if [ "$attempt" = 60 ]; then
+                echo "The server $name did not become ready." >&2
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+          fingerprint=$(docker logs mnemic-tls 2>&1 | grep -oE 'certificate fingerprint [0-9A-F]{64}' | awk 'NR == 1 { print $3 }')
+          if [ -z "$fingerprint" ]; then
+            echo "The TLS server logged no certificate fingerprint." >&2
+            exit 1
+          fi
+          {
+            echo "MNEMIC_TEST_URL=tcp://sa:$ROOT_PASSWORD@127.0.0.1:15250/"
+            echo "MNEMIC_TEST_TLS_URL=tcps://sa:$ROOT_PASSWORD@localhost:15252/"
+            echo "MNEMIC_TEST_TLS_FINGERPRINT=$fingerprint"
+          } >> "$GITHUB_ENV"
+      # Every module's live tests, and the guide's examples from the pinned manual's Clients/Java/.
+      - run: ./gradlew integrationTest -PtestJdk=${{ matrix.java }}
+      - name: Server logs
+        if: failure()
+        run: |
+          docker logs mnemic-plain || true
+          docker logs mnemic-tls || true
+      - name: Stop the servers
+        if: always()
+        run: docker rm -f mnemic-plain mnemic-tls || true

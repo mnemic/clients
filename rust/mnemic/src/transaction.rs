@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the transactions and batches of both APIs share: the isolation a transaction asks for, the retry policy of a
+//! transaction function and its full-jitter waits, the rule that decides whether a failed attempt runs again and
+//! where (`conventions.md#retrying-transactions`), and the record a transaction keeps of the failures that decide it.
+
+use std::any::Any;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState};
+
+use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
+
+/// The attempts a transaction function makes by default, its first run included.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
+/// The ceiling of the random wait after a transaction function's first failed attempt, by default.
+pub const DEFAULT_INITIAL_DELAY: Duration = Duration::from_millis(20);
+/// The most a wait between attempts may become, by default.
+pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// The isolation a transaction asks for (`transactions.md#isolation-levels`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Isolation {
+    /// The server's default, snapshot isolation: `BEGIN TRANSACTION`.
+    #[default]
+    Default,
+    /// `BEGIN TRANSACTION ISOLATION SNAPSHOT`.
+    Snapshot,
+    /// `BEGIN TRANSACTION ISOLATION SERIALIZABLE`, whose `COMMIT` can also fail with a `Conflict` a retry cures.
+    Serializable,
+}
+
+impl Isolation {
+    /// The statement that begins a transaction of this isolation.
+    pub(crate) fn begin(self) -> &'static str {
+        match self {
+            Self::Default => "BEGIN TRANSACTION",
+            Self::Snapshot => "BEGIN TRANSACTION ISOLATION SNAPSHOT",
+            Self::Serializable => "BEGIN TRANSACTION ISOLATION SERIALIZABLE",
+        }
+    }
+}
+
+/// How a transaction function runs again: at most `max_attempts` runs, the first included, each after a random wait
+/// below a ceiling that starts at `initial_delay` and doubles after each attempt up to `max_delay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_attempts: u32,
+    initial_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { max_attempts: DEFAULT_MAX_ATTEMPTS, initial_delay: DEFAULT_INITIAL_DELAY, max_delay: DEFAULT_MAX_DELAY }
+    }
+}
+
+impl RetryPolicy {
+    /// At most `attempts` runs, the first included, so 1 runs the function once; 5 by default.
+    #[must_use]
+    pub fn with_max_attempts(mut self, attempts: u32) -> Self {
+        self.max_attempts = attempts.max(1);
+        self
+    }
+
+    /// The ceiling of the wait after the first failed attempt; 20 ms by default.
+    #[must_use]
+    pub fn with_initial_delay(mut self, delay: Duration) -> Self {
+        self.initial_delay = delay;
+        self
+    }
+
+    /// The most the ceiling grows to; 1 second by default.
+    #[must_use]
+    pub fn with_max_delay(mut self, delay: Duration) -> Self {
+        self.max_delay = delay;
+        self
+    }
+
+    /// The attempts, the first run included.
+    #[must_use]
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// The first wait's ceiling.
+    #[must_use]
+    pub fn initial_delay(&self) -> Duration {
+        self.initial_delay
+    }
+
+    /// The largest ceiling.
+    #[must_use]
+    pub fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+}
+
+/// How a transaction function runs: its transactions' isolation and its retry policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransactionOptions {
+    isolation: Isolation,
+    retry: RetryPolicy,
+}
+
+impl TransactionOptions {
+    /// Each transaction begun with this isolation.
+    #[must_use]
+    pub fn with_isolation(mut self, isolation: Isolation) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    /// Attempts made by this policy.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// The isolation.
+    #[must_use]
+    pub fn isolation(&self) -> Isolation {
+        self.isolation
+    }
+
+    /// The retry policy.
+    #[must_use]
+    pub fn retry(&self) -> RetryPolicy {
+        self.retry
+    }
+}
+
+/// The waits between attempts: full jitter, a random time below a ceiling that doubles after each attempt.
+#[derive(Debug)]
+pub(crate) struct Backoff {
+    ceiling: Duration,
+    max: Duration,
+    state: u64,
+}
+
+impl Backoff {
+    pub(crate) fn new(policy: RetryPolicy) -> Self {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        Self { ceiling: policy.initial_delay.min(policy.max_delay), max: policy.max_delay, state: hasher.finish() | 1 }
+    }
+
+    /// The next wait, below the current ceiling, which then doubles up to its most.
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        // xorshift64*: enough to spread retries, which need no secrecy.
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        let random = self.state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let ceiling = u64::try_from(self.ceiling.as_nanos()).unwrap_or(u64::MAX);
+        let wait = if ceiling == 0 { 0 } else { random % ceiling };
+        self.ceiling = (self.ceiling * 2).min(self.max);
+        Duration::from_nanos(wait)
+    }
+}
+
+/// What a failed attempt of a transaction function leads to, as its deciding failure says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Run the function again, after a wait: an error of a retryable class decided, so on the same connection, or on
+    /// another where the connection ended after it.
+    Retry,
+    /// Run it again on another connection, after a wait: the connection ended before the `COMMIT` was written, a
+    /// `SessionTerminated` that failed a statement or the `COMMIT` included, so nothing of the attempt committed.
+    RetryElsewhere,
+    /// Report the failure.
+    Stop,
+}
+
+impl Next {
+    /// Whether the attempt runs again on the connection it ran on, which is still `open`; otherwise it runs again on
+    /// another connection, where the caller has one, or the failure is reported.
+    pub(crate) fn here(self, open: bool) -> bool {
+        self == Self::Retry && open
+    }
+}
+
+/// Whether the attempt whose deciding failure is `failure` runs again (`conventions.md#retrying-transactions`): an
+/// error of a retryable class runs it again; the end of the connection runs it again on another connection unless it
+/// left a written `COMMIT` without its answer, whose outcome is unknown; `ROLLBACK_CLEANUP_FAILED` from any statement
+/// of the attempt stops it, and so does every other failure, also when the connection ended after it.
+pub(crate) fn after_failure(failure: &Error, commit_written: bool, cleanup_failed: bool) -> Next {
+    if cleanup_failed || failure.code() == Some("ROLLBACK_CLEANUP_FAILED") {
+        return Next::Stop;
+    }
+    if failure.ended_connection() {
+        // A SessionTerminated fails a COMMIT the session never started; any other end after the COMMIT was written
+        // leaves its outcome unknown.
+        let terminated = matches!(failure, Error::Server(_));
+        return if !commit_written || terminated { Next::RetryElsewhere } else { Next::Stop };
+    }
+    if failure.is_retryable() { Next::Retry } else { Next::Stop }
+}
+
+/// What a transaction remembers of its statements (`conventions.md#retrying-transactions`): the first failure of a
+/// statement the server received, first by the order the statements were written, which decides the attempt even when
+/// the work caught it, since a failed statement makes the transaction abort-only and the connection's end rolls it
+/// back; the first statement the client failed because the connection had ended before it was written, which reports
+/// that end should the work let it through; and whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
+#[derive(Debug, Default)]
+pub(crate) struct Record {
+    first: Option<Failed>,
+    ended: Option<Error>,
+    cleanup_failed: bool,
+}
+
+/// The failure of a statement the server received, by its request identifier, which a connection gives its requests
+/// in the order it writes them.
+#[derive(Debug)]
+struct Failed {
+    id: u32,
+    error: Error,
+    /// Whether the client gave up on the statement before its answer arrived, which the answer replaces when it is an
+    /// error.
+    abandoned: bool,
+}
+
+/// A transaction's record, shared by its statements' futures and rows and by the session, which settles each
+/// statement into it as it reads the statement's answer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shared(Arc<Mutex<Record>>);
+
+impl Shared {
+    fn with<R>(&self, f: impl FnOnce(&mut Record) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// A statement the client refused before sending it. Why it refused says what the failure is, never whether the
+    /// connection had ended meanwhile: one refused for what it holds, such as a value it cannot bind, is the work's
+    /// own failure to return or to catch; one refused because the connection had already ended, the
+    /// `SessionTerminated` error every later request fails with included, reports that end should the work return it.
+    pub(crate) fn refused(&self, error: &Error) {
+        if error.ended_connection() {
+            self.with(|record| {
+                record.ended.get_or_insert_with(|| error.clone());
+            });
+        }
+    }
+
+    /// Statement `id` ended with `error`, as the session read its answer, whether or not the work ever reads it;
+    /// `unwritten` when the connection's end failed it before it was written. A failure of a statement the server
+    /// received decides the attempt, the end of the connection under it, before its answer or while its rows arrive,
+    /// included; one the server never received, withdrawn by its timeout or failed by the end before it was written,
+    /// aborted nothing and is a refusal of the client's.
+    pub(crate) fn settled(&self, id: u32, error: &Error, unwritten: bool) {
+        match error {
+            Error::Cancelled(cancelled) if !cancelled.was_sent() => {}
+            _ if unwritten || error.outcome() == Some(RequestOutcome::NotSent) => self.refused(error),
+            _ => self.failed(id, error, false),
+        }
+    }
+
+    /// Statement `id`, which the server received, failed: it is the first failure when no statement written before it
+    /// failed, and an error answered to a statement the client gave up on replaces the record of giving up.
+    fn failed(&self, id: u32, error: &Error, abandoned: bool) {
+        self.with(|record| {
+            if error.code() == Some("ROLLBACK_CLEANUP_FAILED") {
+                record.cleanup_failed = true;
+            }
+            let first = match &record.first {
+                None => true,
+                Some(first) => id < first.id || (id == first.id && first.abandoned && !abandoned),
+            };
+            if first {
+                record.first = Some(Failed { id, error: error.clone(), abandoned });
+            }
+        });
+    }
+
+    /// Statement `id` was given up on before its answer ended: one the client had written did what is not known, so
+    /// the transaction does not commit; one still waiting to be written is withdrawn, never reaches the server and
+    /// aborts nothing.
+    pub(crate) fn abandoned(&self, id: u32, written: bool) {
+        if written {
+            let error = Error::Cancelled(Cancelled {
+                reason: CancelReason::Abandoned,
+                sent: true,
+                server: None,
+                session_state: None,
+            });
+            self.failed(id, &error, true);
+        }
+    }
+
+    /// The failure that decides an attempt whose work returned `failure`: the first failure of a statement the server
+    /// received, and without one, the work's own. The work's error is read where its type lets the client read it, as
+    /// a [`mnemic::Error`](Error) or a boxed error holding one along its sources: an error of a retryable class
+    /// decides as itself, wherever the work met it; an error that ended a connection reports this connection's end
+    /// only when the work let a refusal of that end through, and is otherwise the work's own, which runs nothing
+    /// again. An error of a type the client cannot read is the work's own, whatever the work met before it, since
+    /// nothing tells whether it holds a refusal of the connection's end or the work caught that and failed of its own.
+    /// `None` is the work's own failure of any other kind, which ends the call.
+    pub(crate) fn deciding<E: 'static>(&self, failure: &E) -> Option<Error> {
+        let (first, ended) = self.with(|record| (record.first.as_ref().map(|f| f.error.clone()), record.ended.clone()));
+        if first.is_some() {
+            return first;
+        }
+        match Reading::of(failure) {
+            Reading::Client(error) if error.is_retryable() => Some(error),
+            Reading::Client(error) => (ended.is_some() && error.ended_connection()).then_some(error),
+            Reading::Other => None,
+        }
+    }
+
+    /// The first failure of a statement the server received, which keeps the transaction from committing.
+    pub(crate) fn first_failure(&self) -> Option<Error> {
+        self.with(|record| record.first.as_ref().map(|f| f.error.clone()))
+    }
+
+    pub(crate) fn cleanup_failed(&self) -> bool {
+        self.with(|record| record.cleanup_failed)
+    }
+}
+
+/// What the client reads of a transaction function's failure.
+enum Reading {
+    /// The client's [`Error`]: the failure itself, or one a boxed failure is or holds along its sources.
+    Client(Error),
+    /// A failure that holds no client error the client can read: a boxed one holding none, or one of a type the
+    /// client cannot look into.
+    Other,
+}
+
+impl Reading {
+    fn of<E: 'static>(failure: &E) -> Self {
+        let failure: &dyn Any = failure;
+        if let Some(error) = failure.downcast_ref::<Error>() {
+            return Self::Client(error.clone());
+        }
+        let boxed: Option<&(dyn std::error::Error + 'static)> =
+            if let Some(b) = failure.downcast_ref::<Box<dyn std::error::Error + Send + Sync>>() {
+                Some(&**b)
+            } else if let Some(b) = failure.downcast_ref::<Box<dyn std::error::Error + Send>>() {
+                Some(&**b)
+            } else {
+                failure.downcast_ref::<Box<dyn std::error::Error>>().map(|b| &**b)
+            };
+        let Some(mut next) = boxed else {
+            return Self::Other;
+        };
+        loop {
+            if let Some(client) = next.downcast_ref::<Error>() {
+                return Self::Client(client.clone());
+            }
+            match next.source() {
+                Some(source) => next = source,
+                None => return Self::Other,
+            }
+        }
+    }
+}
+
+/// A statement the client sends for a transaction or a batch, with no parameters and no options.
+pub(crate) fn plain(mql: &str) -> ExecuteMql {
+    ExecuteMql { mql: mql.to_owned(), parameters: Vec::new(), options: RequestOptions::default() }
+}
+
+/// Whether the session still holds a transaction it began, which a `ROLLBACK` ends, as the session state of the answer
+/// read last reports it: a refused `COMMIT` already ended the transaction.
+pub(crate) fn holds_transaction(state: SessionState) -> bool {
+    state.contains(SessionState::TRANSACTION)
+}
+
+/// The text of the `ROLLBACK` that ends a failed attempt.
+pub(crate) const ROLLBACK: &str = "ROLLBACK";
+
+/// Why a `ROLLBACK` that was written and then failed closes its connection.
+pub(crate) const ROLLBACK_FAILED: &str = "the ROLLBACK of a failed transaction failed";
+
+/// The failure of an attempt whose `ROLLBACK` failed too, as an application's error type takes it.
+pub(crate) fn rollback_failed<E>(failure: E, rollback: Error) -> E
+where
+    E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let failure: Box<dyn std::error::Error + Send + Sync> = failure.into();
+    E::from(Error::RollbackFailed(Box::new(RollbackFailed { failure: Arc::from(failure), rollback })))
+}

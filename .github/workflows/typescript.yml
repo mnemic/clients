@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+name: TypeScript
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'typescript/**'
+      - 'spec'
+      - 'unicode/**'
+      # The recorded catalog every client's generator is tested on, which the Python client records.
+      - 'python/tests/data/codegen_catalog.json'
+      - '.github/workflows/typescript.yml'
+  pull_request:
+    paths:
+      - 'typescript/**'
+      - 'spec'
+      - 'unicode/**'
+      # The recorded catalog every client's generator is tested on, which the Python client records.
+      - 'python/tests/data/codegen_catalog.json'
+      - '.github/workflows/typescript.yml'
+  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: typescript-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: typescript
+
+jobs:
+  check:
+    name: Lint, typecheck, unit and kit tests (Node.js ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - run: npm ci
+      # The code generator's types, lint and tests read the client's built declarations.
+      - run: npm run build
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+  runtimes:
+    name: Unit and kit tests (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [bun, deno]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - if: matrix.runtime == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - if: matrix.runtime == 'deno'
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: 2.9.6
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:${{ matrix.runtime }}
+      # A release publishes the client's source to JSR, which type-checks it by jsr.json alone. The code generator
+      # imports the client from JSR at the version it pins, which exists only once that client is released.
+      - name: JSR accepts the client
+        if: matrix.runtime == 'deno'
+        working-directory: typescript/packages/client
+        env:
+          DENO_NO_PACKAGE_JSON: '1'
+        run: deno publish --dry-run
+
+  integration:
+    name: Integration tests (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node.js also runs the Workers entry inside workerd, through Miniflare.
+        runtime: [node-22, node-24, bun, deno]
+    env:
+      ROOT_PASSWORD: ci-root-password-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: ${{ matrix.runtime == 'node-22' && 22 || 24 }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - if: matrix.runtime == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - if: matrix.runtime == 'deno'
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: 2.9.6
+      - name: Name the server image of the pinned manual
+        id: image
+        working-directory: .
+        run: echo "name=ghcr.io/mnemic/mnemic:docs-$(git rev-parse HEAD:spec)" >> "$GITHUB_OUTPUT"
+      - name: Sign in to the container registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Start a plaintext server and a TLS server
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          docker pull "$IMAGE"
+          # The listener is not loopback inside the container, so plain TCP also needs MNEMIC_UNSAFE_ALLOW_REMOTE_PLAINTEXT;
+          # the published port binds only the runner's loopback.
+          docker run -d --name mnemic-plain -p 127.0.0.1:15250:5150 \
+            -e MNEMIC_ROOT_PASSWORD="$ROOT_PASSWORD" -e MNEMIC_TLS=off \
+            -e MNEMIC_ACCEPT_PLAINTEXT_CREDENTIALS=true -e MNEMIC_UNSAFE_ALLOW_REMOTE_PLAINTEXT=true \
+            "$IMAGE"
+          docker run -d --name mnemic-tls -p 127.0.0.1:15252:5150 \
+            -e MNEMIC_ROOT_PASSWORD="$ROOT_PASSWORD" -e MNEMIC_TLS=auto \
+            "$IMAGE"
+          for port in 15250 15252; do
+            for attempt in $(seq 1 60); do
+              if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+                break
+              fi
+              if [ "$attempt" = 60 ]; then
+                echo "The server on port $port did not start." >&2
+                exit 1
+              fi
+              sleep 1
+            done
+          done
+          fingerprint=""
+          for attempt in $(seq 1 30); do
+            fingerprint=$(docker logs mnemic-tls 2>&1 | grep -oE 'certificate fingerprint [0-9A-F]{64}' | awk 'NR == 1 { print $3 }')
+            if [ -n "$fingerprint" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$fingerprint" ]; then
+            echo "The TLS server logged no certificate fingerprint." >&2
+            exit 1
+          fi
+          {
+            echo "MNEMIC_TEST_URL=tcp://sa:$ROOT_PASSWORD@127.0.0.1:15250/"
+            echo "MNEMIC_TEST_TLS_URL=tcps://sa:$ROOT_PASSWORD@localhost:15252/"
+            echo "MNEMIC_TEST_TLS_FINGERPRINT=$fingerprint"
+          } >> "$GITHUB_ENV"
+      - run: npm ci
+      - if: matrix.runtime == 'node-24'
+        run: npm run test:integration
+      # The guide's programs are written for Node.js 24, which runs a .ts file as it is and knows await using, so Node.js 22 runs
+      # every integration test but the guide test.
+      - if: matrix.runtime == 'node-22'
+        run: |
+          npm run test:integration --workspace @mnemic/client
+          npm run build --workspace @mnemic/codegen
+          npm exec --workspace @mnemic/codegen -- vitest run --config vitest.integration.config.ts --exclude test/integration/guide.test.ts
+      - if: ${{ !startsWith(matrix.runtime, 'node') }}
+        run: npm run build && npm run test:integration:${{ matrix.runtime }}
+      - name: Server logs
+        if: failure()
+        run: |
+          docker logs mnemic-plain || true
+          docker logs mnemic-tls || true
+      - name: Stop the servers
+        if: always()
+        run: docker rm -f mnemic-plain mnemic-tls || true

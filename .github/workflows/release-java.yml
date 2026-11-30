@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Java
+
+# A java-v* tag the tag-releases workflow made for the Java build, whose artifacts (io.mnemic:mnemic-client and the
+# artifacts beside it) share one version: the Java workflow runs at the tag, the build writes its publication once to a
+# staging repository, each artifact is attested with its SBOM, the staged files are signed with the release key and
+# published to Maven Central through the Central Portal, and the draft GitHub release is published with the artifacts.
+# To release a tag again, run this workflow on the tag.
+on:
+  push:
+    tags:
+      - 'java-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Read the version from the tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != tag ] || [[ "$TAG" != java-v* ]]; then
+            echo "::error::A release runs on its tag; run this workflow on a java-v* tag." >&2
+            exit 1
+          fi
+          version=${TAG#java-v}
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG does not end in a version MAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Java workflow at the tag
+    needs: tag
+    uses: ./.github/workflows/java.yml
+    permissions:
+      contents: read
+      packages: read
+
+  build:
+    name: Stage the publication, SBOMs and attest
+    needs: [tag, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifacts: ${{ steps.files.outputs.artifacts }}
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    defaults:
+      run:
+        working-directory: java
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As the Java workflow: JDK 21 compiles; Gradle finds both through JAVA_HOME_21_X64 and JAVA_HOME_25_X64.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            25
+            21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # A release builds from the wrapper and the version catalog alone, never from a cache another run wrote.
+          cache-disabled: true
+      # The build signs nothing without a key, so the publication is staged unsigned and signed by the Maven Central job,
+      # the one job that holds the key; the CycloneDX plugin comes from an init script, so the build depends on nothing
+      # it does not publish with.
+      - name: Write the publication and each artifact's CycloneDX SBOM
+        env:
+          ORG_GRADLE_PROJECT_releaseVersion: ${{ needs.tag.outputs.version }}
+        run: ./gradlew --init-script "$GITHUB_WORKSPACE/.github/release/cyclonedx.init.gradle.kts" publish cyclonedxDirectBom
+      - name: Gather the artifacts and name their SBOMs as Maven Central does
+        id: files
+        run: |
+          set -euo pipefail
+          staging=build/staging-deploy
+          release="$RUNNER_TEMP/release"
+          mkdir -p "$release"
+          mapfile -t poms < <(find "$staging" -name '*.pom' | sort)
+          if [ "${#poms[@]}" -eq 0 ]; then
+            echo "::error::The build staged no publication." >&2
+            exit 1
+          fi
+          artifacts=()
+          for pom in "${poms[@]}"; do
+            directory=$(dirname "$pom")
+            if [ "$(basename "$directory")" != "$VERSION" ]; then
+              echo "::error::$pom is not of version $VERSION." >&2
+              exit 1
+            fi
+            artifact=$(basename "$(dirname "$directory")")
+            artifacts+=("$artifact")
+            find "$directory" -type f \( -name '*.jar' -o -name '*.pom' -o -name '*.module' \) -exec cp {} "$release/" \;
+          done
+          # Every published project's SBOM names its own artifact; the filter names the build's other artifacts in it.
+          mapfile -t boms < <(find . -path '*/build/reports/cyclonedx-direct/bom.json' | sort)
+          names=$(jq -n '[inputs | .metadata.component | {key: (.purl | capture("project_path=(?<path>[^&]+)").path | gsub("%3A"; ":")), value: .name}] | from_entries' "${boms[@]}")
+          for bom in "${boms[@]}"; do
+            artifact=$(jq -r '.metadata.component.name' "$bom")
+            jq --argjson names "$names" -f "$GITHUB_WORKSPACE/.github/release/maven-sbom.jq" "$bom" > "$release/$artifact-$VERSION.cdx.json"
+          done
+          for artifact in "${artifacts[@]}"; do
+            test -f "$release/$artifact-$VERSION.cdx.json"
+          done
+          echo "artifacts=$(printf '%s\n' "${artifacts[@]}" | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+      - name: Attest every artifact's build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release/*.jar
+            ${{ runner.temp }}/release/*.pom
+            ${{ runner.temp }}/release/*.module
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging
+          path: java/build/staging-deploy/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  sbom:
+    name: Attest the SBOM of ${{ matrix.artifact }}
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        artifact: ${{ fromJSON(needs.build.outputs.artifacts) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          # Every jar of the artifact, whatever its classifier (sources, javadoc, standalone), and its POM and module.
+          subject-path: |
+            release/${{ matrix.artifact }}-${{ needs.tag.outputs.version }}*.jar
+            release/${{ matrix.artifact }}-${{ needs.tag.outputs.version }}.pom
+            release/${{ matrix.artifact }}-${{ needs.tag.outputs.version }}.module
+          sbom-path: release/${{ matrix.artifact }}-${{ needs.tag.outputs.version }}.cdx.json
+
+  maven-central:
+    name: Sign and publish to Maven Central
+    needs: [tag, build, sbom]
+    runs-on: ubuntu-latest
+    environment:
+      name: maven-central
+      url: https://central.sonatype.com/namespace/io.mnemic
+    permissions: {}
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staging
+          path: ${{ runner.temp }}/staging
+      - name: Sign every staged artifact with the release key
+        env:
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MAVEN_GPG_PRIVATE_KEY" ]; then
+            echo "::error::The maven-central environment has no MAVEN_GPG_PRIVATE_KEY." >&2
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          find "$RUNNER_TEMP/staging" -type f \( -name '*.jar' -o -name '*.pom' -o -name '*.module' \) -print0 |
+            while IFS= read -r -d '' file; do
+              printf '%s' "$MAVEN_GPG_PASSPHRASE" |
+                gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "$file.asc" "$file"
+              gpg --batch --quiet --verify "$file.asc" "$file"
+            done
+      - name: Bundle the staging repository
+        working-directory: ${{ runner.temp }}/staging
+        # The Portal writes each artifact's maven-metadata.xml itself.
+        run: zip -qr "$RUNNER_TEMP/bundle.zip" . -x '*maven-metadata.xml*'
+      - name: Upload the bundle to the Central Portal and wait until Maven Central publishes it
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # A Portal user token, sent as the Portal's API asks: the Base64 of username:password as a bearer token.
+          token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          api=https://central.sonatype.com/api/v1/publisher
+          deployment=$(curl --fail-with-body -sS -H "Authorization: Bearer $token" -F "bundle=@$RUNNER_TEMP/bundle.zip" \
+            "$api/upload?name=io.mnemic-$VERSION&publishingType=AUTOMATIC")
+          echo "The Central Portal took the bundle as deployment $deployment."
+          for _ in $(seq 1 120); do
+            status=$(curl --fail-with-body -sS -X POST -H "Authorization: Bearer $token" "$api/status?id=$deployment")
+            state=$(jq -r .deploymentState <<< "$status")
+            case "$state" in
+              PUBLISHED)
+                echo "Maven Central published io.mnemic $VERSION."
+                exit 0
+                ;;
+              FAILED)
+                echo "::error::The Central Portal refused deployment $deployment." >&2
+                jq . <<< "$status" >&2
+                exit 1
+                ;;
+            esac
+            sleep 30
+          done
+          echo "::error::Deployment $deployment is still $state after an hour; follow it on central.sonatype.com." >&2
+          exit 1
+
+  github-release:
+    name: GitHub release
+    needs: maven-central
+    uses: ./.github/workflows/github-release.yml
+    permissions:
+      contents: write

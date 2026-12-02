@@ -15,8 +15,6 @@ on:
       - 'spec'
       - 'unicode/**'
       - '.github/workflows/rust.yml'
-  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
-  workflow_call:
 
 permissions:
   contents: read
@@ -31,8 +29,7 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: never
-  # The toolchain the release publishes with, which release-rust.yml names the same; the minimum supported Rust
-  # version, the workspace's rust-version, runs beside it.
+  # The stable toolchain, and beside it the minimum supported Rust version, the workspace's rust-version.
   RUST_TOOLCHAIN: 1.100.0
   RUST_MSRV: '1.88'
   # The nightly cargo-fuzz builds the fuzz targets with.

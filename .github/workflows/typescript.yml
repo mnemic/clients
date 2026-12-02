@@ -19,8 +19,6 @@ on:
       # The recorded catalog every client's generator is tested on, which the Python client records.
       - 'python/tests/data/codegen_catalog.json'
       - '.github/workflows/typescript.yml'
-  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
-  workflow_call:
 
 permissions:
   contents: read

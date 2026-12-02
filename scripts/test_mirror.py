@@ -427,8 +427,9 @@ class ArchiveTest(Repository):
             self.check(target)
 
     def test_the_php_trees_own_attributes_keep_its_text_as_committed_under_any_line_ending_setting(self) -> None:
-        # git archive HEAD:php reads the attributes of that tree alone, never the repository root's eol=lf, so php/'s
-        # own .gitattributes keeps a text file's committed LF where Git for Windows' core.autocrlf=true would write CRLF.
+        # git archive HEAD:php reads the attributes of that tree alone, never the repository root's eol=lf, so
+        # php/'s own .gitattributes keeps a text file's committed LF where Git for Windows' core.autocrlf=true would
+        # write CRLF.
         attributes = (Path(__file__).resolve().parent.parent / "php" / ".gitattributes").read_text(encoding="utf-8")
         write(self.root, "php/.gitattributes", attributes)
         write(self.root, "php/README.md", "# mnemic/client\n")
@@ -438,9 +439,20 @@ class ArchiveTest(Repository):
         for setting in ("true", "input", "false"):
             with self.subTest(autocrlf=setting):
                 subprocess.run(
-                    ["git", "-c", f"core.autocrlf={setting}", "archive", "--format=zip", "--prefix=php/",
-                     "-o", str(self.archive), "HEAD:php"],
-                    cwd=self.root, check=True, capture_output=True,
+                    [
+                        "git",
+                        "-c",
+                        f"core.autocrlf={setting}",
+                        "archive",
+                        "--format=zip",
+                        "--prefix=php/",
+                        "-o",
+                        str(self.archive),
+                        "HEAD:php",
+                    ],
+                    cwd=self.root,
+                    check=True,
+                    capture_output=True,
                 )
                 self.check(self.archive, "HEAD:php")
 

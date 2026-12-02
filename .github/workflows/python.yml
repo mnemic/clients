@@ -13,8 +13,6 @@ on:
       - 'python/**'
       - 'spec'
       - '.github/workflows/python.yml'
-  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
-  workflow_call:
 
 permissions:
   contents: read

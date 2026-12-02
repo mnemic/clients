@@ -8,8 +8,10 @@ must agree with versions.json; a package whose guide the pinned manual holds (th
 the spec submodule is checked out at its pin and that guide states the version, and no other, wherever it states one;
 and a package that names a version of another (the code generator its client, the OpenTelemetry module its go module)
 is released only once that version is tagged, or is tagged before it in the same plan. The plan, written to FILE as
-JSON in release order, lists for each tag the package, the version, the release's title and its notes; the tag workflow
-creates the tags in that order. Without --plan, the script only checks, as a pull request's check does.
+JSON in release order, lists for each tag the package, the version, the tag, the release's title, its notes and whether
+the tag already points at the commit. Without --plan, the script only checks, as the release pull request's check does
+(`--base HEAD^1` on the merge). The release tooling (mnemic/release-tools) calls `plan` from this checkout on the merged
+commit and creates the tags, and their GitHub releases, in its order.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from release import BY_KEY, LINKS, PACKAGES, PLACEHOLDER, VERSIONS_FILE, Manifes
 
 @dataclass(frozen=True)
 class Tag:
-    """A tag the commit calls for: create it, unless it already points at the commit, and draft its release."""
+    """A tag the commit calls for: create it, unless it already points at the commit, and its GitHub release."""
 
     package: str
     version: str

@@ -4,7 +4,7 @@ The Cargo workspace of the Rust client for Mnemic: `mnemic-protocol`, the sans-I
 
 ## Commands
 
-Run them in `rust/` with the release toolchain, 1.100.0 (the one `release-rust.yml` publishes with), or the MSRV, 1.88, on the `PATH`. The kit tests read `../spec/` and the name-case test `../unicode/`, so check the submodule out first (`git submodule update --init spec`). Building needs a C compiler for the TLS crypto provider (aws-lc-rs, or ring with `--no-default-features --features tokio,blocking,ring`); on a machine without one, run the commands in the official `rust` Docker image with the repository mounted.
+Run them in `rust/` with the stable toolchain CI pins, 1.100.0 (`RUST_TOOLCHAIN` in [`rust.yml`](../.github/workflows/rust.yml)), or the MSRV, 1.88, on the `PATH`. The kit tests read `../spec/` and the name-case test `../unicode/`, so check the submodule out first (`git submodule update --init spec`). Building needs a C compiler for the TLS crypto provider (aws-lc-rs, or ring with `--no-default-features --features tokio,blocking,ring`); on a machine without one, run the commands in the official `rust` Docker image with the repository mounted.
 
 | Command | What it does |
 |---|---|

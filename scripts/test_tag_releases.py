@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The tag workflow's plan against throwaway repositories: one package, linked packages, out-of-order versions,
+"""The release plan against throwaway repositories: one package, linked packages, out-of-order versions,
 re-tags, unfilled changelogs, versions edited by hand and a Java release against the version its pinned guide states."""
 
 from __future__ import annotations
@@ -140,7 +140,7 @@ class RefusalTest(Repository):
         self.prepare("java", version="1.3.0")
         self.refused(r"java-v1\.3\.0 already exists, at [0-9a-f]{12}; a version is released once")
 
-    def test_a_tag_at_this_commit_is_kept_and_its_release_drafted_again(self) -> None:
+    def test_a_tag_at_this_commit_is_kept(self) -> None:
         self.prepare("java", version="1.3.0")
         self.tag("java-v1.3.0")
         [tag] = self.plan()

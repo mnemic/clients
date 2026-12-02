@@ -8,8 +8,7 @@ on:
       - 'php/**'
       - 'spec'
       # The tests read the shared Unicode tables, the code generators' shared catalogs and certificates, versions.json
-      # and the repository's licence files; the archive check runs the mirror script and the Composer install check the
-      # release runs.
+      # and the repository's licence files; the archive check runs the mirror script and the Composer install check.
       - 'unicode/**'
       - 'python/tests/data/codegen_catalog.json'
       - 'python/tests/data/codegen_authority.pem'
@@ -36,8 +35,6 @@ on:
       - 'scripts/mirror.py'
       - '.github/release/composer-archive.sh'
       - '.github/workflows/php.yml'
-  # The release workflow runs the whole of this workflow at a release tag before it publishes anything.
-  workflow_call:
 
 permissions:
   contents: read

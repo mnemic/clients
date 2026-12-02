@@ -101,6 +101,14 @@ _READ_SIZE: Final = 256 * 1024
 DEFAULT_RETRY: Final = RetryPolicy()
 
 
+def _close_socket(sock: socket.socket) -> None:
+    """Closes sock so that a recv another thread is blocked in returns: on Linux close alone leaves that recv
+    blocked until the peer sends or ends, while shutdown wakes it."""
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    sock.close()
+
+
 class _SocketTransport:
     """Plain TCP."""
 
@@ -118,7 +126,7 @@ class _SocketTransport:
         return bool(ready)
 
     def close(self) -> None:
-        self._sock.close()
+        _close_socket(self._sock)
 
 
 class _TlsTransport:
@@ -208,7 +216,7 @@ class _TlsTransport:
         return bool(ready)
 
     def close(self) -> None:
-        self._sock.close()
+        _close_socket(self._sock)
 
 
 _Transport = _SocketTransport | _TlsTransport

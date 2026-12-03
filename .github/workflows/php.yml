@@ -112,6 +112,8 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           extensions: ${{ matrix.sockets == 'with' && 'sockets' || ':sockets' }}
+          # setup-php starts from php.ini-production, whose zend.assertions = -1 PHPUnit cannot turn on at runtime.
+          ini-values: zend.assertions=1
           tools: composer:v2
           coverage: none
       - name: ext-sockets is ${{ matrix.sockets == 'with' && 'loaded' || 'not loaded' }}
@@ -158,6 +160,8 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           extensions: ${{ matrix.sockets == 'with' && 'sockets' || ':sockets' }}
+          # setup-php starts from php.ini-production, whose zend.assertions = -1 PHPUnit cannot turn on at runtime.
+          ini-values: zend.assertions=1
           tools: composer:v2
           coverage: none
       - name: ext-sockets is ${{ matrix.sockets == 'with' && 'loaded' || 'not loaded' }}

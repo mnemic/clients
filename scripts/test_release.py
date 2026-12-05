@@ -372,7 +372,7 @@ class MainTest(Tree):
         code, out, _ = self.run_main("go/otel", "--bump", "minor", "--title-file", str(title))
         self.assertEqual(code, 0)
         self.assertEqual(title.read_text(encoding="utf-8"), "Release the Go OpenTelemetry module 1.2.0\n")
-        self.assertIn("Fill in go/otel/CHANGELOG.md", out)
+        self.assertIn("Fill in go/otel/CHANGELOG.md: scripts/check.py and the release refuse it until then.", out)
         self.assertEqual(self.manifest()["go/otel"], "1.2.0")
 
     def test_a_refusal_writes_nothing_and_says_why(self) -> None:

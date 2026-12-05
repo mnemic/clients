@@ -17,6 +17,16 @@ Run them in `php/`. There is no lock file: `composer update` resolves the dev to
 | `php bin/mnemic-codegen --help` | The code generator, which an application runs as `vendor/bin/mnemic-codegen`. |
 | `MNEMIC_UPDATE_GOLDEN=1 vendor/bin/phpunit --filter GoldenTree` | Write the golden trees `tests/Golden` and `tests/OddNames` anew from their catalogs; review the diff. |
 
+The suite also checks the Composer archive of the committed `php/`: the archive `git archive` writes of this directory, checked against its tree by `../scripts/mirror.py` and installed by `../scripts/composer-archive.sh` as Composer installs a version from Packagist. With composer, php, jq, unzip and zipinfo on the PATH, the same check runs here:
+
+```bash
+version=$(jq -r '.packages.php' ../versions.json)
+archive="$(mktemp -d)/mnemic-client-$version.zip"
+git -C .. archive --format=zip --prefix="mnemic-client-$version/" --output="$archive" HEAD:php
+python3 ../scripts/mirror.py check-archive "$archive" --source HEAD:php
+bash ../scripts/composer-archive.sh "$archive" "$version"
+```
+
 ## Layout
 
 | Path | What it holds |
@@ -62,4 +72,4 @@ Run them in `php/`. There is no lock file: `composer update` resolves the dev to
 
 ## Releasing
 
-The package is released as every package of the repository is ([releasing](../AGENTS.md#releasing)): `scripts/release.py php` writes the version into `src/Version.php` and opens its entry in `CHANGELOG.md`, and the maintainer's release tooling, mnemic/release-tools, releases the tag `php-v1.2.3` to Packagist through the read-only mirror `mnemic/client-php`, whose tag `1.2.3` holds this directory as the tag does ([Packagist](../Design/Decisions/releases.md#packagist-reads-the-php-client-from-a-mirror)). Composer installs GitHub's archive of that tag, and `.gitattributes` decides what the archive holds: everything at this directory's top is left out but `bin/`, `src/`, `composer.json`, `CHANGELOG.md`, `LICENSE`, `NOTICE` and `README.md`, so a new top-level file the package needs at run time is named there. The CI workflow checks the archive of this directory against its tree and installs it with Composer on every change.
+The package is released as every package of the repository is ([releasing](../AGENTS.md#releasing)): `scripts/release.py php` writes the version into `src/Version.php` and opens its entry in `CHANGELOG.md`, and the maintainer's release tooling, mnemic/release-tools, releases the tag `php-v1.2.3` to Packagist through the read-only mirror `mnemic/client-php`, whose tag `1.2.3` holds this directory as the tag does ([Packagist](../Design/Decisions/releases.md#packagist-reads-the-php-client-from-a-mirror)). Composer installs GitHub's archive of that tag, and `.gitattributes` decides what the archive holds: everything at this directory's top is left out but `bin/`, `src/`, `composer.json`, `CHANGELOG.md`, `LICENSE`, `NOTICE` and `README.md`, so a new top-level file the package needs at run time is named there. The PHP suite checks the archive of this directory against its tree and installs it with Composer ([commands](#commands)), so a file the package needs and the archive leaves out fails on the change that leaves it out.

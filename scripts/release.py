@@ -10,8 +10,8 @@ changed. It prints the release's title, which names every package and version it
 release's commit and pull request (--title-file writes it to a file too). `release.py --check` refuses a tree whose
 version files disagree with versions.json. Nothing is written unless every file of the release can be.
 
-The script needs only the Python standard library (3.11 or later), so it runs on the maintainer's machine, in CI and in
-the release tooling's container alike.
+The script needs only the Python standard library (3.11 or later), so it runs on the maintainer's machine and in the
+release tooling's container alike.
 """
 
 from __future__ import annotations
@@ -29,8 +29,8 @@ from typing import Any
 VERSIONS_FILE = "versions.json"
 CHANGELOG = "CHANGELOG.md"
 CHANGELOG_HEADER = "# Changelog\n"
-# The line a new entry starts with, which the author replaces; the release plan (tag_releases.py), which the release
-# pull request's check and the release tooling run, refuses an entry that still holds it.
+# The line a new entry starts with, which the author replaces; the release plan (tag_releases.py), which check.py runs
+# before a merge and the release tooling after it, refuses an entry that still holds it.
 PLACEHOLDER = "Describe what this release changes for the people who use the package."
 
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -738,7 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.title_file.write_text(release.title + "\n", encoding="utf-8")
     print(release.title)
     for key in release.versions:
-        print(f"Fill in {BY_KEY[key].changelog}: the pull request's check and the release refuse it until then.")
+        print(f"Fill in {BY_KEY[key].changelog}: scripts/check.py and the release refuse it until then.")
     return 0
 
 

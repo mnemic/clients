@@ -16,7 +16,7 @@ Run them in `java/` with a JDK 21 or later on `JAVA_HOME`; the build compiles wi
 | `MNEMIC_UPDATE_GOLDEN=1 ./gradlew :codegen:test` | Writes the generator's golden file from the recorded catalog, which the test then compares; with `:codegen:integrationTest` it records the live server's catalog again first. |
 | `./gradlew publish` | Writes each artifact's POM, jars and checksums to `build/staging-deploy`, signed when `signingKey` and `signingPassword` are given as Gradle properties; nothing is uploaded. |
 
-CI runs `build` on JDK 21 and 25 and the integration tests on both against the pinned manual's server image ([workflow](../.github/workflows/java.yml)).
+release-tools' `java` suite runs `build` with the tests on JDK 21 and on JDK 25, `publish`, and the integration tests on both against the pinned manual's server image ([checks](../AGENTS.md#checks)).
 
 ## Layout
 

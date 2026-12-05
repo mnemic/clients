@@ -6,10 +6,12 @@
 # metadata alone, with Packagist turned off, then checks that Composer installed mnemic/client and nothing else, at the
 # version, and that its code loads and names the same version.
 #
-#   bash composer-archive.sh ARCHIVE VERSION [REFERENCE]
+#   bash scripts/composer-archive.sh ARCHIVE VERSION [REFERENCE]
 #
 # REFERENCE is the commit the archive holds, which Packagist records as the dist's reference. Needs composer, php,
-# jq, unzip and zipinfo on the PATH.
+# jq, unzip and zipinfo on the PATH. The PHP suite runs it on a `git archive` of php/, as php/AGENTS.md shows, so a file
+# the package needs and the archive leaves out fails on the change that leaves it out; the release tooling
+# (mnemic/release-tools) runs it on the archive of a PHP release's mirror commit, with that commit as REFERENCE.
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then

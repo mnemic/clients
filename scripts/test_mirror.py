@@ -350,6 +350,9 @@ class ArchiveTest(Repository):
         write(self.root, "php/tests/VersionTest.php", "<?php\n")
         write(self.root, "php/bin/tool", "#!/usr/bin/env php\n<?php\n")
         commit(self.root, "Ship the code alone")
+        # The mode goes on disk as well as into the index: where git reads file modes (core.fileMode, Linux's
+        # default), commit()'s `add -A` stages the file's mode from disk again and would drop the index's bit.
+        (self.root / "php/bin/tool").chmod(0o755)
         git(self.root, "update-index", "--chmod=+x", "php/bin/tool")
         commit(self.root, "Make the tool executable")
         self.commit = self.split().commits[-1]
@@ -427,8 +430,9 @@ class ArchiveTest(Repository):
             self.check(target)
 
     def test_the_php_trees_own_attributes_keep_its_text_as_committed_under_any_line_ending_setting(self) -> None:
-        # git archive HEAD:php reads the attributes of that tree alone, never the repository root's eol=lf, so php/'s
-        # own .gitattributes keeps a text file's committed LF where Git for Windows' core.autocrlf=true would write CRLF.
+        # git archive HEAD:php reads the attributes of that tree alone, never the repository root's eol=lf, so
+        # php/'s own .gitattributes keeps a text file's committed LF where Git for Windows' core.autocrlf=true would
+        # write CRLF.
         attributes = (Path(__file__).resolve().parent.parent / "php" / ".gitattributes").read_text(encoding="utf-8")
         write(self.root, "php/.gitattributes", attributes)
         write(self.root, "php/README.md", "# mnemic/client\n")
@@ -438,9 +442,20 @@ class ArchiveTest(Repository):
         for setting in ("true", "input", "false"):
             with self.subTest(autocrlf=setting):
                 subprocess.run(
-                    ["git", "-c", f"core.autocrlf={setting}", "archive", "--format=zip", "--prefix=php/",
-                     "-o", str(self.archive), "HEAD:php"],
-                    cwd=self.root, check=True, capture_output=True,
+                    [
+                        "git",
+                        "-c",
+                        f"core.autocrlf={setting}",
+                        "archive",
+                        "--format=zip",
+                        "--prefix=php/",
+                        "-o",
+                        str(self.archive),
+                        "HEAD:php",
+                    ],
+                    cwd=self.root,
+                    check=True,
+                    capture_output=True,
                 )
                 self.check(self.archive, "HEAD:php")
 

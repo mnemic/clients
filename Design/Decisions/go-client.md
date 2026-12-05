@@ -8,7 +8,7 @@ Go applications reach Mnemic through the `mnemic.io/go` module in `go/`. The [cl
 
 ### One module, the standard library only, the last two Go releases
 
-The client is the module `mnemic.io/go`, in the repository's `go/` directory; mnemic.io serves its go-import meta tag with the subdirectory field Go 1.25 added, so the module path stays independent of the repository's layout. Its `go` directive names the older of the two Go releases it supports, and CI builds, vets, lints and tests on both. The module depends on nothing outside the standard library, not even in its tests, which reach every tool (`staticcheck`) as a command rather than a dependency. An optional integration is a separate module in the same tree, such as `mnemic.io/go/otel` for OpenTelemetry, so importing the client never pulls it.
+The client is the module `mnemic.io/go`, in the repository's `go/` directory; mnemic.io serves its go-import meta tag with the subdirectory field Go 1.25 added, so the module path stays independent of the repository's layout. Its `go` directive names the older of the two Go releases it supports, and its suite builds, vets, lints and tests on both. The module depends on nothing outside the standard library, not even in its tests, which reach every tool (`staticcheck`) as a command rather than a dependency. An optional integration is a separate module in the same tree, such as `mnemic.io/go/otel` for OpenTelemetry, so importing the client never pulls it.
 
 ### A public sans-I/O core under goroutines
 

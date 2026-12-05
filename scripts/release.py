@@ -6,10 +6,12 @@ next version in versions.json and in every file that declares it, moves the pack
 generator's pin of the client, which releases the code generator too, and the OpenTelemetry module's require of the go
 module), and puts a changelog entry for each released package at the top of its CHANGELOG.md for the author to fill in.
 It refuses a version whose major is not the Mnemic major in versions.json, unless --mnemic-major says Mnemic's major
-changed. `release.py --check` refuses a tree whose version files disagree with versions.json. Nothing is written unless
-every file of the release can be.
+changed. It prints the release's title, which names every package and version it releases and is the headline of the
+release's commit and pull request (--title-file writes it to a file too). `release.py --check` refuses a tree whose
+version files disagree with versions.json. Nothing is written unless every file of the release can be.
 
-The script needs only the Python standard library (3.11 or later), so it runs wherever CI runs.
+The script needs only the Python standard library (3.11 or later), so it runs on the maintainer's machine and in the
+release tooling's container alike.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ from typing import Any
 VERSIONS_FILE = "versions.json"
 CHANGELOG = "CHANGELOG.md"
 CHANGELOG_HEADER = "# Changelog\n"
-# The line a new entry starts with, which the author replaces; the tag workflow refuses an entry that still holds it.
+# The line a new entry starts with, which the author replaces; the release plan (tag_releases.py), which check.py runs
+# before a merge and the release tooling after it, refuses an entry that still holds it.
 PLACEHOLDER = "Describe what this release changes for the people who use the package."
 
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -305,8 +308,8 @@ class CargoPin(Field):
 class Guide:
     """The pinned manual's guide to a package, a folder of the spec submodule, whose pages state the version a reader
     installs: each form is what a reader copies (a coordinate, a file name) and the pattern whose group `version` holds
-    it. The release script never writes it, since it is the manual's; the tag workflow tags the package only while the
-    pin's guide states the version it releases and no other."""
+    it. The release script never writes it, since it is the manual's; the release plan (tag_releases.py) refuses the
+    package's release unless the pin's guide states the version it releases and no other."""
 
     folder: str
     forms: tuple[tuple[str, str], ...]
@@ -735,7 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.title_file.write_text(release.title + "\n", encoding="utf-8")
     print(release.title)
     for key in release.versions:
-        print(f"Fill in {BY_KEY[key].changelog} before the release pull request merges.")
+        print(f"Fill in {BY_KEY[key].changelog}: scripts/check.py and the release refuse it until then.")
     return 0
 
 

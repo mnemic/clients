@@ -350,6 +350,9 @@ class ArchiveTest(Repository):
         write(self.root, "php/tests/VersionTest.php", "<?php\n")
         write(self.root, "php/bin/tool", "#!/usr/bin/env php\n<?php\n")
         commit(self.root, "Ship the code alone")
+        # The mode goes on disk as well as into the index: where git reads file modes (core.fileMode, Linux's
+        # default), commit()'s `add -A` stages the file's mode from disk again and would drop the index's bit.
+        (self.root / "php/bin/tool").chmod(0o755)
         git(self.root, "update-index", "--chmod=+x", "php/bin/tool")
         commit(self.root, "Make the tool executable")
         self.commit = self.split().commits[-1]

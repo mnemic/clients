@@ -58,6 +58,16 @@ func Error(id uint32, state protocol.SessionState, class protocol.ErrorClass, co
 	return protocol.AppendFrame(nil, protocol.OpError, append(body, code...))
 }
 
+// WithOutcome is an Error frame with the outcome a request that asked for it reads: the transaction whose commit is in
+// doubt, or none when tx is nil.
+func WithOutcome(frame []byte, tx *protocol.UUID) []byte {
+	body := append([]byte{}, frame[5:]...)
+	if tx == nil {
+		return protocol.AppendFrame(nil, protocol.OpError, append(body, 0))
+	}
+	return protocol.AppendFrame(nil, protocol.OpError, append(append(body, 1), tx[:]...))
+}
+
 // IDSchema is a result schema payload of one column, [Id] INT32 PRIMARY KEY.
 var IDSchema = []byte{0xFF, 0x01, 0, 0, 0, 0, 0, 0, 1, 0, 0x01, 0x02, 0x00, 2, 0, 'I', 'd'}
 

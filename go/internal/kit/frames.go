@@ -24,11 +24,15 @@ func optional[T any](present bool, v T) any {
 	return v
 }
 
-// ServerFields parses a server frame's payload into the fields frames.json names.
-func ServerFields(opcode int, payload []byte, connectOk bool) (map[string]any, error) {
+// AnswersOutcome is an Error entry's answers of a request that asked for its commit outcome.
+const AnswersOutcome = "ExecuteMql with flag 0x08"
+
+// ServerFields parses a server frame's payload into the fields frames.json names. answers is the request the frame
+// answers where that decides its layout: Connect or ResetSession for an Ok, AnswersOutcome for an Error.
+func ServerFields(opcode int, payload []byte, answers string) (map[string]any, error) {
 	switch protocol.Opcode(opcode) {
 	case protocol.OpOk:
-		if connectOk {
+		if answers == "Connect" {
 			f, err := protocol.ParseConnectOk(payload)
 			return map[string]any{"requestId": f.RequestID, "schemaLevel": f.SchemaLevel, "protocolVersion": f.ProtocolVersion, "serverVersion": f.ServerVersion}, err
 		}
@@ -45,8 +49,19 @@ func ServerFields(opcode int, payload []byte, connectOk bool) (map[string]any, e
 		f, err := protocol.ParseResultEnd(payload)
 		return map[string]any{"requestId": f.RequestID, "sessionState": f.SessionState, "statementOutcome": f.StatementOutcome, "totalCount": strconv.FormatInt(f.TotalCount, 10)}, err
 	case protocol.OpError:
-		f, err := protocol.ParseError(payload)
-		return map[string]any{"requestId": f.RequestID, "sessionState": f.SessionState, "message": f.Message, "errorClass": f.Class, "code": f.Code}, err
+		if answers != AnswersOutcome {
+			f, err := protocol.ParseError(payload)
+			return map[string]any{"requestId": f.RequestID, "sessionState": f.SessionState, "message": f.Message, "errorClass": f.Class, "code": f.Code}, err
+		}
+		f, err := protocol.ParseErrorWithOutcome(payload)
+		outcome := 0
+		if f.OutcomeUnknown {
+			outcome = 1
+		}
+		return map[string]any{
+			"requestId": f.RequestID, "sessionState": f.SessionState, "message": f.Message, "errorClass": f.Class, "code": f.Code,
+			"outcome": optional(f.HasOutcome, outcome), "txId": optional(f.OutcomeUnknown, f.TxID.String()),
+		}, err
 	case protocol.OpPong:
 		f, err := protocol.ParsePong(payload)
 		return map[string]any{"echo": hex.EncodeToString(f.Echo)}, err

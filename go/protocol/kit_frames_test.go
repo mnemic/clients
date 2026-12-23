@@ -77,33 +77,16 @@ type frameVector struct {
 	Payload   string         `json:"payload"`
 	Frame     string         `json:"frame"`
 	Fields    map[string]any `json:"fields"`
+	// Answers is the request an Error answers when that decides its layout.
+	Answers string `json:"answers"`
 }
 
 type malformedFrame struct {
 	Name    string `json:"name"`
 	Opcode  int    `json:"opcode"`
 	Payload string `json:"payload"`
-	// Answers is the request an Ok answers, Connect or ResetSession, which decides its layout.
+	// Answers is the request an Ok answers, Connect or ResetSession, or an Error's, which decides the frame's layout.
 	Answers string `json:"answers"`
-}
-
-// executeFields is the ExecuteMql a frame's fields describe, its parameters bound from their canonical values.
-func executeFields(tb testing.TB, fields map[string]any) protocol.ExecuteMql {
-	tb.Helper()
-	req := protocol.ExecuteMql{MQL: fields["mql"].(string)}
-	for _, p := range fields["parameters"].([]any) {
-		entry := p.(map[string]any)
-		req.Params = append(req.Params, protocol.Parameter{Name: entry["name"].(string), Value: kit.ValueOf(tb, entry["type"].(string), entry["value"])})
-	}
-	req.Options.IncludeTotalCount = fields["includeTotalCount"] == true
-	req.Options.ReadSources = fields["readSources"] == true
-	if offset, ok := fields["pageOffset"]; ok {
-		req.Options.Page = &protocol.Page{Offset: int32(kit.Number(tb, offset)), Limit: int32(kit.Number(tb, fields["pageLimit"]))}
-	}
-	if flags, ok := fields["flags"]; ok && int64(req.Options.Flags()) != kit.Number(tb, flags) {
-		tb.Fatalf("the options give flags %d, the fields %v", req.Options.Flags(), flags)
-	}
-	return req
 }
 
 // buildClientFrame is the whole frame a client frame's fields describe.
@@ -117,7 +100,7 @@ func buildClientFrame(tb testing.TB, opcode int, fields map[string]any) []byte {
 		}
 		return frame
 	case protocol.OpExecuteMql:
-		frame, err := protocol.AppendExecuteMql(nil, uint32(kit.Number(tb, fields["requestId"])), executeFields(tb, fields))
+		frame, err := protocol.AppendExecuteMql(nil, uint32(kit.Number(tb, fields["requestId"])), kit.ExecuteOf(tb, fields))
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -162,8 +145,11 @@ func TestKitFrames(t *testing.T) {
 			if err != nil || !ok || int(cut.Opcode) != v.Opcode || hex.EncodeToString(cut.Body) != v.Payload {
 				t.Fatalf("the frame reader cut %v %v %v", cut, ok, err)
 			}
-			_, connectOk := v.Fields["serverVersion"]
-			fields, err := kit.ServerFields(v.Opcode, cut.Body, connectOk)
+			answers := v.Answers
+			if _, connectOk := v.Fields["serverVersion"]; connectOk {
+				answers = "Connect"
+			}
+			fields, err := kit.ServerFields(v.Opcode, cut.Body, answers)
 			if err != nil {
 				t.Fatalf("parsing: %v", err)
 			}
@@ -177,7 +163,7 @@ func TestKitFrames(t *testing.T) {
 			if protocol.Opcode(m.Opcode) == protocol.OpOk && m.Answers != "Connect" && m.Answers != "ResetSession" {
 				t.Fatalf("an Ok entry answers %q, not Connect or ResetSession", m.Answers)
 			}
-			_, err := kit.ServerFields(m.Opcode, kit.FromHex(t, m.Payload), m.Answers == "Connect")
+			_, err := kit.ServerFields(m.Opcode, kit.FromHex(t, m.Payload), m.Answers)
 			var perr *protocol.ProtocolError
 			if !errors.As(err, &perr) {
 				t.Fatalf("not refused with a protocol fault: %v", err)

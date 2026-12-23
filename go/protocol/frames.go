@@ -24,7 +24,8 @@ type Page struct {
 	Limit int32
 }
 
-// RequestOptions say how a statement's result is delivered (requests.md#flags); none changes what it computes.
+// RequestOptions say how a statement is answered and which transaction it commits in (requests.md#flags); none changes
+// what it computes.
 type RequestOptions struct {
 	// IncludeTotalCount asks the ResultEnd to carry the number of rows the statement returns.
 	IncludeTotalCount bool
@@ -32,6 +33,16 @@ type RequestOptions struct {
 	ReadSources bool
 	// Page asks for one page of the result.
 	Page *Page
+	// ReportCommitOutcome asks an Error answering the statement to say whether its failure left a commit of the
+	// statement in doubt, and to name that commit's transaction (requests.md#unknown-commit-outcomes), which the error's
+	// OutcomeUnknown and TxID then hold. A server of the 1.0 releases refuses the statement as malformed, so set it only
+	// for a server known to take it.
+	ReportCommitOutcome bool
+	// TxID names the transaction the statement commits in on its own, so the program knows it before the commit
+	// (requests.md#named-transactions); nil names none. The server refuses it, and ends what the session holds, inside a
+	// transaction or a migration, and a server of the 1.0 releases refuses it as malformed. It identifies the commit and
+	// deduplicates nothing.
+	TxID *UUID
 }
 
 // Flags is the flags byte of an ExecuteMql carrying these options.
@@ -45,6 +56,12 @@ func (o RequestOptions) Flags() uint8 {
 	}
 	if o.Page != nil {
 		flags |= 0x04
+	}
+	if o.ReportCommitOutcome {
+		flags |= 0x08
+	}
+	if o.TxID != nil {
+		flags |= 0x10
 	}
 	return flags
 }
@@ -85,7 +102,8 @@ func connectBody(id uint32, database, user, password string) ([]byte, error) {
 	return appendText16(b, password, "the password")
 }
 
-// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the text and the parameters.
+// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the transaction, the text and the
+// parameters.
 func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 	if !utf8.ValidString(req.MQL) {
 		return nil, fmt.Errorf("mnemic: the statement's text is not strict UTF-8")
@@ -104,6 +122,12 @@ func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 		}
 		b = binary.LittleEndian.AppendUint32(b, uint32(page.Offset))
 		b = binary.LittleEndian.AppendUint32(b, uint32(page.Limit))
+	}
+	if tx := req.Options.TxID; tx != nil {
+		if *tx == (UUID{}) {
+			return nil, fmt.Errorf("mnemic: the transaction a statement names is not the all-zero identifier")
+		}
+		b = append(b, tx[:]...)
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(req.MQL)))
 	b = append(b, req.MQL...)
@@ -164,11 +188,17 @@ type ErrorFrame struct {
 	Message      string
 	Class        ErrorClass
 	Code         string
+	// HasOutcome is set when the Error says whether a commit is in doubt, as one answering a request with
+	// ReportCommitOutcome does; OutcomeUnknown then says that the commit of the transaction TxID may have taken effect.
+	HasOutcome     bool
+	OutcomeUnknown bool
+	TxID           UUID
 }
 
 // Err is the frame as a *ServerError.
 func (f ErrorFrame) Err() *ServerError {
-	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, SessionState: f.SessionState, HasSessionState: true}
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, SessionState: f.SessionState, HasSessionState: true,
+		OutcomeUnknown: f.OutcomeUnknown, TxID: f.TxID}
 }
 
 // ResultEnd ends an answer with rows.
@@ -396,14 +426,31 @@ func ParseResetOk(body []byte) (ResetOk, error) {
 	return f, r.result()
 }
 
-// ParseError parses the body of an Error frame.
+// ParseError parses the body of an Error frame answering a request that did not ask for its commit outcome.
 func ParseError(body []byte) (ErrorFrame, error) {
+	return parseError(body, false)
+}
+
+// ParseErrorWithOutcome parses the body of an Error frame answering a request that asked for its commit outcome, which
+// ends with that outcome (requests.md#unknown-commit-outcomes). One that ends after its code, whatever the code, is the
+// answer of a server that does not know the flag or had not read the request, and names no transaction.
+func ParseErrorWithOutcome(body []byte) (ErrorFrame, error) {
+	return parseError(body, true)
+}
+
+func parseError(body []byte, asked bool) (ErrorFrame, error) {
 	r := newReader(body, "an Error")
 	f := ErrorFrame{RequestID: r.u32("the request identifier")}
 	f.SessionState = parseSessionState(r)
 	f.Message = r.textU16("the message")
 	f.Class = errorClass(r)
 	f.Code = errorCode(r)
+	if asked && r.ok() && r.remaining() > 0 {
+		f.HasOutcome = true
+		if f.OutcomeUnknown = r.marker("the commit outcome"); f.OutcomeUnknown {
+			f.TxID = r.nonzeroGUID("the transaction identifier")
+		}
+	}
 	r.finish()
 	return f, r.result()
 }

@@ -215,6 +215,13 @@ func ExecuteOf(tb testing.TB, fields map[string]any) protocol.ExecuteMql {
 	if offset, ok := fields["pageOffset"]; ok && offset != nil {
 		req.Options.Page = &protocol.Page{Offset: int32(Number(tb, offset)), Limit: int32(Number(tb, fields["pageLimit"]))}
 	}
+	if flags, ok := fields["flags"]; ok {
+		req.Options.ReportCommitOutcome = Number(tb, flags)&0x08 != 0
+	}
+	if text, ok := fields["txId"].(string); ok {
+		id := protocol.MustParseUUID(text)
+		req.Options.TxID = &id
+	}
 	if flags, ok := fields["flags"]; ok && int64(req.Options.Flags()) != Number(tb, flags) {
 		tb.Fatalf("the options give flags %d, the fields %v", req.Options.Flags(), flags)
 	}

@@ -26,8 +26,9 @@ func Named(name string, value any) NamedArg {
 // map writes the same bytes.
 type NamedArgs map[string]any
 
-// RequestOptions say how a statement's result is delivered: its total count, its read sources and which page of it.
-// Passed among a statement's arguments, they change how its answer arrives, never what it computes.
+// RequestOptions say how a statement is answered: its total count, its read sources, which page of it and what its
+// failure says of a commit, and which transaction it commits in. Passed among a statement's arguments, they never
+// change what it computes.
 type RequestOptions = protocol.RequestOptions
 
 // Page asks for one page of a statement's result.

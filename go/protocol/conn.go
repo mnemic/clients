@@ -69,7 +69,10 @@ type request struct {
 	size       int
 	database   string
 	totalCount bool
-	written    bool
+	// commitOutcome is set for a statement that asked for its commit outcome, which decides the layout of an Error
+	// answering it.
+	commitOutcome bool
+	written       bool
 	cancelSent bool
 	decoder    *RowDecoder
 }
@@ -226,17 +229,17 @@ func (c *Conn) frameLimit() int {
 	return MaxFrameLengthBeforeConnect
 }
 
-// submit queues a request whose frame build writes. What the request holds is checked before the connection is: a
+// submit queues the request r, whose frame build writes for the identifier it gives r. What the request holds is checked before the connection is: a
 // value it cannot bind or a frame over the limit is refused for itself, a *BindingError or a *RefusedError, also on a
 // connection that ended, and only a request no other connection would refuse fails with the connection's end, so a
 // transaction tells the two apart by why the request was refused (conventions.md#retrying-transactions).
-func (c *Conn) submit(kind RequestKind, build func(id uint32) ([]byte, error), database string, totalCount bool) (uint32, error) {
+func (c *Conn) submit(r *request, build func(id uint32) ([]byte, error)) (uint32, error) {
 	id := uint32(c.nextID)
 	frame, err := build(id)
 	if err != nil {
 		return 0, err
 	}
-	if err := fitFrame(kind, frame, c.frameLimit()); err != nil {
+	if err := fitFrame(r.kind, frame, c.frameLimit()); err != nil {
 		return 0, err
 	}
 	if err := c.checkOpen(); err != nil {
@@ -247,7 +250,8 @@ func (c *Conn) submit(kind RequestKind, build func(id uint32) ([]byte, error), d
 		return 0, &RefusedError{Message: "the connection used every request identifier; open a new one"}
 	}
 	c.nextID++
-	c.queue = append(c.queue, &request{id: id, kind: kind, frame: frame, size: len(frame) - 5, database: database, totalCount: totalCount})
+	r.id, r.frame, r.size = id, frame, len(frame)-5
+	c.queue = append(c.queue, r)
 	c.admit()
 	return id, nil
 }
@@ -275,16 +279,16 @@ func CheckExecute(req ExecuteMql) error {
 // Connect sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
 // An empty or white-space database opens a server-level connection.
 func (c *Conn) Connect(database, user, password string) (uint32, error) {
-	return c.submit(RequestConnect, func(id uint32) ([]byte, error) {
+	return c.submit(&request{kind: RequestConnect, database: database}, func(id uint32) ([]byte, error) {
 		return AppendConnect(nil, id, database, user, password)
-	}, database, false)
+	})
 }
 
 // Reset sends a ResetSession and returns its identifier.
 func (c *Conn) Reset() (uint32, error) {
-	return c.submit(RequestReset, func(id uint32) ([]byte, error) {
+	return c.submit(&request{kind: RequestReset}, func(id uint32) ([]byte, error) {
 		return AppendResetSession(nil, id), nil
-	}, "", false)
+	})
 }
 
 // Execute sends an ExecuteMql once the pending window has room for it, and returns its identifier. Only a connection
@@ -293,9 +297,9 @@ func (c *Conn) Execute(req ExecuteMql) (uint32, error) {
 	if c.phase == PhaseUnauthenticated {
 		return 0, &RefusedError{Message: "no Connect has succeeded on the connection, so it runs no statement"}
 	}
-	return c.submit(RequestExecute, func(id uint32) ([]byte, error) {
+	return c.submit(&request{kind: RequestExecute, totalCount: req.Options.IncludeTotalCount, commitOutcome: req.Options.ReportCommitOutcome}, func(id uint32) ([]byte, error) {
 		return AppendExecuteMql(nil, id, req)
-	}, "", req.Options.IncludeTotalCount)
+	})
 }
 
 // Cancel cancels a statement. One not yet written is withdrawn and never sent, failing with ErrWithdrawn; one written
@@ -645,7 +649,7 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	}
 	var errFrame *ErrorFrame
 	if f.Opcode == OpError {
-		parsed, err := ParseError(f.Body)
+		parsed, err := parseError(f.Body, r.commitOutcome)
 		if err != nil {
 			return asFault(err)
 		}

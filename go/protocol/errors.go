@@ -94,6 +94,11 @@ type ServerError struct {
 	// or SubscriptionEnded notice carries none.
 	SessionState    SessionState
 	HasSessionState bool
+	// OutcomeUnknown is set when the failure left a commit in doubt: the commit of the transaction TxID may have taken
+	// effect (requests.md#unknown-commit-outcomes), so nothing runs the work again.
+	OutcomeUnknown bool
+	// TxID is the transaction whose commit is in doubt, when OutcomeUnknown is set.
+	TxID UUID
 }
 
 // Error renders the class, the code and the message.
@@ -107,9 +112,11 @@ func (e *ServerError) Is(target error) bool {
 	return ok && class == e.Class
 }
 
-// Retryable reports whether the error's class is one a retried transaction runs again on.
+// Retryable reports whether a transaction that failed with the error may run again: when its class is one a retry may
+// cure, and never when the error left a commit in doubt, whatever its class, since running the work again could apply it
+// twice.
 func (e *ServerError) Retryable() bool {
-	return e.Class.Retryable()
+	return !e.OutcomeUnknown && e.Class.Retryable()
 }
 
 // FaultCategory names the rule a server frame broke, in the conformance kit's terms (conformance.md#outcomes).

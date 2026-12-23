@@ -147,7 +147,9 @@ func NewPoolConfig(cfg *PoolConfig) (*Pool, error) {
 	if cfg.MaxConnections < 0 {
 		return nil, errors.New("mnemic: a pool's MaxConnections is 1 or more")
 	}
-	p := &Pool{cfg: *cfg, leased: map[*Conn]time.Time{}, stop: make(chan struct{}), subs: map[*Lease]struct{}{}}
+	own := *cfg
+	own.Config = *cfg.Config.clone()
+	p := &Pool{cfg: own, leased: map[*Conn]time.Time{}, stop: make(chan struct{}), subs: map[*Lease]struct{}{}}
 	if p.cfg.MaxConnections == 0 {
 		p.cfg.MaxConnections = DefaultMaxConnections
 	}

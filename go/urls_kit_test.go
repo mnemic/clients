@@ -5,6 +5,7 @@ package mnemic_test
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 
 	mnemic "mnemic.io/go"
@@ -12,8 +13,8 @@ import (
 	"mnemic.io/go/protocol"
 )
 
-// TestKitURLs reads every accepted URL of urls.json to its parts, its certificate fingerprint among them in its
-// canonical text, its connection server-level exactly when the kit says so, and refuses every refused one before any
+// TestKitURLs reads every accepted URL of urls.json to its parts, its certificate fingerprint in its canonical text and
+// its session parameters in the order the client writes them among them, its connection server-level exactly when the kit says so, and refuses every refused one before any
 // connection, naming the rule it breaks.
 func TestKitURLs(t *testing.T) {
 	var urls struct {
@@ -28,6 +29,11 @@ func TestKitURLs(t *testing.T) {
 			Database    string  `json:"database"`
 			ServerLevel bool    `json:"serverLevel"`
 			Fingerprint *string `json:"fingerprint"`
+			// SessionParameters are in the order a client writes them, each required; absent for a URL without any.
+			SessionParameters []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"sessionParameters"`
 		} `json:"accepted"`
 		Refused []struct {
 			Name string `json:"name"`
@@ -64,6 +70,13 @@ func TestKitURLs(t *testing.T) {
 			if scheme != v.Scheme || cfg.User != text(v.User) || cfg.Password != text(v.Password) || !sameHost || cfg.Port != v.Port ||
 				cfg.Database != v.Database || protocol.IsBlank(cfg.Database) != v.ServerLevel || cfg.CertificateFingerprint != text(v.Fingerprint) {
 				t.Fatalf("read as %s %q %q %q %d %q %q", scheme, cfg.User, cfg.Password, cfg.Host, cfg.Port, cfg.Database, cfg.CertificateFingerprint)
+			}
+			var parameters []mnemic.SessionParameter
+			for _, p := range v.SessionParameters {
+				parameters = append(parameters, mnemic.SessionParameter{Name: p.Name, Value: p.Value})
+			}
+			if !slices.Equal(cfg.SessionParameters, parameters) {
+				t.Fatalf("its session parameters read as %v, want %v", cfg.SessionParameters, parameters)
 			}
 			// The connection the URL opens is server-level exactly when the kit says so: the Connect carries the
 			// database as decoded, and the core binds the session to it unless it is blank by the White_Space set.

@@ -18,9 +18,12 @@ type Opcode uint8
 
 // The opcodes.
 const (
-	OpConnect            Opcode = 0x60
-	OpResetSession       Opcode = 0x61
-	OpCancelRequest      Opcode = 0x62
+	OpConnect       Opcode = 0x60
+	OpResetSession  Opcode = 0x61
+	OpCancelRequest Opcode = 0x62
+	// OpConnectWithSessionParameters is a Connect that also gives the session parameters the session starts with.
+	OpConnectWithSessionParameters Opcode = 0x63
+
 	OpPing               Opcode = 0x70
 	OpExecuteMql         Opcode = 0xA0
 	OpPong               Opcode = 0x71
@@ -46,6 +49,8 @@ func (o Opcode) String() string {
 		return "ResetSession"
 	case OpCancelRequest:
 		return "CancelRequest"
+	case OpConnectWithSessionParameters:
+		return "ConnectWithSessionParameters"
 	case OpPing:
 		return "Ping"
 	case OpExecuteMql:

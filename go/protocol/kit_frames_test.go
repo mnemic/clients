@@ -95,7 +95,7 @@ type malformedFrame struct {
 func buildClientFrame(tb testing.TB, opcode int, fields map[string]any) []byte {
 	tb.Helper()
 	switch protocol.Opcode(opcode) {
-	case protocol.OpConnect:
+	case protocol.OpConnect, protocol.OpConnectWithSessionParameters:
 		frame, err := protocol.AppendConnectRequest(nil, uint32(kit.Number(tb, fields["requestId"])), kit.ConnectOf(tb, fields))
 		if err != nil {
 			tb.Fatal(err)

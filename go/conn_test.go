@@ -3,6 +3,7 @@
 package mnemic_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -514,6 +515,67 @@ func TestTheConnectAsksForTheAnswersTheClientReads(t *testing.T) {
 	p.send(kit.MqlOk(id, 0, 1, ""))
 	if a := await(t, answered); a.err != nil {
 		t.Fatal(a.err)
+	}
+}
+
+// TestSessionParametersAreGivenAtConnect gives the Config's session parameters at connect, those of its URL among them,
+// and to every connection of a pool, whose parameters a later change of the Config leaves as they were.
+func TestSessionParametersAreGivenAtConnect(t *testing.T) {
+	s := newFakeServer(t)
+	cfg, err := mnemic.ParsePoolConfig("tcp://app:secret@" + s.ln.Addr().String() + "/shop?set.slow_query_threshold=250ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SessionParameters = append(cfg.SessionParameters, mnemic.SessionParameter{Name: "kit.optional", Value: "x", Optional: true})
+	want, err := protocol.AppendConnectRequest(nil, 1, protocol.ConnectRequest{Database: "shop", User: "app", Password: "secret", Features: protocol.FeaturesRead,
+		Parameters: []protocol.SessionParameter{{Name: "kit.optional", Value: "x", Optional: true}, {Name: "slow_query_threshold", Value: "250ms"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := mnemic.NewPoolConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SessionParameters[0].Value = "changed"
+	for range 2 {
+		acquired := make(chan error, 1)
+		go func() {
+			lease, err := pool.Acquire(context.Background())
+			if err == nil {
+				defer lease.Release()
+			}
+			acquired <- err
+			<-t.Context().Done()
+		}()
+		p := s.accept()
+		id, body := p.expect(protocol.OpConnectWithSessionParameters)
+		if !bytes.Equal(body, want[5:]) {
+			t.Fatalf("the Connect is\n%x, want\n%x", body, want[5:])
+		}
+		p.send(kit.ConnectOk(id, 1, "1.1.0"))
+		if err := <-acquired; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestARequiredSessionParameterFailsOnAnOlderServer fails the connect with the server's code, and says why.
+func TestARequiredSessionParameterFailsOnAnOlderServer(t *testing.T) {
+	s := newFakeServer(t)
+	cfg := s.config()
+	cfg.SessionParameters = []mnemic.SessionParameter{{Name: "kit.p", Value: "x"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mnemic.ConnectConfig(context.Background(), cfg)
+		done <- err
+	}()
+	p := s.accept()
+	id, _ := p.expect(protocol.OpConnectWithSessionParameters)
+	p.send(kit.Error(id, 0, protocol.ClassUser, "UNKNOWN_OPCODE", "Unknown opcode: 0x63"))
+	err := <-done
+	var refused *mnemic.Error
+	if !errors.As(err, &refused) || refused.Code != "UNKNOWN_OPCODE" || !strings.Contains(refused.Message, "session parameters at connect") {
+		t.Fatalf("the connect failed with %v", err)
 	}
 }
 

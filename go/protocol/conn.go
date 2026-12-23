@@ -288,7 +288,7 @@ func (c *Conn) Connect(database, user, password string) (uint32, error) {
 }
 
 // ConnectWith sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
-// An empty or white-space database opens a server-level connection. A Connect that asks for something its server does
+// An empty or white-space database opens a server-level connection. A Connect that gives or asks for something its server does
 // not know is sent again without it, as the event ConnectRepeated says.
 func (c *Conn) ConnectWith(req ConnectRequest) (uint32, error) {
 	return c.submit(&request{kind: RequestConnect, connect: req}, func(id uint32) ([]byte, error) {

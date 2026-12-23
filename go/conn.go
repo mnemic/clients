@@ -64,6 +64,7 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
+	cfg = cfg.clone()
 	var tlsCfg *tls.Config
 	if cfg.TLS {
 		var err error
@@ -121,6 +122,9 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 	if r.connectOk == nil {
 		_ = c.Close()
 		if r.serverErr != nil {
+			if r.serverErr.Code == "UNKNOWN_OPCODE" && len(cfg.SessionParameters) > 0 {
+				r.serverErr.Message = "The server does not take session parameters at connect, and one of those given is required."
+			}
 			return nil, r.serverErr
 		}
 		if answerCtx.Err() != nil {
@@ -465,7 +469,7 @@ func (c *Conn) SessionState() SessionState {
 
 // Config is a copy of the configuration the connection was opened with.
 func (c *Conn) Config() Config {
-	return c.cfg
+	return *c.cfg.clone()
 }
 
 // Reset returns the session to the state a successful Connect leaves (connection.md#resetsession): it rolls back the

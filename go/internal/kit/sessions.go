@@ -52,15 +52,15 @@ func (s *Step) Conn() int {
 
 // Scenario is one scenario of sessions.json.
 type Scenario struct {
-	Name    string   `json:"name"`
-	About   string   `json:"about"`
-	Section string   `json:"section"`
-	Kind    string   `json:"kind"`
-	Gate    string   `json:"gate"`
+	Name    string `json:"name"`
+	About   string `json:"about"`
+	Section string `json:"section"`
+	Kind    string `json:"kind"`
+	Gate    string `json:"gate"`
 	// Requires names the features the scenario needs (Skip).
 	Requires []string `json:"requires"`
-	Varies  []string `json:"varies"`
-	Steps   []Step   `json:"steps"`
+	Varies   []string `json:"varies"`
+	Steps    []Step   `json:"steps"`
 }
 
 // HasRawStep reports whether a scenario has a step no conforming client writes.
@@ -103,6 +103,15 @@ func ConnectOf(tb testing.TB, fields map[string]any) protocol.ConnectRequest {
 	if features, ok := fields["features"]; ok {
 		req.Features = protocol.Features(Number(tb, features))
 	}
+	parameters, _ := fields["parameters"].([]any)
+	for _, p := range parameters {
+		entry := p.(map[string]any)
+		req.Parameters = append(req.Parameters, protocol.SessionParameter{
+			Name: entry["name"].(string), Value: entry["value"].(string), Optional: Number(tb, entry["flags"]) == 1,
+		})
+	}
+	// They are given in the other order, since the frame orders them by name.
+	slices.Reverse(req.Parameters)
 	return req
 }
 
@@ -259,7 +268,7 @@ func issue(tb testing.TB, core *protocol.Conn, frame *StepFrame) bool {
 	f := frame.Fields
 	var err error
 	switch protocol.Opcode(*frame.Opcode) {
-	case protocol.OpConnect:
+	case protocol.OpConnect, protocol.OpConnectWithSessionParameters:
 		_, err = core.ConnectWith(ConnectOf(tb, f))
 	case protocol.OpResetSession:
 		_, err = core.Reset()
@@ -293,7 +302,8 @@ func outcomeKey(tb testing.TB, connection int, outcome map[string]any) string {
 }
 
 // ReplayOffline replays a scenario without a raw step against the protocol core, one core per connection: each
-// send step issued as the command its fields describe and its frame compared byte for byte, each receive handed to
+// send step issued as the command its fields describe and its frame compared byte for byte, a Connect the core sends
+// on its own in place of a refused one being the next send step, which is not issued, each receive handed to
 // the core, each close ended, and after each step the outcomes the core reports compared with the expect steps that
 // follow it, in any order. It returns the send steps the client never issues, which only a CancelRequest for no
 // request awaiting its answer may be.
@@ -303,6 +313,8 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 		core     *protocol.Conn
 		recorder Recorder
 		ended    bool
+		// repeated is set while a Connect the core sent in place of a refused one waits for its send step.
+		repeated bool
 	}
 	connections := map[int]*connection{}
 	var reached, expected []string
@@ -331,8 +343,11 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 		}
 		switch {
 		case step.Send != nil:
-			c.core.TakeOutgoing()
-			if issue(t, c.core, step.Send) {
+			if !c.repeated {
+				c.core.TakeOutgoing()
+			}
+			if again := c.repeated; again || issue(t, c.core, step.Send) {
+				c.repeated = false
 				if got, want := hex.EncodeToString(c.core.TakeOutgoing()), hex.EncodeToString(step.Send.Wire(t)); got != want {
 					t.Fatalf("step %d writes\n %s\nwant\n %s", index, got, want)
 				}
@@ -348,6 +363,11 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 			c.ended = true
 		}
 		events := c.core.TakeEvents()
+		for _, event := range events {
+			if _, ok := event.(protocol.ConnectRepeated); ok {
+				c.repeated = true
+			}
+		}
 		if c.ended {
 			continue
 		}

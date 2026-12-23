@@ -110,6 +110,15 @@ pub fn order_row(id: i32, item: &str, qty: i32) -> Vec<u8> {
     doc
 }
 
+/// The identifier and the text of an `ExecuteMql`'s body.
+pub fn statement_of(body: &[u8]) -> (u32, String) {
+    let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+    let flags = body[4];
+    let at = 5 + if flags & 0x04 != 0 { 8 } else { 0 } + if flags & 0x10 != 0 { 16 } else { 0 };
+    let len = usize::try_from(u32::from_le_bytes(body[at..at + 4].try_into().unwrap())).unwrap();
+    (id, String::from_utf8(body[at + 4..at + 4 + len].to_vec()).unwrap())
+}
+
 impl Peer {
     /// The next frame's opcode and body, `None` at the end of the client's stream.
     pub fn read(&mut self) -> Option<(u8, Vec<u8>)> {
@@ -165,12 +174,7 @@ impl Peer {
 
     /// Reads a statement, returning its identifier and text.
     pub fn statement(&mut self) -> (u32, String) {
-        let body = self.expect(EXECUTE);
-        let id = u32::from_le_bytes(body[..4].try_into().unwrap());
-        let flags = body[4];
-        let at = 5 + if flags & 0x04 != 0 { 8 } else { 0 } + if flags & 0x10 != 0 { 16 } else { 0 };
-        let len = usize::try_from(u32::from_le_bytes(body[at..at + 4].try_into().unwrap())).unwrap();
-        (id, String::from_utf8(body[at + 4..at + 4 + len].to_vec()).unwrap())
+        statement_of(&self.expect(EXECUTE))
     }
 
     pub fn mql_ok(&mut self, id: u32, affected: Option<i64>) {
@@ -215,6 +219,16 @@ impl Peer {
 
     pub fn terminate(&mut self) {
         self.send_raw(&terminated());
+    }
+
+    /// The server's `SessionEnded`, for the reason `MAINTENANCE`.
+    pub fn end_session(&mut self) {
+        let mut body = vec![11];
+        body.extend_from_slice(b"MAINTENANCE");
+        text16(&mut body, "The session was ended by the server.");
+        body.extend_from_slice(&[1, 13]);
+        body.extend_from_slice(b"SESSION_ENDED");
+        self.send(0x77, &body);
     }
 
     /// The server's `SessionTerminated`, and a frame after it in the same write, which no server sends after its last

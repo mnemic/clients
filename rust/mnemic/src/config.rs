@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mnemic_protocol::{Connect, Connection as Core, Features, SessionParameter, order_session_parameters, same_name};
+use mnemic_protocol::{Connect, Connection as Core, SessionParameter, order_session_parameters, same_name};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
@@ -512,10 +512,9 @@ impl Config {
         self.tls
     }
 
-    /// The `Connect` the configuration sends, which asks for no feature.
+    /// The `Connect` the configuration sends, which asks for every feature the client reads.
     pub(crate) fn connect(&self) -> Connect {
         Connect {
-            features: Features::NONE,
             parameters: self.session_parameters.clone(),
             ..Connect::new(
                 self.database.as_str(),

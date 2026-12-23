@@ -802,8 +802,21 @@ impl Session {
                     if !written && !matches!(failure, Failure::Withdrawn) {
                         self.unwritten.insert(request_id);
                     }
-                    let reason = self.slots.get(&request_id).and_then(|s| s.reason);
+                    let (reason, awaited) =
+                        self.slots.get(&request_id).map_or((None, false), |s| (s.reason, !s.abandoned));
                     let error = self.failure_error(&failure, written, reason);
+                    // The notice that ends a session fails a cancelled request as its cancellation: the session never
+                    // ran it to an outcome. A request nobody awaits keeps the end, which its transaction is told.
+                    let ended = matches!(failure, Failure::Terminated(_) | Failure::Ended(_));
+                    let error = match reason {
+                        Some(reason) if ended && awaited => Error::Cancelled(Cancelled {
+                            reason,
+                            sent: written,
+                            server: error.server_error().cloned(),
+                            session_state: None,
+                        }),
+                        _ => error,
+                    };
                     self.settle(request_id, Err(error));
                 }
                 Event::Pong(_) => {

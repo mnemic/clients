@@ -44,6 +44,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * </ul>
  */
 public final class FakeEngine implements FakeServer.Handler {
+    /** What a test answers in the engine's place. */
+    @FunctionalInterface
+    public interface Script {
+        /** Answers a statement, or returns {@code false} for the engine to answer it. */
+        boolean answer(FakeServer.Session session, FakeServer.Received request, String mql) throws IOException;
+    }
+
     private static final class State {
         boolean transaction;
         boolean settings;
@@ -88,6 +95,16 @@ public final class FakeEngine implements FakeServer.Handler {
 
     /** How many CancelRequests the sessions sent, whatever they targeted. */
     public final AtomicInteger cancelRequests = new AtomicInteger();
+
+    /** Asked for each statement a session runs before the engine answers it; {@code HANG} and what is behind it are not. */
+    public volatile Script script = (session, request, mql) -> false;
+
+    /**
+     * How a hanging statement that is cancelled ends in place of {@code CANCELLED}: a {@code <Class> <CODE>} it is
+     * answered, {@code END} for the end of the session by a plugin, or {@code TERMINATE} for its end with
+     * SessionTerminated; {@code CANCELLED} when empty.
+     */
+    public volatile String cancelAnswer = "";
 
     /** Whether a ResetSession is refused. */
     public volatile boolean failResets;
@@ -146,6 +163,21 @@ public final class FakeEngine implements FakeServer.Handler {
                     state.cancelled.add(target);
                 } else {
                     state.hanging = 0;
+                    if (!cancelAnswer.isEmpty()) {
+                        String[] answer = WHITE.split(cancelAnswer, -1);
+                        session.send(
+                                switch (answer[0]) {
+                                    case "END" -> FakeServer.sessionEnded("MAINTENANCE");
+                                    case "TERMINATE" -> FakeServer.sessionTerminated();
+                                    default ->
+                                        FakeServer.error(
+                                                target,
+                                                ErrorClass.valueOf(answer[0].toUpperCase(Locale.ROOT)),
+                                                answer[1],
+                                                bits(state));
+                                });
+                        return;
+                    }
                     if (state.transaction) {
                         // A cancelled statement makes the transaction abort-only; the session still holds it.
                         session.send(FakeServer.error(target, ErrorClass.CANCELLATION, "CANCELLED", bits(state)));
@@ -179,6 +211,9 @@ public final class FakeEngine implements FakeServer.Handler {
         String mql = request.mql();
         mql = MqlText.strip(mql.substring(MqlText.firstToken(mql)));
         statements.add(mql);
+        if (!mql.startsWith("HANG") && script.answer(session, request, mql)) {
+            return;
+        }
         String[] words = WHITE.split(mql, -1);
         String first = words[0].toUpperCase(Locale.ROOT);
         switch (first) {
@@ -317,7 +352,7 @@ public final class FakeEngine implements FakeServer.Handler {
     /** The value of the first STRING parameter of an ExecuteMql body. */
     private static String stringParameter(byte[] body) {
         int flags = body[4] & 0xFF;
-        int at = 5 + ((flags & 0x04) != 0 ? 8 : 0);
+        int at = 5 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
         at += 4 + Bytes.i32(body, at);
         int count = Bytes.i16(body, at) & 0xFFFF;
         at += 2;

@@ -844,7 +844,7 @@ final class WireConnection implements Connection {
                     // Dropped before it was written, because the session ended while the request waited its turn.
                     delivery.refusedOnEnd = true;
                 }
-                throw forCaller(failed.error());
+                throw request.failure(failed);
             }
             default -> throw new IllegalStateException("A statement answered with " + terminal);
         };
@@ -1558,10 +1558,19 @@ final class WireConnection implements Connection {
         /** The failure an Error that settled the request reports: cancellation, or the server's error. */
         MnemicException failure(Event.ErrorFrame error) {
             ServerException server = serverException(error);
-            if (reason != null && error.errorClass() == ErrorClass.CANCELLATION) {
+            if (reason != null && error.answersCancellation()) {
                 return cancelled(error.sessionState(), server);
             }
             return server;
+        }
+
+        /**
+         * The failure of the request, which gets no answer: the connection's, or its cancellation when the notice that ended
+         * the session failed a request its caller cancelled, since the session never ran it to an outcome.
+         */
+        MnemicException failure(Event.RequestFailed failed) {
+            MnemicException failure = forCaller(failed.error());
+            return reason != null && failure instanceof ServerException notice ? cancelled(null, notice) : failure;
         }
 
         /**
@@ -1573,7 +1582,7 @@ final class WireConnection implements Connection {
             if (reported == null) {
                 reported = switch (Objects.requireNonNull(terminal)) {
                     case Event.ErrorFrame error -> failure(error);
-                    case Event.RequestFailed requestFailed -> forCaller(requestFailed.error());
+                    case Event.RequestFailed requestFailed -> failure(requestFailed);
                     case Event.ResultEnd resultEnd
                     when reason != null && !resultEnd.statementOutcome() -> cancelled(resultEnd.sessionState(), null);
                     default -> null;

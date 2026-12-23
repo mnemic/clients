@@ -2,6 +2,7 @@
 package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,10 +11,17 @@ import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.testing.FakeEngine;
 import io.mnemic.client.testing.FakeServer;
 import io.mnemic.client.testing.Kit;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * What a connection asks its server for and gives it: session parameters from the URL and the options, the features whose
@@ -41,7 +49,6 @@ class SessionFeaturesTest {
                     "kit",
                     "app",
                     "s3cret",
-                    0,
                     List.of(
                             new SessionParameter("a", "1", false),
                             new SessionParameter("kit.p", "x", true),
@@ -76,5 +83,92 @@ class SessionFeaturesTest {
             });
             assertEquals(0, server.sessionsAccepted());
         }
+    }
+
+    // The features a connection asks for
+
+    @Test
+    void aConnectionAsksForEveryFeatureItReadsAndForNoneWhereAServerOfTheFirstReleasesRefusesThem() throws Exception {
+        try (FakeServer server = new FakeServer(new FakeEngine())) {
+            server.refuseFeatures = true;
+            try (Connection connection = Mnemic.connect(server.url("kit"))) {
+                assertEquals(1, connection.execute("INSERT").affectedCount());
+                ConnectRequest asking = new ConnectRequest("kit", "app", "s3cret", List.of());
+                ConnectRequest plain = new ConnectRequest("kit", "app", "s3cret", 0, List.of());
+                assertEquals(
+                        List.of(Kit.hex(Frames.connect(1, asking)), Kit.hex(Frames.connect(2, plain))),
+                        server.readSoFar(Frames.CONNECT).stream()
+                                .map(frame -> Kit.hex(frame.body()))
+                                .toList());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Transient STATEMENT_DRAINED", "Transient CATALOG_PUBLICATION_RETRY", "END", "TERMINATE"})
+    void whatStopsACancelledStatementWithoutAnOutcomeIsItsCancellation(String answer) throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.cancelAnswer = answer;
+        Statement hang = Statement.of("HANG");
+        RequestOptions soon =
+                RequestOptions.builder().timeout(Duration.ofMillis(50)).build();
+        try (FakeServer server = new FakeServer(engine)) {
+            for (BiConsumer<Connection, Statement> run : List.<BiConsumer<Connection, Statement>>of(
+                    (connection, statement) -> connection.execute(statement, soon),
+                    (connection, statement) -> connection.query(statement, soon).close())) {
+                try (Connection connection = Mnemic.connect(server.url("kit"))) {
+                    RequestTimeoutException cancelled =
+                            assertThrows(RequestTimeoutException.class, () -> run.accept(connection, hang));
+                    assertTrue(cancelled.serverError().isPresent());
+                }
+            }
+        }
+    }
+
+    @Test
+    void aSessionAPluginEndedNamesItsReasonForTheStatementItMetAndEveryLaterOne() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.script = SessionFeaturesTest::endSession;
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"))) {
+            for (int met = 0; met < 2; met++) {
+                SessionEndedException ended =
+                        assertThrows(SessionEndedException.class, () -> connection.execute("INSERT"));
+                assertEquals("MAINTENANCE", ended.reason());
+                assertEquals(ErrorClass.TRANSIENT, ended.errorClass());
+                assertEquals("SESSION_ENDED", ended.code());
+                assertTrue(ended.isRetryable());
+            }
+            assertFalse(connection.isOpen());
+            assertEquals(1, engine.statements.size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"INSERT", "COMMIT", "BEGIN TRANSACTION"})
+    void aTransactionRunsAgainOnANewConnectionWhereASessionAPluginEndedMetIt(String met) throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.script = (session, request, mql) ->
+                session.number() == 1 && mql.equals(met) && endSession(session, request, mql);
+        AtomicInteger runs = new AtomicInteger();
+        try (FakeServer server = new FakeServer(engine);
+                ConnectionPool pool = ConnectionPool.open(server.url("kit"))) {
+            pool.runTransaction(transaction -> {
+                runs.incrementAndGet();
+                return transaction.execute("INSERT");
+            });
+            assertEquals(met.startsWith("BEGIN") ? 1 : 2, runs.get());
+            assertEquals(2, server.sessionsAccepted());
+            assertEquals("COMMIT", engine.statements.getLast());
+            assertEquals(met.equals("COMMIT") ? 2 : 1, Collections.frequency(engine.statements, "COMMIT"));
+        }
+    }
+
+    /** Ends the session for a plugin's reason, in place of the statement's answer, and the stream behind the notice. */
+    private static boolean endSession(FakeServer.Session session, FakeServer.Received request, String mql)
+            throws IOException {
+        session.send(FakeServer.sessionEnded("MAINTENANCE"));
+        session.endStream();
+        return true;
     }
 }

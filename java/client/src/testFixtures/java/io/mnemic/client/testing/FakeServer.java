@@ -73,6 +73,9 @@ public final class FakeServer implements AutoCloseable {
     /** Whether a Connect is answered with Connect-Ok. */
     public volatile boolean answerConnect = true;
 
+    /** Whether a Connect that asks for features is refused, as a server of the 1.0 releases refuses it. */
+    public volatile boolean refuseFeatures;
+
     /** Whether a Ping is answered with its Pong. */
     public volatile boolean answerPings = true;
 
@@ -180,8 +183,11 @@ public final class FakeServer implements AutoCloseable {
                     byte[] body = Arrays.copyOfRange(frame, 1, frame.length);
                     received.add(new Received(opcode, body));
                     if (opcode == Frames.CONNECT || opcode == Frames.CONNECT_WITH_SESSION_PARAMETERS) {
-                        if (answerConnect) {
-                            send(connectOk(Bytes.i32(body, 0) & 0xFFFF_FFFFL));
+                        long id = Bytes.i32(body, 0) & 0xFFFF_FFFFL;
+                        if (refuseFeatures && asksForFeatures(body)) {
+                            send(error(id, ErrorClass.USER, "MALFORMED_REQUEST"));
+                        } else if (answerConnect) {
+                            send(connectOk(id));
                         }
                     } else if (opcode == Frames.PING) {
                         if (answerPings) {
@@ -253,6 +259,15 @@ public final class FakeServer implements AutoCloseable {
     }
 
     // Frames
+
+    /** Whether a Connect's body goes on behind its three texts. */
+    private static boolean asksForFeatures(byte[] body) {
+        int at = 6;
+        for (int text = 0; text < 3; text++) {
+            at += 2 + (Bytes.i16(body, at) & 0xFFFF);
+        }
+        return at < body.length;
+    }
 
     public static byte[] connectOk(long requestId) {
         byte[] version = "1.0.0-test".getBytes(StandardCharsets.UTF_8);

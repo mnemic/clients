@@ -244,7 +244,6 @@ public final class ConnectionOptions {
                 url.database(),
                 Objects.requireNonNullElse(user, url.user()),
                 Objects.requireNonNullElse(password, url.password()),
-                0,
                 joined);
         ClientProtocol.check(connect);
         return connect;

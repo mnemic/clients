@@ -371,6 +371,41 @@ public final class FakeServer implements AutoCloseable {
                         .toByteArray());
     }
 
+    /** The notice of a session a server plugin ended, with its reason. */
+    public static byte[] sessionEnded(String reason) {
+        byte[] why = reason.getBytes(StandardCharsets.UTF_8);
+        byte[] message = "The session was ended by the server.".getBytes(StandardCharsets.UTF_8);
+        byte[] code = "SESSION_ENDED".getBytes(StandardCharsets.UTF_8);
+        return Frames.frame(
+                Frames.SESSION_ENDED,
+                new WireWriter()
+                        .u8(why.length)
+                        .bytes(why)
+                        .i16(message.length)
+                        .bytes(message)
+                        .u8(1)
+                        .u8(code.length)
+                        .bytes(code)
+                        .toByteArray());
+    }
+
+    /** A StatementAnnotations of one text value, {@code kit.note}. */
+    public static byte[] annotated(long requestId, String note) {
+        byte[] name = "kit.note".getBytes(StandardCharsets.UTF_8);
+        byte[] value = note.getBytes(StandardCharsets.UTF_8);
+        return Frames.frame(
+                Frames.STATEMENT_ANNOTATIONS,
+                new WireWriter()
+                        .i32((int) requestId)
+                        .u8(1)
+                        .u8(name.length)
+                        .bytes(name)
+                        .u8(1)
+                        .i32(value.length)
+                        .bytes(value)
+                        .toByteArray());
+    }
+
     /** A change notification of an INT32 key to a change subscription. */
     public static byte[] changeNotification(String subscriptionId, int key) {
         byte[] id = subscriptionId.getBytes(StandardCharsets.UTF_8);

@@ -7,6 +7,7 @@ import io.mnemic.client.FaultCategory;
 import io.mnemic.client.MnemicException;
 import io.mnemic.client.ProtocolException;
 import io.mnemic.client.RequestOutcome;
+import io.mnemic.client.SessionEndedException;
 import io.mnemic.client.SessionState;
 import io.mnemic.client.SessionTerminatedException;
 import io.mnemic.client.SubscriptionKind;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -59,7 +61,7 @@ public final class ClientProtocol {
     public enum State {
         /** Requests may be sent. */
         OPEN,
-        /** The server ended the session with SessionTerminated; every request fails with it. */
+        /** The server ended the session with SessionTerminated or SessionEnded; every request fails with it. */
         TERMINATED,
         /** The server broke the protocol; the connection is closed. */
         FAULTED,
@@ -84,21 +86,27 @@ public final class ClientProtocol {
         byte[] body;
         final int size;
         final int flags;
-        final String dbName;
+
+        /** What a Connect carries, kept until its answer, since it may go again without what its server does not know. */
+        final @Nullable ConnectRequest connect;
+
         boolean written;
         boolean cancel;
+
+        /** Whether the answer's StatementAnnotations was read, behind which only its terminal frame comes. */
+        boolean annotated;
 
         @Nullable
         RowDecoder decoder;
 
-        Request(long id, Kind kind, int opcode, byte[] body, int flags, String dbName) {
+        Request(long id, Kind kind, int opcode, byte[] body, int flags, @Nullable ConnectRequest connect) {
             this.id = id;
             this.kind = kind;
             this.opcode = opcode;
             this.body = body;
             this.size = body.length;
             this.flags = flags;
-            this.dbName = dbName;
+            this.connect = connect;
         }
     }
 
@@ -112,8 +120,12 @@ public final class ClientProtocol {
     private long inFlightBytes;
     private State state = State.OPEN;
     private @Nullable MnemicException end;
-    private Event.@Nullable SessionTerminated terminated;
+
+    /** The failure of every request after the notice that ended the session, a new one each time; none before it. */
+    private @Nullable Supplier<MnemicException> notice;
+
     private boolean authenticated;
+    private int features;
     private boolean bound;
 
     /** The database the session is bound to, byte for byte as its Connect named it, whose levels only rise. */
@@ -145,6 +157,11 @@ public final class ClientProtocol {
     /** The server's release from the last Connect-Ok, for diagnostics only. */
     public @Nullable String serverVersion() {
         return serverVersion;
+    }
+
+    /** The features the last successful Connect asked for: none once a server refused them and it went without them. */
+    public int features() {
+        return features;
     }
 
     /** The bound database's schema level: from the Connect-Ok, raised by every SchemaChanged and Reset-Ok. */
@@ -194,17 +211,43 @@ public final class ClientProtocol {
     // Requests
 
     /**
-     * Queues a Connect; an empty or white-space database name opens a server-level connection.
+     * Refuses a Connect as {@link #connect} refuses it on a new connection, so a client refuses it before it opens a
+     * socket.
+     *
+     * @throws IllegalArgumentException for text strict UTF-8 cannot carry, or a frame over the limit before a Connect
+     */
+    public static void check(ConnectRequest connect) {
+        checkSize(Frames.connect(1, connect).length, MAX_UNAUTHENTICATED_LENGTH);
+    }
+
+    /**
+     * Queues a Connect; an empty or white-space database name opens a server-level connection. One that asks for or gives
+     * something its server does not know goes again without it, as {@link Event.ConnectRepeated} says.
      *
      * @return the request's identifier
      */
-    public long connect(String dbName, String user, String password) {
+    public long connect(ConnectRequest connect) {
         checkOpen();
-        long id = peekId();
-        byte[] body = Frames.connect(id, dbName, user, password);
-        checkSize(body.length);
+        Request request = connectRequest(peekId(), connect);
+        checkSize(request.body.length);
         nextId++;
-        return submit(new Request(id, Kind.CONNECT, Frames.CONNECT, body, 0, dbName));
+        return submit(request);
+    }
+
+    private static Request connectRequest(long id, ConnectRequest connect) {
+        return new Request(id, Kind.CONNECT, Frames.connectOpcode(connect), Frames.connect(id, connect), 0, connect);
+    }
+
+    /** Queues, ahead of every waiting request, the Connect that goes in place of one the server refused, if one does. */
+    private @Nullable Request repeated(Request request, Event.ErrorFrame refusal) {
+        ConnectRequest without =
+                request.connect == null ? null : request.connect.withoutRefused(refusal.errorClass(), refusal.code());
+        if (without == null || exhausted()) {
+            return null;
+        }
+        Request again = connectRequest(nextId++, without);
+        deferred.addFirst(again);
+        return again;
     }
 
     /**
@@ -216,7 +259,7 @@ public final class ClientProtocol {
         checkOpen();
         long id = peekId();
         nextId++;
-        return submit(new Request(id, Kind.RESET_SESSION, Frames.RESET_SESSION, Frames.resetSession(id), 0, ""));
+        return submit(new Request(id, Kind.RESET_SESSION, Frames.RESET_SESSION, Frames.resetSession(id), 0, null));
     }
 
     /**
@@ -233,7 +276,7 @@ public final class ClientProtocol {
         checkOpen();
         long id = peekId();
         nextId++;
-        return submit(new Request(id, Kind.EXECUTE_MQL, Frames.EXECUTE_MQL, body, options.flags(), ""));
+        return submit(new Request(id, Kind.EXECUTE_MQL, Frames.EXECUTE_MQL, body, options.flags(), null));
     }
 
     /**
@@ -346,7 +389,7 @@ public final class ClientProtocol {
         }
         try {
             reader.feed(data, offset, length);
-            // A connection a frame closed, such as a failed reset or SessionTerminated, reads nothing behind it.
+            // A connection a frame closed, such as a failed reset or the notice of its end, reads nothing behind it.
             while (state == State.OPEN) {
                 FrameReader.Frame frame = reader.next();
                 if (frame == null) {
@@ -405,16 +448,16 @@ public final class ClientProtocol {
 
     /**
      * Refuses a request because the connection already ended, with a failure that reports that end, whatever ended it,
-     * as telemetry and a transaction function read it: the notice's after SessionTerminated, before the stream's end
-     * behind it and after it alike; a {@link ProtocolException} of the fault's category, carrying it, after a fault; and
+     * as telemetry and a transaction function read it: the notice's after SessionTerminated or SessionEnded, before the
+     * stream's end behind it and after it alike; a {@link ProtocolException} of the fault's category, carrying it, after a fault; and
      * otherwise a {@link ConnectionException} carrying the end's own failure, none when the connection was closed here,
      * as the application's close does.
      */
     private void checkOpen() {
-        Event.SessionTerminated notice = terminated;
-        if (notice != null) {
+        Supplier<MnemicException> ended = notice;
+        if (ended != null) {
             // Every request sent after the notice fails with it, before and after the stream ended behind it.
-            throw new SessionTerminatedException(notice.errorClass(), notice.code(), notice.message(), null);
+            throw ended.get();
         }
         switch (state) {
             case OPEN -> {}
@@ -438,7 +481,10 @@ public final class ClientProtocol {
     }
 
     private void checkSize(int bodyLength) {
-        int limit = authenticated ? MAX_LENGTH : MAX_UNAUTHENTICATED_LENGTH;
+        checkSize(bodyLength, authenticated ? MAX_LENGTH : MAX_UNAUTHENTICATED_LENGTH);
+    }
+
+    private static void checkSize(int bodyLength, int limit) {
         if ((long) bodyLength + 1 > limit) {
             throw new IllegalArgumentException(
                     "The frame would be " + (bodyLength + 1L) + " bytes long, above the " + limit + " in force.");
@@ -492,6 +538,10 @@ public final class ClientProtocol {
         switch (opcode) {
             case Frames.OK, Frames.ERROR, Frames.RESULT_SCHEMA, Frames.ROW, Frames.RESULT_END, Frames.MQL_OK ->
                 receiveAnswer(opcode, body, events);
+            case Frames.STATEMENT_ANNOTATIONS -> {
+                requireAsked(ConnectRequest.STATEMENT_ANNOTATIONS, "A StatementAnnotations");
+                receiveAnswer(opcode, body, events);
+            }
             case Frames.PONG -> {
                 Event.Pong pong = Frames.pong(body);
                 byte[] expected = pings.pollFirst();
@@ -543,22 +593,38 @@ public final class ClientProtocol {
                 events.add(changed);
             }
             case Frames.SESSION_TERMINATED -> {
-                Event.SessionTerminated notice = Frames.sessionTerminated(body);
-                terminated = notice;
-                events.add(notice);
-                failAll(
-                        events,
-                        (request, written) -> new SessionTerminatedException(
-                                notice.errorClass(), notice.code(), notice.message(), null));
-                dropRoutes(
-                        events,
-                        new SessionTerminatedException(notice.errorClass(), notice.code(), notice.message(), null));
-                state = State.TERMINATED;
-                out.reset();
+                Event.SessionTerminated terminated = Frames.sessionTerminated(body);
+                events.add(terminated);
+                endSession(
+                        () -> new SessionTerminatedException(
+                                terminated.errorClass(), terminated.code(), terminated.message(), null),
+                        events);
+            }
+            case Frames.SESSION_ENDED -> {
+                requireAsked(ConnectRequest.SESSION_ENDED, "A SessionEnded");
+                Event.SessionEnded ended = Frames.sessionEnded(body);
+                events.add(ended);
+                endSession(() -> new SessionEndedException(ended.reason(), ended.message(), null), events);
             }
             default ->
                 throw Malformed.of(FaultCategory.OPCODE, "0x%02x is no opcode a server sends.".formatted(opcode));
         }
+    }
+
+    /** Refuses a frame a server sends only to a session whose Connect, the last that succeeded, asked for it. */
+    private void requireAsked(int feature, String what) {
+        if ((features & feature) == 0) {
+            throw Malformed.body(what + " arrived on a session that did not ask for it.");
+        }
+    }
+
+    /** The notice that ends the session: every request awaiting its answer fails with it, and no frame follows it. */
+    private void endSession(Supplier<MnemicException> failure, List<Event> events) {
+        notice = failure;
+        failAll(events, (request, written) -> failure.get());
+        dropRoutes(events, failure.get());
+        state = State.TERMINATED;
+        out.reset();
     }
 
     /** Whether a push reaches a routed subscription; one its subscription's kind does not allow is malformed. */
@@ -580,7 +646,9 @@ public final class ClientProtocol {
             throw Malformed.of(
                     FaultCategory.CORRELATION, "An answer names request " + requestId + ", which awaits no answer.");
         }
-        Event.ErrorFrame error = opcode == Frames.ERROR ? Frames.error(body) : null;
+        Event.ErrorFrame error = opcode == Frames.ERROR
+                ? Frames.error(body, (request.flags & Frames.ExecuteOptions.REPORT_COMMIT_OUTCOME) != 0)
+                : null;
         Iterator<Long> oldest = inFlight.keySet().iterator();
         if (oldest.next() != requestId
                 && !(error != null
@@ -591,7 +659,12 @@ public final class ClientProtocol {
                     "Request " + requestId + " was answered before the requests sent ahead of it.");
         }
         if (error != null) {
+            Request again = repeated(request, error);
             settle(request, error.sessionState());
+            if (again != null) {
+                events.add(new Event.ConnectRepeated(request.id, again.id));
+                return;
+            }
             events.add(error);
             if (request.kind == Kind.RESET_SESSION) {
                 resetFailed(error, events);
@@ -612,7 +685,18 @@ public final class ClientProtocol {
     }
 
     private void receiveStatementAnswer(Request request, int opcode, byte[] body, List<Event> events) {
+        if (request.annotated && opcode != Frames.RESULT_END && opcode != Frames.MQL_OK) {
+            throw Malformed.of(
+                    FaultCategory.GRAMMAR,
+                    "The opcode 0x%02x followed a StatementAnnotations, behind which only the answer's end comes."
+                            .formatted(opcode));
+        }
         switch (opcode) {
+            case Frames.STATEMENT_ANNOTATIONS -> {
+                Event.StatementAnnotations annotations = Frames.statementAnnotations(body);
+                request.annotated = true;
+                events.add(annotations);
+            }
             case Frames.ROW -> {
                 RowDecoder decoder = request.decoder;
                 if (decoder == null) {
@@ -664,8 +748,10 @@ public final class ClientProtocol {
     }
 
     private void connected(Request request, Event.ConnectOk ok, List<Event> events) {
+        ConnectRequest connect = Objects.requireNonNull(request.connect);
+        String dbName = connect.dbName();
         // Binding the same database again, byte for byte, keeps its levels rising; any other binding starts them anew.
-        boolean rebinding = authenticated && bound && request.dbName.equals(boundDatabase);
+        boolean rebinding = authenticated && bound && dbName.equals(boundDatabase);
         if (rebinding && ok.schemaLevel() < schemaFloor) {
             throw Malformed.body("A Connect-Ok of the database the connection is bound to reports level "
                     + ok.schemaLevel() + ", below the level " + schemaFloor + " read before it.");
@@ -674,8 +760,9 @@ public final class ClientProtocol {
         sessionState = SessionState.NONE;
         sessionDirty = false;
         authenticated = true;
-        bound = !Text.isBlank(request.dbName);
-        boundDatabase = request.dbName;
+        features = connect.features();
+        bound = !Text.isBlank(dbName);
+        boundDatabase = dbName;
         serverVersion = ok.serverVersion();
         schemaLevel = ok.schemaLevel();
         schemaFloor = rebinding ? Math.max(schemaFloor, ok.schemaLevel()) : ok.schemaLevel();

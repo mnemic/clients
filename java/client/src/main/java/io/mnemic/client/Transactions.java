@@ -260,6 +260,7 @@ final class Transactions {
      */
     private static boolean endedBeforeCommit(MnemicException failure) {
         return failure instanceof SessionTerminatedException
+                || failure instanceof SessionEndedException
                 || (failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.NOT_SENT);
     }
 

@@ -2,6 +2,7 @@
 package io.mnemic.client;
 
 import io.mnemic.client.internal.protocol.ClientProtocol;
+import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.internal.protocol.Values;
@@ -201,7 +202,7 @@ final class WireConnection implements Connection {
         Pending request;
         lock.lock();
         try {
-            request = register(core.connect(url.database(), user, password), true);
+            request = register(core.connect(new ConnectRequest(url.database(), user, password, 0, List.of())), true);
         } finally {
             lock.unlock();
         }
@@ -322,7 +323,9 @@ final class WireConnection implements Connection {
 
     /** Whether a failure is the end of the session: the connection's, or the server's SessionTerminated notice. */
     static boolean endsSession(Throwable failure) {
-        return failure instanceof ConnectionException || failure instanceof SessionTerminatedException;
+        return failure instanceof ConnectionException
+                || failure instanceof SessionTerminatedException
+                || failure instanceof SessionEndedException;
     }
 
     /** Makes a lease the connection's holder, as the pool leases it. */
@@ -408,7 +411,7 @@ final class WireConnection implements Connection {
             long requestId;
             try {
                 requestId = core.execute(statement.text(), statement.parameters(), executeOptions);
-            } catch (ConnectionException | SessionTerminatedException ended) {
+            } catch (ConnectionException | SessionTerminatedException | SessionEndedException ended) {
                 // Once the session ended the core refuses, unwritten, every request whose text and values it can carry.
                 if (delivery != null) {
                     delivery.refusedOnEnd = true;
@@ -1193,6 +1196,14 @@ final class WireConnection implements Connection {
         Pending overflow = null;
         for (Event event : events) {
             switch (event) {
+                case Event.ConnectRepeated repeated -> {
+                    // The Connect went again without what its server does not know: its answer is the second one's.
+                    Pending request = pending.remove(repeated.requestId());
+                    if (request != null) {
+                        request.id = repeated.repeatedAs();
+                        pending.put(request.id, request);
+                    }
+                }
                 case Event.SchemaReceived received -> {
                     Pending request = pending.get(received.requestId());
                     if (request != null) {
@@ -1395,8 +1406,8 @@ final class WireConnection implements Connection {
 
     private MnemicException closedFailure(String message) {
         MnemicException failure = core.error();
-        if (failure instanceof SessionTerminatedException terminated) {
-            return forCaller(terminated);
+        if (failure instanceof ServerException ended) {
+            return forCaller(ended);
         }
         return new ConnectionException(message, RequestOutcome.UNKNOWN, failure);
     }
@@ -1416,6 +1427,7 @@ final class WireConnection implements Connection {
             case SessionTerminatedException terminated ->
                 new SessionTerminatedException(
                         terminated.errorClass(), terminated.code(), terminated.serverMessage(), terminated);
+            case SessionEndedException ended -> new SessionEndedException(ended.reason(), ended.serverMessage(), ended);
             case ConnectionException lost -> new ConnectionException(message, lost.outcome(), lost);
             case RequestTimeoutException timedOut ->
                 new RequestTimeoutException(message, timedOut.sessionState().orElse(null), timedOut);
@@ -1452,7 +1464,7 @@ final class WireConnection implements Connection {
 
     /** A request awaiting its terminal answer, and the rows of its answer not read yet. */
     private final class Pending implements Rows.Source {
-        final long id;
+        long id;
         boolean collect;
         boolean subscribe;
         final Condition changed = lock.newCondition();

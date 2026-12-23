@@ -19,7 +19,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.math.BigDecimal;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -118,18 +117,11 @@ class SessionsOnlineTest {
         }
         Map<String, Object> fields = Kit.object(send, "fields");
         int opcode = Kit.integer(send, "opcode");
-        if (opcode == Frames.CONNECT
-                && (KIT_ROOT_PASSWORD.equals(fields.get("password")) || kitDatabase.equals(fields.get("dbName")))) {
-            String dbName = Kit.string(fields, "dbName");
-            return Frames.frame(
-                    Frames.CONNECT,
-                    Frames.connect(
-                            ((BigDecimal) fields.get("requestId")).longValueExact(),
-                            dbName.equals(kitDatabase) ? database : dbName,
-                            Kit.string(fields, "user"),
-                            KIT_ROOT_PASSWORD.equals(fields.get("password"))
-                                    ? Servers.password()
-                                    : Kit.string(fields, "password")));
+        if (opcode == Frames.CONNECT || opcode == Frames.CONNECT_WITH_SESSION_PARAMETERS) {
+            Map<String, Object> rewritten = new HashMap<>(fields);
+            rewritten.replace("password", KIT_ROOT_PASSWORD, Servers.password());
+            rewritten.replace("dbName", kitDatabase, database);
+            return Frames.frame(opcode, KitFrames.build(opcode, rewritten));
         }
         String named = "[" + kitDatabase + "]";
         if (opcode == Frames.EXECUTE_MQL && fields.get("mql") instanceof String mql && mql.contains(named)) {

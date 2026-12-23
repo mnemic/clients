@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client.testing;
 
+import io.mnemic.client.SessionParameter;
+import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.Frames;
 import java.math.BigDecimal;
@@ -9,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Frames in the kit's shape: the bodies a client builds from a frame's {@code fields}, and the comparison of a server
@@ -16,6 +19,53 @@ import java.util.Objects;
  */
 public final class KitFrames {
     private KitFrames() {}
+
+    /** The {@code answers} of an Error entry whose request asked for its commit's outcome. */
+    private static final String ANSWERS_OUTCOME = "ExecuteMql with flag 0x08";
+
+    private static final Map<String, Integer> FEATURES = Map.of(
+            "StatementDrained", ConnectRequest.STATEMENT_DRAINED,
+            "SessionEnded", ConnectRequest.SESSION_ENDED,
+            "LostTransactionRefusal", ConnectRequest.LOST_TRANSACTION_REFUSAL,
+            "StatementAnnotations", ConnectRequest.STATEMENT_ANNOTATIONS);
+
+    /**
+     * Whether the client asks for every feature an entry or a scenario {@code requires}; a name it does not know is one it
+     * does not ask for, whose entry a client passes over (the conformance page).
+     */
+    public static boolean askedFor(Map<String, Object> entry) {
+        List<?> requires = (List<?>) entry.getOrDefault("requires", List.of());
+        return requires.stream().allMatch(name -> (FEATURES.getOrDefault(name, 0) & ConnectRequest.FEATURES_READ) != 0);
+    }
+
+    /** The fields whose presence decides an entry's layout, by the request the entry says it answers. */
+    public static Map<String, Object> layout(Map<String, Object> entry) {
+        Object answers = entry.get("answers");
+        return "Connect".equals(answers)
+                ? Map.of("protocolVersion", 1)
+                : ANSWERS_OUTCOME.equals(answers) ? Map.of("outcome", 1) : Map.of();
+    }
+
+    /** What a Connect's kit fields ask for and give, its session parameters in another order, since the client orders them. */
+    public static ConnectRequest connect(Map<String, Object> fields) {
+        List<SessionParameter> parameters = new ArrayList<>();
+        if (fields.containsKey("parameters")) {
+            for (Map<String, Object> parameter : Kit.objects(fields, "parameters")) {
+                parameters.add(
+                        0,
+                        new SessionParameter(
+                                Kit.string(parameter, "name"),
+                                Kit.string(parameter, "value"),
+                                Kit.integer(parameter, "flags") == 1));
+            }
+        }
+        return new ConnectRequest(
+                Kit.string(fields, "dbName"),
+                Kit.string(fields, "user"),
+                Kit.string(fields, "password"),
+                fields.containsKey("features") ? (int) ((BigDecimal) fields.get("features")).longValueExact() : 0,
+                parameters);
+    }
 
     /** The request options an ExecuteMql's kit fields name. */
     public static Frames.ExecuteOptions options(Map<String, Object> fields) {
@@ -25,7 +75,9 @@ public final class KitFrames {
                 (Boolean) fields.getOrDefault("includeTotalCount", false),
                 (Boolean) fields.getOrDefault("readSources", false),
                 offset == null ? null : ((BigDecimal) offset).intValueExact(),
-                limit == null ? null : ((BigDecimal) limit).intValueExact());
+                limit == null ? null : ((BigDecimal) limit).intValueExact(),
+                fields.containsKey("flags") && (Kit.integer(fields, "flags") & 0x08) != 0,
+                fields.get("txId") == null ? null : UUID.fromString(Kit.string(fields, "txId")));
     }
 
     /** The parameters an ExecuteMql's kit fields name, each as the Java value that binds with its tag. */
@@ -42,12 +94,13 @@ public final class KitFrames {
     /** The body a client builds for a client frame from its kit fields. */
     public static byte[] build(int opcode, Map<String, Object> fields) {
         return switch (opcode) {
-            case Frames.CONNECT ->
-                Frames.connect(
-                        requestId(fields),
-                        Kit.string(fields, "dbName"),
-                        Kit.string(fields, "user"),
-                        Kit.string(fields, "password"));
+            case Frames.CONNECT, Frames.CONNECT_WITH_SESSION_PARAMETERS -> {
+                ConnectRequest connect = connect(fields);
+                if (Frames.connectOpcode(connect) != opcode) {
+                    throw new AssertionError("The client sends another Connect than 0x" + Integer.toHexString(opcode));
+                }
+                yield Frames.connect(requestId(fields), connect);
+            }
             case Frames.RESET_SESSION -> Frames.resetSession(requestId(fields));
             case Frames.CANCEL_REQUEST ->
                 Frames.cancelRequest(((BigDecimal) fields.get("targetRequestId")).longValueExact());
@@ -60,6 +113,19 @@ public final class KitFrames {
 
     private static long requestId(Map<String, Object> fields) {
         return ((BigDecimal) fields.get("requestId")).longValueExact();
+    }
+
+    /** The values of a StatementAnnotations as the kit's frames list them: each its name, its type and its value. */
+    public static List<Map<String, Object>> annotations(Map<String, Object> values) {
+        List<Map<String, Object>> annotations = new ArrayList<>();
+        values.forEach((name, value) -> annotations.add(Map.of(
+                "name",
+                name,
+                "type",
+                value instanceof String ? "STRING" : value instanceof Long ? "INT64" : "BOOL",
+                "value",
+                value instanceof Long number ? number.toString() : value)));
+        return annotations;
     }
 
     /** A parsed server frame's fields, named and formed as the kit's {@code fields}. */
@@ -102,12 +168,21 @@ public final class KitFrames {
                 fields.put("totalCount", Long.toString(end.totalCount()));
             }
             case Frames.ERROR -> {
-                Event.ErrorFrame error = Frames.error(payload);
+                Event.ErrorFrame error = Frames.error(payload, expected.containsKey("outcome"));
                 fields.put("requestId", error.requestId());
                 fields.put("sessionState", error.sessionState().bits());
                 fields.put("message", error.message());
                 fields.put("errorClass", error.errorClass().wireByte());
                 fields.put("code", error.code());
+                if (error.outcomeUnknown() != null) {
+                    fields.put("outcome", error.outcomeUnknown() ? 1 : 0);
+                    fields.put("txId", Objects.toString(error.txId(), null));
+                }
+            }
+            case Frames.STATEMENT_ANNOTATIONS -> {
+                Event.StatementAnnotations annotated = Frames.statementAnnotations(payload);
+                fields.put("requestId", annotated.requestId());
+                fields.put("annotations", annotations(annotated.values()));
             }
             case Frames.PONG -> fields.put("echo", Kit.hex(Frames.pong(payload).echo()));
             case Frames.CHANGE_NOTIFICATION -> {
@@ -149,6 +224,13 @@ public final class KitFrames {
                 fields.put("message", terminated.message());
                 fields.put("errorClass", terminated.errorClass().wireByte());
                 fields.put("code", terminated.code());
+            }
+            case Frames.SESSION_ENDED -> {
+                Event.SessionEnded ended = Frames.sessionEnded(payload);
+                fields.put("reason", ended.reason());
+                fields.put("message", ended.message());
+                fields.put("errorClass", ended.errorClass().wireByte());
+                fields.put("code", ended.code());
             }
             case Frames.RESULT_SCHEMA -> {
                 fields.put("requestId", Frames.requestIdOf(payload));

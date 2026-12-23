@@ -3,11 +3,15 @@ package io.mnemic.client.internal.protocol;
 
 import io.mnemic.client.ErrorClass;
 import io.mnemic.client.MqlType;
+import io.mnemic.client.SessionParameter;
 import io.mnemic.client.SessionState;
 import io.mnemic.client.SubscriptionKind;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -19,6 +23,8 @@ public final class Frames {
     public static final int CONNECT = 0x60;
     /** ResetSession, client to server. */
     public static final int RESET_SESSION = 0x61;
+    /** ConnectWithSessionParameters, client to server. */
+    public static final int CONNECT_WITH_SESSION_PARAMETERS = 0x63;
     /** CancelRequest, client to server. */
     public static final int CANCEL_REQUEST = 0x62;
     /** Ping, client to server. */
@@ -37,6 +43,8 @@ public final class Frames {
     public static final int SESSION_TERMINATED = 0x75;
     /** SubscriptionEnded, server to client. */
     public static final int SUBSCRIPTION_ENDED = 0x76;
+    /** SessionEnded, server to client. */
+    public static final int SESSION_ENDED = 0x77;
     /** Ok: Connect-Ok and Reset-Ok, server to client. */
     public static final int OK = 0x80;
     /** Error, server to client. */
@@ -49,6 +57,8 @@ public final class Frames {
     public static final int ROW = 0xA4;
     /** ResultSchema, server to client. */
     public static final int RESULT_SCHEMA = 0xA5;
+    /** StatementAnnotations, server to client. */
+    public static final int STATEMENT_ANNOTATIONS = 0xA6;
 
     /** The only protocol version. */
     public static final int PROTOCOL_VERSION = 1;
@@ -65,6 +75,12 @@ public final class Frames {
             "Seal",
             "Unseal");
 
+    private static final Pattern REASON = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
+    private static final Pattern ANNOTATION = Pattern.compile("[a-z_][a-z0-9_]{0,62}\\.[a-z_][a-z0-9_]{0,62}");
+    private static final int MAX_ANNOTATIONS = 16;
+    private static final int MAX_ANNOTATIONS_BODY = 4_096;
+    private static final int MAX_ANNOTATION_TEXT = 256;
+
     private Frames() {}
 
     /** A whole frame: the length, which counts the opcode and the body, then the opcode and the body. */
@@ -78,17 +94,34 @@ public final class Frames {
 
     // Client frames
 
+    /** The opcode of a Connect: one that gives session parameters is a ConnectWithSessionParameters. */
+    public static int connectOpcode(ConnectRequest connect) {
+        return connect.parameters().isEmpty() ? CONNECT : CONNECT_WITH_SESSION_PARAMETERS;
+    }
+
     /**
-     * A Connect's body.
+     * The body of a Connect, or of a ConnectWithSessionParameters when it gives any.
      *
      * @throws IllegalArgumentException for text strict UTF-8 cannot carry or longer than 65,535 bytes
      */
-    public static byte[] connect(long requestId, String dbName, String user, String password) {
-        WireWriter writer = new WireWriter(16 + dbName.length() + user.length() + password.length());
+    public static byte[] connect(long requestId, ConnectRequest connect) {
+        WireWriter writer = new WireWriter();
         writer.i32((int) requestId).i16(PROTOCOL_VERSION);
-        shortText(writer, dbName, "The database name");
-        shortText(writer, user, "The user name");
-        shortText(writer, password, "The password");
+        shortText(writer, connect.dbName(), "The database name");
+        shortText(writer, connect.user(), "The user name");
+        shortText(writer, connect.password(), "The password");
+        if (connect.features() != 0 || !connect.parameters().isEmpty()) {
+            // A plain Connect that asks for nothing is the one every client of the 1.0 releases sends.
+            writer.i32(connect.features());
+        }
+        if (!connect.parameters().isEmpty()) {
+            writer.i16(connect.parameters().size());
+            for (SessionParameter parameter : connect.parameters()) {
+                writer.u8(parameter.optional() ? 1 : 0);
+                shortText(writer, parameter.name(), "A session parameter's name");
+                shortText(writer, parameter.value(), "The value of the session parameter '" + parameter.name() + "'");
+            }
+        }
         return writer.toByteArray();
     }
 
@@ -121,6 +154,9 @@ public final class Frames {
         writer.i32((int) requestId).u8(options.flags());
         if (options.pageOffset() != null && options.pageLimit() != null) {
             writer.i32(options.pageOffset()).i32(options.pageLimit());
+        }
+        if (options.txId() != null) {
+            writer.guid(options.txId());
         }
         writer.i32(text.length).bytes(text);
         Parameters.writeAll(writer, parameters);
@@ -219,8 +255,18 @@ public final class Frames {
         return new Event.MqlOk(requestId, state, kind, count, message, txId, subscriptionId, subscriptionKind);
     }
 
-    /** An Error. */
+    /** An Error that answers a request which did not ask for its commit's outcome. */
     public static Event.ErrorFrame error(byte[] body) {
+        return error(body, false);
+    }
+
+    /**
+     * An Error, whose layout the request it answers decides.
+     *
+     * @param withOutcome whether that request asked for its commit's outcome; an Error that ends after its code all the
+     *     same is the answer of a server that does not know the flag, or had not read the request
+     */
+    public static Event.ErrorFrame error(byte[] body, boolean withOutcome) {
         String what = "An Error";
         WireReader reader = new WireReader(body, what);
         long requestId = reader.u32("the request identifier");
@@ -228,8 +274,16 @@ public final class Frames {
         String message = reader.textU16("the message");
         ErrorClass errorClass = errorClass(reader, what);
         String code = reader.code("the code");
+        Boolean outcomeUnknown = null;
+        UUID txId = null;
+        if (withOutcome && reader.remaining() > 0) {
+            outcomeUnknown = reader.marker("the outcome");
+            if (outcomeUnknown) {
+                txId = reader.nonzeroGuid("transaction in doubt");
+            }
+        }
         reader.finish();
-        return new Event.ErrorFrame(requestId, state, message, errorClass, code);
+        return new Event.ErrorFrame(requestId, state, message, errorClass, code, outcomeUnknown, txId);
     }
 
     /** A ResultEnd: exactly 14 bytes. */
@@ -248,6 +302,52 @@ public final class Frames {
         }
         reader.finish();
         return new Event.ResultEnd(requestId, state, outcome == 1, total);
+    }
+
+    /** A StatementAnnotations: 1 to 16 values, each named once, in at most 4,096 bytes. */
+    public static Event.StatementAnnotations statementAnnotations(byte[] body) {
+        String what = "A StatementAnnotations";
+        if (body.length > MAX_ANNOTATIONS_BODY) {
+            throw Malformed.body(what + " of " + body.length + " bytes is longer than " + MAX_ANNOTATIONS_BODY + ".");
+        }
+        WireReader reader = new WireReader(body, what);
+        long requestId = reader.u32("the request identifier");
+        int count = reader.u8("the count");
+        if (count < 1 || count > MAX_ANNOTATIONS) {
+            throw Malformed.body(what + " has " + count + " values, which are 1 to " + MAX_ANNOTATIONS + ".");
+        }
+        Map<String, Object> values = new LinkedHashMap<>();
+        for (int index = 0; index < count; index++) {
+            String name = reader.text(reader.u8("a value's name's length"), "a value's name");
+            if (!ANNOTATION.matcher(name).matches()) {
+                throw Malformed.body(what + " has a value whose name is not a namespace, a dot and a name.");
+            }
+            if (values.put(name, annotation(reader, what)) != null) {
+                throw Malformed.body(what + " names the value '" + name + "' twice.");
+            }
+        }
+        reader.finish();
+        return new Event.StatementAnnotations(requestId, Collections.unmodifiableMap(values));
+    }
+
+    private static Object annotation(WireReader reader, String what) {
+        int tag = reader.u8("a value's tag");
+        MqlType type = MqlType.ofParameterTag(tag);
+        if (type == MqlType.STRING) {
+            int length = reader.i32("a value's length");
+            if (length < 0 || length > MAX_ANNOTATION_TEXT) {
+                throw Malformed.body(
+                        what + " has a text of " + length + " bytes, which holds 0 to " + MAX_ANNOTATION_TEXT + ".");
+            }
+            return reader.text(length, "a value");
+        }
+        if (type == MqlType.INT64) {
+            return reader.i64("a value");
+        }
+        if (type == MqlType.BOOL) {
+            return reader.marker("a value");
+        }
+        throw Malformed.body(what + " has a value of the tag " + tag + ", which is no text, INT64 or flag.");
     }
 
     /** A Pong. */
@@ -371,6 +471,26 @@ public final class Frames {
         return new Event.SessionTerminated(message, errorClass, code);
     }
 
+    /** A SessionEnded, which carries only {@code Transient / SESSION_ENDED}. */
+    public static Event.SessionEnded sessionEnded(byte[] body) {
+        String what = "A SessionEnded";
+        WireReader reader = new WireReader(body, what);
+        String reason = reader.text(reader.u8("the reason's length"), "the reason");
+        if (!REASON.matcher(reason).matches()) {
+            throw Malformed.body(
+                    what + "'s reason is not 1 to 64 of the letters A to Z, digits and _ behind a letter.");
+        }
+        String message = reader.textU16("the message");
+        ErrorClass errorClass = errorClass(reader, what);
+        String code = reader.code("the code");
+        reader.finish();
+        if (errorClass != ErrorClass.TRANSIENT || !code.equals("SESSION_ENDED")) {
+            throw Malformed.body(what + " carries " + errorClass.mqlName() + "/" + code
+                    + "; it carries only Transient/SESSION_ENDED.");
+        }
+        return new Event.SessionEnded(reason, message, errorClass, code);
+    }
+
     /**
      * The options of an ExecuteMql.
      *
@@ -378,16 +498,35 @@ public final class Frames {
      * @param readSources whether the result schema carries the read sources
      * @param pageOffset the first row of the page, with {@code pageLimit}
      * @param pageLimit the rows of the page, with {@code pageOffset}
+     * @param reportCommitOutcome whether an Error answering the statement says if its failure left a commit in doubt; a
+     *     server of the 1.0 releases refuses the statement as malformed
+     * @param txId the transaction the statement commits in on its own, never the all-zero one, so the program knows it
+     *     before the commit; a session holding a transaction or a migration refuses the statement and ends that, and a
+     *     server of the 1.0 releases refuses it as malformed
      */
     public record ExecuteOptions(
             boolean includeTotalCount,
             boolean readSources,
             @Nullable Integer pageOffset,
-            @Nullable Integer pageLimit) {
+            @Nullable Integer pageLimit,
+            boolean reportCommitOutcome,
+            @Nullable UUID txId) {
+        /** The flag of a request that asks for its commit's outcome, which decides the layout of an Error answering it. */
+        static final int REPORT_COMMIT_OUTCOME = 0x08;
+
         /** No option. */
         public static final ExecuteOptions NONE = new ExecuteOptions(false, false, null, null);
 
-        /** Checks the page. */
+        /** How the statement is answered, asking nothing about its commit. */
+        public ExecuteOptions(
+                boolean includeTotalCount,
+                boolean readSources,
+                @Nullable Integer pageOffset,
+                @Nullable Integer pageLimit) {
+            this(includeTotalCount, readSources, pageOffset, pageLimit, false, null);
+        }
+
+        /** Checks the page and the transaction. */
         public ExecuteOptions {
             if ((pageOffset == null) != (pageLimit == null)) {
                 throw new IllegalArgumentException("A page has both an offset and a limit.");
@@ -398,11 +537,18 @@ public final class Frames {
             if (pageLimit != null && pageLimit < 1) {
                 throw new IllegalArgumentException("A page's limit is 1 or more, not " + pageLimit + ".");
             }
+            if (txId != null && txId.getMostSignificantBits() == 0 && txId.getLeastSignificantBits() == 0) {
+                throw new IllegalArgumentException("The transaction a statement names is not the all-zero GUID.");
+            }
         }
 
         /** The flags byte. */
         public int flags() {
-            return (includeTotalCount ? 0x01 : 0) | (readSources ? 0x02 : 0) | (pageOffset != null ? 0x04 : 0);
+            return (includeTotalCount ? 0x01 : 0)
+                    | (readSources ? 0x02 : 0)
+                    | (pageOffset != null ? 0x04 : 0)
+                    | (reportCommitOutcome ? REPORT_COMMIT_OUTCOME : 0)
+                    | (txId != null ? 0x10 : 0);
         }
     }
 }

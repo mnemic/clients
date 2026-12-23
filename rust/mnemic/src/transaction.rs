@@ -195,9 +195,9 @@ pub(crate) fn after_failure(failure: &Error, commit_written: bool, cleanup_faile
         return Next::Stop;
     }
     if failure.ended_connection() {
-        // A SessionTerminated fails a COMMIT the session never started; any other end after the COMMIT was written
+        // The notice that ends a session fails a COMMIT the session never started; any other end after the COMMIT was written
         // leaves its outcome unknown.
-        let terminated = matches!(failure, Error::Server(_));
+        let terminated = matches!(failure, Error::Server(_) | Error::SessionEnded(_));
         return if !commit_written || terminated { Next::RetryElsewhere } else { Next::Stop };
     }
     if failure.is_retryable() { Next::Retry } else { Next::Stop }

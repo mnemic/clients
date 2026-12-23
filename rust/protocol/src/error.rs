@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::values::Uuid;
+
 /// The rule a malformed server frame broke, in the conformance kit's terms (`conformance.md#outcomes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultCategory {
@@ -240,7 +242,11 @@ pub struct ServerError {
     code: String,
     message: String,
     session_state: Option<SessionState>,
+    in_doubt: Option<Uuid>,
 }
+
+/// The server's code for a commit whose outcome it cannot know.
+pub const COMMIT_OUTCOME_UNKNOWN: &str = "COMMIT_OUTCOME_UNKNOWN";
 
 impl ServerError {
     /// An error of `class` and `code`, with its message and, for an Error frame, the session state it carried.
@@ -251,7 +257,21 @@ impl ServerError {
         message: impl Into<String>,
         session_state: Option<SessionState>,
     ) -> Self {
-        Self { class, code: code.into(), message: message.into(), session_state }
+        Self { class, code: code.into(), message: message.into(), session_state, in_doubt: None }
+    }
+
+    /// The error naming the transaction whose commit it leaves in doubt.
+    #[must_use]
+    pub fn with_transaction_in_doubt(mut self, transaction: Uuid) -> Self {
+        self.in_doubt = Some(transaction);
+        self
+    }
+
+    /// The transaction that may have committed all the same, for an error that leaves a commit in doubt
+    /// (`conventions.md#unknown-commit-outcomes`): running the work again could apply it twice.
+    #[must_use]
+    pub fn transaction_in_doubt(&self) -> Option<Uuid> {
+        self.in_doubt
     }
 
     /// The error's class.
@@ -278,10 +298,24 @@ impl ServerError {
         self.session_state
     }
 
-    /// Whether the error's class is one a retried transaction runs again on.
+    /// Whether the error's class is one a retried transaction runs again on; never one that leaves a commit in doubt,
+    /// whatever its class.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        self.class.is_retryable()
+        self.class.is_retryable() && self.in_doubt.is_none() && self.code != COMMIT_OUTCOME_UNKNOWN
+    }
+
+    /// Whether the error, answering a request its caller cancelled, is that cancellation
+    /// (`conventions.md#cancellation`): one of class `Cancellation`, and the retryable answer of a drain or of a
+    /// catalog publication that stopped the statement as its caller cancelled it, which left no outcome of its own
+    /// either. One that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
+    #[must_use]
+    pub fn answers_cancellation(&self) -> bool {
+        self.in_doubt.is_none()
+            && self.code != COMMIT_OUTCOME_UNKNOWN
+            && (self.class == ErrorClass::Cancellation
+                || self.code == "STATEMENT_DRAINED"
+                || self.code == "CATALOG_PUBLICATION_RETRY")
     }
 }
 

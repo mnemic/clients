@@ -340,7 +340,7 @@ fn server_error_of(class: u8, code: &str) -> mnemic::ServerError {
     body.push(class);
     body.push(u8::try_from(code.len()).unwrap());
     body.extend_from_slice(code.as_bytes());
-    mnemic::protocol::ErrorFrame::parse(&body).unwrap().to_error()
+    mnemic::protocol::ErrorFrame::parse(&body, false).unwrap().to_error()
 }
 
 /// The classes of an error the work returns of its own, with no statement failed, and how many runs it makes: one of

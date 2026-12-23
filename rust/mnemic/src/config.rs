@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mnemic_protocol::{Connect, Features};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
@@ -479,6 +480,18 @@ impl Config {
     #[must_use]
     pub fn is_tls(&self) -> bool {
         self.tls
+    }
+
+    /// The `Connect` the configuration sends, which asks for no feature.
+    pub(crate) fn connect(&self) -> Connect {
+        Connect {
+            features: Features::NONE,
+            ..Connect::new(
+                self.database.as_str(),
+                self.user.as_deref().unwrap_or(""),
+                self.password.as_deref().unwrap_or(""),
+            )
+        }
     }
 
     /// The same server and user, bound to `database`; empty or white space opens a server-level connection.

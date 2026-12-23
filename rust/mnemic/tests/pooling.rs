@@ -403,7 +403,7 @@ fn conflict_elsewhere() -> Error {
     body.push(2);
     body.push(15);
     body.extend_from_slice(b"TX_CONFLICT_FWW");
-    Error::Server(mnemic::protocol::ErrorFrame::parse(&body).unwrap().to_error())
+    Error::Server(mnemic::protocol::ErrorFrame::parse(&body, false).unwrap().to_error())
 }
 
 /// Two attempts on one connection whose work fails of its own before sending anything the first time: that attempt is

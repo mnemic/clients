@@ -555,8 +555,7 @@ impl Connection {
                 )
             })?;
         let handle = Arc::new(Handle { inner });
-        let (user, password) = (config.user.as_deref().unwrap_or(""), config.password.as_deref().unwrap_or(""));
-        let id = handle.inner.with(|s, _| s.connect(&config.database, user, password))?;
+        let id = handle.inner.with(|s, _| s.connect(&config.connect()))?;
         let deadline = Instant::now() + config.connect_answer_timeout;
         match handle.inner.wait(Some(deadline), |s| s.poll_answer(id, None)) {
             Some(Ok(_)) => Ok(Self { handle }),

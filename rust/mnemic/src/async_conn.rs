@@ -471,8 +471,7 @@ impl Connection {
             None => spawn(tcp, &shared),
         }
         let handle = Arc::new(Handle { shared });
-        let (user, password) = (config.user.as_deref().unwrap_or(""), config.password.as_deref().unwrap_or(""));
-        let id = handle.shared.with(|s, _| s.connect(&config.database, user, password))?;
+        let id = handle.shared.with(|s, _| s.connect(&config.connect()))?;
         tokio::time::timeout(config.connect_answer_timeout, Answer::new(&handle.shared, id))
             .await
             .map_err(|_| timed_out(config, "the Connect's answer", config.connect_answer_timeout))?

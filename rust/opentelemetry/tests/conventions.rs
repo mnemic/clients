@@ -57,7 +57,7 @@ fn conflict() -> mnemic::Error {
     body.push(2);
     body.push(15);
     body.extend_from_slice(b"TX_CONFLICT_FWW");
-    mnemic::Error::Server(mnemic::protocol::ErrorFrame::parse(&body).unwrap().to_error())
+    mnemic::Error::Server(mnemic::protocol::ErrorFrame::parse(&body, false).unwrap().to_error())
 }
 
 #[test]

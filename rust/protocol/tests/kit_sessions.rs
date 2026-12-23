@@ -10,7 +10,7 @@ fn every_scenario_replays_against_the_core() {
     let (_, scenarios) = sessions();
     let mut replayed = 0;
     let mut failures = Vec::new();
-    for scenario in scenarios.iter().filter(|s| !s.has_raw_step()) {
+    for scenario in scenarios.iter().filter(|s| !s.has_raw_step() && s.asked_for) {
         replayed += 1;
         match replay_offline(scenario) {
             Err(e) => failures.push(format!("{}: {e}", scenario.name)),

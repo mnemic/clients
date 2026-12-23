@@ -12,7 +12,7 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use mnemic_protocol::{
-    Cancel, CommandError, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param, Parameter, Phase,
+    Cancel, CommandError, Connect, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param, Parameter, Phase,
     RequestOptions, ResetOk, ResultEnd, ResultSchema, Row as CoreRow, ServerError, SessionState, Value,
 };
 
@@ -122,6 +122,8 @@ pub(crate) struct Session {
     /// either (`conventions.md#retrying-transactions`). It holds no more than the requests queued when the connection
     /// ended, once.
     unwritten: HashSet<u32>,
+    /// The `Connect` the core sent again without what its server does not know, and the one its caller awaits.
+    repeated: Option<(u32, u32)>,
 }
 
 fn outcome(written: bool) -> RequestOutcome {
@@ -157,6 +159,7 @@ impl Session {
             grace_lapsed: false,
             idle_waker: None,
             unwritten: HashSet::new(),
+            repeated: None,
         }
     }
 
@@ -261,6 +264,7 @@ impl Session {
             }),
             Failure::Fault(fault) => Error::Protocol(ProtocolFault { fault: fault.clone(), outcome: Some(outcome) }),
             Failure::Terminated(error) => Error::Server(error.clone()),
+            Failure::Ended(ended) => Error::SessionEnded(ended.clone()),
             Failure::StreamEnded => {
                 Error::connection("the server closed the connection before the answer arrived", outcome)
             }
@@ -292,8 +296,8 @@ impl Session {
     }
 
     /// Sends a `Connect` and returns its identifier.
-    pub(crate) fn connect(&mut self, database: &str, user: &str, password: &str) -> Result<u32> {
-        let id = self.core.connect(database, user, password).map_err(|e| self.refusal(e))?;
+    pub(crate) fn connect(&mut self, connect: &Connect) -> Result<u32> {
+        let id = self.core.connect(connect).map_err(|e| self.refusal(e))?;
         self.slots.insert(id, Slot::default());
         self.dispatch(Instant::now());
         Ok(id)
@@ -681,7 +685,13 @@ impl Session {
         }
     }
 
+    /// The identifier a request's caller awaits it under: a `Connect` sent again answers the one it was sent for.
+    fn asked_as(&self, id: u32) -> u32 {
+        self.repeated.filter(|(repeated_as, _)| *repeated_as == id).map_or(id, |(_, asked_as)| asked_as)
+    }
+
     fn settle(&mut self, id: u32, terminal: Result<Terminal>) {
+        let id = self.asked_as(id);
         let Some(slot) = self.slots.get_mut(&id) else {
             return;
         };
@@ -711,6 +721,9 @@ impl Session {
                     // The heartbeat starts once a Connect succeeded.
                     self.timers_changed = true;
                     self.settle(ok.request_id, Ok(Terminal::Connected));
+                }
+                Event::ConnectRepeated { request_id, repeated_as } => {
+                    self.repeated = Some((repeated_as, self.asked_as(request_id)));
                 }
                 Event::ResetOk(ok) => self.settle(ok.request_id, Ok(Terminal::Reset(ok))),
                 Event::Schema { request_id, schema } => {
@@ -820,7 +833,9 @@ impl Session {
                 }
                 // The connection's end fails its requests through RequestFailed and its subscriptions through
                 // RouteDropped; the schema level is the core's.
-                Event::SessionTerminated(_)
+                Event::Annotations(_)
+                | Event::SessionTerminated(_)
+                | Event::SessionEnded(_)
                 | Event::Faulted(_)
                 | Event::Closed(_)
                 | Event::StreamEnded
@@ -912,7 +927,7 @@ impl Session {
 mod tests {
     use std::time::Instant;
 
-    use mnemic_protocol::{Connection as Core, Options};
+    use mnemic_protocol::{Connect, Connection as Core, Options};
 
     use super::Session;
     use crate::config::Config;
@@ -927,7 +942,7 @@ mod tests {
         let now = Instant::now();
         let mut session = Session::new(&Config::parse("tcp://app:secret@127.0.0.1:5150/shop").unwrap(), now);
         session.core = Core::new(Options { first_request_id: u32::MAX, ..Options::default() });
-        let id = session.connect("shop", "app", "secret").unwrap();
+        let id = session.connect(&Connect::new("shop", "app", "secret")).unwrap();
         let mut ok = vec![0x80];
         ok.extend_from_slice(&id.to_le_bytes());
         ok.extend_from_slice(&1i32.to_le_bytes());

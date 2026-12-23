@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mnemic_protocol::{
-    Cancel, Connection, Decimal, Event, ExecuteMql, Failure, Field, FieldFlags, Key, Options, Page, Param, Parameter,
-    RequestOptions, ResultKind, ResultSchema, Row, Type, Value,
+    AnnotationValue, Cancel, CommitOutcome, Connect, Connection, Decimal, Event, ExecuteMql, Failure, Features, Field,
+    FieldFlags, Key, Options, Page, Param, Parameter, RequestOptions, ResultKind, ResultSchema, Row, SessionEnded,
+    SessionParameter, Type, Value,
 };
 pub use serde_json::Value as Json;
 use serde_json::json;
@@ -396,7 +397,59 @@ pub fn options_of(fields: &Json) -> RequestOptions {
         include_total_count: fields["includeTotalCount"] == json!(true),
         read_sources: fields["readSources"] == json!(true),
         page,
+        report_commit_outcome: fields.get("flags").is_some_and(|flags| int_of(flags) & 0x08 != 0),
+        transaction_id: fields.get("txId").filter(|v| !v.is_null()).map(|v| str_of(v).parse().expect("txId")),
     }
+}
+
+/// The features the client asks for by the names an entry or a scenario `requires` them by.
+const FEATURES: [(&str, Features); 4] = [
+    ("StatementDrained", Features::STATEMENT_DRAINED),
+    ("SessionEnded", Features::SESSION_ENDED),
+    ("LostTransactionRefusal", Features::LOST_TRANSACTION_REFUSAL),
+    ("StatementAnnotations", Features::STATEMENT_ANNOTATIONS),
+];
+
+/// Whether the client asks for every feature an entry or a scenario requires; a name it does not know is one it does not
+/// ask for, whose entry a client passes over (`conformance.md`).
+pub fn asked_for(entry: &Json) -> bool {
+    entry["requires"].as_array().is_none_or(|names| {
+        names.iter().all(|name| {
+            FEATURES.iter().any(|(known, feature)| *known == str_of(name) && Features::READ.contains(*feature))
+        })
+    })
+}
+
+/// What a `Connect`'s fields ask for and give, its session parameters in another order, since the client orders them.
+pub fn connect_of(fields: &Json) -> Connect {
+    let features = fields.get("features").map_or(0, |f| u32::try_from(int_of(f)).expect("features"));
+    let given = fields.get("parameters").and_then(Json::as_array).into_iter().flatten().rev();
+    let parameters = given
+        .map(|p| SessionParameter {
+            name: str_of(&p["name"]).to_owned(),
+            value: str_of(&p["value"]).to_owned(),
+            optional: int_of(&p["flags"]) == 1,
+        })
+        .collect();
+    Connect {
+        features: Features::from_bits(features),
+        parameters,
+        ..Connect::new(str_of(&fields["dbName"]), str_of(&fields["user"]), str_of(&fields["password"]))
+    }
+}
+
+/// A `StatementAnnotations`' values as `frames.json` lists them: each its name, its type and its value.
+pub fn annotations_json(annotations: &[(String, AnnotationValue)]) -> Vec<Json> {
+    let typed = |value: &AnnotationValue| match value {
+        AnnotationValue::Text(text) => ("STRING", json!(text)),
+        AnnotationValue::Int(int) => ("INT64", json!(int.to_string())),
+        AnnotationValue::Bool(flag) => ("BOOL", json!(flag)),
+    };
+    let entry = |(name, value): &(String, AnnotationValue)| {
+        let (kind, value) = typed(value);
+        json!({"name": name, "type": kind, "value": value})
+    };
+    annotations.iter().map(entry).collect()
 }
 
 /// The parameters a list of `name`, `type` and `value` entries binds.
@@ -448,6 +501,8 @@ pub struct Scenario {
     pub name: String,
     pub kind: String,
     pub gate: Option<String>,
+    /// Whether the client asks for every feature the scenario requires.
+    pub asked_for: bool,
     pub varies: Vec<String>,
     pub steps: Vec<Step>,
 }
@@ -493,6 +548,7 @@ fn scenario_of(s: &Json) -> Scenario {
         name: str_of(&s["name"]).to_owned(),
         kind: str_of(&s["kind"]).to_owned(),
         gate: s.get("gate").and_then(Json::as_str).map(str::to_owned),
+        asked_for: asked_for(s),
         varies: s["varies"].as_array().map(|v| v.iter().map(|p| str_of(p).to_owned()).collect()).unwrap_or_default(),
         steps,
     }
@@ -511,11 +567,28 @@ pub struct Reached {
 #[derive(Default)]
 pub struct Recorder {
     rows: HashMap<u32, (Arc<ResultSchema>, Vec<Row>)>,
+    /// The values of a `StatementAnnotations`, until the answer it came before.
+    annotations: HashMap<u32, Json>,
+    /// Whether the core sent a `Connect` on its own in place of a refused one, which the next send step is.
+    repeated: bool,
 }
 
 impl Recorder {
-    #[allow(clippy::too_many_lines)]
+    /// The outcome an event amounts to, with the values that came before it when it is an answer's.
     pub fn outcome(&mut self, connection: u32, event: Event) -> Option<Reached> {
+        let mut reached = self.reached(connection, event)?;
+        if reached.json.get("sessionState").is_some()
+            && let Some(annotations) = u32::try_from(reached.json["answer"].as_u64().unwrap_or(0))
+                .ok()
+                .and_then(|id| self.annotations.remove(&id))
+        {
+            reached.json["annotations"] = annotations;
+        }
+        Some(reached)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn reached(&mut self, connection: u32, event: Event) -> Option<Reached> {
         let reached = |json: Json| Some(Reached { connection, json, rows: None });
         match event {
             Event::ConnectOk(ok) => reached(json!({
@@ -533,6 +606,18 @@ impl Recorder {
                 if let Some((_, rows)) = self.rows.get_mut(&request_id) {
                     rows.push(row);
                 }
+                None
+            }
+            Event::ConnectRepeated { .. } => {
+                self.repeated = true;
+                None
+            }
+            Event::Annotations(annotated) => {
+                let by_name = annotations_json(&annotated.annotations)
+                    .into_iter()
+                    .map(|a| (str_of(&a["name"]).to_owned(), json!({"type": a["type"], "value": a["value"]})))
+                    .collect();
+                self.annotations.insert(annotated.request_id, Json::Object(by_name));
                 None
             }
             Event::ResultEnd { end, cancelled } => {
@@ -581,7 +666,7 @@ impl Recorder {
             Event::RequestFailed { request_id, failure, written } => {
                 self.rows.remove(&request_id);
                 match failure {
-                    Failure::Terminated(error) => reached(json!({
+                    Failure::Terminated(error) | Failure::Ended(SessionEnded { error, .. }) => reached(json!({
                         "answer": request_id, "result": "error", "errorClass": error.class().as_byte(),
                         "code": error.code(),
                     })),
@@ -613,6 +698,9 @@ impl Recorder {
             Event::SchemaChanged(c) => reached(json!({"pushed": "SchemaChanged", "schemaLevel": c.schema_level})),
             Event::SessionTerminated(t) => reached(json!({
                 "terminated": true, "errorClass": t.error.class().as_byte(), "code": t.error.code(),
+            })),
+            Event::SessionEnded(e) => reached(json!({
+                "terminated": true, "errorClass": e.error.class().as_byte(), "code": e.error.code(), "reason": e.reason,
             })),
             Event::Faulted(fault) => reached(json!({"fault": fault.category().as_str()})),
             Event::StreamEnded => reached(json!({"closed": true})),
@@ -661,9 +749,7 @@ fn issue(core: &mut Connection, frame: &Json) -> Result<bool, String> {
     let fields = &frame["fields"];
     let opcode = int_of(&frame["opcode"]);
     let result = match opcode {
-        0x60 => {
-            core.connect(str_of(&fields["dbName"]), str_of(&fields["user"]), str_of(&fields["password"])).map(|_| true)
-        }
+        0x60 | 0x63 => core.connect(&connect_of(fields)).map(|_| true),
         0x61 => core.reset().map(|_| true),
         0xA0 => core.execute(&execute_of(fields)).map(|_| true),
         0x62 => {
@@ -705,8 +791,12 @@ pub fn replay_offline(scenario: &Scenario) -> Result<Vec<usize>, String> {
         });
         match &step.kind {
             StepKind::Send { frame, .. } => {
-                c.core.take_outgoing();
-                if issue(&mut c.core, frame)? {
+                // The Connect the core sent on its own in place of a refused one is written, not issued.
+                let repeated = std::mem::take(&mut c.recorder.repeated);
+                if !repeated {
+                    c.core.take_outgoing();
+                }
+                if repeated || issue(&mut c.core, frame)? {
                     let got = to_hex(&c.core.take_outgoing());
                     let want = to_hex(&wire(frame));
                     if got != want {
@@ -738,12 +828,13 @@ pub fn replay_offline(scenario: &Scenario) -> Result<Vec<usize>, String> {
     Ok(not_issued)
 }
 
-/// A server frame's fields in `frames.json`'s form; `connect_ok` tells a Connect-Ok from a Reset-Ok.
+/// A server frame's fields in `frames.json`'s form; `connect_ok` tells a Connect-Ok from a Reset-Ok, and
+/// `asked_outcome` whether an Error answers a request that asked for its commit's outcome.
 #[allow(clippy::too_many_lines)]
-pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool) -> Result<Json, String> {
+pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool, asked_outcome: bool) -> Result<Json, String> {
     use mnemic_protocol::{
         ChangeNotification, ConnectOk, ErrorFrame, MqlOk, PluginNotification, Pong, ResetOk, ResultEnd, SchemaChanged,
-        SessionTerminated, SubscriptionEnded,
+        SessionTerminated, StatementAnnotations, SubscriptionEnded,
     };
     let e = |e: mnemic_protocol::ProtocolError| e.to_string();
     let request_id = || -> Result<u32, String> {
@@ -762,11 +853,20 @@ pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool) -> Result<Jso
             json!({"requestId": f.request_id, "schemaLevel": f.schema_level})
         }
         0x81 => {
-            let f = ErrorFrame::parse(payload).map_err(e)?;
-            json!({
+            let f = ErrorFrame::parse(payload, asked_outcome).map_err(e)?;
+            let mut fields = json!({
                 "requestId": f.request_id, "sessionState": f.session_state.bits(), "message": f.message,
                 "errorClass": f.class.as_byte(), "code": f.code,
-            })
+            });
+            if let Some(commit) = f.commit {
+                let (outcome, transaction) = match commit {
+                    CommitOutcome::Known => (0, None),
+                    CommitOutcome::InDoubt(transaction) => (1, Some(transaction.to_string())),
+                };
+                fields["outcome"] = json!(outcome);
+                fields["txId"] = json!(transaction);
+            }
+            fields
         }
         0xA2 => {
             let f = ResultEnd::parse(payload).map_err(e)?;
@@ -820,6 +920,17 @@ pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool) -> Result<Jso
         0x75 => {
             let f = SessionTerminated::parse(payload).map_err(e)?;
             json!({"message": f.error.message(), "errorClass": f.error.class().as_byte(), "code": f.error.code()})
+        }
+        0x77 => {
+            let f = SessionEnded::parse(payload).map_err(e)?;
+            json!({
+                "reason": f.reason, "message": f.error.message(), "errorClass": f.error.class().as_byte(),
+                "code": f.error.code(),
+            })
+        }
+        0xA6 => {
+            let f = StatementAnnotations::parse(payload).map_err(e)?;
+            json!({"requestId": f.request_id, "annotations": annotations_json(&f.annotations)})
         }
         0xA5 => json!({"requestId": request_id()?, "schema": to_hex(&payload[4..])}),
         0xA4 => json!({"requestId": request_id()?, "row": to_hex(&payload[4..])}),

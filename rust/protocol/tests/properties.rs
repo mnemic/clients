@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use mnemic_kit::{StepKind, from_hex, read, sessions, str_of, wire};
 use mnemic_protocol::{
-    ChangeNotification, ConnectOk, Connection, DateOnly, DateTime, Decimal, ErrorFrame, MAX_TICKS, MqlOk, Param,
-    PluginNotification, Pong, ResetOk, ResultEnd, RowDecoder, Scanner, SchemaChanged, SessionTerminated,
-    SubscriptionEnded, TICKS_PER_DAY, TimeOnly, Uuid, decode_result_schema, fold_case, is_blank, read_name, same_name,
-    write_name,
+    ChangeNotification, Connect, ConnectOk, Connection, DateOnly, DateTime, Decimal, ErrorFrame, Event, MAX_TICKS,
+    MqlOk, Param, PluginNotification, Pong, ResetOk, ResultEnd, RowDecoder, Scanner, SchemaChanged, SessionEnded,
+    SessionTerminated, StatementAnnotations, SubscriptionEnded, TICKS_PER_DAY, TimeOnly, Uuid, decode_result_schema,
+    fold_case, is_blank, read_name, same_name, write_name,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -33,7 +33,10 @@ fn kit_results() -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 fn parse_every_frame(opcode: u8, body: &[u8]) {
     let _ = ConnectOk::parse(body);
     let _ = ResetOk::parse(body);
-    let _ = ErrorFrame::parse(body);
+    let _ = ErrorFrame::parse(body, false);
+    let _ = ErrorFrame::parse(body, true);
+    let _ = SessionEnded::parse(body);
+    let _ = StatementAnnotations::parse(body);
     let _ = ResultEnd::parse(body);
     let _ = MqlOk::parse(body);
     let _ = Pong::parse(body);
@@ -48,7 +51,7 @@ fn parse_every_frame(opcode: u8, body: &[u8]) {
 
 fn connected() -> Connection {
     let mut core = Connection::default();
-    core.connect("shop", "sa", "pw").expect("connect");
+    core.connect(&Connect::new("shop", "sa", "pw")).expect("connect");
     core.take_outgoing();
     // Connect-Ok of request 1, schema level 1, server version "v".
     let mut frame = vec![0x0F, 0, 0, 0, 0x80, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, b'v'];
@@ -263,7 +266,9 @@ proptest! {
                     StepKind::Send { frame, .. } => {
                         let fields = &frame["fields"];
                         let _ = match mnemic_kit::int_of(&frame["opcode"]) {
-                            0x60 => core.connect(str_of(&fields["dbName"]), str_of(&fields["user"]), str_of(&fields["password"])).map(drop),
+                            // The core sent this Connect on its own in place of the one the server refused.
+                            0x60 | 0x63 if events.iter().any(|e| matches!(e, Event::ConnectRepeated { .. })) => Ok(()),
+                            0x60 | 0x63 => core.connect(&mnemic_kit::connect_of(fields)).map(drop),
                             0x61 => core.reset().map(drop),
                             0xA0 => core.execute(&mnemic_kit::execute_of(fields)).map(drop),
                             0x62 => core.cancel(u32::try_from(mnemic_kit::int_of(&fields["targetRequestId"])).expect("id")).map(drop),

@@ -6,11 +6,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::connect::{Connect, Features};
 use crate::error::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionState, ValueError};
 use crate::frames::{
     ChangeNotification, ConnectOk, ErrorFrame, ExecuteMql, MAX_PING_ECHO, MqlOk, PluginNotification, Pong, ResetOk,
-    ResultEnd, SchemaChanged, SessionTerminated, SubscriptionEnded, SubscriptionKind, encode_cancel, encode_connect,
-    encode_execute, encode_ping, encode_reset,
+    ResultEnd, SchemaChanged, SessionEnded, SessionTerminated, StatementAnnotations, SubscriptionEnded,
+    SubscriptionKind, connect_body, encode_cancel, encode_connect, encode_execute, encode_ping, encode_reset,
 };
 use crate::framing::{FrameReader, MAX_FRAME_LENGTH, MAX_FRAME_LENGTH_BEFORE_CONNECT, Opcode};
 use crate::rows::{Row, RowDecoder};
@@ -29,7 +30,7 @@ pub enum Phase {
     Unauthenticated,
     /// The connection serves statements.
     Ready,
-    /// The server ended the session with `SessionTerminated`.
+    /// The server ended the session with `SessionTerminated` or `SessionEnded`.
     Terminated,
     /// The server broke the protocol.
     Faulted,
@@ -86,6 +87,9 @@ pub enum Failure {
     Fault(ProtocolError),
     /// The server ended the session with `SessionTerminated`.
     Terminated(ServerError),
+    /// A server plugin ended the session with `SessionEnded`, for a reason of its own, once it ran no request: none of
+    /// the requests it fails ran.
+    Ended(SessionEnded),
     /// The server's stream ended.
     StreamEnded,
     /// The transport failed, for the reason given.
@@ -102,6 +106,7 @@ impl fmt::Display for Failure {
             Self::Withdrawn => f.write_str("the statement was withdrawn before it was written"),
             Self::Fault(fault) => write!(f, "the connection faulted: {fault}"),
             Self::Terminated(error) => write!(f, "the server ended the session: {error}"),
+            Self::Ended(ended) => write!(f, "the server ended the session: {} ({})", ended.error, ended.reason),
             Self::StreamEnded => f.write_str("the server closed the connection"),
             Self::Lost(reason) => write!(f, "the connection failed: {reason}"),
             Self::Closed(None) => f.write_str("the connection was closed"),
@@ -166,6 +171,14 @@ pub enum Cancel {
 pub enum Event {
     /// The answer to a `Connect`: the connection is authenticated and bound.
     ConnectOk(ConnectOk),
+    /// The server refused the `Connect` `request_id` for something it does not know, so the connection sent it again
+    /// without that, as the request `repeated_as`, whose answer is the `Connect`'s.
+    ConnectRepeated {
+        /// The refused `Connect`.
+        request_id: u32,
+        /// The `Connect` in its place.
+        repeated_as: u32,
+    },
     /// The answer to a `ResetSession`.
     ResetOk(ResetOk),
     /// The `ResultSchema` that opens an answer with rows.
@@ -194,12 +207,14 @@ pub enum Event {
     },
     /// The `MqlOk` that settles an answer without rows; a write that completed, cancelled or not.
     MqlOk(MqlOk),
+    /// The values server plugins set on a statement's answer, right before the event that settles it.
+    Annotations(StatementAnnotations),
     /// The `Error` that settles a request.
     Error {
         /// The frame.
         frame: ErrorFrame,
-        /// Set when the request was cancelled and the error is of class `Cancellation`, which the cancellation table
-        /// reports as cancellation.
+        /// Set when the request was cancelled and the error answers that cancellation
+        /// ([`ServerError::answers_cancellation`]).
         cancelled: bool,
     },
     /// A request that will get no answer.
@@ -223,12 +238,14 @@ pub enum Event {
     SchemaChanged(SchemaChanged),
     /// The server ended the session; every request awaiting its answer failed with it.
     SessionTerminated(SessionTerminated),
+    /// A server plugin ended the session; every request awaiting its answer failed with it.
+    SessionEnded(SessionEnded),
     /// The server broke the protocol; every request awaiting its answer failed with it.
     Faulted(ProtocolError),
     /// The connection closed itself, sending nothing more, as it does after a refused `ResetSession`: every request
     /// awaiting its answer failed with it, and the transport ends its side of the stream.
     Closed(Failure),
-    /// The server's stream ended at a frame boundary, other than after `SessionTerminated`.
+    /// The server's stream ended at a frame boundary, other than after the notice that ended the session.
     StreamEnded,
     /// A subscription the connection stopped routing without a `SubscriptionEnded`: `failure` is `None` when the
     /// application ended it, by a reset, a rebinding `Connect` or closing the connection, and otherwise the failure
@@ -261,13 +278,20 @@ impl Default for Options {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct Request {
     id: u32,
     kind: RequestKind,
     frame: Vec<u8>,
     size: usize,
-    database: String,
+    /// What a `Connect` carries, kept until its answer, since it may go again without something its server does not
+    /// know.
+    connect: Option<Connect>,
     total_count: bool,
+    /// Whether the request asked for its commit's outcome, which decides the layout of an `Error` answering it.
+    commit_outcome: bool,
+    /// Whether the answer's `StatementAnnotations` was read, behind which only its terminal frame comes.
+    annotated: bool,
     cancel_sent: bool,
     decoder: Option<RowDecoder>,
 }
@@ -302,6 +326,7 @@ struct Machine {
     database: String,
     schema_level: i32,
     server_version: String,
+    features: Features,
     session_state: SessionState,
     holds_state: bool,
     reusable: bool,
@@ -342,6 +367,7 @@ impl Connection {
                 database: String::new(),
                 schema_level: 0,
                 server_version: String::new(),
+                features: Features::NONE,
                 session_state: SessionState::NONE,
                 holds_state: false,
                 reusable: true,
@@ -387,6 +413,12 @@ impl Connection {
     #[must_use]
     pub fn server_version(&self) -> &str {
         &self.state.server_version
+    }
+
+    /// The features the last successful `Connect` asked for: none once a server refused them and it went without them.
+    #[must_use]
+    pub fn features(&self) -> Features {
+        self.state.features
     }
 
     /// The session-state byte of the last terminal answer, none after a successful `Connect` or `ResetSession`.
@@ -448,7 +480,7 @@ impl Connection {
         &self.state.routes
     }
 
-    /// Why the connection stopped serving, once it has: after `SessionTerminated` the notice, whatever ends the
+    /// Why the connection stopped serving, once it has: after `SessionTerminated` or `SessionEnded` the notice, whatever ends the
     /// connection after it, so every later request fails with the notice's error (`connection.md#session-termination`).
     #[must_use]
     pub fn failure(&self) -> Option<&Failure> {
@@ -482,14 +514,24 @@ impl Connection {
         self.state.events.drain(..).collect()
     }
 
+    /// Refuses a `Connect` as [`connect`](Self::connect) refuses it on a new connection, so a client refuses it before
+    /// it opens a socket.
+    pub fn check(connect: &Connect) -> Result<(), CommandError> {
+        let length = connect_body(1, connect).map_err(CommandError::Invalid)?.len() + 1;
+        if length > MAX_FRAME_LENGTH_BEFORE_CONNECT {
+            return Err(written_frame_too_long(length, MAX_FRAME_LENGTH_BEFORE_CONNECT));
+        }
+        Ok(())
+    }
+
     /// Sends a `Connect`, the first request of a connection or a rebinding one later, and returns its identifier. An
-    /// empty or white-space database opens a server-level connection.
-    pub fn connect(&mut self, database: &str, user: &str, password: &str) -> Result<u32, CommandError> {
+    /// empty or white-space database opens a server-level connection. One that asks for or gives something its server
+    /// does not know goes again without it, as [`Event::ConnectRepeated`] says.
+    pub fn connect(&mut self, connect: &Connect) -> Result<u32, CommandError> {
         self.state.submit(
             RequestKind::Connect,
-            |out, id| encode_connect(out, id, database, user, password),
-            database,
-            false,
+            |out, id| encode_connect(out, id, connect),
+            Asked { connect: Some(connect.clone()), ..Asked::default() },
         )
     }
 
@@ -501,8 +543,7 @@ impl Connection {
                 encode_reset(out, id);
                 Ok(())
             },
-            "",
-            false,
+            Asked::default(),
         )
     }
 
@@ -515,8 +556,11 @@ impl Connection {
         self.state.submit(
             RequestKind::Execute,
             |out, id| encode_execute(out, id, request),
-            "",
-            request.options.include_total_count,
+            Asked {
+                connect: None,
+                total_count: request.options.include_total_count,
+                commit_outcome: request.options.report_commit_outcome,
+            },
         )
     }
 
@@ -612,8 +656,8 @@ impl Connection {
         self.framer.buffered()
     }
 
-    /// Takes the end of the server's stream: a framing fault inside a frame; after `SessionTerminated` the expected
-    /// end; otherwise every request awaiting its answer fails, its outcome unknown when it was written.
+    /// Takes the end of the server's stream: a framing fault inside a frame; after the notice that ended the session the
+    /// expected end; otherwise every request awaiting its answer fails, its outcome unknown when it was written.
     pub fn receive_end(&mut self) {
         let state = &mut self.state;
         if state.stopped() {
@@ -634,8 +678,8 @@ impl Connection {
         state.events.push_back(Event::StreamEnded);
     }
 
-    /// Takes a failure of the transport: the stream can no longer be read or written. After `SessionTerminated`, which
-    /// failed everything awaiting its answer, the notice stays what every later request fails with.
+    /// Takes a failure of the transport: the stream can no longer be read or written. After the notice that ended the
+    /// session, which failed everything awaiting its answer, the notice stays what every later request fails with.
     pub fn connection_lost(&mut self, reason: &str) {
         let state = &mut self.state;
         if state.stopped() {
@@ -654,7 +698,7 @@ impl Connection {
 
     /// Abandons the connection here: every request still awaiting its answer fails, and it takes no more. The
     /// client's own close ends its subscriptions quietly; a close for a reason, such as a lapsed cancellation grace,
-    /// fails them. After `SessionTerminated`, which failed everything awaiting its answer, the notice stays what every
+    /// fails them. After the notice that ended the session, which failed everything awaiting its answer, the notice stays what every
     /// later request fails with.
     pub fn close(&mut self, reason: Option<&str>) {
         let state = &mut self.state;
@@ -671,6 +715,14 @@ impl Connection {
         state.fail_all(&failure);
         state.drop_routes(reason.is_some().then_some(&failure));
     }
+}
+
+/// What a request asked for that its answer depends on.
+#[derive(Default)]
+struct Asked {
+    connect: Option<Connect>,
+    total_count: bool,
+    commit_outcome: bool,
 }
 
 impl Machine {
@@ -699,10 +751,23 @@ impl Machine {
         &mut self,
         kind: RequestKind,
         build: impl FnOnce(&mut Vec<u8>, u32) -> Result<(), ValueError>,
-        database: &str,
-        total_count: bool,
+        asked: Asked,
     ) -> Result<u32, CommandError> {
         self.check_open()?;
+        let request = self.request(kind, build, asked)?;
+        let id = request.id;
+        self.queue.push_back(request);
+        self.admit();
+        Ok(id)
+    }
+
+    /// Builds a request under the next identifier, which is spent once its frame is built.
+    fn request(
+        &mut self,
+        kind: RequestKind,
+        build: impl FnOnce(&mut Vec<u8>, u32) -> Result<(), ValueError>,
+        asked: Asked,
+    ) -> Result<Request, CommandError> {
         let Ok(id) = u32::try_from(self.next_id) else {
             self.reusable = false;
             return Err(CommandError::IdentifiersExhausted);
@@ -714,18 +779,48 @@ impl Machine {
             return Err(written_frame_too_long(length, self.frame_limit()));
         }
         self.next_id += 1;
-        self.queue.push_back(Request {
+        Ok(Request {
             id,
             kind,
             size: frame.len() - 5,
             frame,
-            database: database.to_owned(),
-            total_count,
+            connect: asked.connect,
+            total_count: asked.total_count,
+            commit_outcome: asked.commit_outcome,
+            annotated: false,
             cancel_sent: false,
             decoder: None,
-        });
-        self.admit();
-        Ok(id)
+        })
+    }
+
+    /// Queues, ahead of every waiting request, the `Connect` that goes in place of one the server refused, and returns
+    /// its identifier when one does.
+    fn repeat_connect(&mut self, refused: u32, refusal: &ErrorFrame) -> Option<u32> {
+        let connect = self.requests.get(&refused)?.connect.as_ref()?;
+        let without = connect.without_refused(refusal.class, &refusal.code)?;
+        let asked = Asked { connect: Some(without.clone()), ..Asked::default() };
+        let request = self.request(RequestKind::Connect, |out, id| encode_connect(out, id, &without), asked).ok()?;
+        let id = request.id;
+        self.queue.push_front(request);
+        Some(id)
+    }
+
+    /// Refuses a frame a server sends only to a session whose `Connect`, the last that succeeded, asked for it.
+    fn require_asked(&self, feature: Features, op: Opcode) -> Result<(), ProtocolError> {
+        if self.features.contains(feature) {
+            return Ok(());
+        }
+        Err(ProtocolError::body(format!("a {op} arrived on a session that did not ask for it")))
+    }
+
+    /// The notice that ends the session: every request awaiting its answer fails with it, and no frame follows it.
+    fn end_session(&mut self, failure: Failure) {
+        self.phase = Phase::Terminated;
+        self.reusable = false;
+        self.out.clear();
+        self.fail_all(&failure);
+        self.drop_routes(Some(&failure));
+        self.failure = Some(failure);
     }
 
     /// Writes the queued requests the window has room for, in order. Until a `Connect` succeeds the server handles
@@ -792,7 +887,7 @@ impl Machine {
         }
     }
 
-    /// Faults the connection. A fault after `SessionTerminated`, which failed everything awaiting its answer, still
+    /// Faults the connection. A fault after the notice that ended the session, which failed everything awaiting its answer, still
     /// faults it, and the notice stays what every later request fails with.
     fn fault(&mut self, fault: ProtocolError) {
         let terminated = self.phase == Phase::Terminated;
@@ -814,10 +909,17 @@ impl Machine {
             ));
         };
         if self.phase == Phase::Terminated {
-            return Err(ProtocolError::new(FaultCategory::Grammar, format!("a {op} followed SessionTerminated")));
+            return Err(ProtocolError::new(
+                FaultCategory::Grammar,
+                format!("a {op} followed the notice that ended the session"),
+            ));
         }
         match op {
             Opcode::Ok | Opcode::Error | Opcode::ResultSchema | Opcode::Row | Opcode::ResultEnd | Opcode::MqlOk => {
+                self.handle_answer(op, body)
+            }
+            Opcode::StatementAnnotations => {
+                self.require_asked(Features::STATEMENT_ANNOTATIONS, op)?;
                 self.handle_answer(op, body)
             }
             Opcode::Pong => {
@@ -883,14 +985,15 @@ impl Machine {
             }
             Opcode::SessionTerminated => {
                 let terminated = SessionTerminated::parse(body)?;
-                let failure = Failure::Terminated(terminated.error.clone());
-                self.phase = Phase::Terminated;
-                self.reusable = false;
-                self.out.clear();
-                self.failure = Some(failure.clone());
-                self.fail_all(&failure);
-                self.drop_routes(Some(&failure));
+                self.end_session(Failure::Terminated(terminated.error.clone()));
                 self.events.push_back(Event::SessionTerminated(terminated));
+                Ok(())
+            }
+            Opcode::SessionEnded => {
+                self.require_asked(Features::SESSION_ENDED, op)?;
+                let ended = SessionEnded::parse(body)?;
+                self.end_session(Failure::Ended(ended.clone()));
+                self.events.push_back(Event::SessionEnded(ended));
                 Ok(())
             }
             _ => Err(ProtocolError::new(FaultCategory::Opcode, format!("the opcode {op} is no frame a server sends"))),
@@ -921,7 +1024,7 @@ impl Machine {
             ));
         };
         let kind = request.kind;
-        let error = if op == Opcode::Error { Some(ErrorFrame::parse(body)?) } else { None };
+        let error = if op == Opcode::Error { Some(ErrorFrame::parse(body, request.commit_outcome)?) } else { None };
         // Answers arrive in the order their requests were sent; only a refusal over the pending budget may overtake.
         let head = self.in_flight.front().copied();
         let budget_refusal =
@@ -936,8 +1039,13 @@ impl Machine {
             ));
         }
         if let Some(frame) = error {
+            let repeated = self.repeat_connect(id, &frame);
             let request = self.settle(id, frame.session_state);
-            let cancelled = request.as_ref().is_some_and(|r| r.cancel_sent) && frame.class == ErrorClass::Cancellation;
+            if let Some(repeated_as) = repeated {
+                self.events.push_back(Event::ConnectRepeated { request_id: id, repeated_as });
+                return Ok(());
+            }
+            let cancelled = request.as_ref().is_some_and(|r| r.cancel_sent) && frame.to_error().answers_cancellation();
             let refused = (kind == RequestKind::Reset).then(|| frame.to_error());
             self.events.push_back(Event::Error { frame, cancelled });
             if let Some(error) = refused {
@@ -952,7 +1060,9 @@ impl Machine {
             )),
             RequestKind::Connect => {
                 let ok = ConnectOk::parse(body)?;
-                let database = self.requests.get(&id).map(|r| r.database.clone()).unwrap_or_default();
+                let connect = self.requests.get(&id).and_then(|r| r.connect.as_ref());
+                let (database, features) =
+                    connect.map_or((String::new(), Features::NONE), |c| (c.database.clone(), c.features));
                 // A Connect naming, byte for byte, the database already bound binds it again, whose level never
                 // falls; any other binding starts its levels anew (`connection.md#rebinding`).
                 let rebinding = self.bound && database == self.database;
@@ -964,6 +1074,7 @@ impl Machine {
                 }
                 self.authenticated = true;
                 self.phase = Phase::Ready;
+                self.features = features;
                 self.bound = !is_blank(&database);
                 self.database = if self.bound { database } else { String::new() };
                 self.schema_level = ok.schema_level;
@@ -1012,7 +1123,18 @@ impl Machine {
         let Some(request) = self.requests.get_mut(&id) else {
             return Ok(());
         };
+        if request.annotated && !matches!(op, Opcode::ResultEnd | Opcode::MqlOk) {
+            return grammar(format!(
+                "a {op} answers request {id} after its StatementAnnotations, behind which only the answer's end comes"
+            ));
+        }
         match op {
+            Opcode::StatementAnnotations => {
+                let annotations = StatementAnnotations::parse(body)?;
+                request.annotated = true;
+                self.events.push_back(Event::Annotations(annotations));
+                Ok(())
+            }
             Opcode::ResultSchema => {
                 if request.decoder.is_some() {
                     return grammar(format!("a second ResultSchema answers request {id}"));

@@ -23,6 +23,8 @@ pub enum Opcode {
     ResetSession = 0x61,
     /// `CancelRequest`, client to server.
     CancelRequest = 0x62,
+    /// `ConnectWithSessionParameters`, client to server.
+    ConnectWithSessionParameters = 0x63,
     /// `Ping`, client to server.
     Ping = 0x70,
     /// `ExecuteMql`, client to server.
@@ -39,6 +41,8 @@ pub enum Opcode {
     SessionTerminated = 0x75,
     /// `SubscriptionEnded`, server to client.
     SubscriptionEnded = 0x76,
+    /// `SessionEnded`, server to client.
+    SessionEnded = 0x77,
     /// `Ok`, server to client: Connect-Ok and Reset-Ok.
     Ok = 0x80,
     /// `Error`, server to client.
@@ -51,6 +55,8 @@ pub enum Opcode {
     Row = 0xA4,
     /// `ResultSchema`, server to client.
     ResultSchema = 0xA5,
+    /// `StatementAnnotations`, server to client.
+    StatementAnnotations = 0xA6,
 }
 
 impl Opcode {
@@ -61,6 +67,7 @@ impl Opcode {
             0x60 => Self::Connect,
             0x61 => Self::ResetSession,
             0x62 => Self::CancelRequest,
+            0x63 => Self::ConnectWithSessionParameters,
             0x70 => Self::Ping,
             0xA0 => Self::ExecuteMql,
             0x71 => Self::Pong,
@@ -69,12 +76,14 @@ impl Opcode {
             0x74 => Self::PluginNotification,
             0x75 => Self::SessionTerminated,
             0x76 => Self::SubscriptionEnded,
+            0x77 => Self::SessionEnded,
             0x80 => Self::Ok,
             0x81 => Self::Error,
             0xA2 => Self::ResultEnd,
             0xA3 => Self::MqlOk,
             0xA4 => Self::Row,
             0xA5 => Self::ResultSchema,
+            0xA6 => Self::StatementAnnotations,
             _ => return None,
         })
     }
@@ -88,7 +97,15 @@ impl Opcode {
     /// Whether a server sends frames of this opcode.
     #[must_use]
     pub const fn is_server_to_client(self) -> bool {
-        !matches!(self, Self::Connect | Self::ResetSession | Self::CancelRequest | Self::Ping | Self::ExecuteMql)
+        !matches!(
+            self,
+            Self::Connect
+                | Self::ConnectWithSessionParameters
+                | Self::ResetSession
+                | Self::CancelRequest
+                | Self::Ping
+                | Self::ExecuteMql
+        )
     }
 
     /// The opcode's name, as the framing page writes it.
@@ -98,6 +115,7 @@ impl Opcode {
             Self::Connect => "Connect",
             Self::ResetSession => "ResetSession",
             Self::CancelRequest => "CancelRequest",
+            Self::ConnectWithSessionParameters => "ConnectWithSessionParameters",
             Self::Ping => "Ping",
             Self::ExecuteMql => "ExecuteMql",
             Self::Pong => "Pong",
@@ -106,12 +124,14 @@ impl Opcode {
             Self::PluginNotification => "PluginNotification",
             Self::SessionTerminated => "SessionTerminated",
             Self::SubscriptionEnded => "SubscriptionEnded",
+            Self::SessionEnded => "SessionEnded",
             Self::Ok => "Ok",
             Self::Error => "Error",
             Self::ResultEnd => "ResultEnd",
             Self::MqlOk => "MqlOk",
             Self::Row => "Row",
             Self::ResultSchema => "ResultSchema",
+            Self::StatementAnnotations => "StatementAnnotations",
         }
     }
 }

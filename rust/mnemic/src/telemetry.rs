@@ -186,7 +186,7 @@ pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
             Some(attempt) => return error_type(attempt),
             None => "_OTHER",
         },
-        Error::Server(_) => "_OTHER",
+        Error::Server(_) | Error::SessionEnded(_) => "_OTHER",
     };
     (Cow::Borrowed(kind), None)
 }

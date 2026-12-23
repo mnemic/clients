@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mnemic_protocol::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionState};
+use mnemic_protocol::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionEnded, SessionState};
 
 use crate::outcome::Outcome;
 
@@ -292,6 +292,10 @@ pub enum Error {
     /// The server answered the request with an Error frame, or ended the session (`Cancellation /
     /// SESSION_TERMINATED`); decide what to do from its class and code, never its message.
     Server(ServerError),
+    /// A server plugin ended the session for a reason of its own (`Transient / SESSION_ENDED`), once it ran no request
+    /// and held no transaction or migration. None of the requests it fails ran, so each may be sent again on a new
+    /// connection.
+    SessionEnded(SessionEnded),
     /// The server broke the protocol and the connection faulted; it is never reused.
     Protocol(ProtocolFault),
     /// The transport failed, the server's stream ended, or the connection was closed.
@@ -329,7 +333,7 @@ impl Error {
     #[must_use]
     pub fn server_error(&self) -> Option<&ServerError> {
         match self {
-            Self::Server(e) => Some(e),
+            Self::Server(e) | Self::SessionEnded(SessionEnded { error: e, .. }) => Some(e),
             Self::Cancelled(c) => c.server.as_ref(),
             Self::Batch(b) => b.error.server_error(),
             Self::RollbackFailed(r) => r.attempt().and_then(Self::server_error),
@@ -373,7 +377,7 @@ impl Error {
     /// faulted or was closed, or the server ended the session, which rolls a transaction it held back.
     pub(crate) fn ended_connection(&self) -> bool {
         match self {
-            Self::Connection(_) | Self::Protocol(_) => true,
+            Self::Connection(_) | Self::Protocol(_) | Self::SessionEnded(_) => true,
             Self::Server(e) => e.code() == "SESSION_TERMINATED" && e.class() == ErrorClass::Cancellation,
             _ => false,
         }
@@ -384,6 +388,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Server(e) => write!(f, "mnemic: {e}"),
+            Self::SessionEnded(ended) => write!(f, "mnemic: {} ({})", ended.error, ended.reason),
             Self::Protocol(p) => {
                 write!(f, "mnemic: {}", p.fault)?;
                 if let Some(outcome) = p.outcome {
@@ -436,7 +441,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Server(e) => Some(e),
+            Self::Server(e) | Self::SessionEnded(SessionEnded { error: e, .. }) => Some(e),
             Self::Protocol(p) => Some(&p.fault),
             Self::Connection(c) => c.source.as_deref().map(|s| s as &(dyn std::error::Error + 'static)),
             Self::Cancelled(c) => c.server.as_ref().map(|s| s as &(dyn std::error::Error + 'static)),

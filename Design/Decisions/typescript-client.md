@@ -92,6 +92,10 @@ Every statement takes an `AbortSignal`, and the client settles a cancelled state
 
 A failure the server reports is a `MnemicError` with its class, code and session state. A refused URL is a `MnemicUrlError`, and a row that does not have the shape a model's decoder holds it to a `MnemicRowShapeError`, both `TypeError`s. A protocol fault is a `MnemicProtocolError`, whose `category` names the rule the frame broke in the conformance kit's terms, and a failure of the socket, TLS or the connection's end a `MnemicConnectionError`; on a request either says whether it was never sent or whether its outcome is unknown. A transaction's failure whose `ROLLBACK` failed too is a `MnemicRollbackFailedError`, which answers with the failure's class and code ([transactions and batches](#transactions-and-batches-run-as-the-requests-page-prescribes)).
 
+### A session's start, its answers and a commit in doubt
+
+`sessionParameters` is a list of `{ name, value, optional }` rather than a record, since each says whether it is optional, and joins the URL's when the settings are resolved, before a socket opens, so a pool's connections all give the same ones and a later change to the list reaches none. `onStatementAnswered` is a function in the options, as a Worker has no emitter every runtime shares. The connection calls it synchronously as it reads an answer's terminal frame, so a value is there when the promise the caller awaits settles, and an async handler's rejection is dropped as what a handler throws is. `MnemicTransactionOutcomeUnknownError` and `MnemicSessionEndedError` are `MnemicError`s, so code that decides by `errorClass` and `code` goes on deciding so; `isRetryableError` says no for an unknown outcome whatever its class. What a Connect goes with once more after a refusal is the core's decision, reported as an event, so the session scenarios test it.
+
 ## Consequences
 
 - Statements type the same however their values change: a parameter that is a whole number one call and a fraction the next is a `FLOAT64` both times.

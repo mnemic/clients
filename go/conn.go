@@ -809,6 +809,9 @@ type request struct {
 	// only the goroutine that dispatches the connection's events uses the annotations.
 	mql         string
 	annotations []protocol.Annotation
+	// named is the transaction a statement named for its own commit, whose outcome is unknown once the statement was
+	// written and never answered; nil for a statement that named none or whose client did not ask for unknown outcomes.
+	named *UUID
 	// measured ends the request's telemetry operation; onFinish run once it settled.
 	measured func(error)
 	onFinish []func()

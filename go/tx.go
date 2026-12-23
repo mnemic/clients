@@ -136,7 +136,7 @@ func (c *Conn) begin(ctx context.Context, isolation Isolation, via *Lease) (*Tx,
 	if err != nil {
 		return nil, c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), err)
 	}
-	result, _, err := c.exec(ctx, text, nil, via)
+	result, _, err := c.exec(ctx, text, nil, via, true)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +236,7 @@ func (tx *Tx) Exec(ctx context.Context, mql string, args ...any) (Result, error)
 	if err := tx.open(ctx, mql); err != nil {
 		return Result{RowsAffected: -1, TotalCount: -1}, err
 	}
-	result, r, err := tx.c.exec(ctx, mql, args, tx.lease)
+	result, r, err := tx.c.exec(ctx, mql, args, tx.lease, true)
 	tx.record(err, r)
 	return result, err
 }
@@ -246,7 +246,7 @@ func (tx *Tx) Query(ctx context.Context, mql string, args ...any) (*Rows, error)
 	if err := tx.open(ctx, mql); err != nil {
 		return nil, err
 	}
-	rows, r, err := tx.c.query(ctx, mql, args, tx.lease)
+	rows, r, err := tx.c.query(ctx, mql, args, tx.lease, true)
 	if err != nil {
 		tx.record(err, r)
 		return nil, err
@@ -287,7 +287,9 @@ func (tx *Tx) cleanupFailed() bool {
 
 // Commit sends COMMIT once every statement of the transaction answered successfully; after a failed statement it
 // rolls back instead and returns that failure. A COMMIT the server answers with an Error committed nothing. The
-// Commit of a transaction whose lease was released is refused with ErrLeaseReleased, and ends it.
+// Commit of a transaction whose lease was released is refused with ErrLeaseReleased, and ends it. A COMMIT whose
+// outcome the client cannot know returns a *TxOutcomeUnknownError naming the transaction: one the server answered so, and,
+// with the Config's ReportUnknownCommitOutcomes, one written and never answered.
 //
 // A ROLLBACK Commit writes after a failed statement or a failed COMMIT that then fails closes the connection, and
 // Commit returns the failure joined with the rollback's (conventions.md#retrying-transactions), so the failure still
@@ -302,8 +304,8 @@ func (tx *Tx) Commit(ctx context.Context) error {
 	if failure := tx.settle(); failure != nil {
 		return withRollback(failure, tx.rollback())
 	}
-	if _, _, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease); err != nil {
-		return withRollback(err, tx.rollback())
+	if _, r, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease, true); err != nil {
+		return withRollback(tx.c.commitFailure(err, r, tx.id, tx.hasID), tx.rollback())
 	}
 	return nil
 }
@@ -361,7 +363,7 @@ func rollbackWith(ctx context.Context, c *Conn, via *Lease) error {
 	if c.ended() || !holdsTransaction(c) {
 		return nil
 	}
-	_, r, err := c.exec(ctx, "ROLLBACK", nil, via)
+	_, r, err := c.exec(ctx, "ROLLBACK", nil, via, true)
 	switch {
 	case err == nil:
 		return nil
@@ -453,11 +455,12 @@ func endNotice(err error) *Error {
 }
 
 // mayHaveCommitted reports whether a failed COMMIT, sent when it was written to the stream, may have committed: one
-// written whose answer never came. An Error answering it, a notice that ended the session, which fails only
+// written whose answer never came, and one whose outcome is unknown, whatever its class. Any other Error answering it, a notice that ended the session, which fails only
 // requests the session never started, a cancellation the server reported and a COMMIT never written, refused or
 // withdrawn, committed nothing.
 func mayHaveCommitted(err error, sent bool) bool {
 	var (
+		unknown    *TxOutcomeUnknownError
 		canceled   *CanceledError
 		connection *ConnectionError
 		fault      *ProtocolError
@@ -466,6 +469,8 @@ func mayHaveCommitted(err error, sent bool) bool {
 	switch {
 	case !sent:
 		return false
+	case errors.As(err, &unknown):
+		return true
 	case errors.As(err, &canceled):
 		return false
 	case errors.As(err, &connection):
@@ -512,7 +517,8 @@ func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, wo
 		// The work released the lease: the pool's reset rolled the transaction back.
 		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.operation("COMMIT", "COMMIT"), ErrLeaseReleased), committedNothing: true, final: true}
 	}
-	if _, r, err := c.exec(ctx, "COMMIT", nil, lease); err != nil {
+	if _, r, err := c.exec(ctx, "COMMIT", nil, lease, true); err != nil {
+		err = c.commitFailure(err, r, tx.id, tx.hasID)
 		return ended(err, err, endedSession(err), tx.rollback(), !mayHaveCommitted(err, r.wasSent()), false)
 	}
 	return nil
@@ -605,7 +611,8 @@ type BatchStatement struct {
 
 // BatchError is a batch that stopped: the statement at Index failed or was cancelled, and nothing the batch sent
 // committed, unless Index is len(statements) and its COMMIT's outcome is unknown. Index is -1 when BEGIN TRANSACTION
-// failed and the number of statements when COMMIT did; Results are the answers before it.
+// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT whose outcome is unknown
+// is no such error where the client names its transaction: Batch then returns a *TxOutcomeUnknownError.
 type BatchError struct {
 	Index   int
 	Results []Result
@@ -691,7 +698,8 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	if released() {
 		return nil, &BatchError{Index: -1, Err: ErrLeaseReleased}
 	}
-	if _, err := c.untraced(ctx, begin, lease); err != nil {
+	begun, _, err := c.untraced(ctx, begin, lease)
+	if err != nil {
 		return nil, &BatchError{Index: -1, Err: err}
 	}
 	// Every statement is queued at once: the core writes each as the pending window has room.
@@ -706,6 +714,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		failedAt, failure, statements = 0, err, nil
 	}
 	for i, req := range statements {
+		c.askOutcomeLocked(&req, true)
 		id, err := c.core.Execute(req)
 		if err != nil {
 			failedAt, failure = i, err
@@ -752,9 +761,13 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	if released() {
 		return nil, &BatchError{Index: len(statements), Results: results, Err: ErrLeaseReleased}
 	}
-	if _, err := c.untraced(ctx, "COMMIT", lease); err != nil {
+	if _, r, err := c.untraced(ctx, "COMMIT", lease); err != nil {
 		if !released() {
 			_ = rollback(c, lease)
+		}
+		// A batch's error says that nothing of it committed, which an unknown outcome does not.
+		if err = c.commitFailure(err, r, begun.TxID, begun.HasTxID); errors.As(err, new(*TxOutcomeUnknownError)) {
+			return nil, err
 		}
 		return nil, &BatchError{Index: len(statements), Results: results, Err: err}
 	}
@@ -762,14 +775,15 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 }
 
 // untraced runs a statement without measuring it, as a batch's own statements are, made through the lease via when
-// it is not nil.
-func (c *Conn) untraced(ctx context.Context, mql string, via *Lease) (Result, error) {
-	r, err := c.submit(ctx, mql, nil, submitOptions{discard: true, via: via})
+// it is not nil, with its request, nil when the client refused it before handing it to the connection.
+func (c *Conn) untraced(ctx context.Context, mql string, via *Lease) (Result, *request, error) {
+	r, err := c.submit(ctx, mql, nil, submitOptions{discard: true, inTx: true, via: via})
 	if err != nil {
-		return Result{RowsAffected: -1, TotalCount: -1}, err
+		return Result{RowsAffected: -1, TotalCount: -1}, nil, err
 	}
 	<-r.finishedCh
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.outcome()
+	result, err := r.outcome()
+	return result, r, err
 }

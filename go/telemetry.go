@@ -216,7 +216,12 @@ func ErrorType(err error) (errorType, statusCode string) {
 		refusal   *refusal
 		unwritten *RefusedError
 		conn      *ConnectionError
+		unknown   *TxOutcomeUnknownError
 	)
+	if errors.As(err, &unknown) && unknown.Cause != nil {
+		// The server answered nothing: the failure is the connection's.
+		return ErrorType(unknown.Cause)
+	}
 	switch {
 	case errors.As(err, &batch):
 		return ErrorType(batch.Err)

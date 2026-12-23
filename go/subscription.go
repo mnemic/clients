@@ -276,7 +276,7 @@ func (s *Subscription) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	notify(s.space)
 	notify(s.signal)
-	_, _, err := s.c.exec(ctx, "UNSUBSCRIBE @id", []any{Named("id", s.id)}, s.via)
+	_, _, err := s.c.exec(ctx, "UNSUBSCRIBE @id", []any{Named("id", s.id)}, s.via, false)
 	if errors.Is(err, ErrLeaseReleased) {
 		// The lease's release ended the subscription with the session; the connection is no longer the lease's.
 		s.end(nil)

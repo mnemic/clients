@@ -82,11 +82,13 @@ func mapKeys(m NamedArgs) iter.Seq[string] {
 
 // submitOptions say how a request's answer is handled: discard drops its rows as they arrive, traced measures it as
 // an operation of its own, and subscribe makes the subscription its MqlOk names; via is the lease the request is made
-// through, which refuses it unsent once it no longer holds the connection (Conn.admitLocked), nil for none.
+// through, which refuses it unsent once it no longer holds the connection (Conn.admitLocked), nil for none; inTx marks a
+// transaction's own statements, its BEGIN, COMMIT and ROLLBACK among them, which name no transaction to commit in.
 type submitOptions struct {
 	discard   bool
 	traced    bool
 	subscribe bool
+	inTx      bool
 	via       *Lease
 }
 
@@ -123,6 +125,7 @@ func (c *Conn) submitCompiled(ctx context.Context, req protocol.ExecuteMql, opts
 		}
 		return nil, err
 	}
+	named := c.askOutcomeLocked(&req, opts.inTx)
 	id, err := c.core.Execute(req)
 	var r *request
 	if err == nil {
@@ -130,6 +133,7 @@ func (c *Conn) submitCompiled(ctx context.Context, req protocol.ExecuteMql, opts
 		r.subscribe = opts.subscribe
 		r.measured = measured
 		r.mql = req.MQL
+		r.named = named
 		c.flushLocked()
 	}
 	events := c.core.TakeEvents()
@@ -174,7 +178,8 @@ type Result struct {
 // a ResultEnd marks as a statement's outcome, are the result even when the request was cancelled; the rows of a
 // query, an error that answers the cancellation (Error.AnswersCancellation), the notice that ended the session, and a
 // request withdrawn before it was written are a cancellation; any other error is that error. It reports whether the
-// answer is a result.
+// answer is a result. An error that leaves a commit in doubt is that unknown outcome, never a cancellation, and so is the
+// end of the connection under a statement that named its transaction.
 func (r *request) outcome() (Result, error) {
 	result := Result{RowsAffected: -1, TotalCount: -1}
 	switch {
@@ -198,6 +203,9 @@ func (r *request) outcome() (Result, error) {
 		}
 		return result, nil
 	case r.serverErr != nil:
+		if r.serverErr.OutcomeUnknown {
+			return result, answeredUnknown(r.serverErr, r.serverErr.TxID)
+		}
 		if r.cancelling && r.serverErr.AnswersCancellation() {
 			return result, &CanceledError{Cause: r.cause, Server: r.serverErr, SessionState: r.serverErr.SessionState}
 		}
@@ -207,6 +215,9 @@ func (r *request) outcome() (Result, error) {
 	case r.cancelling && endNotice(r.failure) != nil:
 		// The notice fails only requests the session never started, so the statement stopped without an outcome.
 		return result, &CanceledError{Cause: r.cause, Server: endNotice(r.failure)}
+	case r.named != nil && r.written && endNotice(r.failure) == nil && (r.schema == nil || r.discard):
+		// Rows already on their way to the caller end in the connection's failure, as in every client.
+		return result, unanswered(*r.named, "the statement", r.failure)
 	}
 	return result, r.failure
 }
@@ -234,15 +245,16 @@ func (r *request) wasSent() bool {
 // When ctx is done, the statement is cancelled and its answer decides what Exec returns: a write that completed
 // returns its result, never a cancellation.
 func (c *Conn) Exec(ctx context.Context, mql string, args ...any) (Result, error) {
-	result, _, err := c.exec(ctx, mql, args, nil)
+	result, _, err := c.exec(ctx, mql, args, nil, false)
 	return result, err
 }
 
 // exec is Exec, made through the lease via when it is not nil, which also returns the statement's request once it
 // settled, whose identifier places it among the connection's requests and which tells whether it was written to the
-// stream (request.sent); nil when the client refused the statement before handing it to the connection.
-func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease) (Result, *request, error) {
-	r, err := c.submit(ctx, mql, args, submitOptions{discard: true, traced: true, via: via})
+// stream (request.sent); nil when the client refused the statement before handing it to the connection. inTx marks a
+// transaction's own statement.
+func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease, inTx bool) (Result, *request, error) {
+	r, err := c.submit(ctx, mql, args, submitOptions{discard: true, traced: true, inTx: inTx, via: via})
 	if err != nil {
 		return Result{RowsAffected: -1, TotalCount: -1}, nil, err
 	}
@@ -258,14 +270,14 @@ func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease) (Re
 // schema and no rows whose Result is its outcome. When ctx is done, the statement is cancelled and its answer decides
 // what the rows report: rows a write returned are its result; the rest of a query's rows end in a *CanceledError.
 func (c *Conn) Query(ctx context.Context, mql string, args ...any) (*Rows, error) {
-	rows, _, err := c.query(ctx, mql, args, nil)
+	rows, _, err := c.query(ctx, mql, args, nil, false)
 	return rows, err
 }
 
 // query is Query, made through the lease via when it is not nil, which also returns the statement's request, as exec
 // does; nil when the client refused the statement before handing it to the connection.
-func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease) (*Rows, *request, error) {
-	r, err := c.submit(ctx, mql, args, submitOptions{traced: true, via: via})
+func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease, inTx bool) (*Rows, *request, error) {
+	r, err := c.submit(ctx, mql, args, submitOptions{traced: true, inTx: inTx, via: via})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -110,6 +110,13 @@ type Config struct {
 	// in the resolver's order, until one connects.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
+	// ReportUnknownCommitOutcomes reports a COMMIT, and a statement sent on its own, that was written and never answered
+	// as a *TxOutcomeUnknownError naming the transaction that may have committed, in place of the connection's failure,
+	// which is its cause (conventions.md#unknown-commit-outcomes). Every request then asks for its commit's outcome, and a
+	// statement sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse with
+	// MALFORMED_REQUEST. A read sent on its own is reported so too, since the client never reads a statement's text.
+	ReportUnknownCommitOutcomes bool
+
 	// StatementAnswered receives the answer to each statement the connection sent, once its answer arrived, with the
 	// values the server's plugins set on it (conventions.md#statement-answers): the statements a transaction, a batch and
 	// a subscription send among them, and not one whose connection ended before its answer. It is called before the call

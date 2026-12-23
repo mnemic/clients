@@ -655,7 +655,7 @@ func (l *Lease) Exec(ctx context.Context, mql string, args ...any) (Result, erro
 	if err != nil {
 		return Result{RowsAffected: -1, TotalCount: -1}, err
 	}
-	result, _, err := c.exec(ctx, mql, args, l)
+	result, _, err := c.exec(ctx, mql, args, l, false)
 	return result, err
 }
 
@@ -665,7 +665,7 @@ func (l *Lease) Query(ctx context.Context, mql string, args ...any) (*Rows, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, _, err := c.query(ctx, mql, args, l)
+	rows, _, err := c.query(ctx, mql, args, l, false)
 	return rows, err
 }
 

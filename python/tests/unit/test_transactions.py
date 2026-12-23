@@ -8,6 +8,9 @@ import contextlib
 import time
 from collections.abc import Iterator
 
+import uuid
+from typing import cast
+
 import pytest
 
 import mnemic
@@ -527,3 +530,45 @@ def test_async_batch_cancelled_by_its_task_rolls_back(engine: FakeEngine) -> Non
     assert asyncio.run(run()) == 0
     assert "COMMIT" not in engine.log.texts()
     assert "ROLLBACK" in engine.log.texts()
+
+
+@pytest.mark.parametrize("way", ["transaction", "run_transaction", "batch"])
+def test_a_commit_answered_in_doubt_names_the_transaction_its_begin_returned(engine: FakeEngine, way: str) -> None:
+    """Both APIs report it as an unknown outcome, never as a batch's error, and run nothing again."""
+    engine.doubt_commits = True
+    runs = 0
+
+    def work(transaction: mnemic.Transaction) -> None:
+        nonlocal runs
+        runs += 1
+
+    async def async_work(transaction: mnemic.AsyncTransaction) -> None:
+        work(cast("mnemic.Transaction", transaction))
+
+    with mnemic.connect(engine.url) as connection, pytest.raises(mnemic.TransactionOutcomeUnknownError) as blocking:
+        if way == "batch":
+            connection.batch(["INSERT"])
+        elif way == "run_transaction":
+            connection.run_transaction(work, retry=mnemic.RetryPolicy(error_classes=frozenset(mnemic.ErrorClass)))
+        else:
+            with connection.transaction():
+                pass
+
+    async def run() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url) as connection:
+            if way == "batch":
+                await connection.batch(["INSERT"])
+            elif way == "run_transaction":
+                policy = mnemic.RetryPolicy(error_classes=frozenset(mnemic.ErrorClass))
+                await connection.run_transaction(async_work, retry=policy)
+            else:
+                async with connection.transaction():
+                    pass
+
+    with pytest.raises(mnemic.TransactionOutcomeUnknownError) as awaited:
+        asyncio.run(run())
+    for raised in (blocking.value, awaited.value):
+        assert raised.tx_id == uuid.UUID(bytes=bytes(range(16)))
+        assert raised.code == "COMMIT_OUTCOME_UNKNOWN"
+        assert isinstance(raised, mnemic.CancellationError)
+    assert runs == (2 if way == "run_transaction" else 0)

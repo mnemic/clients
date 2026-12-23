@@ -971,7 +971,7 @@ class AsyncConnection:
 
         if given_back():
             raise lease_released()
-        await self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False)
+        begun = await self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False)
         answers: list[PendingAnswer] = []
         unregister = nothing
         try:
@@ -1004,9 +1004,12 @@ class AsyncConnection:
             raise lease_released()
         try:
             await self._execute(COMMIT, timeout=remaining(), instrument=False)
-        except ServerError as error:
+        except ServerError as answered:
+            error = commit_failure(answered, begun.tx_id)
             if not given_back():
                 note_rollback(error, await self._end_transaction(instrument=False))
+            if error is not answered:
+                raise error from None
             raise
         return outcomes
 

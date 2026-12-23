@@ -250,6 +250,8 @@ class _Session:
             self.aborted = False
             if command == "COMMIT" and aborted:
                 self._error(request_id, ErrorClass.USER, "TX_ABORTED", "COMMIT refused: the transaction was aborted.")
+            elif command == "COMMIT" and self.engine.doubt_commits:
+                self._error(request_id, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN", "The outcome is not known.")
             elif command == "COMMIT" and self.engine.lose_commits:
                 self.sock.close()
                 return False
@@ -417,6 +419,8 @@ class FakeEngine:
         self.lock = threading.Lock()
         self.log = Log()
         self.conflicts: dict[str, int] = defaultdict(int)
+        self.doubt_commits = False
+        """When set, a COMMIT is answered `COMMIT_OUTCOME_UNKNOWN`."""
         self.lose_commits = False
         """When set, a COMMIT closes the connection without an answer: its outcome is unknown."""
         self.terminate_commits = 0

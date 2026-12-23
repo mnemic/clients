@@ -1140,7 +1140,7 @@ class Connection:
 
         if given_back():
             raise lease_released()
-        self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, via=lease)
+        begun = self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, via=lease)
         answers: list[PendingAnswer] = []
         unregister = nothing
         try:
@@ -1175,9 +1175,12 @@ class Connection:
             raise lease_released()
         try:
             self._execute(COMMIT, timeout=remaining(), instrument=False, via=lease)
-        except ServerError as error:
+        except ServerError as answered:
+            error = commit_failure(answered, begun.tx_id)
             if not given_back():
                 note_rollback(error, self._end_transaction(instrument=False, via=lease))
+            if error is not answered:
+                raise error from None
             raise
         return outcomes
 

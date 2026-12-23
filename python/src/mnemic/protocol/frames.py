@@ -59,9 +59,9 @@ __all__ = [
     "parse_reset_ok",
     "parse_result_end",
     "parse_schema_changed",
+    "parse_session_ended",
     "parse_session_state",
     "parse_session_terminated",
-    "parse_session_ended",
     "parse_statement_annotations",
     "parse_subscription_ended",
 ]
@@ -188,9 +188,9 @@ class RequestOptions:
     `TransactionOutcomeUnknownError` naming the transaction. A server of the 1.0 releases refuses the statement as
     malformed, so set it only for a server known to take it."""
     tx_id: uuid.UUID | None = None
-    """The transaction the statement commits in on its own, so the program knows it before the commit. The server refuses
-    it, and ends what the session holds, inside a transaction or a migration. It identifies the commit and deduplicates
-    nothing."""
+    """The transaction the statement commits in on its own, so the program knows it before the commit. The server
+    refuses it, and ends what the session holds, inside a transaction or a migration. It identifies the commit and
+    deduplicates nothing."""
 
     def __post_init__(self) -> None:
         if (self.page_offset is None) != (self.page_limit is None):
@@ -328,14 +328,14 @@ class ErrorFrame:
     error_class: ErrorClass
     code: str
     outcome: int | None = None
-    """For a request that asked for its commit outcome, `1` when the commit of `tx_id` may have taken effect and `0` when
-    the failure left nothing in doubt; `None` for any other, and for an answer of a server that does not know the
+    """For a request that asked for its commit outcome, `1` when the commit of `tx_id` may have taken effect and `0`
+    when the failure left nothing in doubt; `None` for any other, and for an answer of a server that does not know the
     option."""
     tx_id: uuid.UUID | None = None
 
     def to_exception(self) -> ServerError:
-        """The exception of the error's class, which is a `TransactionOutcomeUnknownError` too when it leaves a commit in
-        doubt."""
+        """The exception of the error's class, which is a `TransactionOutcomeUnknownError` too when it leaves a commit
+        in doubt."""
         if self.tx_id is not None:
             return outcome_unknown(self.message, self.error_class, self.code, self.tx_id, self.session_state)
         return server_error(self.message, self.error_class, self.code, self.session_state)

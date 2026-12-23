@@ -6,9 +6,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Iterator
-
 import uuid
+from collections.abc import Iterator
 from typing import cast
 
 import pytest

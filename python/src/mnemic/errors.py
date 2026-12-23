@@ -317,10 +317,11 @@ class SessionTerminatedError(CancellationError):
 
 
 class SessionEndedError(TransientError):
-    """A server plugin ended the session for a reason of its own, `reason`, once it ran no request and held no transaction.
+    """A server plugin ended the session for a reason of its own, `reason`, once it ran no request and held no
+    transaction.
 
-    Every request on the connection fails with it, and so does every later request; none of them ran, so they may be sent
-    again on a new connection, which `run_transaction` on a pool does.
+    Every request on the connection fails with it, and so does every later request; none of them ran, so they may be
+    sent again on a new connection, which `run_transaction` on a pool does.
     """
 
     reason: str
@@ -461,10 +462,10 @@ _STOPPED_WITHOUT_OUTCOME: Final = frozenset({"STATEMENT_DRAINED", "CATALOG_PUBLI
 
 
 def answers_cancellation(error: ServerError) -> bool:
-    """Whether an error, answering a request its caller cancelled, is that cancellation: one of class `Cancellation`, and
-    the retryable answer of a drain or a catalog publication that stopped the statement as its caller cancelled it, or of
-    the end of a session a server plugin ended, which left no outcome of its own either. One that leaves a commit in
-    doubt never is, since a cancellation says that nothing took effect."""
+    """Whether an error, answering a request its caller cancelled, is that cancellation: one of class `Cancellation`,
+    and the retryable answer of a drain or a catalog publication that stopped the statement as its caller cancelled it,
+    or of the end of a session a server plugin ended, which left no outcome of its own either. One that leaves a commit
+    in doubt never is, since a cancellation says that nothing took effect."""
     if isinstance(error, TransactionOutcomeUnknownError) or error.code == COMMIT_OUTCOME_UNKNOWN:
         return False
     return error.error_class is ErrorClass.CANCELLATION or error.code in _STOPPED_WITHOUT_OUTCOME

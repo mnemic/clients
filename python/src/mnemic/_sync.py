@@ -25,9 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
-from mnemic.protocol.connect import SessionParameter
 from mnemic._client import (
-    StatementAnswer,
     RESET_UNANSWERED,
     CancelHandle,
     CancelReason,
@@ -36,6 +34,7 @@ from mnemic._client import (
     Outcome,
     PendingAnswer,
     Session,
+    StatementAnswer,
     batch_cancelled,
     cancelled_before_sending,
     first_answer,
@@ -87,6 +86,7 @@ from mnemic.errors import (
     RollbackFailedError,
     ServerError,
 )
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.events import Answer, Event
 from mnemic.protocol.frames import ConnectOk, MqlOk, Pong, RequestOptions, ResetOk, ResultEnd, SubscriptionKind
 from mnemic.protocol.rows import Row
@@ -502,9 +502,7 @@ class Transaction:
         """Run a statement of the transaction; see `Connection.execute`. Once the transaction is not active, it ended or
         never began, a statement is refused with `InterfaceError` before it is sent."""
         self._check(statement)
-        return self._connection._execute(
-            statement, parameters, options, timeout, cancel, own=True, via=self._lease
-        )
+        return self._connection._execute(statement, parameters, options, timeout, cancel, own=True, via=self._lease)
 
     def query(
         self,
@@ -1198,9 +1196,7 @@ class Connection:
         if given_back():
             raise lease_released()
         try:
-            self._execute(
-                COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id, via=lease
-            )
+            self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id, via=lease)
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():

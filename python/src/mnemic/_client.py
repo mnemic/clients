@@ -36,9 +36,9 @@ from mnemic.errors import (
 from mnemic.protocol.connect import FEATURES_READ, SessionParameter
 from mnemic.protocol.connection import ClientProtocol, ConnectionState
 from mnemic.protocol.events import (
-    ConnectRepeated,
     Answer,
     ConnectionClosed,
+    ConnectRepeated,
     Event,
     RequestFailed,
     RouteClosed,
@@ -120,9 +120,9 @@ class Outcome:
     total_count: int | None = None
     """The total count of a `ROWS` answer that asked for one."""
     statement_outcome: bool = False
+    """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
     subscription_kind: SubscriptionKind | None = None
     """The kind of the subscription `SUBSCRIBE` created: what its identifier's pushes carry."""
-    """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
 
     @classmethod
     def of_mql_ok(cls, ok: MqlOk) -> Outcome:

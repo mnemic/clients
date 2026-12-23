@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Connect a client sends: the features it asks for, the session parameters it gives and what goes in its place where
-a server predates them, and the commit outcome an Error names."""
+"""The Connect a client sends: the features it asks for, the session parameters it gives and what goes in its place
+where a server predates them, and the commit outcome an Error names."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def test_session_parameters_are_written_by_the_order_of_names() -> None:
 )
 def test_session_parameters_no_server_takes_are_refused_without_their_value(parameters: list[SessionParameter]) -> None:
     core = ClientProtocol()
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(ValueError, match="session parameter") as refused:
         core.connect("shop", "app", "secret", 0, parameters)
     assert "hidden" not in str(refused.value)
     assert core.data_to_send() == b""
@@ -119,5 +119,5 @@ def test_an_error_names_the_commit_it_leaves_in_doubt() -> None:
 
 @pytest.mark.parametrize("options", [{"tx_id": uuid.UUID(int=0)}])
 def test_a_statement_never_names_the_all_zero_transaction(options: Any) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="all-zero"):
         RequestOptions(**options)

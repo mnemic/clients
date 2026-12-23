@@ -19,9 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self, TypeVar
 
-from mnemic.protocol.connect import SessionParameter
 from mnemic._client import (
-    StatementAnswer,
     RESET_UNANSWERED,
     CancelHandle,
     CancelReason,
@@ -30,6 +28,7 @@ from mnemic._client import (
     Outcome,
     PendingAnswer,
     Session,
+    StatementAnswer,
     batch_cancelled,
     cancelled_before_sending,
     first_answer,
@@ -81,6 +80,7 @@ from mnemic.errors import (
     RollbackFailedError,
     ServerError,
 )
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.events import Answer, Event
 from mnemic.protocol.frames import ConnectOk, MqlOk, Pong, RequestOptions, ResetOk, ResultEnd, SubscriptionKind
 from mnemic.protocol.rows import Row
@@ -445,9 +445,7 @@ class AsyncTransaction:
             raise self._refuse(COMMIT)
         connection = self._connection
         try:
-            answer, unregister = await connection._send(
-                COMMIT, None, None, None, None, own=True, commits=self.tx_id
-            )
+            answer, unregister = await connection._send(COMMIT, None, None, None, None, own=True, commits=self.tx_id)
         except BaseException as error:
             # An exception refused it unwritten, as every statement on a connection that had ended, by the end it
             # reports; a cancelled task stops waiting to write a COMMIT the core has queued already.
@@ -1028,9 +1026,7 @@ class AsyncConnection:
         if given_back():
             raise lease_released()
         try:
-            await self._execute(
-                COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id
-            )
+            await self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id)
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():

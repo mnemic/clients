@@ -8,6 +8,7 @@ import enum
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Final
 
 from mnemic.protocol.schema import fold_case
@@ -96,7 +97,7 @@ def order_session_parameters(parameters: Iterable[SessionParameter]) -> tuple[Se
             raise ValueError(f"The value of the session parameter {name!r} is {size} bytes, over {MAX_VALUE_BYTES}.")
     # A Python string compares code point by code point, as the names' rule does.
     ordered = tuple(sorted(given, key=lambda parameter: fold_case(parameter.name)))
-    for first, second in zip(ordered, ordered[1:], strict=False):
+    for first, second in pairwise(ordered):
         if fold_case(first.name) == fold_case(second.name):
             raise ValueError(f"The session parameter {second.name!r} is given twice; its case makes no difference.")
     return ordered

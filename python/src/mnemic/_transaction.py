@@ -24,8 +24,8 @@ from mnemic.errors import (
     SessionEndedError,
     SessionTerminatedError,
     TransactionOutcomeUnknownError,
-    outcome_unknown,
     TransportError,
+    outcome_unknown,
 )
 from mnemic.protocol.frames import encode_execute_mql
 from mnemic.protocol.framing import MAX_FRAME_LENGTH

@@ -528,8 +528,8 @@ class FakeEngine:
         connection._flush = read_the_end_first  # type: ignore[method-assign]
 
     def close(self) -> None:
-        # Shut down first, as in `_Session.end`: an accept still waiting on a listener closed under it on Linux takes one
-        # more connection, which nothing would close.
+        # Shut down first, as in `_Session.end`: an accept still waiting on a listener closed under it on Linux takes
+        # one more connection, which nothing would close.
         with contextlib.suppress(OSError):
             self._listener.shutdown(socket.SHUT_RDWR)
         self._listener.close()

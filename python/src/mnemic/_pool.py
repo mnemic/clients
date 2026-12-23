@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Final, Self, TypeVar
 
-from mnemic.protocol.connect import SessionParameter
 from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, StatementAnswer, lease_released
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
@@ -45,6 +44,7 @@ from mnemic._tls import TlsOptions
 from mnemic._transaction import NO_RETRY, BatchStatement, Isolation, RetryPolicy, batch_texts, begin_statement
 from mnemic._url import Address
 from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.frames import RequestOptions
 from mnemic.types import SessionState
 

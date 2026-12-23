@@ -11,8 +11,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
-from mnemic.protocol.connect import SessionParameter, order_session_parameters
 from mnemic._certificate import read_fingerprint
+from mnemic.protocol.connect import SessionParameter, order_session_parameters
 
 __all__ = ["DEFAULT_PORT", "Address", "UrlError", "parse_url", "with_database"]
 
@@ -178,14 +178,14 @@ def _query(query: str, tls: bool) -> tuple[bytes | None, tuple[SessionParameter,
 def parse_url(url: str) -> Address:
     """Decode a connection URL by the grammar of the connection page's URLs section, refusing what it does not define.
 
-    `scheme://[userinfo@]host[:port][/[database]][?fingerprint=<fingerprint>&set.<name>=<value>]`: the scheme is `tcp` or `tcps` in any
-    case; the user name, never empty, and after its first `:` the password are percent-decoded, as is the one database
-    segment, into strict UTF-8; the host is a name, an IPv4 address or an IPv6 address in brackets, in any RFC 4291 text
-    form, without a zone, and like every part is text, which a lone surrogate is not; the port is 5150 when left out;
-    and the query holds, on a `tcps` URL alone, one `fingerprint` parameter, the server certificate's fingerprint,
-    percent-decoded, by the grammar every fingerprint the client is given is read by, and on either scheme `set.`
-    parameters, each a session parameter the session starts with. Anything else raises `UrlError`
-    naming the rule it breaks, before any connection opens.
+    `scheme://[userinfo@]host[:port][/[database]][?fingerprint=<fingerprint>&set.<name>=<value>]`: the scheme is `tcp`
+    or `tcps` in any case; the user name, never empty, and after its first `:` the password are percent-decoded, as is
+    the one database segment, into strict UTF-8; the host is a name, an IPv4 address or an IPv6 address in brackets, in
+    any RFC 4291 text form, without a zone, and like every part is text, which a lone surrogate is not; the port is 5150
+    when left out; and the query holds, on a `tcps` URL alone, one `fingerprint` parameter, the server certificate's
+    fingerprint, percent-decoded, by the grammar every fingerprint the client is given is read by, and on either scheme
+    `set.` parameters, each a session parameter the session starts with. Anything else raises `UrlError` naming the rule
+    it breaks, before any connection opens.
     """
     if not isinstance(url, str):
         raise TypeError(f"A connection URL is a str, not {type(url).__name__}.")

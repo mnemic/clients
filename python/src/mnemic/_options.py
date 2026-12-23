@@ -14,12 +14,12 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
+from mnemic._tls import TlsOptions, trusted
+from mnemic._url import Address
 from mnemic.protocol.connect import SessionParameter, order_session_parameters
 from mnemic.protocol.frames import encode_connect
 from mnemic.protocol.framing import MAX_UNAUTHENTICATED_FRAME_LENGTH
 from mnemic.protocol.schema import fold_case
-from mnemic._tls import TlsOptions, trusted
-from mnemic._url import Address
 
 if TYPE_CHECKING:
     from mnemic._client import StatementAnswer
@@ -67,7 +67,8 @@ class ConnectOptions:
     max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS
     connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT
     session_parameters: Iterable[SessionParameter] = ()
-    """The session parameters every connection's session starts with, beside those the URL gives, which join them here."""
+    """The session parameters every connection's session starts with, beside those the URL gives, which join them
+    here."""
     on_statement_answered: Callable[[StatementAnswer], None] | None = None
     report_unknown_commit_outcomes: bool = False
     """Whether a commit's request that was written and never answered is of unknown outcome, not the connection's
@@ -100,8 +101,8 @@ class ConnectOptions:
             other = named.setdefault(fold_case(parameter.name), parameter)
             if other.optional or other.value != parameter.value:
                 raise ValueError(
-                    f"The URL and the options both give the session parameter {parameter.name!r}; give it the same value "
-                    "in both, required in both, or give it once."
+                    f"The URL and the options both give the session parameter {parameter.name!r}; give it the same "
+                    "value in both, required in both, or give it once."
                 )
         parameters = order_session_parameters(named.values())
         if parameters:

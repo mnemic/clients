@@ -30,8 +30,8 @@ from mnemic.errors import (
 from mnemic.protocol._wire import malformed
 from mnemic.protocol.connect import Features, SessionParameter, order_session_parameters
 from mnemic.protocol.events import (
-    ConnectRepeated,
     ConnectionClosed,
+    ConnectRepeated,
     Event,
     RequestFailed,
     RouteClosed,
@@ -113,7 +113,19 @@ class RequestKind(enum.Enum):
 
 
 class _Request:
-    __slots__ = ("annotated", "body", "cancel", "connect", "decoder", "flags", "id", "kind", "opcode", "size", "written")
+    __slots__ = (
+        "annotated",
+        "body",
+        "cancel",
+        "connect",
+        "decoder",
+        "flags",
+        "id",
+        "kind",
+        "opcode",
+        "size",
+        "written",
+    )
 
     def __init__(self, request_id: int, kind: RequestKind, opcode: int, body: bytes) -> None:
         self.id = request_id
@@ -250,7 +262,8 @@ class ClientProtocol:
 
     @property
     def features(self) -> int:
-        """The features the last successful Connect asked for: none once a server refused them and it went again without."""
+        """The features the last successful Connect asked for: none once a server refused them and it went again without
+        them."""
         return self._features
 
     # Requests
@@ -278,9 +291,7 @@ class ClientProtocol:
             request_id,
             RequestKind.CONNECT,
             Opcode.CONNECT_WITH_SESSION_PARAMETERS if asked.parameters else Opcode.CONNECT,
-            encode_connect(
-                request_id, asked.db_name, asked.user, asked.password, asked.features, asked.parameters
-            ),
+            encode_connect(request_id, asked.db_name, asked.user, asked.password, asked.features, asked.parameters),
         )
         request.connect = asked
         return request
@@ -437,9 +448,9 @@ class ClientProtocol:
     # Internals
 
     def _check_open(self) -> None:
-        """Refuse a request on a connection that is no longer open, by its end: the notice that ended the session fails every
-        later request, also once the stream behind it ended or the client closed the connection after it; any other
-        end is the cause of the `ConnectionClosedError` that refuses it."""
+        """Refuse a request on a connection that is no longer open, by its end: the notice that ended the session fails
+        every later request, also once the stream behind it ended or the client closed the connection after it; any
+        other end is the cause of the `ConnectionClosedError` that refuses it."""
         if self._state is ConnectionState.OPEN:
             return
         if self._terminated is not None:

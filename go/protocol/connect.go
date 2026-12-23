@@ -25,12 +25,16 @@ const (
 	// FeatureSessionEnded reads the SessionEnded frame, Transient/SESSION_ENDED with the plugin's reason, when a server
 	// plugin ends the session, in place of SessionTerminated.
 	FeatureSessionEnded
+	// FeatureLostTransactionRefusal reads, for each statement of a transaction the session lost, the class and code the
+	// loss names, such as those a fenced database's COMMIT fails with, in place of User/TX_ABORTED, so a transaction
+	// function runs it again when that class is a retryable one.
+	FeatureLostTransactionRefusal
 )
 
 // FeaturesRead is every feature this client reads, which each of its connections asks for.
-const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded
+const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded | FeatureLostTransactionRefusal
 
-var featureNames = [...]string{"StatementDrained", "SessionEnded"}
+var featureNames = [...]string{"StatementDrained", "SessionEnded", "LostTransactionRefusal"}
 
 // String names the features that are set, as the connection page does, such as "StatementDrained", or "None".
 func (f Features) String() string {

@@ -57,6 +57,13 @@ func TestAServerOfOneZeroGetsAConnectWithoutFeatures(t *testing.T) {
 	}
 }
 
+// TestTheFeaturesThisClientReads names each one, in the order of their bits.
+func TestTheFeaturesThisClientReads(t *testing.T) {
+	if got := (protocol.FeaturesRead | 1<<31).String(); got != "StatementDrained|SessionEnded|LostTransactionRefusal|0x80000000" {
+		t.Fatalf("the client reads %s", got)
+	}
+}
+
 // TestARefusalOfTheConnectIsTheServersAnswer reports any other refusal, and one of a Connect that asked for nothing.
 func TestARefusalOfTheConnectIsTheServersAnswer(t *testing.T) {
 	for _, c := range []struct {

@@ -82,3 +82,32 @@ def test_the_pool_never_leases_a_connection_the_server_ended(server_url: str, da
         assert 1 <= runs <= 2
         with pool.acquire() as lease:
             lease.execute("SHOW slow_query_threshold")
+
+
+def test_every_kind_of_work_runs_with_unknown_commit_outcomes_reported(server_url: str, database: str) -> None:
+    """The server takes the flags and the named transactions the option sends on each request, and a failure that left
+    nothing in doubt is the server's error."""
+    url = server_url + database
+    insert = "INSERT INTO [Shop].[Items] ([Id]: @id)"
+
+    async def concurrent() -> None:
+        async with await mnemic.AsyncConnection.connect(url, report_unknown_commit_outcomes=True) as connection:
+            await connection.execute(insert, {"id": 4})
+            await connection.run_transaction(lambda transaction: transaction.execute(insert, {"id": 5}))
+            await connection.batch([(insert, {"id": 6})])
+
+    with mnemic.connect(url, report_unknown_commit_outcomes=True) as connection:
+        connection.execute("BEGIN MIGRATION 0")
+        connection.execute("CREATE COLLECTION [Shop].[Items] WITH SCHEMA ([Id] INT32 PRIMARY KEY)")
+        connection.execute("COMMIT MIGRATION")
+        connection.execute(insert, {"id": 1})
+        connection.run_transaction(lambda transaction: transaction.execute(insert, {"id": 2}))
+        connection.batch([(insert, {"id": 3})])
+        with pytest.raises(mnemic.MnemicError) as refused:
+            connection.execute(insert, {"id": 1})
+        assert isinstance(refused.value, mnemic.ServerError)
+        assert refused.value.code == "UNIQUE_VIOLATION"
+        assert not isinstance(refused.value, mnemic.TransactionOutcomeUnknownError)
+        asyncio.run(concurrent())
+        rows = connection.query("FROM [Shop].[Items] ORDER BY [Id] SELECT [Id]")
+        assert [row["Id"] for row in rows] == [1, 2, 3, 4, 5, 6]

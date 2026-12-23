@@ -349,15 +349,15 @@ func outgoing(t *testing.T, step *kit.Step, kitRoot, password, kitDatabase, data
 	}
 	f := send.Fields
 	switch protocol.Opcode(*send.Opcode) {
-	case protocol.OpConnect:
-		name, secret := f["dbName"].(string), f["password"].(string)
-		if name == kitDatabase {
-			name = database
+	case protocol.OpConnect, protocol.OpConnectWithSessionParameters:
+		req := kit.ConnectOf(t, f)
+		if req.Database == kitDatabase {
+			req.Database = database
 		}
-		if secret == kitRoot {
-			secret = password
+		if req.Password == kitRoot {
+			req.Password = password
 		}
-		frame, err := protocol.AppendConnect(nil, uint32(kit.Number(t, f["requestId"])), name, f["user"].(string), secret)
+		frame, err := protocol.AppendConnectRequest(nil, uint32(kit.Number(t, f["requestId"])), req)
 		if err != nil {
 			t.Fatal(err)
 		}

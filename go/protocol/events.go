@@ -4,7 +4,7 @@ package protocol
 
 // Event is what a Conn reports, in the order it read the frames: an answer to a request, a push, or the end of the
 // connection. The concrete types are the frame types ConnectOk, ResetOk, MqlOk, Pong, ChangeNotification,
-// PluginNotification, SubscriptionEnded, SchemaChanged and SessionTerminated, and the types below.
+// PluginNotification, SubscriptionEnded, SchemaChanged, SessionTerminated and SessionEnded, and the types below.
 type Event interface {
 	isEvent()
 }
@@ -58,7 +58,7 @@ type Faulted struct {
 	Err *ProtocolError
 }
 
-// StreamEnded is the end of the server's stream at a frame boundary, other than after SessionTerminated.
+// StreamEnded is the end of the server's stream at a frame boundary, other than after SessionTerminated or SessionEnded.
 type StreamEnded struct{}
 
 // ClientClosed is the client ending its side of the connection on its own, sending nothing more on it, as it does
@@ -69,7 +69,7 @@ type ClientClosed struct {
 
 // RouteDropped is a subscription the connection stopped routing without a SubscriptionEnded frame. Err is nil when
 // the application ended it, by a reset, a rebinding Connect or closing the connection, and otherwise the failure that
-// ended the connection: a fault, the end of the stream, SessionTerminated or a close for a reason.
+// ended the connection: a fault, the end of the stream, SessionTerminated, SessionEnded or a close for a reason.
 type RouteDropped struct {
 	SubscriptionID string
 	Kind           SubscriptionKind
@@ -85,6 +85,7 @@ func (PluginNotification) isEvent() {}
 func (SubscriptionEnded) isEvent()  {}
 func (SchemaChanged) isEvent()      {}
 func (SessionTerminated) isEvent()  {}
+func (SessionEnded) isEvent()       {}
 func (SchemaReceived) isEvent()     {}
 func (RowReceived) isEvent()        {}
 func (ResultEnded) isEvent()        {}

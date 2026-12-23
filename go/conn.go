@@ -349,7 +349,7 @@ func (c *Conn) readLoop() {
 			c.mu.Unlock()
 			c.dispatch(events)
 			if phase == protocol.PhaseFaulted || phase == protocol.PhaseTerminated || phase == protocol.PhaseClosed {
-				// A client that faulted, read SessionTerminated or saw its reset fail reads nothing more and closes its side.
+				// A client that faulted, read the notice that ended the session or saw its reset fail reads nothing more and closes its side.
 				c.shutdown(c.coreErr())
 				return
 			}

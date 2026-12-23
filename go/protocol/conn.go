@@ -29,7 +29,7 @@ const (
 	PhaseUnauthenticated Phase = iota
 	// PhaseReady is a connection that serves statements.
 	PhaseReady
-	// PhaseTerminated is a connection whose session the server ended with SessionTerminated.
+	// PhaseTerminated is a connection whose session the server ended with SessionTerminated or SessionEnded.
 	PhaseTerminated
 	// PhaseFaulted is a connection the server broke the protocol on.
 	PhaseFaulted
@@ -214,7 +214,7 @@ func (c *Conn) stopped() bool {
 }
 
 // checkOpen is why the connection takes no further request, or nil while it takes one. A session the server ended
-// fails every later request with its SessionTerminated notice, whatever ended the connection after the notice, the
+// fails every later request with its SessionTerminated or SessionEnded notice, whatever ended the connection after the notice, the
 // stream's end behind it included (connection.md#session-termination); any other end with a *ConnectionError that
 // wraps it.
 func (c *Conn) checkOpen() error {
@@ -440,8 +440,8 @@ func (c *Conn) Receive(data []byte) {
 	}
 }
 
-// ReceiveEnd takes the end of the server's stream: a framing fault inside a frame; after SessionTerminated the
-// expected end; otherwise every request awaiting its answer fails with an unknown outcome.
+// ReceiveEnd takes the end of the server's stream: a framing fault inside a frame; after SessionTerminated or
+// SessionEnded the expected end; otherwise every request awaiting its answer fails with an unknown outcome.
 func (c *Conn) ReceiveEnd() {
 	if c.stopped() {
 		return
@@ -569,7 +569,7 @@ func asFault(err error) *ProtocolError {
 
 func (c *Conn) handle(f Frame) *ProtocolError {
 	if c.phase == PhaseTerminated {
-		return faultf(FaultGrammar, "a frame of opcode %s followed SessionTerminated", f.Opcode)
+		return faultf(FaultGrammar, "a frame of opcode %s followed the notice that ended the session", f.Opcode)
 	}
 	switch f.Opcode {
 	case OpOk, OpError, OpResultSchema, OpRow, OpResultEnd, OpMqlOk:
@@ -643,18 +643,39 @@ func (c *Conn) handle(f Frame) *ProtocolError {
 		if err != nil {
 			return asFault(err)
 		}
-		c.phase = PhaseTerminated
-		c.reusable = false
-		c.terminated = terminated.Err()
-		c.err = c.terminated
-		c.out = nil
-		c.failAll(func(bool) error { return terminated.Err() })
-		c.dropRoutes(c.terminated)
+		c.endSession(terminated.Err)
 		c.events = append(c.events, terminated)
+	case OpSessionEnded:
+		ended, err := ParseSessionEnded(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		if !c.asked(FeatureSessionEnded) {
+			return faultf(FaultBody, "a SessionEnded arrived on a session that did not ask for it")
+		}
+		c.endSession(ended.Err)
+		c.events = append(c.events, ended)
 	default:
 		return faultf(FaultOpcode, "the opcode %s is no frame a server sends", f.Opcode)
 	}
 	return nil
+}
+
+// asked reports whether the session's Connect, the last that succeeded, asked for a feature.
+func (c *Conn) asked(feature Features) bool {
+	return c.authenticated && c.features&feature != 0
+}
+
+// endSession takes the notice of a session the server ended: every request awaiting its answer and every later one fails
+// with its error, which notice makes, every subscription ends with it, and no frame follows it.
+func (c *Conn) endSession(notice func() *ServerError) {
+	c.phase = PhaseTerminated
+	c.reusable = false
+	c.terminated = notice()
+	c.err = c.terminated
+	c.out = nil
+	c.failAll(func(bool) error { return notice() })
+	c.dropRoutes(c.terminated)
 }
 
 func (c *Conn) route(id string, kind SubscriptionKind) (bool, *ProtocolError) {

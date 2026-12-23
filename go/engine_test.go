@@ -31,8 +31,10 @@ import (
 //	ABORT           the connection reset, so the client's read fails rather than ends
 //	FAULT           a Pong no Ping asked for, a frame that faults the client's connection
 //	TERMINATE       SessionTerminated, and the connection's end
+//	END             SessionEnded with the reason MAINTENANCE, and the connection's end
 //	OVERRUN         SessionTerminated and a Pong behind it in one write, a frame the notice puts out of place, and the
 //	                connection's end
+//	REFUSED         the error refuse names
 //	FROM …          a result of three rows of [Id] INT32
 //	STREAM          a result's schema and first row, then nothing until a CancelRequest, then Cancellation/CANCELLED
 //	PREFIX          a result's schema and first row, then nothing until a CancelRequest, then the result's end
@@ -40,7 +42,7 @@ import (
 //	FLOOD           a result's schema and first row, then 64 rows more once a CancelRequest arrives, and no end
 //	DEAF            no answer, a CancelRequest included
 //	CLEANUP         Transient/ROLLBACK_CLEANUP_FAILED
-//	COMMIT, while terminations remain: SessionTerminated, and the connection's end
+//	COMMIT, while terminations remain: SessionTerminated, or SessionEnded with endings set, and the connection's end
 //	ROLLBACK, while rollback failures remain: Internal/INTERNAL_ERROR
 //	ROLLBACK, while rollback drops remain: the connection's end
 //	SUBSCRIBE …     an MqlOk naming sub_N, session state Subscriptions
@@ -59,6 +61,7 @@ type engine struct {
 	// terminations is how many COMMITs a SessionTerminated answers; rollbackFailures how many ROLLBACKs fail, and
 	// rollbackDrops how many end the connection instead of an answer.
 	terminations     atomic.Int32
+	endings          atomic.Bool
 	rollbackFailures atomic.Int32
 	rollbackDrops    atomic.Int32
 	failReset        atomic.Bool
@@ -66,6 +69,7 @@ type engine struct {
 	mute             atomic.Bool
 	mu               sync.Mutex
 	texts            []string
+	refusal          func(id uint32, state protocol.SessionState) []byte
 	conns            []*engineConn
 }
 
@@ -128,6 +132,15 @@ func newEngine(t *testing.T) *engine {
 func (e *engine) config() *mnemic.Config {
 	cfg, _ := mnemic.ParseConfig("tcp://app:secret@" + e.ln.Addr().String() + "/shop")
 	return cfg
+}
+
+// refuse sets the error a REFUSED statement is answered with.
+func (e *engine) refuse(class protocol.ErrorClass, code string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.refusal = func(id uint32, state protocol.SessionState) []byte {
+		return kit.Error(id, state, class, code, "Refused.")
+	}
 }
 
 func (e *engine) poolConfig() *mnemic.PoolConfig {
@@ -306,7 +319,11 @@ func (c *engineConn) answer(r *engineRequest) {
 		c.write(beginOk(r.id))
 	case word == "COMMIT" && e.terminations.Load() > 0:
 		e.terminations.Add(-1)
-		c.write(kit.SessionTerminated())
+		if e.endings.Load() {
+			c.write(kit.SessionEnded("MAINTENANCE"))
+		} else {
+			c.write(kit.SessionTerminated())
+		}
 		_ = c.nc.Close()
 	case word == "COMMIT":
 		c.inTx = false
@@ -370,6 +387,14 @@ func (c *engineConn) answer(r *engineRequest) {
 		c.write(kit.Pong([]byte{1}))
 	case word == "TERMINATE":
 		c.write(kit.SessionTerminated())
+		_ = c.nc.Close()
+	case word == "REFUSED":
+		e.mu.Lock()
+		refusal := e.refusal
+		e.mu.Unlock()
+		c.write(refusal(r.id, c.state()))
+	case word == "END":
+		c.write(kit.SessionEnded("MAINTENANCE"))
 		_ = c.nc.Close()
 	case word == "OVERRUN":
 		c.write(append(kit.SessionTerminated(), kit.Pong([]byte{1})...))

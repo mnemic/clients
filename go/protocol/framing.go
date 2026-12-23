@@ -32,6 +32,7 @@ const (
 	OpPluginNotification Opcode = 0x74
 	OpSessionTerminated  Opcode = 0x75
 	OpSubscriptionEnded  Opcode = 0x76
+	OpSessionEnded       Opcode = 0x77
 	OpOk                 Opcode = 0x80
 	OpError              Opcode = 0x81
 	OpResultEnd          Opcode = 0xA2
@@ -67,6 +68,8 @@ func (o Opcode) String() string {
 		return "SessionTerminated"
 	case OpSubscriptionEnded:
 		return "SubscriptionEnded"
+	case OpSessionEnded:
+		return "SessionEnded"
 	case OpOk:
 		return "Ok"
 	case OpError:

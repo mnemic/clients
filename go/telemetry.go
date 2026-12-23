@@ -159,7 +159,7 @@ func (r *refusal) Unwrap() error { return r.err }
 
 // refused marks err as a refusal, unless it is the end of the connection, which the connection reports: a statement
 // refused because the connection had ended keeps that end's error, a *ConnectionError, a *ProtocolError or the
-// SessionTerminated notice's *Error. A *RefusedError, a request the connection refused for what it is, such as a
+// *Error of the notice that ended the session. A *RefusedError, a request the connection refused for what it is, such as a
 // frame over the limit in force, is a refusal.
 func refused(err error) error {
 	var (
@@ -173,7 +173,7 @@ func refused(err error) error {
 }
 
 // answered is the server error that names a failure's error.type, the first errors.As finds: one that answered the
-// failed request itself, or the SessionTerminated notice that failed it or every request after it. An error a
+// failed request itself, or the SessionTerminated or SessionEnded notice that failed it or every request after it. An error a
 // *ConnectionError holds as the cause of the connection's end, such as a refused ResetSession's or a failed
 // ROLLBACK's, answered another request, so the end decides as any other end does (conventions.md#telemetry).
 func answered(err error) *Error {
@@ -196,10 +196,10 @@ func answered(err error) *Error {
 
 // ErrorType is the conventions' error.type of a failure, and db.response.status_code when the server answered
 // (conventions.md#telemetry): a server error's class and code, such as "Conflict/TX_CONFLICT_FWW" with the code
-// "TX_CONFLICT_FWW", the Cancellation error a cancelled statement was answered with and the SessionTerminated notice
+// "TX_CONFLICT_FWW", the error a cancelled statement was answered with and the SessionTerminated or SessionEnded notice
 // included; otherwise one of the client values Cancelled, for the application's own cancellation, Timeout, for a bound
 // of the client's or a deadline of the application's, ConnectionFailed, ProtocolFault, PoolExhausted and Refused, or
-// _OTHER. A statement refused because its connection had ended reports that end: the notice after a SessionTerminated,
+// _OTHER. A statement refused because its connection had ended reports that end: the notice after a SessionTerminated or SessionEnded,
 // ProtocolFault after a fault, Timeout after a bound or a deadline closed it, and ConnectionFailed after any other end,
 // a reset the server refused included; one refused for what it holds, or on a pool, a lease or a transaction the
 // application finished, is Refused.

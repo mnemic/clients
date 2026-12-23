@@ -83,6 +83,9 @@ func ServerFields(opcode int, payload []byte, answers string) (map[string]any, e
 	case protocol.OpSessionTerminated:
 		f, err := protocol.ParseSessionTerminated(payload)
 		return map[string]any{"message": f.Message, "errorClass": f.Class, "code": f.Code}, err
+	case protocol.OpSessionEnded:
+		f, err := protocol.ParseSessionEnded(payload)
+		return map[string]any{"reason": f.Reason, "message": f.Message, "errorClass": f.Class, "code": f.Code}, err
 	}
 	return nil, errors.New("no server frame of this opcode")
 }

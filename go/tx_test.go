@@ -283,3 +283,65 @@ func TestBatchStoppedByItsContext(t *testing.T) {
 		t.Fatalf("a cancelled batch sent %d statements, ending %q", len(got), got[len(got)-1])
 	}
 }
+
+// TestASessionAPluginEndedRunsTheTransactionAgain runs a transaction again on a new connection when a SessionEnded
+// notice fails a statement of it or its COMMIT, which committed nothing, and reports the notice, its reason among it,
+// where there is no other connection to run it on (conventions.md#retrying-transactions).
+func TestASessionAPluginEndedRunsTheTransactionAgain(t *testing.T) {
+	for _, during := range []string{"END", "COMMIT"} {
+		t.Run(during, func(t *testing.T) {
+			e := newEngine(t)
+			e.endings.Store(true)
+			if during == "COMMIT" {
+				e.terminations.Store(2)
+			}
+			runs := 0
+			work := func(tx *mnemic.Tx) error {
+				runs++
+				if during == "END" && runs == 1 {
+					_, err := tx.Exec(t.Context(), "END")
+					return err
+				}
+				_, err := tx.Exec(t.Context(), "INSERT INTO [A].[B] ([Id]: 1)")
+				return err
+			}
+			if err := newPool(t, e, nil).RunTx(t.Context(), fastRetry, work); err != nil || runs != int(e.connects.Load()) || runs < 2 {
+				t.Fatalf("on a pool: %d runs on %d connections, %v", runs, e.connects.Load(), err)
+			}
+			runs = 0
+			e.terminations.Store(1)
+			conn := connectEngine(t, e)
+			err := conn.RunTx(t.Context(), fastRetry, work)
+			var ended *mnemic.Error
+			if !errors.As(err, &ended) || ended.Code != "SESSION_ENDED" || ended.Reason != "MAINTENANCE" || ended.Class != mnemic.ClassTransient || runs != 1 {
+				t.Fatalf("on one connection: %d runs, %v", runs, err)
+			}
+		})
+	}
+}
+
+// TestALostTransactionRunsAgainByTheRefusalItNames runs a transaction again when the statement after its loss is
+// refused with a retryable class, as a session that asks for the refusal reads it, and not for TX_ABORTED.
+func TestALostTransactionRunsAgainByTheRefusalItNames(t *testing.T) {
+	for _, c := range []struct {
+		class protocol.ErrorClass
+		code  string
+		runs  int
+	}{{protocol.ClassTransient, "ROLE_CHANGING", 2}, {protocol.ClassUser, "TX_ABORTED", 1}} {
+		e := newEngine(t)
+		conn := connectEngine(t, e)
+		runs := 0
+		err := conn.RunTx(t.Context(), fastRetry, func(tx *mnemic.Tx) error {
+			runs++
+			if runs > 1 {
+				return nil
+			}
+			e.refuse(c.class, c.code)
+			_, err := tx.Exec(t.Context(), "REFUSED")
+			return err
+		})
+		if runs != c.runs || (err == nil) != (c.runs == 2) {
+			t.Errorf("%s/%s: %d runs, %v", c.class, c.code, runs, err)
+		}
+	}
+}

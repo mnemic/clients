@@ -331,6 +331,21 @@ func (f SessionTerminated) Err() *ServerError {
 	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message}
 }
 
+// SessionEnded is the last frame of a connection whose session a server plugin ended for a reason of its own, once the
+// session ran no request and held no transaction or migration (push.md#sessionended). None of the requests it fails ran.
+type SessionEnded struct {
+	// Reason is the plugin's reason, a stable code such as MAINTENANCE.
+	Reason  string
+	Message string
+	Class   ErrorClass
+	Code    string
+}
+
+// Err is the frame as a *ServerError.
+func (f SessionEnded) Err() *ServerError {
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, Reason: f.Reason}
+}
+
 func parseSessionState(r *reader) SessionState {
 	v := r.u8("the session state")
 	if v&^0x1F != 0 || bitsSet(v&0x07) > 1 {
@@ -577,6 +592,31 @@ func ParseSessionTerminated(body []byte) (SessionTerminated, error) {
 	r.finish()
 	if r.ok() && (f.Class != ClassCancellation || f.Code != "SESSION_TERMINATED") {
 		r.failf("it carries %s/%s, not Cancellation/SESSION_TERMINATED", f.Class, f.Code)
+	}
+	return f, r.result()
+}
+
+// ParseSessionEnded parses the body of a SessionEnded frame, which only ever carries Transient/SESSION_ENDED, and whose
+// reason is 1 to 64 of the letters A to Z, the digits and _, starting with a letter.
+func ParseSessionEnded(body []byte) (SessionEnded, error) {
+	r := newReader(body, "a SessionEnded")
+	n := r.u8("the reason's length")
+	if n < 1 || n > 64 {
+		r.failf("its reason is %d bytes, outside 1 to 64", n)
+	}
+	reason := r.take(int(n), "the reason")
+	for i, c := range reason {
+		if letter := 'A' <= c && c <= 'Z'; !letter && (i == 0 || (c != '_' && (c < '0' || c > '9'))) {
+			r.failf("its reason holds the byte 0x%02x at %d, outside A to Z, 0 to 9 and _ behind a letter", c, i)
+			break
+		}
+	}
+	f := SessionEnded{Reason: string(reason), Message: r.textU16("the message")}
+	f.Class = errorClass(r)
+	f.Code = errorCode(r)
+	r.finish()
+	if r.ok() && (f.Class != ClassTransient || f.Code != "SESSION_ENDED") {
+		r.failf("it carries %s/%s, not Transient/SESSION_ENDED", f.Class, f.Code)
 	}
 	return f, r.result()
 }

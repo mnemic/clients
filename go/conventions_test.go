@@ -956,6 +956,7 @@ func TestAStatementAfterTheEndReportsTheEnd(t *testing.T) {
 		{"the transport failing", nil, exec("ABORT"), "ConnectionFailed", ""},
 		{"a protocol fault", nil, exec("FAULT"), "ProtocolFault", ""},
 		{"a SessionTerminated notice and the stream's end behind it", nil, exec("TERMINATE"), "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
+		{"a SessionEnded notice and the stream's end behind it", nil, exec("END"), "Transient/SESSION_ENDED", "SESSION_ENDED"},
 		{"a SessionTerminated notice and then the application's close", nil, terminated, "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
 		{"a SessionTerminated notice and a frame it puts out of place", nil, exec("OVERRUN"), "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
 		{"the cancellation grace passing", func(c *mnemic.Config) { c.CancelGrace = 50 * time.Millisecond }, func(t *testing.T, _ *engine, conn *mnemic.Conn) {
@@ -1031,7 +1032,7 @@ func TestAStatementAfterTheEndReportsTheEnd(t *testing.T) {
 					t.Errorf("%s after %s: %q %q, not %q %q: %v", s.what, c.name, errorType, code, s.errorType, s.code, s.err)
 				}
 			}
-			if _, notice := ended.(*mnemic.Error); notice != (c.code == "SESSION_TERMINATED") {
+			if _, notice := ended.(*mnemic.Error); notice != strings.HasPrefix(c.code, "SESSION_") {
 				t.Errorf("a statement after %s failed with a %T: %v", c.name, ended, ended)
 			}
 			if got := e.statements()[sent:]; len(got) != 0 {

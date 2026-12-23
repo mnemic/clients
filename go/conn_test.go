@@ -273,6 +273,14 @@ func TestCancellationTable(t *testing.T) {
 				t.Fatalf("%v", a.err)
 			}
 		}},
+		{"the end of the session a plugin asked for is a cancellation", func(uint32) [][]byte {
+			return [][]byte{kit.SessionEnded("MAINTENANCE")}
+		}, func(t *testing.T, a answer) {
+			var c *mnemic.CanceledError
+			if !errors.As(a.err, &c) || c.Server == nil || c.Server.Code != "SESSION_ENDED" || !errors.Is(a.err, context.Canceled) {
+				t.Fatalf("%v", a.err)
+			}
+		}},
 		{"another error is that error", func(id uint32) [][]byte {
 			return [][]byte{kit.Error(id, 0, protocol.ClassConflict, "TX_CONFLICT_FWW", "conflict")}
 		}, func(t *testing.T, a answer) {

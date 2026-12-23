@@ -151,7 +151,7 @@ func (tx *Tx) ID() (UUID, bool) {
 // record keeps what the failure of a statement, the request r, tells the transaction
 // (conventions.md#retrying-transactions). The first failure of a statement written to the stream decides it: an error
 // the server answered, a Cancellation error included, or the connection's end under it, before its answer or while
-// its rows arrived, a SessionTerminated notice that failed it included. First is by the order the statements were
+// its rows arrived, a SessionTerminated or SessionEnded notice that failed it included. First is by the order the statements were
 // written, which their request identifiers follow, not by when each failure is recorded: a query's rows that end in an
 // error are recorded once the query settles, which may be after a statement written behind it failed. A statement
 // never written aborted nothing, and why the client failed it says what it is: refused for what it holds, or with a
@@ -353,7 +353,7 @@ func rollback(c *Conn, via *Lease) error {
 // before the ROLLBACK was written, its connection faulted, closed or terminated, rolled it back with it, so nothing is
 // sent and nothing failed; a ROLLBACK the client could not write for another reason closes the connection, whose end
 // rolls the session back. A ROLLBACK written and failed, whatever failed it, answered with an error, cut short by the
-// connection's end or failed by a SessionTerminated notice, is a failed ROLLBACK: it is returned, and the connection
+// connection's end or failed by the notice that ended the session, is a failed ROLLBACK: it is returned, and the connection
 // closed, since the session may still hold the transaction. Made through the lease via, a ROLLBACK the lease refused
 // once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased and touches
 // the connection no further.
@@ -378,7 +378,7 @@ func rollbackWith(ctx context.Context, c *Conn, via *Lease) error {
 }
 
 // ended reports whether the connection's session ended: the connection faulted, closed, reached the end of its stream
-// or read SessionTerminated, so it runs no further statement.
+// or read the notice that ended the session, so it runs no further statement.
 func (c *Conn) ended() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -436,24 +436,24 @@ func endedSession(err error) bool {
 	return errors.As(err, &connection) || errors.As(err, &fault) || sessionTerminated(err)
 }
 
-// sessionTerminated reports whether a failure is the SessionTerminated notice that ended its session, the error
-// SESSION_TERMINATED without a session state, which an Error frame of that code always carries
+// sessionTerminated reports whether a failure is the SessionTerminated or SessionEnded notice that ended its session, the
+// error SESSION_TERMINATED or SESSION_ENDED without a session state, which an Error frame of that code always carries
 // (connection.md#session-termination).
 func sessionTerminated(err error) bool {
 	return endNotice(err) != nil
 }
 
-// endNotice is the SessionTerminated notice a failure reports, or nil.
+// endNotice is the SessionTerminated or SessionEnded notice a failure reports, or nil.
 func endNotice(err error) *Error {
 	var server *Error
-	if errors.As(err, &server) && !server.HasSessionState && server.Code == "SESSION_TERMINATED" {
+	if errors.As(err, &server) && !server.HasSessionState && (server.Code == "SESSION_TERMINATED" || server.Code == "SESSION_ENDED") {
 		return server
 	}
 	return nil
 }
 
 // mayHaveCommitted reports whether a failed COMMIT, sent when it was written to the stream, may have committed: one
-// written whose answer never came. An Error answering it, a SessionTerminated notice failing it, which fails only
+// written whose answer never came. An Error answering it, a notice that ended the session, which fails only
 // requests the session never started, a cancellation the server reported and a COMMIT never written, refused or
 // withdrawn, committed nothing.
 func mayHaveCommitted(err error, sent bool) bool {

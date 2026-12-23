@@ -225,6 +225,8 @@ func (r *Recorder) outcome(event protocol.Event) map[string]any {
 		return map[string]any{"pushed": "SchemaChanged", "schemaLevel": e.SchemaLevel}
 	case protocol.SessionTerminated:
 		return map[string]any{"terminated": true, "errorClass": e.Class, "code": e.Code}
+	case protocol.SessionEnded:
+		return map[string]any{"terminated": true, "errorClass": e.Class, "code": e.Code, "reason": e.Reason}
 	case protocol.Faulted:
 		return map[string]any{"fault": e.Err.Category.String()}
 	case protocol.StreamEnded:

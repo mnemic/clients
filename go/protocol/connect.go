@@ -22,12 +22,15 @@ const (
 	// FeatureStatementDrained reads Transient/STATEMENT_DRAINED for a statement the database stopped as it drained its
 	// statements, in place of Cancellation/CANCELLED.
 	FeatureStatementDrained Features = 1 << iota
+	// FeatureSessionEnded reads the SessionEnded frame, Transient/SESSION_ENDED with the plugin's reason, when a server
+	// plugin ends the session, in place of SessionTerminated.
+	FeatureSessionEnded
 )
 
 // FeaturesRead is every feature this client reads, which each of its connections asks for.
-const FeaturesRead = FeatureStatementDrained
+const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded
 
-var featureNames = [...]string{"StatementDrained"}
+var featureNames = [...]string{"StatementDrained", "SessionEnded"}
 
 // String names the features that are set, as the connection page does, such as "StatementDrained", or "None".
 func (f Features) String() string {

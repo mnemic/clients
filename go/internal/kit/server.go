@@ -107,6 +107,14 @@ func SessionTerminated() []byte {
 	return protocol.AppendFrame(nil, protocol.OpSessionTerminated, append(body, "SESSION_TERMINATED"...))
 }
 
+// SessionEnded is the SessionEnded frame of a session a server plugin ended for reason.
+func SessionEnded(reason string) []byte {
+	body := append([]byte{byte(len(reason))}, reason...)
+	body = append(body, text16("The session was ended by the server: "+reason+".")...)
+	body = append(body, byte(protocol.ClassTransient), byte(len("SESSION_ENDED")))
+	return protocol.AppendFrame(nil, protocol.OpSessionEnded, append(body, "SESSION_ENDED"...))
+}
+
 // Change is a ChangeNotification frame with an INT32 key and no source.
 func Change(subscription string, key int32) []byte {
 	body := text16(subscription)

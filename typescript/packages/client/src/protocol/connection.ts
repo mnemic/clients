@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // The state of one connection, without I/O: requests become the bytes to write, the bytes read become events. It owns no socket,
 // timer or clock; a transport feeds it what it reads, writes what it hands out and runs the timers.
-import { MnemicConnectionError, MnemicError, MnemicProtocolError, type RequestOutcome } from '../errors.ts';
+import {
+  answersCancellation,
+  MnemicConnectionError,
+  MnemicError,
+  MnemicProtocolError,
+  MnemicSessionEndedError,
+  type RequestOutcome,
+} from '../errors.ts';
 import type { Row } from '../values/value.ts';
 import { malformed } from './bytes.ts';
 import {
@@ -13,6 +20,7 @@ import {
   type ClientFrame,
   type ExecuteMqlFields,
 } from './client-frames.ts';
+import { askWithoutRefused, Feature, type ConnectAsk } from './connect.ts';
 import {
   MAX_FRAME_LENGTH,
   MAX_FRAME_LENGTH_BEFORE_CONNECT,
@@ -37,7 +45,9 @@ import {
   parseResultEnd,
   parseResultSchemaFrame,
   parseSchemaChanged,
+  parseSessionEnded,
   parseSessionTerminated,
+  parseStatementAnnotations,
   parseSubscriptionEnded,
   type ChangeNotificationFrame,
   type ConnectOkFrame,
@@ -46,7 +56,9 @@ import {
   type PluginNotificationFrame,
   type ResetOkFrame,
   type ResultEndFrame,
+  type SessionEndedFrame,
   type SessionTerminatedFrame,
+  type StatementAnnotationsFrame,
   type SubscriptionEndedFrame,
   type SubscriptionKind,
 } from './server-frames.ts';
@@ -66,6 +78,11 @@ export type ConnectionPhase = 'unauthenticated' | 'ready' | 'terminated' | 'faul
 /** What the connection reports, in the order it read the frames. */
 export type ProtocolEvent =
   | { readonly type: 'connected'; readonly requestId: number; readonly frame: ConnectOkFrame }
+  /**
+   * The server refused the Connect `requestId` for something it does not know, so the connection sent it again without that, as the
+   * request `repeatedAs`, whose answer is the Connect's.
+   */
+  | { readonly type: 'connectRepeated'; readonly requestId: number; readonly repeatedAs: number }
   | { readonly type: 'reset'; readonly requestId: number; readonly frame: ResetOkFrame }
   | { readonly type: 'resultSchema'; readonly requestId: number; readonly schema: ResultSchema }
   | { readonly type: 'row'; readonly requestId: number; readonly row: Row; readonly size: number }
@@ -76,7 +93,9 @@ export type ProtocolEvent =
   | { readonly type: 'resultEnd'; readonly requestId: number; readonly frame: ResultEndFrame; readonly cancelled: boolean }
   /** An MqlOk is the statement's result, a cancel or not: a write that completed is never reported cancelled. */
   | { readonly type: 'mqlOk'; readonly requestId: number; readonly frame: MqlOkFrame }
-  /** `cancelled` is set when the request was cancelled and the error is of class `Cancellation`. */
+  /** The values server plugins set on the statement's answer, right before the event that ends it. */
+  | { readonly type: 'statementAnnotations'; readonly requestId: number; readonly frame: StatementAnnotationsFrame }
+  /** `cancelled` is set when the request was cancelled and the error answers that cancellation (conventions.md#cancellation). */
   | { readonly type: 'error'; readonly requestId: number; readonly frame: ErrorFrame; readonly cancelled: boolean }
   /** A request that will get no answer: the connection failed, or the client withdrew it before writing it. */
   | { readonly type: 'requestFailed'; readonly requestId: number; readonly error: Error; readonly outcome: RequestOutcome }
@@ -86,6 +105,7 @@ export type ProtocolEvent =
   | { readonly type: 'subscriptionEnded'; readonly frame: SubscriptionEndedFrame; readonly error: MnemicError }
   | { readonly type: 'schemaChanged'; readonly schemaLevel: number }
   | { readonly type: 'sessionTerminated'; readonly frame: SessionTerminatedFrame; readonly error: MnemicError }
+  | { readonly type: 'sessionEnded'; readonly frame: SessionEndedFrame; readonly error: MnemicSessionEndedError }
   | { readonly type: 'fault'; readonly error: MnemicProtocolError }
   /** The server's stream ended at a frame boundary. */
   | { readonly type: 'end' }
@@ -98,12 +118,24 @@ interface Request {
   readonly frame: ClientFrame;
   /** The body's bytes, opcode excluded, which count toward the pending budget. */
   readonly size: number;
-  readonly dbName: string;
+  /** What a Connect carries, kept until its answer, since it may go again without something its server does not know. */
+  readonly connect: ConnectRequest | null;
   /** Whether the request asked for a total count, without which a ResultEnd carries none. */
   readonly totalCount: boolean;
+  /** Whether the request asked for its commit's outcome, which decides the layout of an Error answering it. */
+  readonly commitOutcome: boolean;
+  /** Set once the answer's StatementAnnotations was read, behind which only its terminal frame comes. */
+  annotated: boolean;
   written: boolean;
   cancelSent: boolean;
   plan: RowPlan | null;
+}
+
+/** What a `Connect` carries. */
+export interface ConnectRequest extends ConnectAsk {
+  readonly dbName: string;
+  readonly user: string;
+  readonly password: string;
 }
 
 /** Limits of the pending-request window, which a test may narrow. */
@@ -133,6 +165,7 @@ export class ProtocolConnection {
   #boundName: string | null = null;
   #schemaLevel = 0;
   #serverVersion: string | null = null;
+  #features = 0;
   #sessionState = 0;
   #holdsState = false;
   #reusable = true;
@@ -167,6 +200,11 @@ export class ProtocolConnection {
   /** The server's release, from the last Connect-Ok. */
   get serverVersion(): string | null {
     return this.#serverVersion;
+  }
+
+  /** The features the last successful Connect asked for: none once a server refused them and it went again without them. */
+  get features(): number {
+    return this.#features;
   }
 
   /** The session-state byte of the last terminal answer, 0 after a successful Connect or ResetSession. */
@@ -244,7 +282,11 @@ export class ProtocolConnection {
     return this.#authenticated ? MAX_FRAME_LENGTH : MAX_FRAME_LENGTH_BEFORE_CONNECT;
   }
 
-  #submit(kind: RequestKind, build: (id: number) => ClientFrame, dbName = '', totalCount = false): number {
+  #submit(
+    kind: RequestKind,
+    build: (id: number) => ClientFrame,
+    asked: { readonly connect?: ConnectRequest; readonly totalCount?: boolean; readonly commitOutcome?: boolean } = {},
+  ): number {
     this.#checkOpen();
     // The identifier is spent only once the frame is built, so a value without an encoding costs none.
     const id = this.#peekId();
@@ -254,14 +296,31 @@ export class ProtocolConnection {
       throw new RangeError(`The ${kind} frame is ${length} bytes long; ${this.#frameLimit()} is the limit in force.`);
     }
     this.#nextId = id + 1;
-    this.#queue.push({ id, kind, frame, size: frame.bytes.length - 5, dbName, totalCount, written: false, cancelSent: false, plan: null });
+    this.#queue.push(newRequest(id, kind, frame, asked));
     this.#admit();
     return id;
   }
 
-  /** Sends a `Connect`, the first request of a connection, or a rebinding one later; returns its request identifier. */
-  connect(fields: { readonly dbName: string; readonly user: string; readonly password: string }): number {
-    return this.#submit('connect', (requestId) => buildConnect({ requestId, ...fields }), fields.dbName);
+  /**
+   * Sends a `Connect`, the first request of a connection, or a rebinding one later; returns its request identifier. One that asks for
+   * or gives something its server does not know goes again without it, as the event `connectRepeated` says.
+   */
+  connect(connect: ConnectRequest): number {
+    return this.#submit('connect', (requestId) => buildConnect({ ...connect, requestId }), { connect });
+  }
+
+  /** Queues, ahead of every waiting request, the Connect that goes in place of one the server refused, and says whether one does. */
+  #repeatConnect(request: Request, refusal: ErrorFrame): boolean {
+    const without = request.connect === null ? null : askWithoutRefused(request.connect, refusal.errorClass, refusal.code);
+    if (request.connect === null || without === null || this.#nextId > MAX_REQUEST_ID) {
+      return false;
+    }
+    const { dbName, user, password } = request.connect;
+    const connect: ConnectRequest = { dbName, user, password, ...without };
+    const id = this.#nextId++;
+    this.#queue.unshift(newRequest(id, 'connect', buildConnect({ ...connect, requestId: id }), { connect }));
+    this.#events.push({ type: 'connectRepeated', requestId: request.id, repeatedAs: id });
+    return true;
   }
 
   /** Sends a `ResetSession`; returns its request identifier. */
@@ -276,7 +335,10 @@ export class ProtocolConnection {
         outcome: 'not-sent',
       });
     }
-    return this.#submit('execute', (requestId) => buildExecuteMql({ ...fields, requestId }), '', fields.includeTotalCount === true);
+    return this.#submit('execute', (requestId) => buildExecuteMql({ ...fields, requestId }), {
+      totalCount: fields.includeTotalCount === true,
+      commitOutcome: fields.reportCommitOutcome === true,
+    });
   }
 
   /**
@@ -390,7 +452,7 @@ export class ProtocolConnection {
     const terminated = this.#phase === 'terminated';
     this.#phase = 'ended';
     this.#reusable = false;
-    // After SessionTerminated the client reads nothing more: the end of the stream that follows it reports nothing.
+    // After the notice that ended the session the client reads nothing more: the end of the stream behind it reports nothing.
     if (terminated) {
       return;
     }
@@ -446,7 +508,7 @@ export class ProtocolConnection {
 
   #handle(frame: Frame): void {
     if (this.#phase === 'terminated') {
-      malformed(`A frame of opcode 0x${frame.opcode.toString(16)} followed SessionTerminated.`, 'grammar');
+      malformed(`A frame of opcode 0x${frame.opcode.toString(16)} followed the notice that ended the session.`, 'grammar');
     }
     switch (frame.opcode) {
       case Opcode.Ok:
@@ -455,6 +517,7 @@ export class ProtocolConnection {
       case Opcode.Row:
       case Opcode.ResultEnd:
       case Opcode.MqlOk:
+      case Opcode.StatementAnnotations:
         this.#handleAnswer(frame);
         return;
       case Opcode.Pong:
@@ -475,6 +538,9 @@ export class ProtocolConnection {
       case Opcode.SessionTerminated:
         this.#handleTerminated(parseSessionTerminated(frame.payload));
         return;
+      case Opcode.SessionEnded:
+        this.#handleSessionEnded(parseSessionEnded(frame.payload));
+        return;
       default:
         malformed(`The opcode 0x${frame.opcode.toString(16)} is no frame a server sends.`, 'opcode');
     }
@@ -492,14 +558,22 @@ export class ProtocolConnection {
     this.#admit();
   }
 
+  /** Whether the session's Connect, the last that succeeded, asked for a feature. */
+  #asked(feature: number): boolean {
+    return this.#authenticated && (this.#features & feature) !== 0;
+  }
+
   #handleAnswer(frame: Frame): void {
     const name = OPCODE_NAMES[frame.opcode] ?? 'frame';
+    if (frame.opcode === Opcode.StatementAnnotations && !this.#asked(Feature.StatementAnnotations)) {
+      malformed('A StatementAnnotations arrived on a session that did not ask for it.');
+    }
     const id = correlatedRequestId(frame.payload, name);
     const request = this.#inFlight.get(id);
     if (request === undefined) {
       malformed(`A ${name} names request ${id}, which awaits no answer.`, 'correlation');
     }
-    const error = frame.opcode === Opcode.Error ? parseError(frame.payload) : null;
+    const error = frame.opcode === Opcode.Error ? parseError(frame.payload, request.commitOutcome) : null;
     // Answers arrive in the order their requests were sent; only a refusal over the pending budget may overtake.
     const head = this.#inFlight.values().next().value;
     if (head !== request && (error?.errorClass !== 'ResourcePressure' || error.code !== 'REQUEST_QUEUE_FULL')) {
@@ -509,12 +583,16 @@ export class ProtocolConnection {
       if (request.kind === 'reset') {
         this.#reusable = false;
       }
+      const repeated = request.kind === 'connect' && this.#repeatConnect(request, error);
       this.#settle(request, error.sessionState);
+      if (repeated) {
+        return;
+      }
       this.#events.push({
         type: 'error',
         requestId: id,
         frame: error,
-        cancelled: request.cancelSent && error.errorClass === 'Cancellation',
+        cancelled: request.cancelSent && answersCancellation(error),
       });
       if (request.kind === 'reset') {
         // A session that could not be reset is no one's to reuse: the connection closes at once and sends nothing more.
@@ -539,14 +617,16 @@ export class ProtocolConnection {
   #onConnectOk(request: Request, ok: ConnectOkFrame): void {
     // A Connect naming, byte for byte, the database the connection is bound to binds it again, at no lower level; any other
     // binding starts its levels anew.
-    const rebindsSame = this.#bound && request.dbName === this.#boundName;
+    const dbName = request.connect?.dbName ?? '';
+    const rebindsSame = this.#bound && dbName === this.#boundName;
     if (rebindsSame && ok.schemaLevel < this.#schemaLevel) {
       malformed(`The Connect-Ok reported the schema level ${ok.schemaLevel}, below ${this.#schemaLevel} of the same database.`);
     }
     this.#authenticated = true;
     this.#phase = 'ready';
-    this.#bound = !isBlank(request.dbName);
-    this.#boundName = this.#bound ? request.dbName : null;
+    this.#bound = !isBlank(dbName);
+    this.#boundName = this.#bound ? dbName : null;
+    this.#features = request.connect?.features ?? 0;
     this.#schemaLevel = ok.schemaLevel;
     this.#serverVersion = ok.serverVersion;
     // A rebinding Connect replaces the whole session: no push of the old session's subscriptions follows its Connect-Ok.
@@ -570,7 +650,16 @@ export class ProtocolConnection {
   #handleExecuteAnswer(request: Request, frame: Frame, name: string): void {
     const id = request.id;
     const streaming = request.plan !== null;
+    if (request.annotated && frame.opcode !== Opcode.ResultEnd && frame.opcode !== Opcode.MqlOk) {
+      malformed(`A ${name} answers request ${id} after its StatementAnnotations, behind which only the answer's end comes.`, 'grammar');
+    }
     switch (frame.opcode) {
+      case Opcode.StatementAnnotations: {
+        const annotations = parseStatementAnnotations(frame.payload);
+        request.annotated = true;
+        this.#events.push({ type: 'statementAnnotations', requestId: id, frame: annotations });
+        return;
+      }
       case Opcode.ResultSchema: {
         if (streaming) {
           malformed(`A second ResultSchema answers request ${id}.`, 'grammar');
@@ -683,12 +772,47 @@ export class ProtocolConnection {
 
   #handleTerminated(frame: SessionTerminatedFrame): void {
     const error = new MnemicError(frame.message, frame.errorClass, frame.code, null);
+    this.#endSession(error);
+    this.#events.push({ type: 'sessionTerminated', frame, error });
+  }
+
+  #handleSessionEnded(frame: SessionEndedFrame): void {
+    if (!this.#asked(Feature.SessionEnded)) {
+      malformed('A SessionEnded arrived on a session that did not ask for it.');
+    }
+    const error = new MnemicSessionEndedError(frame.message, frame.reason);
+    this.#endSession(error);
+    this.#events.push({ type: 'sessionEnded', frame, error });
+  }
+
+  /** The notice of a session the server ended: every request awaiting its answer fails with it, and no frame follows it. */
+  #endSession(error: MnemicError): void {
     this.#phase = 'terminated';
     this.#reusable = false;
     this.#failAll(() => error);
     this.#routes.clear();
-    this.#events.push({ type: 'sessionTerminated', frame, error });
   }
+}
+
+function newRequest(
+  id: number,
+  kind: RequestKind,
+  frame: ClientFrame,
+  asked: { readonly connect?: ConnectRequest; readonly totalCount?: boolean; readonly commitOutcome?: boolean },
+): Request {
+  return {
+    id,
+    kind,
+    frame,
+    size: frame.bytes.length - 5,
+    connect: asked.connect ?? null,
+    totalCount: asked.totalCount === true,
+    commitOutcome: asked.commitOutcome === true,
+    annotated: false,
+    written: false,
+    cancelSent: false,
+    plan: null,
+  };
 }
 
 const OPCODE_NAMES: Readonly<Record<number, string>> = {
@@ -698,4 +822,5 @@ const OPCODE_NAMES: Readonly<Record<number, string>> = {
   [Opcode.Row]: 'Row',
   [Opcode.ResultEnd]: 'ResultEnd',
   [Opcode.MqlOk]: 'MqlOk',
+  [Opcode.StatementAnnotations]: 'StatementAnnotations',
 };

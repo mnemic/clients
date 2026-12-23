@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// The frames a client sends: Connect, ResetSession, CancelRequest, Ping and ExecuteMql.
+// The frames a client sends: Connect, ConnectWithSessionParameters, ResetSession, CancelRequest, Ping and ExecuteMql.
 import type { ParameterValue, Parameters } from '../values/value.ts';
 import { ByteWriter } from './bytes.ts';
+import { orderSessionParameters, type ConnectAsk } from './connect.ts';
 import { ExecuteFlag, MAX_FRAME_LENGTH, MAX_REQUEST_ID, Opcode, PROTOCOL_VERSION } from './constants.ts';
+import { guidToBytes, isZeroGuid } from './guid.ts';
 import { writeParameterValue } from './parameters.ts';
 import { encodeStrictUtf8 } from './utf8.ts';
 
@@ -36,8 +38,8 @@ function checkRequestId(requestId: number): void {
   }
 }
 
-/** The fields of a `Connect` frame. */
-export interface ConnectFields {
+/** The fields of a `Connect` frame, or of a `ConnectWithSessionParameters` when it gives any session parameter. */
+export interface ConnectFields extends ConnectAsk {
   readonly requestId: number;
   /** The database to bind; empty for a server-level connection. */
   readonly dbName: string;
@@ -47,9 +49,25 @@ export interface ConnectFields {
 
 export function buildConnect(fields: ConnectFields): ClientFrame {
   checkRequestId(fields.requestId);
-  const writer = startFrame(Opcode.Connect).u32(fields.requestId).u16(PROTOCOL_VERSION);
+  const parameters = orderSessionParameters(fields.parameters ?? []);
+  const features = fields.features ?? 0;
+  const opcode = parameters.length > 0 ? Opcode.ConnectWithSessionParameters : Opcode.Connect;
+  const writer = startFrame(opcode).u32(fields.requestId).u16(PROTOCOL_VERSION);
   writer.text16(fields.dbName, 'The database name').text16(fields.user, 'The user name').text16(fields.password, 'The password');
-  return finishFrame(writer, Opcode.Connect);
+  if (features !== 0 || parameters.length > 0) {
+    // A plain Connect that asks for nothing is the one every client of the 1.0 releases sends.
+    writer.u32(features);
+  }
+  if (parameters.length > 0) {
+    writer.u16(parameters.length);
+    for (const { name, value, optional } of parameters) {
+      writer
+        .u8(optional === true ? 1 : 0)
+        .text16(name, 'The name')
+        .text16(value, `The value of the session parameter '${name}'`);
+    }
+  }
+  return finishFrame(writer, opcode);
 }
 
 export function buildResetSession(requestId: number): ClientFrame {
@@ -72,7 +90,7 @@ export interface ResultPage {
   readonly limit: number;
 }
 
-/** The delivery options of an `ExecuteMql` request. */
+/** How an `ExecuteMql` request is answered, what its failure says of a commit, and which transaction it commits in. */
 export interface ExecuteOptions {
   /** The terminal `ResultEnd` carries the number of rows the statement returns. */
   readonly includeTotalCount?: boolean;
@@ -80,6 +98,18 @@ export interface ExecuteOptions {
   readonly readSources?: boolean;
   /** Only this page of the result is sent. */
   readonly page?: ResultPage;
+  /**
+   * An error answering the statement says whether its failure left a commit in doubt, and is then a
+   * `MnemicTransactionOutcomeUnknownError` naming the transaction. A server of the 1.0 releases refuses the statement as malformed,
+   * so set it only for a server known to take it.
+   */
+  readonly reportCommitOutcome?: boolean;
+  /**
+   * The transaction the statement commits in on its own, a GUID other than the all-zero one, so the program knows it before the
+   * commit. The server refuses it, and ends what the session holds, inside a transaction or a migration, and a server of the 1.0
+   * releases refuses it as malformed. It identifies the commit and deduplicates nothing.
+   */
+  readonly txId?: string;
 }
 
 /** The fields of an `ExecuteMql` frame. */
@@ -103,6 +133,19 @@ function parameterEntries(parameters: ExecuteMqlFields['parameters']): readonly 
 }
 
 const MAX_INT32 = 2_147_483_647;
+const GUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/** The bytes of the transaction a statement names, refusing what names none. */
+function transactionBytes(txId: string): Uint8Array {
+  if (!GUID_TEXT.test(txId)) {
+    throw new TypeError(`The transaction '${txId}' a statement names is not a GUID in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.`);
+  }
+  const bytes = guidToBytes(txId);
+  if (isZeroGuid(bytes)) {
+    throw new RangeError('The transaction a statement names is not the all-zero GUID.');
+  }
+  return bytes;
+}
 
 /** Builds an `ExecuteMql` frame, refusing any option, name or value without an encoding before the frame exists. */
 export function buildExecuteMql(fields: ExecuteMqlFields): ClientFrame {
@@ -124,6 +167,13 @@ export function buildExecuteMql(fields: ExecuteMqlFields): ClientFrame {
     }
     flags |= ExecuteFlag.Page;
   }
+  if (fields.reportCommitOutcome === true) {
+    flags |= ExecuteFlag.CommitOutcome;
+  }
+  const transaction = fields.txId === undefined ? null : transactionBytes(fields.txId);
+  if (transaction !== null) {
+    flags |= ExecuteFlag.Transaction;
+  }
   const mql = encodeStrictUtf8(fields.mql, 'The statement');
   const entries = parameterEntries(fields.parameters);
   if (entries.length > 0xffff) {
@@ -134,6 +184,9 @@ export function buildExecuteMql(fields: ExecuteMqlFields): ClientFrame {
     .u8(flags);
   if (page !== undefined) {
     writer.i32(page.offset).i32(page.limit);
+  }
+  if (transaction !== null) {
+    writer.bytes(transaction);
   }
   writer.i32(mql.length).bytes(mql).u16(entries.length);
   const names = new Set<string>();

@@ -12,14 +12,17 @@ import {
   framePayload,
   type ClientFrame,
 } from '../../src/protocol/client-frames.ts';
-import { Opcode } from '../../src/protocol/constants.ts';
+import { ExecuteFlag, Opcode } from '../../src/protocol/constants.ts';
 import { FrameDecoder } from '../../src/protocol/framer.ts';
 import { serverFrameFields } from '../support/frames.ts';
-import { fromHex, parameterFromCanonical, readKit, toHex } from '../support/kit.ts';
+import { ANSWERS_OUTCOME, askedFor, fromHex, parameterFromCanonical, readKit, toHex } from '../support/kit.ts';
 import { connectedSession } from '../support/harness.ts';
+import { connectFieldsOf } from '../support/sessions.ts';
 
 interface FrameVector {
   readonly name: string;
+  readonly requires?: readonly string[];
+  readonly answers?: string;
   readonly direction: 'client' | 'server';
   readonly opcode: number;
   readonly payload: string;
@@ -29,23 +32,22 @@ interface FrameVector {
 
 interface MalformedVector {
   readonly name: string;
+  readonly requires?: readonly string[];
+  readonly answers?: string;
   readonly opcode: number;
   readonly payload: string;
 }
 
-const kit = readKit('frames.json') as { frames: FrameVector[]; malformed: MalformedVector[] };
+const file = readKit('frames.json') as { frames: FrameVector[]; malformed: MalformedVector[] };
+const kit = { frames: file.frames.filter(askedFor), malformed: file.malformed.filter(askedFor) };
 
 function buildClientFrame(vector: FrameVector): ClientFrame {
   const f = vector.fields;
   switch (vector.opcode) {
     case Opcode.Connect:
+    case Opcode.ConnectWithSessionParameters:
       expect(f['protocolVersion']).toBe(1);
-      return buildConnect({
-        requestId: f['requestId'] as number,
-        dbName: f['dbName'] as string,
-        user: f['user'] as string,
-        password: f['password'] as string,
-      });
+      return buildConnect({ requestId: f['requestId'] as number, ...connectFieldsOf(f) });
     case Opcode.ResetSession:
       return buildResetSession(f['requestId'] as number);
     case Opcode.CancelRequest:
@@ -63,6 +65,8 @@ function buildClientFrame(vector: FrameVector): ClientFrame {
         parameters,
         includeTotalCount: f['includeTotalCount'] as boolean,
         readSources: f['readSources'] as boolean,
+        reportCommitOutcome: ((f['flags'] as number) & ExecuteFlag.CommitOutcome) !== 0,
+        ...(typeof f['txId'] === 'string' ? { txId: f['txId'] } : {}),
         ...(page === undefined ? {} : { page }),
       });
       expect(framePayload(built)[4]).toBe(f['flags']);
@@ -75,7 +79,7 @@ function buildClientFrame(vector: FrameVector): ClientFrame {
 
 /** A server frame parsed and laid out as the kit lays out its fields. */
 function parseServerFrame(vector: FrameVector | MalformedVector): Record<string, unknown> {
-  return serverFrameFields(vector.opcode, fromHex(vector.payload));
+  return serverFrameFields(vector.opcode, fromHex(vector.payload), vector.answers);
 }
 
 describe('frames.json frames', () => {
@@ -114,11 +118,14 @@ describe('frames.json malformed payloads', () => {
 
   it.each(kit.malformed)('faults a connection on $name', (vector) => {
     const payload = fromHex(vector.payload);
-    const correlated = [Opcode.MqlOk, Opcode.ResultEnd, Opcode.Error].includes(vector.opcode as never);
+    const correlated = [Opcode.MqlOk, Opcode.ResultEnd, Opcode.Error, Opcode.StatementAnnotations].includes(vector.opcode as never);
     const requestId = correlated ? new DataView(payload.buffer).getUint32(0, true) : 2;
     const session = connectedSession({ firstRequestId: requestId - 1 });
     // A push faults the connection whether or not a subscription is routed for it.
-    const pending = session.connection.execute({ mql: 'FROM [Kit].[Scalars]' });
+    const pending = session.connection.execute({
+      mql: 'FROM [Kit].[Scalars]',
+      reportCommitOutcome: vector.answers === ANSWERS_OUTCOME,
+    });
     if (correlated) {
       expect(pending).toBe(requestId);
       if (vector.opcode === Opcode.ResultEnd) {

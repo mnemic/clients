@@ -133,6 +133,26 @@ export function sessionTerminated(message = 'The server is shutting down.'): Uin
   return new ByteWriter().text16(message, 'message').u8(3).u8(code.length).bytes(code).finish();
 }
 
+/** A SessionEnded's body: its reason, its message and the class and code it always carries. */
+export function sessionEnded(reason = 'MAINTENANCE', message = 'The session was ended by the server.'): Uint8Array {
+  const encoded = new TextEncoder().encode(reason);
+  return new ByteWriter()
+    .u8(encoded.length)
+    .bytes(encoded)
+    .text16(message, 'message')
+    .u8(1)
+    .u8(13)
+    .bytes(new TextEncoder().encode('SESSION_ENDED'))
+    .finish();
+}
+
+/** A StatementAnnotations' body of one text value, `kit.note`. */
+export function statementAnnotations(requestId: number, note = 'annotated'): Uint8Array {
+  const name = new TextEncoder().encode('kit.note');
+  const value = new TextEncoder().encode(note);
+  return new ByteWriter().u32(requestId).u8(1).u8(name.length).bytes(name).u8(1).i32(value.length).bytes(value).finish();
+}
+
 export function schemaChanged(level: number): Uint8Array {
   return new ByteWriter().i32(level).finish();
 }

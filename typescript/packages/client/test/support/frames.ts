@@ -14,12 +14,24 @@ import {
   parseResetOk,
   parseResultEnd,
   parseSchemaChanged,
+  parseSessionEnded,
   parseSessionTerminated,
+  parseStatementAnnotations,
   parseSubscriptionEnded,
   subscriptionKindByte,
+  type Annotation,
   type DocumentKey,
 } from '../../src/protocol/server-frames.ts';
-import { toHex } from './kit.ts';
+import { ANSWERS_OUTCOME, toHex } from './kit.ts';
+
+/** A StatementAnnotations' values in the kit's form: each its name, its type and its value, an INT64 as decimal digits. */
+export function annotationFields(annotations: readonly Annotation[]): { name: string; type: string; value: string | boolean }[] {
+  return annotations.map(({ name, value }) => ({
+    name,
+    type: typeof value === 'string' ? 'STRING' : typeof value === 'bigint' ? 'INT64' : 'BOOL',
+    value: typeof value === 'bigint' ? value.toString() : value,
+  }));
+}
 
 /** A document key in the kit's form: its type and its value, an INT64 as decimal digits and BYTES as hex. */
 export function keyFields(key: DocumentKey | null): unknown {
@@ -33,8 +45,9 @@ export function keyFields(key: DocumentKey | null): unknown {
 /**
  * A server frame's fields, parsed by the client's parsers. An Ok is a Reset-Ok when its body is exactly a request identifier and a
  * schema level, eight bytes, and a Connect-Ok otherwise; a ResultSchema and a Row keep their bodies after the request identifier.
+ * `answers` says what an entry's Error answers, which decides its layout.
  */
-export function serverFrameFields(opcode: number, payload: Uint8Array): Record<string, unknown> {
+export function serverFrameFields(opcode: number, payload: Uint8Array, answers?: string): Record<string, unknown> {
   switch (opcode) {
     case Opcode.Ok:
       return payload.length === 8 ? { ...parseResetOk(payload) } : { ...parseConnectOk(payload) };
@@ -65,14 +78,23 @@ export function serverFrameFields(opcode: number, payload: Uint8Array): Record<s
       };
     }
     case Opcode.Error: {
-      const error = parseError(payload);
+      const error = parseError(payload, answers === ANSWERS_OUTCOME);
       return {
         requestId: error.requestId,
         sessionState: error.sessionState,
         message: error.message,
         errorClass: ERROR_CLASSES.indexOf(error.errorClass),
         code: error.code,
+        ...(error.outcomeUnknown === null ? {} : { outcome: error.outcomeUnknown ? 1 : 0, txId: error.txId }),
       };
+    }
+    case Opcode.StatementAnnotations: {
+      const { requestId, annotations } = parseStatementAnnotations(payload);
+      return { requestId, annotations: annotationFields(annotations) };
+    }
+    case Opcode.SessionEnded: {
+      const ended = parseSessionEnded(payload);
+      return { reason: ended.reason, message: ended.message, errorClass: ERROR_CLASSES.indexOf(ended.errorClass), code: ended.code };
     }
     case Opcode.Pong:
       return { echo: toHex(parsePong(payload).echo) };

@@ -15,6 +15,7 @@ import {
   type MqlValue,
   type ParameterValue,
 } from '../../src/index.ts';
+import { Feature, FEATURES_READ } from '../../src/protocol/connect.ts';
 import { foldCase } from '../../src/protocol/fold.ts';
 import type { ReadSources, ResultField } from '../../src/protocol/schema.ts';
 
@@ -92,6 +93,18 @@ export function parameterFromCanonical(type: string, value: unknown): ParameterV
     default:
       throw new Error(`The kit names the unknown type ${type}.`);
   }
+}
+
+/** The `answers` of an Error entry whose request asked for its commit's outcome. */
+export const ANSWERS_OUTCOME = 'ExecuteMql with flag 0x08';
+
+/**
+ * Whether the client asks for every feature an entry or a scenario needs; a name it does not know is one it does not ask for
+ * (conformance.md, the features a client asks for).
+ */
+export function askedFor(entry: { readonly requires?: readonly string[] }): boolean {
+  const features: Readonly<Record<string, number>> = Feature;
+  return (entry.requires ?? []).every((name) => ((features[name] ?? 0) & FEATURES_READ) !== 0);
 }
 
 /** Asserts that a decoded value equals the kit's canonical form of a value of `type`. */

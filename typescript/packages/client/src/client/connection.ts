@@ -1020,7 +1020,19 @@ export class Connection implements AsyncDisposable {
           waiter?.resolve(performance.now() - waiter.started);
           break;
         }
+        case 'connectRepeated': {
+          // The Connect went again without what its server does not know: its answer is the second one's.
+          const pending = this.#requests.get(event.requestId);
+          if (pending !== undefined) {
+            this.#requests.delete(event.requestId);
+            this.#requests.set(event.repeatedAs, pending);
+          }
+          break;
+        }
+        case 'statementAnnotations':
+          break;
         case 'sessionTerminated':
+        case 'sessionEnded':
           this.#failure ??= event.error;
           this.#endSubscriptions(this.#failure);
           break;

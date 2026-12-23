@@ -55,6 +55,43 @@ export class MnemicError extends Error {
 }
 
 /**
+ * The end of a session that a server plugin ended for a reason of its own, once the session ran no request and held no transaction
+ * or migration: `Transient / SESSION_ENDED`. None of the requests it fails ran, so each may be sent again on a new connection.
+ */
+export class MnemicSessionEndedError extends MnemicError {
+  override readonly name: string = 'MnemicSessionEndedError';
+  /** The plugin's reason, a stable code such as `MAINTENANCE`. */
+  readonly reason: string;
+
+  constructor(message: string, reason: string) {
+    super(message, 'Transient', 'SESSION_ENDED', null);
+    this.reason = reason;
+  }
+}
+
+/** The server's code for a commit whose outcome it cannot know. */
+export const COMMIT_OUTCOME_UNKNOWN = 'COMMIT_OUTCOME_UNKNOWN';
+
+const STOPPED_WITHOUT_OUTCOME: ReadonlySet<string> = new Set(['STATEMENT_DRAINED', 'CATALOG_PUBLICATION_RETRY', 'SESSION_ENDED']);
+
+/**
+ * Whether an error answering a request its caller cancelled is that cancellation (conventions.md#cancellation): one of class
+ * `Cancellation`, and the retryable answer of a drain or a catalog publication that stopped the statement as its caller cancelled
+ * it, or of the end of its session, which left no outcome of its own either. One that leaves a commit in doubt never is, since a
+ * cancellation says that nothing took effect.
+ */
+export function answersCancellation(error: {
+  readonly errorClass: ErrorClass;
+  readonly code: string;
+  readonly txId?: string | null;
+}): boolean {
+  if (error.code === COMMIT_OUTCOME_UNKNOWN || (error.txId ?? null) !== null) {
+    return false;
+  }
+  return error.errorClass === 'Cancellation' || STOPPED_WITHOUT_OUTCOME.has(error.code);
+}
+
+/**
  * The rule a malformed frame broke, as the conformance kit names them: `framing` (a length out of range, or a stream that ended
  * inside a frame), `opcode` (no opcode a server sends), `correlation` (a request identifier no request awaits the answer of, or a
  * Pong no Ping awaits), `order` (an answer to a request sent behind one still awaiting its terminal frame), `grammar` (a frame out

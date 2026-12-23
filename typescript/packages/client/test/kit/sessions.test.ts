@@ -2,9 +2,10 @@
 // Every scenario of sessions.json without a raw step, of either kind, replayed against the protocol core: the frames the client
 // writes, the outcomes it reports after each step and, on a malformed frame, the rule it faults the connection on.
 import { describe, expect, it } from 'vitest';
+import { askedFor } from '../support/kit.ts';
 import { hasRawStep, replayOffline, sessions } from '../support/sessions.ts';
 
-const replayed = sessions.scenarios.filter((scenario) => !hasRawStep(scenario));
+const replayed = sessions.scenarios.filter((scenario) => !hasRawStep(scenario) && askedFor(scenario));
 
 describe('sessions.json against the protocol core', () => {
   it('holds client and server scenarios', () => {

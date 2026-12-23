@@ -22,7 +22,9 @@ import {
   parseResultEnd,
   parseResultSchemaFrame,
   parseSchemaChanged,
+  parseSessionEnded,
   parseSessionTerminated,
+  parseStatementAnnotations,
   parseSubscriptionEnded,
 } from '../../src/protocol/server-frames.ts';
 import { fromHex, readKit } from '../support/kit.ts';
@@ -51,7 +53,7 @@ const results = readKit('results.json') as { cases: { schema: string; rows: stri
 
 const PARSERS: Readonly<Record<number, (payload: Uint8Array) => unknown>> = {
   [Opcode.Ok]: (p) => (p.length === 8 ? parseResetOk(p) : parseConnectOk(p)),
-  [Opcode.Error]: parseError,
+  [Opcode.Error]: (p) => parseError(p, (p[0] ?? 0) % 2 === 1),
   [Opcode.ResultEnd]: parseResultEnd,
   [Opcode.MqlOk]: parseMqlOk,
   [Opcode.ResultSchema]: parseResultSchemaFrame,
@@ -61,6 +63,8 @@ const PARSERS: Readonly<Record<number, (payload: Uint8Array) => unknown>> = {
   [Opcode.PluginNotification]: parsePluginNotification,
   [Opcode.SessionTerminated]: parseSessionTerminated,
   [Opcode.SubscriptionEnded]: parseSubscriptionEnded,
+  [Opcode.SessionEnded]: parseSessionEnded,
+  [Opcode.StatementAnnotations]: parseStatementAnnotations,
 };
 
 const serverSeeds = [...frames.frames.filter((f) => f.direction === 'server'), ...frames.malformed].map((f) => ({

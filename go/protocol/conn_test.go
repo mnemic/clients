@@ -446,7 +446,9 @@ func TestAnErrorSaysWhetherACommitIsInDoubt(t *testing.T) {
 	if known.OutcomeUnknown || known.TxID != (protocol.UUID{}) || !known.Retryable() {
 		t.Fatalf("a failure that left nothing in doubt read as %+v, retryable %t", known, known.Retryable())
 	}
-	older := failure(t, true, func(id uint32) []byte { return kit.Error(id, 0, protocol.ClassUser, "MALFORMED_REQUEST", "ExecuteMql.flags") })
+	older := failure(t, true, func(id uint32) []byte {
+		return kit.Error(id, 0, protocol.ClassUser, "MALFORMED_REQUEST", "ExecuteMql.flags")
+	})
 	if older.OutcomeUnknown || older.Code != "MALFORMED_REQUEST" {
 		t.Fatalf("a server without the flag read as %+v", older)
 	}

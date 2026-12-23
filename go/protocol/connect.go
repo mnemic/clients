@@ -90,7 +90,7 @@ func OrderSessionParameters(parameters []SessionParameter) ([]SessionParameter, 
 		case len(p.Name) > MaxSessionParameterNameBytes:
 			return nil, fmt.Errorf("mnemic: a session parameter's name is %d bytes, more than %d", len(p.Name), MaxSessionParameterNameBytes)
 		case strings.IndexFunc(p.Name, func(r rune) bool { return !isSessionParameterNameChar(r) }) >= 0:
-			return nil, fmt.Errorf("mnemic: the session parameter name %q holds a character other than an ASCII letter, a digit, _ and .", p.Name)
+			return nil, fmt.Errorf("mnemic: the session parameter name %q holds a character other than an ASCII letter, a digit, . and _", p.Name)
 		case len(p.Value) > MaxSessionParameterValue:
 			return nil, fmt.Errorf("mnemic: the value of the session parameter %q is %d bytes, more than %d", p.Name, len(p.Value), MaxSessionParameterValue)
 		case !utf8.ValidString(p.Value):

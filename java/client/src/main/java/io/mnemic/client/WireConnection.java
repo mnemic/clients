@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -76,6 +77,7 @@ final class WireConnection implements Connection {
     private boolean closed;
     private int maxBufferedRows;
     private final @Nullable Instrumentation instrumentation;
+    private final @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
     private final Map<String, Feed> feeds = new HashMap<>();
     private volatile long lastRead = System.nanoTime();
     /**
@@ -94,6 +96,7 @@ final class WireConnection implements Connection {
         this.in = socket.getInputStream();
         this.out = socket.getOutputStream();
         this.instrumentation = options.instrumentation().orElse(null);
+        this.onStatementAnswered = options.onStatementAnswered().orElse(null);
         this.timers = new ScheduledThreadPoolExecutor(
                 1, Thread.ofVirtual().name("mnemic-timers-" + url.authority()).factory());
         this.timers.setRemoveOnCancelPolicy(true);
@@ -417,6 +420,7 @@ final class WireConnection implements Connection {
                 throw ended;
             }
             request = register(requestId, collect);
+            request.mql = statement.text();
             request.subscribe = subscribe;
             request.delivery = delivery;
             Duration timeout = requestOptions.timeout().orElse(null);
@@ -1225,6 +1229,12 @@ final class WireConnection implements Connection {
                         request.changed.signalAll();
                     }
                 }
+                case Event.StatementAnnotations annotated -> {
+                    Pending request = pending.get(annotated.requestId());
+                    if (request != null) {
+                        request.annotations = annotated.values();
+                    }
+                }
                 case Event.Terminal terminal -> {
                     Pending request = pending.remove(terminal.requestId());
                     // A request whose rows passed their bound in this read is settled as unknown below, even when
@@ -1237,6 +1247,7 @@ final class WireConnection implements Connection {
                             // The feed opens before the next event: the first push can follow the answer at once.
                             feeds.put(ok.subscriptionId(), new Feed(ok.subscriptionId()));
                         }
+                        report(request, terminal);
                         settle(request, terminal);
                     }
                 }
@@ -1326,6 +1337,23 @@ final class WireConnection implements Connection {
             ended = true;
         }
         return ended;
+    }
+
+    /**
+     * Hands the application a statement's answer before its caller sees it end; nothing for a Connect, a reset, or a
+     * request that got no answer. Called under {@link #lock}.
+     */
+    private void report(Pending request, Event.Terminal terminal) {
+        Consumer<? super StatementAnswer> handler = onStatementAnswered;
+        String mql = request.mql;
+        if (handler == null || mql == null || terminal instanceof Event.RequestFailed) {
+            return;
+        }
+        try {
+            handler.accept(new StatementAnswer(mql, !(terminal instanceof Event.ErrorFrame), request.annotations));
+        } catch (RuntimeException dropped) {
+            // Nothing a handler throws fails the answer it was told of.
+        }
     }
 
     private void settle(Pending request, Event.Terminal terminal) {
@@ -1468,6 +1496,13 @@ final class WireConnection implements Connection {
         final Condition changed = lock.newCondition();
         final ArrayDeque<Row> rows = new ArrayDeque<>();
         long bytes;
+
+        /** The statement's text; none for a Connect or a ResetSession. */
+        @Nullable
+        String mql;
+
+        /** The values the server's plugins set on the answer, which its terminal frame follows. */
+        Map<String, Object> annotations = Map.of();
 
         @Nullable
         ResultSchema schema;

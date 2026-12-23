@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -161,6 +162,82 @@ class SessionFeaturesTest {
             assertEquals(2, server.sessionsAccepted());
             assertEquals("COMMIT", engine.statements.getLast());
             assertEquals(met.equals("COMMIT") ? 2 : 1, Collections.frequency(engine.statements, "COMMIT"));
+        }
+    }
+
+    // Statement answers
+
+    /** Options whose handler records each answer it is told of, as text, and then fails. */
+    private static ConnectionOptions recording(List<String> seen) {
+        return options(with -> with.onStatementAnswered(answer -> {
+            seen.add(answer.mql() + " " + answer.succeeded() + " " + answer.annotations());
+            throw new IllegalStateException("The handler failed.");
+        }));
+    }
+
+    @Test
+    void aStatementsAnswerReachesTheApplicationWithItsValuesBeforeItsCallerSeesItEnd() throws Exception {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        FakeEngine engine = new FakeEngine();
+        engine.script = (session, request, mql) -> {
+            long id = request.requestId();
+            switch (mql) {
+                case "FROM [A].[B]" ->
+                    session.send(
+                            FakeServer.schema(id), FakeServer.annotated(id, "rows"), FakeServer.resultEnd(id, false));
+                case "INSERT 2" ->
+                    session.send(
+                            FakeServer.annotated(id, "refused"),
+                            FakeServer.error(id, ErrorClass.USER, "UNIQUE_VIOLATION"));
+                default -> {
+                    return false;
+                }
+            }
+            return true;
+        };
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"), recording(seen))) {
+            connection.execute("FROM [A].[B]");
+            assertEquals(List.of("FROM [A].[B] true {kit.note=rows}"), seen);
+            connection.execute("INSERT 1");
+            assertEquals("INSERT 1 true {}", seen.getLast());
+            assertThrows(ServerException.class, () -> connection.execute("INSERT 2"));
+            assertEquals("INSERT 2 false {kit.note=refused}", seen.getLast());
+        }
+    }
+
+    @Test
+    void everyStatementTheClientSendsIsToldOnceAndNeverAResetOneNeverSentOrOneNeverAnswered() throws Exception {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        try (FakeServer server = new FakeServer(new FakeEngine());
+                Connection connection = Mnemic.connect(server.url("kit"), recording(seen))) {
+            connection.runTransaction(transaction -> transaction.execute("INSERT"));
+            assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(List.of(Statement.of("UPDATE"), Statement.of("FAIL User X"))));
+            connection.subscribe("SUBSCRIBE TO [A].[B]").close();
+            connection.reset();
+            CancelHandle cancelled = new CancelHandle();
+            cancelled.cancel();
+            assertThrows(
+                    CancelledException.class,
+                    () -> connection.execute(
+                            Statement.of("NEVER"),
+                            RequestOptions.builder().cancelHandle(cancelled).build()));
+            assertThrows(ConnectionException.class, () -> connection.execute("DROP"));
+            assertThrows(ConnectionException.class, () -> connection.execute("AFTER"));
+            assertEquals(
+                    List.of(
+                            "BEGIN TRANSACTION true {}",
+                            "INSERT true {}",
+                            "COMMIT true {}",
+                            "BEGIN TRANSACTION true {}",
+                            "UPDATE true {}",
+                            "FAIL User X false {}",
+                            "ROLLBACK true {}",
+                            "SUBSCRIBE TO [A].[B] true {}",
+                            "UNSUBSCRIBE @id true {}"),
+                    seen);
         }
     }
 

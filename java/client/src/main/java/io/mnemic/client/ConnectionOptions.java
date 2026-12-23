@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -65,6 +66,7 @@ public final class ConnectionOptions {
     private final int notificationBuffer;
     private final @Nullable Instrumentation instrumentation;
     private final List<SessionParameter> sessionParameters;
+    private final @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
 
     private ConnectionOptions(Builder builder) {
         this.user = builder.user;
@@ -82,6 +84,7 @@ public final class ConnectionOptions {
         this.notificationBuffer = builder.notificationBuffer;
         this.instrumentation = builder.instrumentation;
         this.sessionParameters = ConnectRequest.ordered(builder.sessionParameters);
+        this.onStatementAnswered = builder.onStatementAnswered;
     }
 
     /** Every option at its default. */
@@ -112,6 +115,7 @@ public final class ConnectionOptions {
         builder.notificationBuffer = notificationBuffer;
         builder.instrumentation = instrumentation;
         builder.sessionParameters.addAll(sessionParameters);
+        builder.onStatementAnswered = onStatementAnswered;
         return builder;
     }
 
@@ -215,6 +219,11 @@ public final class ConnectionOptions {
         return sessionParameters;
     }
 
+    /** What receives each statement's answer, with the values the server's plugins set on it. */
+    public Optional<Consumer<? super StatementAnswer>> onStatementAnswered() {
+        return Optional.ofNullable(onStatementAnswered);
+    }
+
     /**
      * The Connect to a URL's server with these options, whose user name and password replace the URL's, and whose session
      * parameters join the URL's; refused before a socket opens.
@@ -277,6 +286,7 @@ public final class ConnectionOptions {
         private int notificationBuffer = DEFAULT_NOTIFICATION_BUFFER;
         private @Nullable Instrumentation instrumentation;
         private final List<SessionParameter> sessionParameters = new ArrayList<>();
+        private @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
 
         private Builder() {}
 
@@ -387,6 +397,18 @@ public final class ConnectionOptions {
          */
         public Builder optionalSessionParameter(String name, String value) {
             sessionParameters.add(new SessionParameter(name, value, true));
+            return this;
+        }
+
+        /**
+         * Hands this handler each statement's answer as the connection reads it, before its caller sees it end, with the
+         * values the server's plugins set on it. The statements a transaction, a batch and a subscription send are among
+         * them; one whose connection ended before its answer is not. The handler runs on the thread that reads the
+         * connection, which waits for it, so it returns at once and never waits for the connection. What it throws is
+         * dropped.
+         */
+        public Builder onStatementAnswered(Consumer<? super StatementAnswer> handler) {
+            this.onStatementAnswered = Objects.requireNonNull(handler, "handler");
             return this;
         }
 

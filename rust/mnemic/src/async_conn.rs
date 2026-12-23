@@ -30,6 +30,7 @@ use crate::session::{Session, Started, Terminal};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, Telemetry, leading_keyword};
 use crate::tls;
+use crate::transaction::Sender;
 
 /// What an answer or a subscription keeps alive until it ends, such as the pool lease it runs on.
 pub(crate) type Hold = Box<dyn Any + Send + Sync>;
@@ -496,7 +497,7 @@ impl Connection {
     pub async fn execute(&self, statement: impl Into<Statement>) -> Result<Outcome> {
         let statement = statement.into();
         let recording = self.shared().record(statement.text());
-        self.execute_recorded(&statement, recording).await
+        self.execute_recorded(&statement, recording, &Sender::Application { collected: true }).await
     }
 
     /// Runs a statement whose operation is already being recorded, keeping `hold` alive until its answer ends.
@@ -506,7 +507,7 @@ impl Connection {
         mut recording: Recording,
         hold: Option<Hold>,
     ) -> Result<Rows> {
-        let id = self.send_recorded(statement, &mut recording, None)?;
+        let id = self.send_recorded(statement, &mut recording, &Sender::Application { collected: false })?;
         self.rows_of(id, recording, hold).await
     }
 
@@ -517,14 +518,11 @@ impl Connection {
         &self,
         statement: &Statement,
         recording: &mut Recording,
-        watch: Option<&crate::transaction::Shared>,
+        sender: &Sender,
     ) -> Result<u32> {
-        let sent = statement.request().and_then(|request| {
-            self.shared().with(|s, now| match watch {
-                Some(watch) => s.execute_watched(&request, statement.timeout(), now, watch.clone()),
-                None => s.execute(&request, statement.timeout(), now),
-            })
-        });
+        let sent = statement
+            .request()
+            .and_then(|request| self.shared().with(|s, now| s.execute(&request, statement.timeout(), now, sender)));
         if let Err(e) = &sent {
             recording.end(Some(e));
         }
@@ -565,21 +563,26 @@ impl Connection {
     }
 
     /// Runs a statement whose operation is already being recorded, reading its whole answer.
-    pub(crate) async fn execute_recorded(&self, statement: &Statement, recording: Recording) -> Result<Outcome> {
-        let rows = self.query_recorded(statement, recording, None).await?;
-        rows.into_outcome().await
+    pub(crate) async fn execute_recorded(
+        &self,
+        statement: &Statement,
+        mut recording: Recording,
+        sender: &Sender,
+    ) -> Result<Outcome> {
+        let id = self.send_recorded(statement, &mut recording, sender)?;
+        self.rows_of(id, recording, None).await?.into_outcome().await
     }
 
     /// Runs a statement of the client's own, such as `COMMIT` inside a batch, which no operation records.
-    pub(crate) async fn execute_unrecorded(&self, request: &ExecuteMql) -> Result<Outcome> {
-        let id = self.shared().with(|s, now| s.execute(request, None, now))?;
+    pub(crate) async fn execute_unrecorded(&self, request: &ExecuteMql, sender: &Sender) -> Result<Outcome> {
+        let id = self.shared().with(|s, now| s.execute(request, None, now, sender))?;
         self.rows_of(id, Recording::none(), None).await?.into_outcome().await
     }
 
     /// Runs one of the client's own transaction statements, `BEGIN TRANSACTION`, `COMMIT` or `ROLLBACK`, recorded
     /// as an operation of its own.
-    pub(crate) async fn execute_plain(&self, mql: &str) -> Result<Outcome> {
-        self.execute(Statement::new(mql)).await
+    pub(crate) async fn execute_plain(&self, mql: &str, sender: &Sender) -> Result<Outcome> {
+        self.execute_recorded(&Statement::new(mql), self.shared().record(mql), sender).await
     }
 
     /// Sends a statement nobody awaits, whose answer is read and dropped.

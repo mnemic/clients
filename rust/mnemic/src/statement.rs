@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
-use mnemic_protocol::{ExecuteMql, Page, Param, Parameter, RequestOptions, Scanner, TokenKind};
+use mnemic_protocol::{ExecuteMql, Page, Param, Parameter, RequestOptions, Scanner, TokenKind, Uuid};
 
 use crate::bind::ToParameter;
 use crate::error::{BatchError, BatchStep, Error, Result};
@@ -345,6 +345,24 @@ impl Statement {
                 )));
             }
         }
+        self
+    }
+
+    /// Asks an error answering the statement to say whether its failure left a commit in doubt, which is then an
+    /// [`Error::TransactionOutcomeUnknown`] naming the transaction. A server of the 1.0 releases refuses the statement
+    /// with `MALFORMED_REQUEST`.
+    #[must_use]
+    pub fn with_commit_outcome(mut self) -> Self {
+        self.options.report_commit_outcome = true;
+        self
+    }
+
+    /// Names the transaction the statement commits in on its own, so the program knows it before the commit. The server
+    /// refuses it, and ends what the session holds, inside a transaction or a migration, and a server of the 1.0 releases
+    /// refuses it with `MALFORMED_REQUEST`. It identifies the commit and deduplicates nothing.
+    #[must_use]
+    pub fn with_transaction_id(mut self, transaction: Uuid) -> Self {
+        self.options.transaction_id = Some(transaction);
         self
     }
 

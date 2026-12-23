@@ -210,6 +210,7 @@ pub struct Config {
     pub(crate) subscription_buffer: usize,
     pub(crate) telemetry: Option<Arc<dyn Telemetry>>,
     pub(crate) statement_answered: Option<AnswerHandler>,
+    pub(crate) unknown_commit_outcomes: bool,
 }
 
 impl fmt::Debug for Config {
@@ -236,6 +237,7 @@ impl fmt::Debug for Config {
             .field("subscription_buffer", &self.subscription_buffer)
             .field("telemetry", &self.telemetry.as_ref().map(|_| "<set>"))
             .field("statement_answered", &self.statement_answered.as_ref().map(|_| "<set>"))
+            .field("unknown_commit_outcomes", &self.unknown_commit_outcomes)
             .finish()
     }
 }
@@ -463,6 +465,7 @@ impl Config {
             subscription_buffer: DEFAULT_SUBSCRIPTION_BUFFER,
             telemetry: None,
             statement_answered: None,
+            unknown_commit_outcomes: false,
         })
     }
 
@@ -697,6 +700,17 @@ impl Config {
     #[must_use]
     pub fn with_statement_answered(mut self, handler: impl Fn(&StatementAnswer) + Send + Sync + 'static) -> Self {
         self.statement_answered = Some(AnswerHandler(Arc::new(handler)));
+        self
+    }
+
+    /// Reports a `COMMIT`, and a statement sent on its own, that was written and never answered as an
+    /// [`Error::TransactionOutcomeUnknown`] naming the transaction that may have committed, in place of the connection's
+    /// failure, which is its cause; not by default. Every request then asks for its commit's outcome, and a statement sent
+    /// on its own names the transaction it commits in, which servers of the 1.0 releases refuse with `MALFORMED_REQUEST`.
+    /// A read is reported so too, since the client never reads a statement's text.
+    #[must_use]
+    pub fn with_unknown_commit_outcomes(mut self, report: bool) -> Self {
+        self.unknown_commit_outcomes = report;
         self
     }
 

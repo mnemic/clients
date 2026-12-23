@@ -72,7 +72,7 @@ pub use crate::config::{
 pub use crate::decode::{ColumnIndex, Elements, FromValue, Row};
 pub use crate::error::{
     BatchError, BatchStep, CancelReason, Cancelled, ConnectionError, Error, PoolExhausted, ProtocolFault, Refusal,
-    RequestOutcome, Result, RollbackFailed,
+    RequestOutcome, Result, RollbackFailed, TransactionOutcomeUnknown,
 };
 pub use crate::notification::{Change, Notification, PluginEvent};
 pub use crate::outcome::{Outcome, OutcomeKind, StatementAnswer};

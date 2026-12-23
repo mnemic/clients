@@ -10,7 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState};
+use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid};
 
 use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
 
@@ -359,6 +359,31 @@ impl Reading {
             }
         }
     }
+}
+
+/// Who sends a statement, which decides whether it names a transaction of its own to commit in, on a connection that
+/// reports unknown commit outcomes (`conventions.md#unknown-commit-outcomes`).
+#[derive(Clone, Debug)]
+pub(crate) enum Sender {
+    /// The application, on its own; `collected` when the client reads the whole answer before its caller sees any of it.
+    Application { collected: bool },
+    /// A transaction or a batch, its `BEGIN TRANSACTION` and `ROLLBACK` included, which names none. The statement of a
+    /// transaction settles its failure into the transaction's record.
+    Transaction(Option<Shared>),
+    /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named.
+    Commit(Option<Uuid>),
+}
+
+/// A fresh transaction identifier, a version 4 UUID whose bits the standard library's hasher gives, which the operating
+/// system seeds with 128 random ones for each thread and which steps with every state made.
+pub(crate) fn fresh_transaction() -> Uuid {
+    let state = RandomState::new();
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&state.hash_one(0).to_le_bytes());
+    bytes[8..].copy_from_slice(&state.hash_one(1).to_le_bytes());
+    bytes[6] = bytes[6] & 0x0F | 0x40;
+    bytes[8] = bytes[8] & 0x3F | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 /// A statement the client sends for a transaction or a batch, with no parameters and no options.

@@ -19,7 +19,7 @@ use crate::outcome::Outcome;
 use crate::pool_state::{Acquire, Grant, PoolConfig, PoolState};
 use crate::statement::{Statement, check_batch};
 use crate::telemetry::{Operation, PoolInfo, PoolRecord, PoolStats, PoolStatsSource, Recording, leading_keyword};
-use crate::transaction::{Backoff, Isolation, Next, TransactionOptions};
+use crate::transaction::{Backoff, Isolation, Next, Sender, TransactionOptions};
 
 struct PoolInner {
     config: PoolConfig,
@@ -320,7 +320,8 @@ impl Pool {
         let statement = statement.into();
         let mut recording = self.inner.record_statement(statement.text());
         let lease = self.lease_for(&mut recording, statement.check()).await?;
-        let result = lease.conn().execute_recorded(&statement, recording).await;
+        let result =
+            lease.conn().execute_recorded(&statement, recording, &Sender::Application { collected: true }).await;
         lease.release().await;
         result
     }

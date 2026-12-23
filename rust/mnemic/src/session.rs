@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 use mnemic_protocol::{
     AnnotationValue, Cancel, CommandError, Connect, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param,
     Parameter, Phase, RequestOptions, ResetOk, ResultEnd, ResultSchema, Row as CoreRow, ServerError, SessionState,
-    Value,
+    Uuid, Value,
 };
 
 use crate::config::Config;
 use crate::error::{CancelReason, Cancelled, ConnectionError, Error, ProtocolFault, RequestOutcome, Result};
 use crate::notification::Notification;
 use crate::outcome::{AnswerHandler, StatementAnswer};
-use crate::transaction::Shared as Watch;
+use crate::transaction::{Sender, Shared as Watch, fresh_transaction};
 
 /// The terminal answer of a request.
 #[derive(Clone, Debug)]
@@ -70,6 +70,11 @@ struct Slot {
     mql: Option<String>,
     /// The values the server's plugins set on the answer, which its terminal frame follows.
     annotations: BTreeMap<String, AnnotationValue>,
+    /// The transaction whose commit is of unknown outcome when the request is written and never answered, on a connection
+    /// that reports it: the one the statement named, or a `COMMIT`'s; none for any other request.
+    commits: Option<Uuid>,
+    /// Whether the client reads the whole answer before its caller sees any of it.
+    collected: bool,
 }
 
 /// How a subscription ended: by the application, quietly, or by the server or the connection, with an error read
@@ -133,6 +138,8 @@ pub(crate) struct Session {
     repeated: Option<(u32, u32)>,
     /// What receives each statement's answer.
     handler: Option<AnswerHandler>,
+    /// Whether a commit that was written and never answered is reported as one of unknown outcome.
+    unknown_commit_outcomes: bool,
 }
 
 fn outcome(written: bool) -> RequestOutcome {
@@ -170,6 +177,7 @@ impl Session {
             unwritten: HashSet::new(),
             repeated: None,
             handler: config.statement_answered.clone(),
+            unknown_commit_outcomes: config.unknown_commit_outcomes,
         }
     }
 
@@ -320,32 +328,30 @@ impl Session {
         Ok(id)
     }
 
-    /// Sends a statement, written once the pending window has room for it, and returns its identifier.
-    pub(crate) fn execute(&mut self, request: &ExecuteMql, timeout: Option<Duration>, now: Instant) -> Result<u32> {
-        self.send(request, timeout, now, Slot::default())
-    }
-
-    /// Sends a statement of a transaction, whose failure is settled into the transaction's record as the session
-    /// reads it, before any caller reads the answer and also when none does.
-    pub(crate) fn execute_watched(
+    /// Sends a statement, written once the pending window has room for it, and returns its identifier. The failure of a
+    /// transaction's is settled into the transaction's record as the session reads it, before any caller reads the answer
+    /// and also when none does.
+    pub(crate) fn execute(
         &mut self,
         request: &ExecuteMql,
         timeout: Option<Duration>,
         now: Instant,
-        watch: Watch,
+        sender: &Sender,
     ) -> Result<u32> {
-        self.send(request, timeout, now, Slot { watch: Some(watch), ..Slot::default() })
+        let watch = if let Sender::Transaction(watch) = sender { watch.clone() } else { None };
+        self.send(request, timeout, now, sender, Slot { watch, ..Slot::default() })
     }
 
     /// Sends a `SUBSCRIBE`, whose subscription a handle reads from the moment its `MqlOk` is read.
     pub(crate) fn subscribe(&mut self, request: &ExecuteMql, timeout: Option<Duration>, now: Instant) -> Result<u32> {
-        self.send(request, timeout, now, Slot { subscribe: true, ..Slot::default() })
+        let sender = Sender::Application { collected: true };
+        self.send(request, timeout, now, &sender, Slot { subscribe: true, ..Slot::default() })
     }
 
     /// Sends a statement nobody awaits, such as the `ROLLBACK` of a transaction dropped while open: its answer is
     /// read and dropped.
     pub(crate) fn execute_detached(&mut self, request: &ExecuteMql, now: Instant) -> Result<u32> {
-        self.send(request, None, now, Slot { abandoned: true, ..Slot::default() })
+        self.send(request, None, now, &Sender::Transaction(None), Slot { abandoned: true, ..Slot::default() })
     }
 
     /// Sends `UNSUBSCRIBE` for a subscription, which stops being routed once it is answered; a detached one is not
@@ -357,16 +363,49 @@ impl Session {
             options: RequestOptions::default(),
         };
         let slot = Slot { abandoned: detached, releases: Some(subscription.to_owned()), ..Slot::default() };
-        self.send(&request, None, now, slot)
+        self.send(&request, None, now, &Sender::Application { collected: true }, slot)
     }
 
-    fn send(&mut self, request: &ExecuteMql, timeout: Option<Duration>, now: Instant, slot: Slot) -> Result<u32> {
-        let id = self.core.execute(request).map_err(|e| self.refusal(e))?;
+    /// Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined
+    /// transaction or migration, as the answer read last reports it, and no request awaits its answer, which could change
+    /// what the session holds before the statement runs. A named statement the session runs inside a transaction is
+    /// refused and ends it, and a statement's text never decides.
+    fn commits_alone(&self) -> bool {
+        let held = [SessionState::TRANSACTION, SessionState::JOINED_TRANSACTION, SessionState::MIGRATION];
+        let state = self.core.session_state();
+        self.slots.values().all(|s| s.terminal.is_some()) && !held.into_iter().any(|bit| state.contains(bit))
+    }
+
+    fn send(
+        &mut self,
+        request: &ExecuteMql,
+        timeout: Option<Duration>,
+        now: Instant,
+        sender: &Sender,
+        slot: Slot,
+    ) -> Result<u32> {
+        let mut commits = None;
+        let sent = if self.unknown_commit_outcomes {
+            let mut asking = request.clone();
+            asking.options.report_commit_outcome = true;
+            if matches!(sender, Sender::Application { .. })
+                && asking.options.transaction_id.is_none()
+                && self.commits_alone()
+            {
+                asking.options.transaction_id = Some(fresh_transaction());
+            }
+            commits = if let Sender::Commit(begun) = sender { *begun } else { asking.options.transaction_id };
+            self.core.execute(&asking)
+        } else {
+            self.core.execute(request)
+        };
+        let id = sent.map_err(|e| self.refusal(e))?;
+        let collected = !matches!(sender, Sender::Application { collected: false });
         let timeout = timeout.map(|t| (now.checked_add(t).unwrap_or(now + Duration::from_secs(86_400 * 365)), t));
         self.timers_changed |= timeout.is_some();
         let paused = self.is_paused();
         let mql = self.handler.is_some().then(|| request.mql.clone());
-        self.slots.insert(id, Slot { timeout, mql, ..slot });
+        self.slots.insert(id, Slot { timeout, mql, commits, collected, ..slot });
         // A request awaiting its answer makes the connection read past a full subscription.
         if paused && !self.is_paused() {
             self.resume = true;
@@ -724,6 +763,22 @@ impl Session {
         self.wake(id);
     }
 
+    /// The failure of a request that got no answer, of unknown outcome when it was written and carries a commit the
+    /// connection reports on, cancelled or not. The notice that ends a session fails only requests that never ran, and rows
+    /// already on their way to the caller end in the connection's failure itself.
+    fn in_doubt(&self, id: u32, error: Error) -> Error {
+        let unanswered = matches!(error, Error::Connection(_) | Error::Protocol(_))
+            && error.outcome() == Some(RequestOutcome::Unknown);
+        match self.slots.get(&id) {
+            Some(Slot { commits: Some(transaction), schema, collected, .. })
+                if unanswered && (*collected || schema.is_none()) =>
+            {
+                Error::unanswered(*transaction, error)
+            }
+            _ => error,
+        }
+    }
+
     /// Hands the application a statement's answer before its caller sees it end.
     fn report(&mut self, id: u32, succeeded: bool) {
         if let Some(handler) = &self.handler
@@ -823,7 +878,7 @@ impl Session {
                             session_state: Some(frame.session_state),
                         })
                     } else {
-                        Error::Server(frame.to_error())
+                        Error::answered(frame.to_error())
                     };
                     self.settle(id, Err(error));
                 }
@@ -846,7 +901,7 @@ impl Session {
                         }),
                         _ => error,
                     };
-                    self.settle(request_id, Err(error));
+                    self.settle(request_id, Err(self.in_doubt(request_id, error)));
                 }
                 Event::Pong(_) => {
                     if let Some(Some(token)) = self.pings.pop_front()
@@ -973,7 +1028,7 @@ mod tests {
     use super::Session;
     use crate::config::Config;
     use crate::telemetry::error_type;
-    use crate::transaction::plain;
+    use crate::transaction::{Sender, plain};
 
     /// A connection that used every request identifier has not ended but takes no further request, so a statement on
     /// it is refused for that limit, as `Refused`, and is no end of the connection a transaction runs again after
@@ -994,7 +1049,8 @@ mod tests {
         frame.extend_from_slice(&ok);
         session.receive(&frame, now);
         assert!(session.is_open(), "the Connect succeeded");
-        let refused = session.execute(&plain("FROM [A].[B]"), None, now).unwrap_err();
+        let refused =
+            session.execute(&plain("FROM [A].[B]"), None, now, &Sender::Application { collected: true }).unwrap_err();
         assert_eq!(error_type(&refused), ("Refused".into(), None), "{refused:?}");
         assert!(!refused.ended_connection(), "{refused:?}");
         assert!(session.is_open() && !session.is_reusable(), "the connection has not ended, and is never reused");

@@ -20,7 +20,7 @@ use crate::statement::{Statement, check_batch};
 use crate::telemetry::{
     Operation, PoolInfo, PoolRecord, PoolStats, PoolStatsSource, Recording, batch_name, batch_text, leading_keyword,
 };
-use crate::transaction::{Backoff, Isolation, Next, TransactionOptions};
+use crate::transaction::{Backoff, Isolation, Next, Sender, TransactionOptions};
 
 struct PoolInner {
     config: PoolConfig,
@@ -262,7 +262,7 @@ impl Pool {
         let statement = statement.into();
         let mut recording = self.inner.record_statement(statement.text());
         let lease = self.lease_for(&mut recording, statement.check())?;
-        lease.conn().execute_recorded(&statement, recording)
+        lease.conn().execute_recorded(&statement, recording, &Sender::Application { collected: true })
     }
 
     /// Leases a connection for one statement and returns its rows, which hold the lease until they ran out or are

@@ -12,7 +12,8 @@ use std::time::Duration;
 use mnemic::blocking::{Connection, Pool};
 use mnemic::protocol::{Connect, Features, connect_body};
 use mnemic::{
-    CancelReason, Config, Error, ErrorClass, PoolConfig, RetryPolicy, SessionParameter, Statement, TransactionOptions,
+    CancelReason, Config, Error, ErrorClass, PoolConfig, RequestOutcome, RetryPolicy, SessionParameter, Statement,
+    TransactionOptions, Uuid,
 };
 use support::{CANCEL, CONNECT, CONNECT_WITH_SESSION_PARAMETERS, EXECUTE, Peer, RESET, serve, serve_each};
 
@@ -21,6 +22,19 @@ const TRANSIENT: u8 = 1;
 
 fn config(url: &str) -> Config {
     Config::parse(url).unwrap().with_connect_timeout(Duration::from_secs(10))
+}
+
+/// The next statement, its body, its identifier and its text; a reset, such as a pool's, is answered meanwhile.
+fn next_statement(peer: &mut Peer) -> Option<(Vec<u8>, u32, String)> {
+    loop {
+        let (opcode, body) = peer.read()?;
+        if opcode == RESET {
+            peer.reset_ok(u32::from_le_bytes(body[..4].try_into().unwrap()));
+            continue;
+        }
+        let (id, mql) = support::statement_of(&body);
+        return Some((body, id, mql));
+    }
 }
 
 // Session parameters at connect
@@ -141,11 +155,7 @@ fn a_session_a_plugin_ended_names_its_reason_for_the_statement_it_met_and_every_
 fn ends_at(met: &'static str) -> impl Fn(usize, &mut Peer) + Send + Sync {
     move |index, peer| {
         peer.accept_connect();
-        while let Some((opcode, body)) = peer.read() {
-            if opcode != EXECUTE {
-                continue;
-            }
-            let (id, mql) = support::statement_of(&body);
+        while let Some((_, id, mql)) = next_statement(peer) {
             if index == 0 && mql == met {
                 peer.end_session();
                 break;
@@ -224,12 +234,7 @@ fn a_statements_answer_reaches_the_application_with_its_values_before_its_caller
 fn every_statement_the_client_sends_is_told_once_and_never_a_reset_one_never_sent_or_one_never_answered() {
     let (url, server) = serve(|peer| {
         peer.accept_connect();
-        while let Some((opcode, body)) = peer.read() {
-            if opcode == RESET {
-                peer.reset_ok(u32::from_le_bytes(body[..4].try_into().unwrap()));
-                continue;
-            }
-            let (id, mql) = support::statement_of(&body);
+        while let Some((_, id, mql)) = next_statement(peer) {
             match mql.split(' ').next().unwrap() {
                 "BEGIN" => peer.begun(id),
                 "FAIL" => peer.error_state(id, 0x01, USER, "X"),
@@ -263,5 +268,266 @@ fn every_statement_the_client_sends_is_told_once_and_never_a_reset_one_never_sen
             "UNSUBSCRIBE @subscription true",
         ]
     );
+    server.join().unwrap();
+}
+
+// A commit whose outcome the client cannot know
+
+/// The flags and the named transaction of an `ExecuteMql`'s body.
+fn asked(body: &[u8]) -> (u8, Option<Uuid>) {
+    let at = if body[4] & 0x04 != 0 { 13 } else { 5 };
+    let named = (body[4] & 0x10 != 0).then(|| Uuid::from_bytes(body[at..at + 16].try_into().unwrap()));
+    (body[4], named)
+}
+
+fn asking(url: &str) -> Config {
+    config(url).with_unknown_commit_outcomes(true)
+}
+
+/// Requires a failure to be the unknown outcome of a transaction's commit, and never one to retry.
+fn unknown(failure: &Error, transaction: Uuid, class: ErrorClass, code: &str) -> Option<Error> {
+    let Error::TransactionOutcomeUnknown(unknown) = failure else { panic!("{failure:?}") };
+    assert_eq!(unknown.transaction_id(), transaction);
+    assert_eq!((failure.class(), failure.code()), (Some(class), Some(code)));
+    assert!(!failure.is_retryable());
+    unknown.cause().cloned()
+}
+
+const TRANSACTION: Uuid = Uuid::from_bytes([1, 147, 242, 161, 123, 92, 125, 17, 142, 42, 145, 183, 196, 208, 95, 19]);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_request_asks_for_its_commits_outcome_and_a_statement_on_its_own_names_its_transaction() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        // The first is answered once the second arrived, which so was sent behind an unanswered request.
+        let first = peer.expect(EXECUTE);
+        let second = peer.expect(EXECUTE);
+        let mut read = vec![asked(&first), asked(&second)];
+        for body in [first, second] {
+            peer.mql_ok(support::statement_of(&body).0, Some(1));
+        }
+        while let Some((body, id, mql)) = next_statement(peer) {
+            read.push(asked(&body));
+            match mql.split_once(' ').unwrap_or((&mql, "")) {
+                ("BEGIN", _) => peer.begun(id),
+                ("UPDATE", _) => peer.mql_ok_state(id, 0x01, Some(1)),
+                // A statement after which the session holds a joined transaction, a migration or a setting.
+                ("HOLD", state) => peer.mql_ok_state(id, state.parse().unwrap(), None),
+                _ => peer.mql_ok(id, None),
+            }
+        }
+        let flags: Vec<u8> = read.iter().map(|(flags, _)| *flags).collect();
+        let own = [0x08; 6];
+        assert_eq!(flags, [&[0x18, 0x08, 0x19, 0x18][..], &own, &[0x18, 0x08, 0x18, 0x08, 0x18, 0x18]].concat());
+        assert_eq!(read[3].1, Some(TRANSACTION));
+        let mut named: Vec<_> = read.iter().filter_map(|(_, named)| named.map(|t| *t.as_bytes())).collect();
+        let count = named.len();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(named.len(), count, "each statement names a transaction of its own");
+    });
+    let conn = mnemic::Connection::connect_with(&asking(&url)).await.unwrap();
+    let (first, second) = tokio::join!(conn.execute("INSERT 1"), conn.execute("INSERT 2"));
+    first.and(second).unwrap();
+    conn.execute(Statement::new("INSERT 3").with_total_count()).await.unwrap();
+    conn.execute(Statement::new("INSERT 4").with_transaction_id(TRANSACTION)).await.unwrap();
+    conn.transaction(TransactionOptions::default(), async |tx| tx.execute("UPDATE 5").await).await.unwrap();
+    conn.batch(["UPDATE 6"]).await.unwrap();
+    for state in ["HOLD 2", "HOLD 4", "HOLD 8"] {
+        conn.execute(state).await.unwrap();
+        conn.execute("INSERT 7").await.unwrap();
+    }
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// Reads one statement and ends the stream in place of its answer, giving the statement's flags and transaction.
+fn drops_the_first(answer: impl Fn(&mut Peer, u32) + Send + 'static) -> (String, std::thread::JoinHandle<()>, Asked) {
+    let seen: Asked = Arc::default();
+    let sent = Arc::clone(&seen);
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let body = peer.expect(EXECUTE);
+        sent.lock().unwrap().push(asked(&body));
+        answer(peer, support::statement_of(&body).0);
+    });
+    (url, server, seen)
+}
+
+type Asked = Arc<Mutex<Vec<(u8, Option<Uuid>)>>>;
+
+#[test]
+fn a_connection_that_does_not_ask_sets_no_flag_and_reports_its_own_failure() {
+    let (url, server, seen) = drops_the_first(|_, _| {});
+    let conn = Connection::connect_with(&config(&url)).unwrap();
+    let failure = conn.execute("INSERT").unwrap_err();
+    assert!(matches!(failure, Error::Connection(_)) && failure.outcome() == Some(RequestOutcome::Unknown), "{failure}");
+    server.join().unwrap();
+    assert_eq!(*seen.lock().unwrap(), [(0, None)]);
+}
+
+#[test]
+fn a_statement_on_its_own_written_and_never_answered_is_of_unknown_outcome() {
+    let sends: [fn(&Connection) -> Error; 2] =
+        [|conn| conn.execute("INSERT").unwrap_err(), |conn| conn.query("INSERT").unwrap_err()];
+    for send in sends {
+        let (url, server, seen) = drops_the_first(|_, _| {});
+        let failure = send(&Connection::connect_with(&asking(&url)).unwrap());
+        server.join().unwrap();
+        let named = seen.lock().unwrap()[0].1.unwrap();
+        let cause = unknown(&failure, named, ErrorClass::Cancellation, "COMMIT_OUTCOME_UNKNOWN");
+        assert!(matches!(cause, Some(Error::Connection(_))));
+        assert_eq!(failure.outcome(), Some(RequestOutcome::Unknown));
+        // Telemetry names the connection's failure, since the server answered nothing.
+        assert_eq!(mnemic::telemetry::error_type(&failure), ("ConnectionFailed".into(), None));
+    }
+}
+
+#[test]
+fn a_cancelled_statement_never_answered_is_of_unknown_outcome() {
+    let (url, server, seen) = drops_the_first(|peer, _| peer.drain());
+    let conn = Connection::connect_with(&asking(&url).with_cancel_grace(Duration::from_millis(20))).unwrap();
+    let failure = conn.execute(Statement::new("INSERT").with_timeout(Duration::from_millis(20))).unwrap_err();
+    // A cancellation says that nothing took effect, which nothing tells here.
+    let named = seen.lock().unwrap()[0].1.unwrap();
+    unknown(&failure, named, ErrorClass::Cancellation, "COMMIT_OUTCOME_UNKNOWN");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_statement_the_sessions_end_failed_is_never_of_unknown_outcome_nor_are_rows_on_their_way_to_the_caller() {
+    let (url, server, _) = drops_the_first(|peer, _| peer.end_session());
+    let failure = Connection::connect_with(&asking(&url)).unwrap().execute("INSERT").unwrap_err();
+    assert!(matches!(failure, Error::SessionEnded(_)), "{failure}");
+    server.join().unwrap();
+    for collected in [false, true] {
+        let (url, server, _) = drops_the_first(Peer::schema);
+        let conn = Connection::connect_with(&asking(&url)).unwrap();
+        let failure = if collected {
+            conn.execute("FROM [A].[B]").unwrap_err()
+        } else {
+            conn.query("FROM [A].[B]").and_then(Iterator::collect::<mnemic::Result<Vec<_>>>).unwrap_err()
+        };
+        assert_eq!(matches!(failure, Error::TransactionOutcomeUnknown(_)), collected, "{failure}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn an_error_the_server_marked_names_the_transaction_it_left_in_doubt() {
+    for (class, code, cancelled) in
+        [(ErrorClass::Transient, "WAL_FLUSH_FAILED", false), (ErrorClass::Cancellation, "COMMIT_OUTCOME_UNKNOWN", true)]
+    {
+        let (url, server, seen) = drops_the_first(move |peer, id| {
+            if cancelled {
+                peer.expect(CANCEL);
+            }
+            peer.error_in_doubt(id, class.as_byte(), code, TRANSACTION);
+            peer.drain();
+        });
+        let conn = Connection::connect_with(&config(&url)).unwrap();
+        let mut statement = Statement::new("INSERT").with_commit_outcome();
+        if cancelled {
+            statement = statement.with_timeout(Duration::from_millis(20));
+        }
+        let failure = conn.execute(statement).unwrap_err();
+        assert!(unknown(&failure, TRANSACTION, class, code).is_none(), "{code}");
+        assert_eq!(mnemic::telemetry::error_type(&failure).1.as_deref(), Some(code));
+        conn.close().unwrap();
+        server.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(0x08, None)]);
+    }
+}
+
+/// Begins the transaction `TRANSACTION` and answers its `COMMIT` as in doubt, or ends the stream in place of it.
+fn commit_in_doubt(answered: bool) -> impl Fn(&mut Peer) + Send + 'static {
+    move |peer| {
+        peer.accept_connect();
+        while let Some((_, id, mql)) = next_statement(peer) {
+            match mql.as_str() {
+                "BEGIN TRANSACTION" => peer.begun_as(id, TRANSACTION),
+                "COMMIT" if answered => {
+                    peer.error(id, ErrorClass::Cancellation.as_byte(), "COMMIT_OUTCOME_UNKNOWN");
+                    // Nothing follows: neither a second COMMIT nor another attempt.
+                    assert_eq!(peer.read(), None);
+                }
+                "COMMIT" => return,
+                _ => peer.mql_ok_state(id, 0x01, Some(1)),
+            }
+        }
+    }
+}
+
+/// Requires what the `COMMIT` of a transaction failed with, by whether its server answered and its connection asks.
+fn commit_failed(failure: &Error, answered: bool, asks: bool) {
+    if answered || asks {
+        let cause = unknown(failure, TRANSACTION, ErrorClass::Cancellation, "COMMIT_OUTCOME_UNKNOWN");
+        assert_eq!(cause.is_none(), answered);
+    } else {
+        assert!(!matches!(failure, Error::TransactionOutcomeUnknown(_)), "{failure}");
+        assert_eq!(failure.outcome(), Some(RequestOutcome::Unknown));
+    }
+}
+
+const IN_DOUBT: [(bool, bool); 4] = [(true, false), (true, true), (false, true), (false, false)];
+
+#[test]
+fn a_commit_in_doubt_names_its_transaction() {
+    let commits: [fn(&Connection) -> Error; 3] = [
+        |conn| conn.begin().unwrap().commit().unwrap_err(),
+        |conn| conn.transaction(TransactionOptions::default(), |tx| tx.execute("INSERT")).unwrap_err(),
+        |conn| conn.batch(["INSERT"]).unwrap_err(),
+    ];
+    for commit in commits {
+        for (answered, asks) in IN_DOUBT {
+            let (url, server) = serve(commit_in_doubt(answered));
+            let conn = Connection::connect_with(&config(&url).with_unknown_commit_outcomes(asks)).unwrap();
+            commit_failed(&commit(&conn), answered, asks);
+            drop(conn);
+            server.join().unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_commit_in_doubt_names_its_transaction() {
+    for how in 0..3 {
+        for (answered, asks) in IN_DOUBT {
+            let (url, server) = serve(commit_in_doubt(answered));
+            let config = config(&url).with_unknown_commit_outcomes(asks);
+            let conn = mnemic::Connection::connect_with(&config).await.unwrap();
+            let failure = match how {
+                0 => conn.begin().await.unwrap().commit().await.unwrap_err(),
+                1 => conn
+                    .transaction(TransactionOptions::default(), async |tx| tx.execute("INSERT").await)
+                    .await
+                    .unwrap_err(),
+                _ => conn.batch(["INSERT"]).await.unwrap_err(),
+            };
+            commit_failed(&failure, answered, asks);
+            drop(conn);
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_begin_never_answered_is_of_no_unknown_outcome_and_its_transaction_runs_again() {
+    let (url, server) = serve_each(2, |index, peer| {
+        peer.accept_connect();
+        while let Some((_, id, mql)) = next_statement(peer) {
+            match mql.as_str() {
+                "BEGIN TRANSACTION" if index == 0 => return,
+                "BEGIN TRANSACTION" => peer.begun(id),
+                "COMMIT" => peer.mql_ok(id, None),
+                _ => peer.mql_ok_state(id, 0x01, Some(1)),
+            }
+        }
+    });
+    let pool = Pool::with_config(PoolConfig::new(asking(&url))).unwrap();
+    let options =
+        TransactionOptions::default().with_retry(RetryPolicy::default().with_initial_delay(Duration::from_millis(1)));
+    pool.transaction(options, |tx| tx.execute("INSERT")).unwrap();
+    pool.close();
     server.join().unwrap();
 }

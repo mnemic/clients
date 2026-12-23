@@ -170,6 +170,12 @@ pub fn batch_text<'a>(texts: &[&'a str]) -> Option<Cow<'a, str>> {
 /// `Refused`, and `_OTHER`. A failed `ROLLBACK` reports the failure of the attempt it ended.
 #[must_use]
 pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
+    if let Error::TransactionOutcomeUnknown(unknown) = error
+        && let Some(cause) = unknown.cause()
+    {
+        // The server answered nothing: the failure is the connection's.
+        return error_type(cause);
+    }
     if let Some(server) = error.server_error() {
         return (Cow::Owned(format!("{}/{}", server.class().as_str(), server.code())), Some(server.code().to_owned()));
     }
@@ -186,7 +192,7 @@ pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
             Some(attempt) => return error_type(attempt),
             None => "_OTHER",
         },
-        Error::Server(_) | Error::SessionEnded(_) => "_OTHER",
+        Error::Server(_) | Error::SessionEnded(_) | Error::TransactionOutcomeUnknown(_) => "_OTHER",
     };
     (Cow::Borrowed(kind), None)
 }

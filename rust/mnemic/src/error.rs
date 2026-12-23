@@ -6,7 +6,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mnemic_protocol::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionEnded, SessionState};
+use mnemic_protocol::{
+    COMMIT_OUTCOME_UNKNOWN, ErrorClass, FaultCategory, ProtocolError, ServerError, SessionEnded, SessionState, Uuid,
+};
 
 use crate::outcome::Outcome;
 
@@ -285,6 +287,36 @@ impl RollbackFailed {
     }
 }
 
+/// Whether a commit took effect cannot be known (`conventions.md#unknown-commit-outcomes`): running the work again may
+/// apply it twice, and dropping it may lose it.
+#[derive(Clone, Debug)]
+pub struct TransactionOutcomeUnknown {
+    pub(crate) transaction_id: Uuid,
+    pub(crate) error: ServerError,
+    pub(crate) cause: Option<Error>,
+}
+
+impl TransactionOutcomeUnknown {
+    /// The transaction that may have committed.
+    #[must_use]
+    pub fn transaction_id(&self) -> Uuid {
+        self.transaction_id
+    }
+
+    /// The error the server answered, with its class and code; `Cancellation / COMMIT_OUTCOME_UNKNOWN` when no answer
+    /// came.
+    #[must_use]
+    pub fn server_error(&self) -> &ServerError {
+        &self.error
+    }
+
+    /// The connection's failure when no answer came, and `None` for an error the server answered.
+    #[must_use]
+    pub fn cause(&self) -> Option<&Error> {
+        self.cause.as_ref()
+    }
+}
+
 /// Every failure the client reports.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -296,6 +328,11 @@ pub enum Error {
     /// and held no transaction or migration. None of the requests it fails ran, so each may be sent again on a new
     /// connection.
     SessionEnded(SessionEnded),
+    /// Whether a commit took effect cannot be known: an error the server marked with the transaction it left in doubt, a
+    /// transaction's or a batch's `COMMIT` answered `COMMIT_OUTCOME_UNKNOWN`, or, with
+    /// [`Config::with_unknown_commit_outcomes`](crate::Config::with_unknown_commit_outcomes), a `COMMIT` or a statement
+    /// sent on its own that was written and never answered. A transaction function never runs its work again after one.
+    TransactionOutcomeUnknown(Box<TransactionOutcomeUnknown>),
     /// The server broke the protocol and the connection faulted; it is never reused.
     Protocol(ProtocolFault),
     /// The transport failed, the server's stream ended, or the connection was closed.
@@ -322,6 +359,42 @@ impl Error {
         Self::Refused(Refusal { message: message.into(), rule: None })
     }
 
+    /// The error the server answered a request with, of unknown outcome when it names the transaction it left in doubt.
+    pub(crate) fn answered(error: ServerError) -> Self {
+        match error.transaction_in_doubt() {
+            Some(transaction_id) => Self::TransactionOutcomeUnknown(Box::new(TransactionOutcomeUnknown {
+                transaction_id,
+                error,
+                cause: None,
+            })),
+            None => Self::Server(error),
+        }
+    }
+
+    /// The unknown outcome of a commit whose request was written and never answered, since the connection failed.
+    pub(crate) fn unanswered(transaction_id: Uuid, cause: Self) -> Self {
+        let message = "the connection ended after the request was written and before its answer arrived, so its \
+                       transaction may have committed";
+        let error = ServerError::new(ErrorClass::Cancellation, COMMIT_OUTCOME_UNKNOWN, message, None)
+            .with_transaction_in_doubt(transaction_id);
+        Self::TransactionOutcomeUnknown(Box::new(TransactionOutcomeUnknown {
+            transaction_id,
+            error,
+            cause: Some(cause),
+        }))
+    }
+
+    /// The failure of the `COMMIT` of a transaction, which its `BEGIN TRANSACTION` named: one answered
+    /// `COMMIT_OUTCOME_UNKNOWN` names the transaction, and any other is itself.
+    pub(crate) fn of_commit(self, transaction: Option<Uuid>) -> Self {
+        match (self, transaction) {
+            (Self::Server(error), Some(transaction)) if error.code() == COMMIT_OUTCOME_UNKNOWN => {
+                Self::answered(error.with_transaction_in_doubt(transaction))
+            }
+            (error, _) => error,
+        }
+    }
+
     pub(crate) fn connection(message: impl Into<String>, outcome: RequestOutcome) -> Self {
         Self::Connection(ConnectionError::new(message, outcome))
     }
@@ -334,6 +407,7 @@ impl Error {
     pub fn server_error(&self) -> Option<&ServerError> {
         match self {
             Self::Server(e) | Self::SessionEnded(SessionEnded { error: e, .. }) => Some(e),
+            Self::TransactionOutcomeUnknown(u) => Some(&u.error),
             Self::Cancelled(c) => c.server.as_ref(),
             Self::Batch(b) => b.error.server_error(),
             Self::RollbackFailed(r) => r.attempt().and_then(Self::server_error),
@@ -354,7 +428,7 @@ impl Error {
     }
 
     /// Whether the [server error](Self::server_error) is of a class a retried transaction runs again on: `Transient`,
-    /// `Conflict` or `ResourcePressure`, by the class alone.
+    /// `Conflict` or `ResourcePressure`, by the class alone, and never one of unknown outcome.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         self.server_error().is_some_and(ServerError::is_retryable)
@@ -366,6 +440,7 @@ impl Error {
         match self {
             Self::Protocol(p) => p.outcome,
             Self::Connection(c) => Some(c.outcome),
+            Self::TransactionOutcomeUnknown(u) if u.cause.is_some() => Some(RequestOutcome::Unknown),
             Self::Cancelled(c) if !c.sent => Some(RequestOutcome::NotSent),
             Self::Refused(_) | Self::PoolExhausted(_) => Some(RequestOutcome::NotSent),
             Self::Batch(b) => b.error.outcome(),
@@ -389,6 +464,9 @@ impl fmt::Display for Error {
         match self {
             Self::Server(e) => write!(f, "mnemic: {e}"),
             Self::SessionEnded(ended) => write!(f, "mnemic: {} ({})", ended.error, ended.reason),
+            Self::TransactionOutcomeUnknown(u) => {
+                write!(f, "mnemic: {} (whether transaction {} committed is unknown)", u.error, u.transaction_id)
+            }
             Self::Protocol(p) => {
                 write!(f, "mnemic: {}", p.fault)?;
                 if let Some(outcome) = p.outcome {
@@ -442,6 +520,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Server(e) | Self::SessionEnded(SessionEnded { error: e, .. }) => Some(e),
+            Self::TransactionOutcomeUnknown(u) => {
+                Some(u.cause.as_ref().map_or(&u.error as &(dyn std::error::Error + 'static), |cause| cause))
+            }
             Self::Protocol(p) => Some(&p.fault),
             Self::Connection(c) => c.source.as_deref().map(|s| s as &(dyn std::error::Error + 'static)),
             Self::Cancelled(c) => c.server.as_ref().map(|s| s as &(dyn std::error::Error + 'static)),

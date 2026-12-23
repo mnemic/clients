@@ -15,7 +15,7 @@ use crate::outcome::Outcome;
 use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
-    Backoff, Isolation, Next, ROLLBACK, ROLLBACK_FAILED, Shared as Record, TransactionOptions, after_failure,
+    Backoff, Isolation, Next, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record, TransactionOptions, after_failure,
     holds_transaction, plain, rollback_failed,
 };
 
@@ -54,7 +54,7 @@ impl Connection {
     /// Begins a transaction whose `BEGIN TRANSACTION` is the operation `recording` already records, as a pool's
     /// transaction function's is from before the pool leases it a connection.
     fn begin_recorded(&self, isolation: Isolation, recording: Recording) -> Result<Transaction<'static>> {
-        let begun = self.execute_recorded(&Statement::new(isolation.begin()), recording)?;
+        let begun = self.execute_recorded(&Statement::new(isolation.begin()), recording, &Sender::Transaction(None))?;
         Ok(Transaction {
             conn: self.clone(),
             record: Record::default(),
@@ -128,11 +128,13 @@ impl Connection {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        self.execute_unrecorded(&plain(isolation.begin())).map_err(|e| stop(BatchStep::Begin, Vec::new(), e))?;
+        let begun = self
+            .execute_unrecorded(&plain(isolation.begin()), &Sender::Transaction(None))
+            .map_err(|e| stop(BatchStep::Begin, Vec::new(), e))?;
         let mut ids = Vec::with_capacity(requests.len());
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now)) {
+            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Transaction(None))) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));
@@ -161,11 +163,15 @@ impl Connection {
             rollback(self).ok();
             return Err(stop(BatchStep::Statement(i), outcomes, error));
         }
-        match self.execute_unrecorded(&plain("COMMIT")) {
+        match self.execute_unrecorded(&plain("COMMIT"), &Sender::Commit(begun.transaction_id())) {
             Ok(_) => Ok(outcomes),
             Err(error) => {
                 rollback(self).ok();
-                Err(stop(BatchStep::Commit, outcomes, error))
+                match error.of_commit(begun.transaction_id()) {
+                    // A batch's error says that nothing committed, which an unknown outcome does not.
+                    unknown @ Error::TransactionOutcomeUnknown(_) => Err(unknown),
+                    error => Err(stop(BatchStep::Commit, outcomes, error)),
+                }
             }
         }
     }
@@ -244,7 +250,7 @@ fn rollback(conn: &Connection) -> Result<()> {
     }
     let statement = Statement::new(ROLLBACK);
     let mut recording = conn.inner().record(statement.text());
-    let Ok(id) = conn.send_recorded(&statement, &mut recording, None) else {
+    let Ok(id) = conn.send_recorded(&statement, &mut recording, &Sender::Transaction(None)) else {
         // Never written: the session ended first, or the connection sends nothing more, whose closing ends it.
         conn.abort("the connection could not send the ROLLBACK of a failed transaction");
         return Ok(());
@@ -284,7 +290,7 @@ impl Transaction<'_> {
     /// by why it was refused.
     fn send(&self, statement: &Statement) -> Result<(u32, Recording)> {
         let mut recording = self.conn.inner().record(statement.text());
-        match self.conn.send_recorded(statement, &mut recording, Some(&self.record)) {
+        match self.conn.send_recorded(statement, &mut recording, &Sender::Transaction(Some(self.record.clone()))) {
             Ok(id) => Ok((id, recording)),
             Err(e) => {
                 self.record.refused(&e);
@@ -322,11 +328,11 @@ impl Transaction<'_> {
                 Err(rollback) => Err(failed(failure, rollback)),
             };
         }
-        match self.conn.execute_plain("COMMIT") {
+        match self.conn.execute_plain("COMMIT", &Sender::Commit(self.id)) {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
             Err(failure) => match rollback(&self.conn) {
-                Ok(()) => Err(Finish::Commit(failure)),
+                Ok(()) => Err(Finish::Commit(failure.of_commit(self.id))),
                 Err(rollback) => Err(failed(failure, rollback)),
             },
         }

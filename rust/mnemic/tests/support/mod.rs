@@ -221,6 +221,19 @@ impl Peer {
         self.send_raw(&terminated());
     }
 
+    /// An `Error` the server marked with the transaction it left in doubt, to a request that asked for it.
+    pub fn error_in_doubt(&mut self, id: u32, class: u8, code: &str, transaction: mnemic::Uuid) {
+        let mut body = id.to_le_bytes().to_vec();
+        body.push(0);
+        text16(&mut body, "in doubt");
+        body.push(class);
+        body.push(u8::try_from(code.len()).unwrap());
+        body.extend_from_slice(code.as_bytes());
+        body.push(1);
+        body.extend_from_slice(transaction.as_bytes());
+        self.send(0x81, &body);
+    }
+
     /// A `StatementAnnotations` of one text value, `kit.note`.
     pub fn annotated(&mut self, id: u32, note: &str) {
         let mut body = id.to_le_bytes().to_vec();
@@ -280,6 +293,14 @@ impl Peer {
         body.extend_from_slice(&affected.unwrap_or(0).to_le_bytes());
         text16(&mut body, "");
         body.extend_from_slice(&[0, 0]);
+        self.send(0xA3, &body);
+    }
+
+    /// The `MqlOk` of a `BEGIN TRANSACTION` that began `transaction`.
+    pub fn begun_as(&mut self, id: u32, transaction: mnemic::Uuid) {
+        let mut body = begun_body(id);
+        let at = body.len() - 17;
+        body[at..at + 16].copy_from_slice(transaction.as_bytes());
         self.send(0xA3, &body);
     }
 

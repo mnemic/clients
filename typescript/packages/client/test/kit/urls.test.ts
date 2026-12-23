@@ -18,6 +18,7 @@ interface AcceptedUrl {
   readonly database: string;
   readonly serverLevel: boolean;
   readonly fingerprint: string | null;
+  readonly sessionParameters?: readonly { readonly name: string; readonly value: string }[];
 }
 
 interface RefusedUrl {
@@ -49,6 +50,7 @@ describe('urls.json', () => {
         'fingerprint',
         'duplicate',
         'tls',
+        ...(kit.accepted.some((vector) => vector.sessionParameters !== undefined) ? ['set'] : []),
       ]),
     );
   });
@@ -64,6 +66,7 @@ describe('urls.json', () => {
       database: url.database,
       serverLevel: isBlank(url.database),
       fingerprint: url.fingerprint,
+      sessionParameters: url.sessionParameters,
     }).toEqual({
       scheme: vector.scheme,
       user: vector.user,
@@ -73,6 +76,7 @@ describe('urls.json', () => {
       database: vector.database,
       serverLevel: vector.serverLevel,
       fingerprint: vector.fingerprint,
+      sessionParameters: (vector.sessionParameters ?? []).map((parameter) => ({ ...parameter, optional: false })),
     });
   });
 

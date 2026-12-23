@@ -138,6 +138,18 @@ export interface ConnectRequest extends ConnectAsk {
   readonly password: string;
 }
 
+/** Refuses a `Connect` as `connect` refuses it on a new connection, so a client refuses it before it opens a socket. */
+export function checkConnect(connect: ConnectRequest): void {
+  checkLength('connect', buildConnect({ ...connect, requestId: 1 }), MAX_FRAME_LENGTH_BEFORE_CONNECT);
+}
+
+function checkLength(kind: RequestKind, frame: ClientFrame, limit: number): void {
+  const length = frame.bytes.length - 4;
+  if (length > limit) {
+    throw new RangeError(`The ${kind} frame is ${length} bytes long; ${limit} is the limit in force.`);
+  }
+}
+
 /** Limits of the pending-request window, which a test may narrow. */
 export interface ProtocolConnectionOptions {
   readonly maxPendingRequests?: number;
@@ -291,10 +303,7 @@ export class ProtocolConnection {
     // The identifier is spent only once the frame is built, so a value without an encoding costs none.
     const id = this.#peekId();
     const frame = build(id);
-    const length = frame.bytes.length - 4;
-    if (length > this.#frameLimit()) {
-      throw new RangeError(`The ${kind} frame is ${length} bytes long; ${this.#frameLimit()} is the limit in force.`);
-    }
+    checkLength(kind, frame, this.#frameLimit());
     this.#nextId = id + 1;
     this.#queue.push(newRequest(id, kind, frame, asked));
     this.#admit();

@@ -2,7 +2,9 @@
 // The public connection: the protocol core driven over a transport, with the heartbeat, backpressure and cancellation.
 import { MnemicConnectionError, MnemicError } from '../errors.ts';
 import { PROTOCOL_VERSION, SessionState } from '../protocol/constants.ts';
-import { ProtocolConnection, type ProtocolEvent } from '../protocol/connection.ts';
+import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
+import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
+import { foldCase } from '../protocol/fold.ts';
 import { normalizeFingerprint } from '../transport/fingerprint.ts';
 import type { TlsOptions, Transport, TransportFactory } from '../transport/transport.ts';
 import type { Parameters, Row } from '../values/value.ts';
@@ -64,6 +66,12 @@ export interface ConnectOptions {
    * be the statement's outcome; 1,048,576 by default. Past it the connection closes and the statement's outcome is unknown.
    */
   readonly cancelledRowsLimit?: number;
+  /**
+   * The session parameters the session starts with, beside those the URL gives as `set.` parameters: the values a `SET` would give
+   * them, which `SET` overrides and `reset()`, a pool's included, returns to. A name both give must have the same value in both,
+   * required in both.
+   */
+  readonly sessionParameters?: readonly SessionParameter[];
   /** Spans and metrics, when `@opentelemetry/api` is installed or given; see `TelemetryOptions`. */
   readonly telemetry?: TelemetryOptions;
   /** Aborts opening the connection. */
@@ -138,6 +146,8 @@ export interface ConnectionSettings {
   readonly user: string;
   readonly password: string;
   readonly tls: TlsOptions | null;
+  /** The options' session parameters and the URL's, in the order a Connect gives them. */
+  readonly sessionParameters: readonly SessionParameter[];
   readonly connectTimeout: number;
   readonly tlsTimeout: number;
   readonly authenticationTimeout: number;
@@ -181,11 +191,14 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
   if (!target.secure && options.tls !== undefined) {
     throw new TypeError('TLS options were given for a tcp:// URL; use tcps:// to connect over TLS.');
   }
+  const sessionParameters = joinParameters(target, options.sessionParameters ?? []);
+  checkConnect({ dbName: target.database, user, password, features: FEATURES_READ, parameters: sessionParameters });
   return {
     target,
     user,
     password,
     tls,
+    sessionParameters,
     connectTimeout,
     tlsTimeout,
     authenticationTimeout,
@@ -195,6 +208,25 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     transport: options.transport ?? defaults.transport,
     telemetry: resolveTelemetry(options.telemetry, defaults.loadTelemetry),
   };
+}
+
+/**
+ * The session parameters of the options and of the URL, in the order a Connect gives them (conventions.md#session-parameters-at-connect):
+ * a name both give must have the same value in both, required in both; anything else is refused before a socket opens.
+ */
+function joinParameters(target: ConnectionUrl, own: readonly SessionParameter[]): readonly SessionParameter[] {
+  const joined = [...orderSessionParameters(own)];
+  for (const parameter of target.sessionParameters) {
+    const other = joined.find((given) => foldCase(given.name) === foldCase(parameter.name));
+    if (other === undefined) {
+      joined.push(parameter);
+    } else if (other.optional === true || other.value !== parameter.value) {
+      throw new TypeError(
+        `The connection URL and the options both give the session parameter '${parameter.name}'; give it the same value in both, required in both, or give it once.`,
+      );
+    }
+  }
+  return orderSessionParameters(joined);
 }
 
 /**
@@ -247,7 +279,15 @@ export async function openConnection(settings: ConnectionSettings, signal?: Abor
   const combined = signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal]);
   const connection = new Connection(transport, settings, telemetry);
   try {
-    await connection.handshake({ dbName: target.database, user: settings.user, password: settings.password }, combined);
+    await connection.handshake(
+      {
+        dbName: target.database,
+        user: settings.user,
+        password: settings.password,
+        parameters: settings.sessionParameters,
+      },
+      combined,
+    );
     return connection;
   } catch (error) {
     await connection.close();
@@ -371,10 +411,7 @@ export class Connection implements AsyncDisposable {
   }
 
   /** @internal Sends the `Connect` and waits for its answer. */
-  async handshake(
-    credentials: { readonly dbName: string; readonly user: string; readonly password: string },
-    signal: AbortSignal,
-  ): Promise<void> {
+  async handshake(request: ConnectRequest, signal: AbortSignal): Promise<void> {
     const { promise, resolve, reject } = Promise.withResolvers<undefined>();
     const onAbort = (): void => {
       reject(abortReason(signal));
@@ -384,7 +421,7 @@ export class Connection implements AsyncDisposable {
     }
     signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const id = this.#core.connect(credentials);
+      const id = this.#core.connect(request);
       this.#requests.set(id, controlRequest(resolve, reject));
       this.#flush();
       await promise;

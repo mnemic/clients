@@ -44,6 +44,7 @@ export { PinnedReference } from './values/value.ts';
 export type { MqlObject, MqlValue, ParameterValue, Parameters, PinnedKey, Row, RowMeta } from './values/value.ts';
 export { Connection } from './client/connection.ts';
 export type { ConnectOptions } from './client/connection.ts';
+export type { SessionParameter } from './protocol/connect.ts';
 export { Client, Lease, MnemicPoolExhaustedError } from './client/pool.ts';
 export type { ClientOptions, PoolOptions, PoolStats } from './client/pool.ts';
 export { isRetryableError, MnemicBatchError, MnemicRollbackFailedError, Transaction } from './client/transaction.ts';

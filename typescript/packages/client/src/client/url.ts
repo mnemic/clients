@@ -2,7 +2,9 @@
 // Connection URLs by the grammar every client reads them with (connection.md#urls):
 //   url      = scheme "://" [ userinfo "@" ] host [ ":" port ] [ "/" [ database ] ] [ "?" query ]
 //   userinfo = user [ ":" password ]
-//   query    = "fingerprint=" fingerprint
+//   query    = param *( "&" param )
+//   param    = "fingerprint=" fingerprint / "set." name "=" value
+import { orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { canonicalFingerprint } from '../transport/fingerprint.ts';
 
 /** A server address as a connection URL names it. */
@@ -20,9 +22,11 @@ export interface ConnectionUrl {
   readonly password: string | null;
   /**
    * The fingerprint of the server's certificate that the `fingerprint` parameter of a `tcps://` URL names, as its 64 hexadecimal
-   * digits in upper case, or `null` when the URL has no query.
+   * digits in upper case, or `null` when it names none.
    */
   readonly fingerprint: string | null;
+  /** The session parameters its `set.` parameters give, each required, in the order a Connect gives them. */
+  readonly sessionParameters: readonly SessionParameter[];
 }
 
 /** The rule of the URL grammar a refused URL breaks, as the conformance kit's `urls.json` names them. */
@@ -40,7 +44,8 @@ export type UrlRule =
   | 'port'
   | 'fingerprint'
   | 'duplicate'
-  | 'tls';
+  | 'tls'
+  | 'set';
 
 /** A connection URL refused before any connection opens, naming the rule of the grammar it breaks. */
 export class MnemicUrlError extends TypeError {
@@ -111,39 +116,58 @@ export function isIPv6(text: string): boolean {
 }
 
 /**
- * The canonical text of the fingerprint a URL's query, the text after its `?`, names: its one `fingerprint` parameter, named in
- * lower case, on a `tcps://` URL, whose percent-decoded value is a fingerprint.
+ * What a URL's query, the text after its `?`, names: at most one `fingerprint` parameter, on a `tcps://` URL, whose percent-decoded
+ * value is a fingerprint, given in its canonical text, and on either scheme the session parameters whose names follow `set.`; every
+ * name as written in lower case.
  */
-function fingerprintOf(query: string, secure: boolean): string {
+function queryOf(query: string, secure: boolean): Pick<ConnectionUrl, 'fingerprint' | 'sessionParameters'> {
   let value: string | null = null;
+  const given: SessionParameter[] = [];
   for (const parameter of query.split('&')) {
     const equals = parameter.indexOf('=');
     const name = equals < 0 ? parameter : parameter.slice(0, equals);
+    if (name.startsWith('set.')) {
+      if (equals < 0) {
+        refuse('set', 'its query holds a set. parameter without a value; write it as set.<name>=<value>.');
+      }
+      given.push({
+        name: decode(name.slice('set.'.length), "session parameter's name"),
+        value: decode(parameter.slice(equals + 1), "session parameter's value"),
+      });
+      continue;
+    }
     if (name !== 'fingerprint') {
-      refuse(
-        'query',
-        'its query holds a parameter other than fingerprint, the one a Mnemic URL takes; percent-encode a ? in a name as %3F.',
-      );
+      refuse('query', 'its query holds a parameter that is neither fingerprint nor a set. parameter; percent-encode a ? in a name as %3F.');
     }
     if (value !== null) {
       refuse('duplicate', 'its query names the fingerprint more than once.');
     }
     value = equals < 0 ? '' : parameter.slice(equals + 1);
   }
+  let sessionParameters: readonly SessionParameter[];
+  try {
+    sessionParameters = orderSessionParameters(given);
+  } catch (error) {
+    return refuse('set', `its session parameters are refused: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (value === null) {
+    return { fingerprint: null, sessionParameters };
+  }
   if (!secure) {
     refuse('tls', 'it names a certificate fingerprint on a tcp:// URL, which has no TLS to check it.');
   }
-  return (
-    canonicalFingerprint(decode(value ?? '', 'fingerprint')) ??
-    refuse('fingerprint', "its fingerprint is not 64 hexadecimal digits with an optional ':' between two pairs.")
-  );
+  const fingerprint =
+    canonicalFingerprint(decode(value, 'fingerprint')) ??
+    refuse('fingerprint', "its fingerprint is not 64 hexadecimal digits with an optional ':' between two pairs.");
+  return { fingerprint, sessionParameters };
 }
 
 /**
  * Reads `tcps://user:password@host:port/database?fingerprint=…` or `tcp://…` by the grammar every client shares. The port may be
- * left out, which names 5150; the host may be an IPv6 address in brackets; the user information, the database and the fingerprint
- * are percent-decoded; an empty path or a lone `/` opens a server-level connection; the query, on a `tcps://` URL alone, is one
- * `fingerprint` parameter, the certificate fingerprint the client trusts the server by. A URL that breaks the grammar is refused
+ * left out, which names 5150; the host may be an IPv6 address in brackets; the user information, the database and the query's values
+ * are percent-decoded; an empty path or a lone `/` opens a server-level connection; the query holds, on a `tcps://` URL alone, one
+ * `fingerprint` parameter, the certificate fingerprint the client trusts the server by, and on either scheme `set.` parameters, such
+ * as `set.slow_query_threshold=250ms`, each a session parameter the session starts with. A URL that breaks the grammar is refused
  * with a `MnemicUrlError` naming the rule, before any connection opens.
  */
 export function parseConnectionUrl(input: string | URL): ConnectionUrl {
@@ -225,5 +249,6 @@ export function parseConnectionUrl(input: string | URL): ConnectionUrl {
   }
   const database = decode(path, 'database');
   const secure = scheme === 'tcps';
-  return { secure, host, port, database, user, password, fingerprint: query === null ? null : fingerprintOf(query, secure) };
+  const named = query === null ? { fingerprint: null, sessionParameters: [] } : queryOf(query, secure);
+  return { secure, host, port, database, user, password, ...named };
 }

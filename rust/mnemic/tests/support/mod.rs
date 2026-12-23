@@ -14,6 +14,7 @@ use std::time::Duration;
 pub const CONNECT: u8 = 0x60;
 pub const RESET: u8 = 0x61;
 pub const CANCEL: u8 = 0x62;
+pub const CONNECT_WITH_SESSION_PARAMETERS: u8 = 0x63;
 pub const PING: u8 = 0x70;
 pub const EXECUTE: u8 = 0xA0;
 
@@ -149,12 +150,17 @@ impl Peer {
     pub fn accept_connect(&mut self) -> u32 {
         let body = self.expect(CONNECT);
         let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        self.connect_ok(id);
+        id
+    }
+
+    /// The Connect-Ok of schema level 1.
+    pub fn connect_ok(&mut self, id: u32) {
         let mut ok = id.to_le_bytes().to_vec();
         ok.extend_from_slice(&1i32.to_le_bytes());
         ok.extend_from_slice(&1u16.to_le_bytes());
         text16(&mut ok, "0.0.0-test");
         self.send(0x80, &ok);
-        id
     }
 
     /// Reads a statement, returning its identifier and text.
@@ -162,7 +168,7 @@ impl Peer {
         let body = self.expect(EXECUTE);
         let id = u32::from_le_bytes(body[..4].try_into().unwrap());
         let flags = body[4];
-        let at = if flags & 0x04 != 0 { 13 } else { 5 };
+        let at = 5 + if flags & 0x04 != 0 { 8 } else { 0 } + if flags & 0x10 != 0 { 16 } else { 0 };
         let len = usize::try_from(u32::from_le_bytes(body[at..at + 4].try_into().unwrap())).unwrap();
         (id, String::from_utf8(body[at + 4..at + 4 + len].to_vec()).unwrap())
     }

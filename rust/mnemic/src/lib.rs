@@ -89,7 +89,8 @@ pub use mnemic_macros::{FromObject, FromRow, mql};
 pub use mnemic_protocol as protocol;
 pub use mnemic_protocol::{
     ChangeType, DateOnly, DateTime, Decimal, ErrorClass, FaultCategory, Field, Key, Object, Param, PinnedReference,
-    ResultSchema, ServerError, SessionState, SubscriptionKind, SubscriptionRef, TimeOnly, Type, Uuid, Value,
+    ResultSchema, ServerError, SessionParameter, SessionState, SubscriptionKind, SubscriptionRef, TimeOnly, Type, Uuid,
+    Value,
 };
 
 /// The client's release, the version of its instrumentation scope.

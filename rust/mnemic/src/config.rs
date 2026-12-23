@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mnemic_protocol::{Connect, Features};
+use mnemic_protocol::{Connect, Connection as Core, Features, SessionParameter, order_session_parameters, same_name};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
@@ -190,6 +190,9 @@ pub struct Config {
     pub(crate) user: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) tls: bool,
+    /// The session parameters a session starts with, the URL's `set.` parameters among them until the application gives
+    /// another of the same name.
+    pub(crate) session_parameters: Vec<SessionParameter>,
     /// The fingerprint the URL's `fingerprint` parameter names.
     pub(crate) url_fingerprint: Option<CertificateFingerprint>,
     /// The fingerprint [`Config::with_certificate_fingerprint`] gave, which must name the URL's bytes when it names any.
@@ -216,6 +219,7 @@ impl fmt::Debug for Config {
             .field("user", &self.user)
             .field("password", &"<redacted>")
             .field("tls", &self.tls)
+            .field("session_parameters", &self.session_parameters.iter().map(|p| &p.name).collect::<Vec<_>>())
             .field("url_fingerprint", &self.url_fingerprint)
             .field("fingerprint", &self.fingerprint)
             .field("trust", &self.trust)
@@ -314,31 +318,53 @@ fn host_and_port(host_port: &str) -> Result<(&str, u16)> {
     Ok((host, port))
 }
 
-/// The fingerprint a URL's query names, the text after its `?`: one `fingerprint` parameter, its name in lower case,
-/// on a `tcps://` URL, whose percent-decoded value is a fingerprint. A query of anything else is refused by its rule:
-/// a parameter other than `fingerprint`, an empty one included, a second `fingerprint`, a fingerprint on a `tcp://`
-/// URL and a value the grammar refuses.
-fn query_fingerprint(query: &str, tls: bool) -> Result<CertificateFingerprint> {
+/// What a URL's query names, the text after its `?`: at most one `fingerprint` parameter, on a `tcps://` URL, whose
+/// percent-decoded value is a fingerprint, and on either scheme the session parameters whose names follow `set.`; every
+/// name as written in lower case. A query of anything else is refused by its rule: any other parameter, an empty one
+/// included, a second `fingerprint`, a fingerprint on a `tcp://` URL, a value the grammar refuses, and session
+/// parameters no server takes.
+fn read_query(query: &str, tls: bool) -> Result<(Option<CertificateFingerprint>, Vec<SessionParameter>)> {
     let mut value = None;
+    let mut given_parameters = Vec::new();
     for parameter in query.split('&') {
         let (name, given) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if let Some(name) = name.strip_prefix("set.") {
+            if !parameter.contains('=') {
+                return refuse(
+                    "set",
+                    "its query holds a set. parameter without a value; write it as set.<name>=<value>",
+                );
+            }
+            given_parameters.push(SessionParameter::new(
+                percent_decode(name, "session parameter's name")?,
+                percent_decode(given, "session parameter's value")?,
+            ));
+            continue;
+        }
         if name != "fingerprint" {
             return refuse(
                 "query",
-                "its query holds a parameter other than fingerprint, the one a connection URL takes; percent-encode a ? \
-                 in a name as %3F",
+                "its query holds a parameter that is neither fingerprint nor a set. parameter; percent-encode a ? in a \
+                 name as %3F",
             );
         }
         if value.replace(given).is_some() {
             return refuse("duplicate", "its query names the fingerprint more than once");
         }
     }
+    let session_parameters = match order_session_parameters(&given_parameters) {
+        Ok(ordered) => ordered,
+        Err(e) => return refuse("set", format!("its session parameters are refused: {e}")),
+    };
+    let Some(value) = value else {
+        return Ok((None, session_parameters));
+    };
     if !tls {
         return refuse("tls", "it names a certificate fingerprint on a tcp:// URL, which has no TLS to check it");
     }
-    let decoded = percent_decode(value.unwrap_or_default(), "fingerprint")?;
+    let decoded = percent_decode(value, "fingerprint")?;
     match fingerprint_bytes(&decoded) {
-        Some(bytes) => Ok(CertificateFingerprint(bytes)),
+        Some(bytes) => Ok((Some(CertificateFingerprint(bytes)), session_parameters)),
         None => refuse("fingerprint", format!("its fingerprint is no fingerprint: {FINGERPRINT_GRAMMAR}")),
     }
 }
@@ -347,13 +373,15 @@ impl Config {
     /// Reads a connection URL by the grammar every client shares (`connection.md#urls`):
     ///
     /// ```text
-    /// tcps://user:password@host:port/database?fingerprint=<fingerprint>
+    /// tcps://user:password@host:port/database?fingerprint=<fingerprint>&set.<name>=<value>
     /// ```
     ///
     /// The scheme is `tcps`, for TLS, or `tcp`, in any case; the port is 5150 when the URL names none; the host may
     /// be an IPv6 address in brackets, in any text form of RFC 4291 and without a zone; the user name, never empty,
     /// the password and the database are percent-decoded to strict UTF-8; an empty path or a lone `/` opens a
-    /// server-level connection. On a `tcps://` URL, the one query parameter `fingerprint` names the server
+    /// server-level connection. On either scheme, each query parameter `set.<name>` gives a
+    /// [session parameter](Self::with_session_parameter), both percent-decoded, and refused as the kit's rule `set` where
+    /// no server takes it. On a `tcps://` URL, the one query parameter `fingerprint` names the server
     /// certificate's [fingerprint](CertificateFingerprint), percent-decoded, which the connection trusts the server by
     /// ([`certificate_fingerprint`](Self::certificate_fingerprint)). A fragment, a query of anything else, a second
     /// `fingerprint`, a fingerprint the grammar refuses or on a `tcp://` URL, a second path segment, a second `@`, an
@@ -408,7 +436,8 @@ impl Config {
             None => (None, None),
         };
         let database = percent_decode(path, "database")?;
-        let url_fingerprint = query.map(|query| query_fingerprint(query, tls)).transpose()?;
+        let (url_fingerprint, session_parameters) =
+            query.map_or_else(|| Ok((None, Vec::new())), |query| read_query(query, tls))?;
         Ok(Self {
             host: host.to_owned(),
             port,
@@ -416,6 +445,7 @@ impl Config {
             user,
             password,
             tls,
+            session_parameters,
             url_fingerprint,
             fingerprint: None,
             trust: Trust::Platform,
@@ -486,6 +516,7 @@ impl Config {
     pub(crate) fn connect(&self) -> Connect {
         Connect {
             features: Features::NONE,
+            parameters: self.session_parameters.clone(),
             ..Connect::new(
                 self.database.as_str(),
                 self.user.as_deref().unwrap_or(""),
@@ -507,6 +538,35 @@ impl Config {
         self.user = Some(user.into());
         self.password = Some(password.into());
         self
+    }
+
+    /// Starts every session with this value of a session parameter, as a `SET` would give it, which `SET` overrides and a
+    /// reset, a pool's included, returns to; in place of a parameter of the same name, whose case makes no difference, the
+    /// URL's among them. A database that does not have the parameter, or refuses its value, fails the connect. It is never
+    /// a credential: `SHOW` reports its value.
+    #[must_use]
+    pub fn with_session_parameter(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with(SessionParameter::new(name, value))
+    }
+
+    /// Starts every session with this value of a session parameter as
+    /// [`with_session_parameter`](Self::with_session_parameter) does, and without it where the database does not have it
+    /// or refuses its value, or the server predates session parameters at connect.
+    #[must_use]
+    pub fn with_optional_session_parameter(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with(SessionParameter::optional(name, value))
+    }
+
+    fn with(mut self, parameter: SessionParameter) -> Self {
+        self.session_parameters.retain(|given| !same_name(&given.name, &parameter.name));
+        self.session_parameters.push(parameter);
+        self
+    }
+
+    /// The session parameters every session starts with, those of the URL's `set.` parameters among them.
+    #[must_use]
+    pub fn session_parameters(&self) -> &[SessionParameter] {
+        &self.session_parameters
     }
 
     /// Trusts the server whose certificate has this fingerprint, in place of the chain and host-name checks
@@ -671,6 +731,7 @@ impl Config {
         if self.subscription_buffer == 0 {
             return Err(Error::refused("a subscription holds at least one notification unread"));
         }
+        Core::check(&self.connect()).map_err(|e| Error::refused(e.to_string()))?;
         Ok(())
     }
 }

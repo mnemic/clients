@@ -5,7 +5,7 @@
 
 use std::net::Ipv6Addr;
 
-use mnemic::{Config, Error};
+use mnemic::{Config, Error, SessionParameter};
 use mnemic_kit::{Json, int_of, read, str_of};
 
 fn optional(v: &Json) -> Option<&str> {
@@ -34,6 +34,10 @@ fn every_accepted_url_reads_as_its_parts() {
         // The canonical text, 64 upper-case digits, is the 32 bytes the fingerprint names.
         let fingerprint = config.certificate_fingerprint().map(ToString::to_string);
         assert_eq!(fingerprint.as_deref(), optional(&v["fingerprint"]), "{name}: the fingerprint");
+        let given = v.get("sessionParameters").and_then(Json::as_array).into_iter().flatten();
+        let parameters: Vec<_> =
+            given.map(|p| SessionParameter::new(str_of(&p["name"]), str_of(&p["value"]))).collect();
+        assert_eq!(config.session_parameters(), parameters, "{name}: the session parameters");
     }
 }
 

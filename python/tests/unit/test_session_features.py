@@ -129,6 +129,9 @@ def test_what_stops_a_cancelled_statement_is_its_cancellation(answer: bytes | st
     assert requested.error_class is ErrorClass.CANCELLATION
     assert isinstance(_cancelled(CancelReason.TIMEOUT, answer), RequestTimeoutError)
     assert not RetryPolicy().retries(requested)
+    # Telemetry names the error the server answered, by its own class and code.
+    code = answer if isinstance(answer, str) else "SESSION_ENDED"
+    assert _telemetry.error_type(requested) == f"Transient/{code}"
 
 
 def test_the_end_a_plugin_asked_for_names_its_reason_and_ends_the_connection() -> None:

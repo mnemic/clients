@@ -104,6 +104,9 @@ def error_type(error: BaseException, *, sent: bool = True) -> str:
         # The server answered nothing: the failure is the connection's.
         return error_type(error.__cause__, sent=sent)
     if isinstance(error, ServerError):
+        if isinstance(error.__cause__, ServerError) and error.__cause__.answered:
+            # A cancellation the server answered with another class, such as a drain's `Transient`, is that error here.
+            return error_type(error.__cause__, sent=sent)
         if error.answered:
             return f"{error.error_class.mql_name}/{error.code}"
         return "Timeout" if isinstance(error, TimeoutError) else "Cancelled"

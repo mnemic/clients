@@ -338,6 +338,18 @@ public final class FakeServer implements AutoCloseable {
                         .toByteArray());
     }
 
+    /** An error the server marked with the transaction it left in doubt, to a request that asked for its commit's outcome. */
+    public static byte[] errorInDoubt(long requestId, ErrorClass errorClass, String code, UUID txId) {
+        byte[] error = error(requestId, errorClass, code);
+        return Frames.frame(
+                Frames.ERROR,
+                new WireWriter()
+                        .bytes(Arrays.copyOfRange(error, 5, error.length))
+                        .u8(1)
+                        .guid(txId)
+                        .toByteArray());
+    }
+
     public static byte[] cancelled(long requestId) {
         return error(requestId, ErrorClass.CANCELLATION, "CANCELLED");
     }

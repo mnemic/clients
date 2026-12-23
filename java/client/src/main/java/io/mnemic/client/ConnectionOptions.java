@@ -67,6 +67,7 @@ public final class ConnectionOptions {
     private final @Nullable Instrumentation instrumentation;
     private final List<SessionParameter> sessionParameters;
     private final @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
+    private final boolean reportUnknownCommitOutcomes;
 
     private ConnectionOptions(Builder builder) {
         this.user = builder.user;
@@ -85,6 +86,7 @@ public final class ConnectionOptions {
         this.instrumentation = builder.instrumentation;
         this.sessionParameters = ConnectRequest.ordered(builder.sessionParameters);
         this.onStatementAnswered = builder.onStatementAnswered;
+        this.reportUnknownCommitOutcomes = builder.reportUnknownCommitOutcomes;
     }
 
     /** Every option at its default. */
@@ -116,6 +118,7 @@ public final class ConnectionOptions {
         builder.instrumentation = instrumentation;
         builder.sessionParameters.addAll(sessionParameters);
         builder.onStatementAnswered = onStatementAnswered;
+        builder.reportUnknownCommitOutcomes = reportUnknownCommitOutcomes;
         return builder;
     }
 
@@ -225,6 +228,13 @@ public final class ConnectionOptions {
     }
 
     /**
+     * Whether a commit that was written and never answered is reported as a {@link TransactionOutcomeUnknownException}.
+     */
+    public boolean reportUnknownCommitOutcomes() {
+        return reportUnknownCommitOutcomes;
+    }
+
+    /**
      * The Connect to a URL's server with these options, whose user name and password replace the URL's, and whose session
      * parameters join the URL's; refused before a socket opens.
      *
@@ -287,6 +297,7 @@ public final class ConnectionOptions {
         private @Nullable Instrumentation instrumentation;
         private final List<SessionParameter> sessionParameters = new ArrayList<>();
         private @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
+        private boolean reportUnknownCommitOutcomes;
 
         private Builder() {}
 
@@ -409,6 +420,18 @@ public final class ConnectionOptions {
          */
         public Builder onStatementAnswered(Consumer<? super StatementAnswer> handler) {
             this.onStatementAnswered = Objects.requireNonNull(handler, "handler");
+            return this;
+        }
+
+        /**
+         * Reports a {@code COMMIT}, and a statement sent on its own, that was written and never answered as a
+         * {@link TransactionOutcomeUnknownException} naming the transaction that may have committed, in place of the
+         * connection's failure, which is its cause; not by default. Every request then asks for its commit's outcome,
+         * and a statement sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse
+         * with {@code MALFORMED_REQUEST}. A read is reported so too, since the client never reads a statement's text.
+         */
+        public Builder reportUnknownCommitOutcomes(boolean report) {
+            this.reportUnknownCommitOutcomes = report;
             return this;
         }
 

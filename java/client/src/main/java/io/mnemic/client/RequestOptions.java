@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -20,6 +21,8 @@ public final class RequestOptions {
     private final boolean readSources;
     private final @Nullable Integer pageOffset;
     private final @Nullable Integer pageLimit;
+    private final boolean reportCommitOutcome;
+    private final @Nullable UUID transactionId;
 
     private RequestOptions(Builder builder) {
         this.timeout = builder.timeout;
@@ -28,6 +31,8 @@ public final class RequestOptions {
         this.readSources = builder.readSources;
         this.pageOffset = builder.pageOffset;
         this.pageLimit = builder.pageLimit;
+        this.reportCommitOutcome = builder.reportCommitOutcome;
+        this.transactionId = builder.transactionId;
     }
 
     /** No option: no timeout, no cancel handle, no delivery option. */
@@ -49,6 +54,8 @@ public final class RequestOptions {
         builder.readSources = readSources;
         builder.pageOffset = pageOffset;
         builder.pageLimit = pageLimit;
+        builder.reportCommitOutcome = reportCommitOutcome;
+        builder.transactionId = transactionId;
         return builder;
     }
 
@@ -82,10 +89,21 @@ public final class RequestOptions {
         return pageLimit == null ? OptionalInt.empty() : OptionalInt.of(pageLimit);
     }
 
+    /** Whether an error answering the statement says if its failure left a commit in doubt. */
+    public boolean reportCommitOutcome() {
+        return reportCommitOutcome;
+    }
+
+    /** The transaction the statement commits in on its own. */
+    public Optional<UUID> transactionId() {
+        return Optional.ofNullable(transactionId);
+    }
+
     @Override
     public String toString() {
         return "RequestOptions[timeout=" + timeout + ", cancelHandle=" + (cancelHandle != null) + ", includeTotalCount="
-                + includeTotalCount + ", readSources=" + readSources + ", page=" + pageOffset + "+" + pageLimit + "]";
+                + includeTotalCount + ", readSources=" + readSources + ", page=" + pageOffset + "+" + pageLimit
+                + ", reportCommitOutcome=" + reportCommitOutcome + ", transactionId=" + transactionId + "]";
     }
 
     /** Builds {@link RequestOptions}. */
@@ -96,6 +114,8 @@ public final class RequestOptions {
         private boolean readSources;
         private @Nullable Integer pageOffset;
         private @Nullable Integer pageLimit;
+        private boolean reportCommitOutcome;
+        private @Nullable UUID transactionId;
 
         private Builder() {}
 
@@ -143,6 +163,29 @@ public final class RequestOptions {
             }
             this.pageOffset = offset;
             this.pageLimit = limit;
+            return this;
+        }
+
+        /**
+         * Asks an error answering the statement to say whether its failure left a commit in doubt, which then throws a
+         * {@link TransactionOutcomeUnknownException} naming the transaction. A server of the 1.0 releases refuses the
+         * statement with {@code MALFORMED_REQUEST}.
+         */
+        public Builder reportCommitOutcome() {
+            this.reportCommitOutcome = true;
+            return this;
+        }
+
+        /**
+         * Names the transaction the statement commits in on its own, so the program knows it before the commit. The
+         * server refuses it, and ends what the session holds, inside a transaction or a migration, and a server of the
+         * 1.0 releases refuses it with {@code MALFORMED_REQUEST}. It identifies the commit and deduplicates nothing.
+         */
+        public Builder transactionId(UUID transaction) {
+            if (transaction.getMostSignificantBits() == 0 && transaction.getLeastSignificantBits() == 0) {
+                throw new IllegalArgumentException("The transaction a statement names is not the all-zero GUID.");
+            }
+            this.transactionId = transaction;
             return this;
         }
 

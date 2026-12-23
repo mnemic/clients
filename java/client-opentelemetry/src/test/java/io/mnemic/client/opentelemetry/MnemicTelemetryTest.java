@@ -29,6 +29,7 @@ import io.mnemic.client.ServerException;
 import io.mnemic.client.SessionTerminatedException;
 import io.mnemic.client.Statement;
 import io.mnemic.client.Transaction;
+import io.mnemic.client.TransactionOutcomeUnknownException;
 import io.mnemic.client.internal.protocol.ClientProtocol;
 import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.testing.FakeEngine;
@@ -57,6 +58,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeoutException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -200,6 +202,17 @@ class MnemicTelemetryTest {
             assertEquals("ConnectionFailed", attribute(span, "error.type", String.class));
             assertNull(attribute(span, "db.response.status_code", String.class));
         }
+        ConnectionOptions asking = options(MnemicTelemetry.create(sdk)).toBuilder()
+                .reportUnknownCommitOutcomes(true)
+                .build();
+        spans.reset();
+        try (FakeServer server = new FakeServer(new FakeEngine());
+                Connection connection = Mnemic.connect(server.url("shop"), asking)) {
+            assertThrows(TransactionOutcomeUnknownException.class, () -> connection.execute("DROP"));
+            SpanData span = spans.getFinishedSpanItems().get(0);
+            assertEquals("ConnectionFailed", attribute(span, "error.type", String.class));
+            assertNull(attribute(span, "db.response.status_code", String.class));
+        }
         ServerException answered = new ServerException(ErrorClass.CANCELLATION, "CANCELLED", "Cancelled.", null);
         CancelledException interrupted =
                 new CancelledException("Interrupted.", null, new InterruptedException("interrupted"));
@@ -246,6 +259,21 @@ class MnemicTelemetryTest {
                 "Timeout"
             },
             {new ConnectionException("Lost.", RequestOutcome.UNKNOWN, null), "ConnectionFailed"},
+            {
+                new TransactionOutcomeUnknownException(
+                        ErrorClass.CANCELLATION,
+                        "COMMIT_OUTCOME_UNKNOWN",
+                        "In doubt.",
+                        null,
+                        new UUID(1, 1),
+                        new ConnectionException("Lost.", RequestOutcome.UNKNOWN, null)),
+                "ConnectionFailed"
+            },
+            {
+                new TransactionOutcomeUnknownException(
+                        ErrorClass.TRANSIENT, "WAL_FLUSH_FAILED", "In doubt.", null, new UUID(1, 1), null),
+                "Transient/WAL_FLUSH_FAILED"
+            },
             {new ProtocolException("A bad frame.", FaultCategory.GRAMMAR, RequestOutcome.UNKNOWN, null), "ProtocolFault"
             },
             {new PoolExhaustedException("127.0.0.1:1", 1, Duration.ofMillis(1)), "PoolExhausted"},

@@ -65,7 +65,8 @@ final class TransactionHandle implements Transaction {
         if (lease != null && lease.released()) {
             throw connection.refused(beginText, Lease.givenBack());
         }
-        Outcome begun = connection.execute(Statement.of(beginText), RequestOptions.none(), null, lease);
+        Outcome begun = connection.execute(
+                Statement.of(beginText), RequestOptions.none(), new WireConnection.Delivery(), lease);
         UUID id = begun.transactionId()
                 .orElseThrow(() -> new IllegalStateException("The server began a transaction naming no identity."));
         return new TransactionHandle(connection, id, managed, lease);
@@ -292,8 +293,9 @@ final class TransactionHandle implements Transaction {
             lock.unlock();
         }
         try {
-            connection.execute(COMMIT, RequestOptions.none(), null, lease);
-        } catch (MnemicException refused) {
+            connection.execute(COMMIT, RequestOptions.none(), new WireConnection.Delivery(id), lease);
+        } catch (MnemicException answered) {
+            MnemicException refused = TransactionOutcomeUnknownException.ofCommit(answered, id);
             if (requiresRecovery(refused)) {
                 markRecoveryRequired();
             }

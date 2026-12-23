@@ -11,6 +11,7 @@ import io.mnemic.client.ProtocolException;
 import io.mnemic.client.RequestTimeoutException;
 import io.mnemic.client.ServerException;
 import io.mnemic.client.ShapeException;
+import io.mnemic.client.TransactionOutcomeUnknownException;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -126,7 +127,8 @@ public final class MnemicTelemetry implements Instrumentation {
     /**
      * The conventions' {@code error.type}: for an error the server answered, a cancellation it answered included, its
      * class and code, such as {@code Conflict/TX_CONFLICT_FWW}, as for the SessionTerminated notice's
-     * {@code SessionTerminatedException}, which fails every later statement too; otherwise {@code Timeout} for a
+     * {@code SessionTerminatedException} and the SessionEnded notice's {@code SessionEndedException}, which fail every
+     * later statement too; for a commit written and never answered, the connection's failure; otherwise {@code Timeout} for a
      * request's or batch's own timeout the client settled without a server error and for a connection that ended
      * because a bound of the client's passed, {@code Cancelled} for the application's own cancellation,
      * {@code ProtocolFault}, {@code ConnectionFailed}, {@code PoolExhausted}, and {@code Refused} for a statement the
@@ -136,7 +138,7 @@ public final class MnemicTelemetry implements Instrumentation {
      * end.
      */
     static String errorType(Throwable failure) {
-        Throwable reported = failure instanceof BatchException stopped ? stopped.failure() : failure;
+        Throwable reported = reported(failure);
         ServerException server = answered(reported);
         if (server != null) {
             return server.errorClass().mqlName() + "/" + server.code();
@@ -152,6 +154,18 @@ public final class MnemicTelemetry implements Instrumentation {
             case IllegalStateException finished -> "Refused";
             default -> "_OTHER";
         };
+    }
+
+    /**
+     * The failure telemetry names: a batch's own, and the connection's for a commit written and never answered, to which
+     * the server answered nothing.
+     */
+    private static Throwable reported(Throwable failure) {
+        if (failure instanceof BatchException stopped) {
+            return stopped.failure();
+        }
+        Throwable lost = failure instanceof TransactionOutcomeUnknownException ? failure.getCause() : null;
+        return lost == null ? failure : lost;
     }
 
     /**
@@ -243,8 +257,7 @@ public final class MnemicTelemetry implements Instrumentation {
                 String type = errorType(failure);
                 AttributesBuilder failed = attributes.toBuilder().put(ERROR_TYPE, type);
                 span.setAttribute(ERROR_TYPE, type);
-                ServerException server =
-                        answered(failure instanceof BatchException stopped ? stopped.failure() : failure);
+                ServerException server = answered(reported(failure));
                 if (server != null) {
                     failed.put(STATUS_CODE, server.code());
                     span.setAttribute(STATUS_CODE, server.code());

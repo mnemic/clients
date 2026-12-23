@@ -245,13 +245,14 @@ final class Transactions {
     }
 
     /**
-     * Whether a failed {@code COMMIT} may have committed: it was written and the connection ended before its answer
-     * came. An Error answering it committed nothing, and so did one the client never wrote, and one a SessionTerminated
+     * Whether a failed {@code COMMIT} may have committed: its outcome is unknown, or it was written and the connection
+     * ended before its answer came. Any other Error answering it committed nothing, and so did one the client never wrote, and one a SessionTerminated
      * notice failed: the notice fails only requests the session never started, and a session that ends rolls its
      * transaction back.
      */
     private static boolean mayHaveCommitted(MnemicException failure) {
-        return failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.UNKNOWN;
+        return failure instanceof TransactionOutcomeUnknownException
+                || (failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.UNKNOWN);
     }
 
     /**

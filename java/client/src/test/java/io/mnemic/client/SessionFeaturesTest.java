@@ -3,6 +3,9 @@ package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,12 +19,14 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -238,6 +243,246 @@ class SessionFeaturesTest {
                             "SUBSCRIBE TO [A].[B] true {}",
                             "UNSUBSCRIBE @id true {}"),
                     seen);
+        }
+    }
+
+    // A commit whose outcome the client cannot know
+
+    private static final UUID TX_ID = UUID.fromString("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13");
+
+    private static ConnectionOptions asking() {
+        return options(with -> with.reportUnknownCommitOutcomes(true));
+    }
+
+    /** The flags of each statement the server read. */
+    private static List<Integer> flags(FakeServer server) {
+        return server.readSoFar(Frames.EXECUTE_MQL).stream()
+                .map(FakeServer.Received::flags)
+                .toList();
+    }
+
+    /** Requires a failure to be the unknown outcome of a transaction's commit, and never one to retry. */
+    private static TransactionOutcomeUnknownException unknown(
+            Throwable failure, UUID txId, ErrorClass errorClass, String code) {
+        TransactionOutcomeUnknownException unknown =
+                assertInstanceOf(TransactionOutcomeUnknownException.class, failure);
+        assertEquals(txId, unknown.transactionId());
+        assertEquals(errorClass, unknown.errorClass());
+        assertEquals(code, unknown.code());
+        assertFalse(unknown.isRetryable());
+        assertFalse(RetryPolicy.DEFAULT.retries(unknown));
+        return unknown;
+    }
+
+    private static boolean drop(FakeServer.Session session, FakeServer.Received request, String mql) {
+        session.endStream();
+        return true;
+    }
+
+    @Test
+    void everyRequestAsksForItsCommitsOutcomeAndAStatementOnItsOwnNamesItsTransaction() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"), asking())) {
+            CancelHandle first = new CancelHandle();
+            Thread hanging = Thread.ofVirtual()
+                    .start(() -> assertThrows(
+                            CancelledException.class,
+                            () -> connection.execute(
+                                    Statement.of("HANG"),
+                                    RequestOptions.builder().cancelHandle(first).build())));
+            while (engine.statements.isEmpty()) {
+                Thread.sleep(1);
+            }
+            // The second is behind an unanswered request, which could change what the session holds.
+            Thread behind = Thread.ofVirtual().start(() -> connection.execute("INSERT 2"));
+            while (server.readSoFar(Frames.EXECUTE_MQL).size() < 2) {
+                Thread.sleep(1);
+            }
+            first.cancel();
+            hanging.join();
+            behind.join();
+            connection.execute(
+                    Statement.of("INSERT 3"),
+                    RequestOptions.builder().includeTotalCount().build());
+            connection.execute(
+                    Statement.of("INSERT 4"),
+                    RequestOptions.builder().transactionId(TX_ID).build());
+            connection.runTransaction(transaction -> transaction.execute("INSERT 5"));
+            connection.batch(List.of(Statement.of("INSERT 6")));
+            List<FakeServer.Received> read = server.readSoFar(Frames.EXECUTE_MQL);
+            assertEquals(
+                    List.of(0x18, 0x08, 0x19, 0x18, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08), flags(server), "the flags");
+            assertEquals(TX_ID, read.get(3).txId());
+            assertNotEquals(read.get(0).txId(), read.get(2).txId());
+            // A joined transaction and a migration hold the session as a transaction does; a setting does not.
+            for (int state : new int[] {0x02, 0x04, 0x08}) {
+                engine.extraState = state;
+                connection.execute("INSERT 7");
+                connection.execute("INSERT 8");
+                engine.extraState = 0;
+                connection.execute("INSERT 9");
+            }
+            assertEquals(
+                    List.of(0x18, 0x08, 0x08, 0x18, 0x08, 0x08, 0x18, 0x18, 0x18),
+                    flags(server).subList(10, 19));
+        }
+    }
+
+    @Test
+    void aConnectionThatDoesNotAskSetsNoFlagAndReportsItsOwnFailure() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.script = SessionFeaturesTest::drop;
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"))) {
+            ConnectionException lost = assertThrows(ConnectionException.class, () -> connection.execute("INSERT"));
+            assertEquals(RequestOutcome.UNKNOWN, lost.outcome());
+            assertEquals(List.of(0), flags(server));
+        }
+    }
+
+    @Test
+    void aStatementOnItsOwnWrittenAndNeverAnsweredIsOfUnknownOutcome() throws Exception {
+        for (Consumer<Connection> send : List.<Consumer<Connection>>of(
+                connection -> connection.execute("INSERT"),
+                connection -> connection.query("INSERT").close())) {
+            FakeEngine engine = new FakeEngine();
+            engine.script = SessionFeaturesTest::drop;
+            try (FakeServer server = new FakeServer(engine);
+                    Connection connection = Mnemic.connect(server.url("kit"), asking())) {
+                MnemicException failure = assertThrows(MnemicException.class, () -> send.accept(connection));
+                UUID named = server.next(Frames.EXECUTE_MQL).txId();
+                assertInstanceOf(
+                        ConnectionException.class,
+                        unknown(failure, named, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN")
+                                .getCause());
+            }
+        }
+    }
+
+    @Test
+    void aCancelledStatementNeverAnsweredIsOfUnknownOutcomeSinceACancellationSaysThatNothingTookEffect()
+            throws Exception {
+        ConnectionOptions options =
+                asking().toBuilder().cancellationGrace(Duration.ofMillis(20)).build();
+        FakeEngine engine = new FakeEngine();
+        engine.script = (session, request, mql) -> true;
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"), options)) {
+            RequestOptions soon =
+                    RequestOptions.builder().timeout(Duration.ofMillis(20)).build();
+            MnemicException failure =
+                    assertThrows(MnemicException.class, () -> connection.execute(Statement.of("INSERT"), soon));
+            UUID named = server.next(Frames.EXECUTE_MQL).txId();
+            unknown(failure, named, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN");
+        }
+    }
+
+    @Test
+    void aStatementTheSessionsEndFailedIsNeverOfUnknownOutcomeNorAreRowsAlreadyWithTheirCaller() throws Exception {
+        FakeEngine ends = new FakeEngine();
+        ends.script = SessionFeaturesTest::endSession;
+        try (FakeServer server = new FakeServer(ends);
+                Connection connection = Mnemic.connect(server.url("kit"), asking())) {
+            assertThrows(SessionEndedException.class, () -> connection.execute("INSERT"));
+        }
+        FakeEngine cut = new FakeEngine();
+        cut.script = (session, request, mql) -> {
+            session.send(FakeServer.schema(request.requestId()));
+            session.endStream();
+            return true;
+        };
+        try (FakeServer server = new FakeServer(cut)) {
+            try (Connection connection = Mnemic.connect(server.url("kit"), asking());
+                    Rows rows = connection.query("FROM [A].[B]")) {
+                assertThrows(ConnectionException.class, () -> rows.toList());
+            }
+            try (Connection connection = Mnemic.connect(server.url("kit"), asking())) {
+                assertThrows(TransactionOutcomeUnknownException.class, () -> connection.execute("FROM [A].[B]"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"TRANSIENT, WAL_FLUSH_FAILED, false", "CANCELLATION, COMMIT_OUTCOME_UNKNOWN, true"})
+    void anErrorTheServerMarkedNamesTheTransactionItLeftInDoubt(ErrorClass errorClass, String code, boolean cancel)
+            throws Exception {
+        FakeEngine engine = new FakeEngine();
+        CancelHandle handle = new CancelHandle();
+        engine.script = (session, request, mql) -> {
+            if (cancel) {
+                handle.cancel();
+            }
+            session.send(FakeServer.errorInDoubt(request.requestId(), errorClass, code, TX_ID));
+            return true;
+        };
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"))) {
+            RequestOptions options = RequestOptions.builder()
+                    .reportCommitOutcome()
+                    .cancelHandle(handle)
+                    .build();
+            MnemicException failure =
+                    assertThrows(MnemicException.class, () -> connection.execute(Statement.of("INSERT"), options));
+            assertNull(unknown(failure, TX_ID, errorClass, code).getCause());
+        }
+    }
+
+    @Test
+    void aCommitAnsweredInDoubtNamesItsTransactionAlwaysAndOneNeverAnsweredWhenAsked() throws Exception {
+        FakeEngine.Script doubt = (session, request, mql) -> {
+            session.send(FakeServer.error(request.requestId(), ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN"));
+            return true;
+        };
+        FakeEngine.Script dropped = SessionFeaturesTest::drop;
+        Map<String, Consumer<Connection>> commits = Map.of(
+                "a transaction",
+                connection -> {
+                    try (Transaction transaction = connection.begin()) {
+                        transaction.commit();
+                    }
+                },
+                "a transaction function",
+                connection -> connection.runTransaction(transaction -> transaction.execute("INSERT")),
+                "a batch",
+                connection -> connection.batch(List.of(Statement.of("INSERT"))));
+        for (Map.Entry<String, Consumer<Connection>> each : commits.entrySet()) {
+            for (boolean asks : new boolean[] {false, true}) {
+                for (boolean answered : new boolean[] {false, true}) {
+                    FakeEngine.Script answer = answered ? doubt : dropped;
+                    FakeEngine engine = new FakeEngine();
+                    engine.script =
+                            (session, request, mql) -> mql.equals("COMMIT") && answer.answer(session, request, mql);
+                    try (FakeServer server = new FakeServer(engine);
+                            Connection connection =
+                                    Mnemic.connect(server.url("kit"), asks ? asking() : ConnectionOptions.defaults())) {
+                        RuntimeException failure = assertThrows(
+                                RuntimeException.class, () -> each.getValue().accept(connection), each.getKey());
+                        if (asks || answered) {
+                            Throwable cause = unknown(
+                                            failure, engine.begun, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN")
+                                    .getCause();
+                            assertEquals(answered, cause == null, each.getKey());
+                        } else {
+                            assertFalse(failure instanceof TransactionOutcomeUnknownException, each.getKey());
+                        }
+                        assertEquals(1, Collections.frequency(engine.statements, "COMMIT"), each.getKey());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void aBeginNeverAnsweredIsOfNoUnknownOutcomeAndItsTransactionRunsAgainOnANewConnection() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.script = (session, request, mql) -> session.number() == 1 && drop(session, request, mql);
+        try (FakeServer server = new FakeServer(engine);
+                ConnectionPool pool = ConnectionPool.open(
+                        server.url("kit"),
+                        PoolOptions.builder().connection(asking()).build())) {
+            pool.runTransaction(transaction -> transaction.execute("INSERT"));
+            assertEquals(List.of("BEGIN TRANSACTION", "BEGIN TRANSACTION", "INSERT", "COMMIT"), engine.statements);
         }
     }
 

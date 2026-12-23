@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -309,12 +310,24 @@ final class WireConnection implements Connection {
     // Requests
 
     /**
-     * What became of a request a transaction sent, which decides how its failure counts: whether the connection refused
-     * it, or dropped it before writing it, because the session had already ended, with the SessionTerminated notice's
-     * error or as a closed connection. Such a request never reached the session; its failure only reports the end.
+     * A request a transaction or a batch sends of its own, which so names no transaction to commit in, and what became
+     * of it, which decides how its failure counts: whether the connection refused it, or dropped it before writing it,
+     * because the session had already ended, with the error of the notice that ended it or as a closed connection. Such
+     * a request never reached the session; its failure only reports the end.
      */
     static final class Delivery {
+        /** The transaction a {@code COMMIT} commits, which its {@code BEGIN TRANSACTION} named; none for any other. */
+        final @Nullable UUID commits;
+
         private volatile boolean refusedOnEnd;
+
+        Delivery() {
+            this(null);
+        }
+
+        Delivery(@Nullable UUID commits) {
+            this.commits = commits;
+        }
 
         /** Whether the connection refused or dropped the request unwritten because its session had already ended. */
         boolean refusedOnEnd() {
@@ -378,6 +391,20 @@ final class WireConnection implements Connection {
         return request;
     }
 
+    /**
+     * Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined
+     * transaction or migration, as the answer read last reports it, and no request awaits its answer, which could change
+     * what the session holds before the statement runs. A named statement the session runs inside a transaction is
+     * refused and ends it, and a statement's text never decides. Called under {@link #lock}.
+     */
+    private boolean commitsAlone() {
+        SessionState held = core.sessionState();
+        return pending.isEmpty()
+                && !held.holdsTransaction()
+                && !held.holdsJoinedTransaction()
+                && !held.holdsMigration();
+    }
+
     private Pending submit(
             Statement statement,
             RequestOptions requestOptions,
@@ -396,19 +423,26 @@ final class WireConnection implements Connection {
             throw new CancelledException(
                     "The cancel handle was cancelled before the request was sent; nothing was sent.", null, null);
         }
-        Frames.ExecuteOptions executeOptions = new Frames.ExecuteOptions(
-                requestOptions.includeTotalCount(),
-                requestOptions.readSources(),
-                requestOptions.pageOffset().isPresent()
-                        ? requestOptions.pageOffset().getAsInt()
-                        : null,
-                requestOptions.pageLimit().isPresent()
-                        ? requestOptions.pageLimit().getAsInt()
-                        : null);
+        boolean asks = options.reportUnknownCommitOutcomes();
+        UUID named = requestOptions.transactionId().orElse(null);
         Pending request;
         lock.lock();
         try {
             admit(via);
+            if (asks && named == null && delivery == null && commitsAlone()) {
+                named = UUID.randomUUID();
+            }
+            Frames.ExecuteOptions executeOptions = new Frames.ExecuteOptions(
+                    requestOptions.includeTotalCount(),
+                    requestOptions.readSources(),
+                    requestOptions.pageOffset().isPresent()
+                            ? requestOptions.pageOffset().getAsInt()
+                            : null,
+                    requestOptions.pageLimit().isPresent()
+                            ? requestOptions.pageLimit().getAsInt()
+                            : null,
+                    asks || requestOptions.reportCommitOutcome(),
+                    named);
             long requestId;
             try {
                 requestId = core.execute(statement.text(), statement.parameters(), executeOptions);
@@ -421,6 +455,9 @@ final class WireConnection implements Connection {
             }
             request = register(requestId, collect);
             request.mql = statement.text();
+            if (asks) {
+                request.commits = delivery != null && delivery.commits != null ? delivery.commits : named;
+            }
             request.subscribe = subscribe;
             request.delivery = delivery;
             Duration timeout = requestOptions.timeout().orElse(null);
@@ -469,6 +506,7 @@ final class WireConnection implements Connection {
                 if (schema != null) {
                     // The operation ends with the rows: at their end, at the failure that ends them, or when closed.
                     request.operation = operation;
+                    request.streamed = true;
                     streaming = true;
                     return new Rows(schema, request);
                 }
@@ -513,10 +551,11 @@ final class WireConnection implements Connection {
 
     /**
      * Runs a statement as {@link #execute} does, made through a lease or none, as no operation of its own: a statement of
-     * a batch.
+     * a batch, or a subscription's {@code UNSUBSCRIBE}, which gives no delivery.
      */
-    Outcome executeUntraced(Statement statement, RequestOptions requestOptions, @Nullable Lease via) {
-        Pending request = submit(statement, requestOptions, true, false, null, via);
+    Outcome executeUntraced(
+            Statement statement, RequestOptions requestOptions, @Nullable Delivery delivery, @Nullable Lease via) {
+        Pending request = submit(statement, requestOptions, true, false, delivery, via);
         return awaitOutcome(request);
     }
 
@@ -645,7 +684,7 @@ final class WireConnection implements Connection {
      * {@link #outcomeOf} waits for.
      */
     Object submitUntraced(Statement statement, @Nullable Lease via) {
-        return submit(statement, RequestOptions.none(), true, false, null, via);
+        return submit(statement, RequestOptions.none(), true, false, new Delivery(), via);
     }
 
     /** The outcome of a statement {@link #submitUntraced} submitted, waited for. */
@@ -1440,7 +1479,13 @@ final class WireConnection implements Connection {
 
     // Failures
 
+    /** The error of an answer, of unknown outcome when the server marked it with the transaction it left in doubt. */
     private static ServerException serverException(Event.ErrorFrame error) {
+        UUID inDoubt = error.txId();
+        if (inDoubt != null) {
+            return new TransactionOutcomeUnknownException(
+                    error.errorClass(), error.code(), error.message(), error.sessionState(), inDoubt, null);
+        }
         return new ServerException(error.errorClass(), error.code(), error.message(), error.sessionState());
     }
 
@@ -1500,6 +1545,16 @@ final class WireConnection implements Connection {
         /** The statement's text; none for a Connect or a ResetSession. */
         @Nullable
         String mql;
+
+        /**
+         * The transaction whose commit is of unknown outcome when the request is written and never answered, on a
+         * connection that reports it: the one the statement named, or a {@code COMMIT}'s; none for any other request.
+         */
+        @Nullable
+        UUID commits;
+
+        /** Whether the caller holds the answer's rows, as they arrive. */
+        boolean streamed;
 
         /** The values the server's plugins set on the answer, which its terminal frame follows. */
         Map<String, Object> annotations = Map.of();
@@ -1601,10 +1656,17 @@ final class WireConnection implements Connection {
 
         /**
          * The failure of the request, which gets no answer: the connection's, or its cancellation when the notice that ended
-         * the session failed a request its caller cancelled, since the session never ran it to an outcome.
+         * the session failed a request its caller cancelled, since the session never ran it to an outcome. A commit the
+         * connection reports on that was written and never answered is of unknown outcome, cancelled or not; the notice
+         * that ends a session fails only requests that never ran, and rows already with their caller end in the
+         * connection's failure itself.
          */
         MnemicException failure(Event.RequestFailed failed) {
             MnemicException failure = forCaller(failed.error());
+            UUID transaction = commits;
+            if (transaction != null && failed.written() && !streamed && failure instanceof ConnectionException) {
+                return TransactionOutcomeUnknownException.unanswered(transaction, failure);
+            }
             return reason != null && failure instanceof ServerException notice ? cancelled(null, notice) : failure;
         }
 
@@ -1838,7 +1900,10 @@ final class WireConnection implements Connection {
             try {
                 if (routed) {
                     withInterruptSetAside(() -> executeUntraced(
-                            Statement.of("UNSUBSCRIBE @id", java.util.Map.of("id", id)), RequestOptions.none(), via));
+                            Statement.of("UNSUBSCRIBE @id", java.util.Map.of("id", id)),
+                            RequestOptions.none(),
+                            null,
+                            via));
                 }
             } catch (Lease.GivenBack ended) {
                 // The lease was given back, whose return ended the subscription; the connection is no longer its own.

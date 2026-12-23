@@ -106,6 +106,12 @@ public final class FakeEngine implements FakeServer.Handler {
      */
     public volatile String cancelAnswer = "";
 
+    /** Session-state bits every answer reports besides what the session holds. */
+    public volatile int extraState;
+
+    /** The transaction the last {@code BEGIN} began. */
+    public volatile UUID begun = new UUID(0, 0);
+
     /** Whether a ResetSession is refused. */
     public volatile boolean failResets;
 
@@ -113,8 +119,9 @@ public final class FakeEngine implements FakeServer.Handler {
         return states.computeIfAbsent(session, ignored -> new State());
     }
 
-    private static int bits(State state) {
-        return (state.transaction ? 0x01 : 0)
+    private int bits(State state) {
+        return extraState
+                | (state.transaction ? 0x01 : 0)
                 | (state.settings ? 0x08 : 0)
                 | (state.subscriptions.isEmpty() ? 0 : 0x10);
     }
@@ -223,7 +230,8 @@ public final class FakeEngine implements FakeServer.Handler {
                     return;
                 }
                 state.transaction = true;
-                session.send(FakeServer.mqlOk(id, bits(state), 2, 0, UUID.randomUUID(), null, 0));
+                begun = UUID.randomUUID();
+                session.send(FakeServer.mqlOk(id, bits(state), 2, 0, begun, null, 0));
             }
             case "COMMIT" -> {
                 if (!state.transaction) {

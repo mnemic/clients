@@ -6,6 +6,7 @@ import io.mnemic.client.internal.protocol.Frames;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.Nullable;
@@ -138,10 +139,12 @@ final class Batches {
             CancelHandle begin,
             @Nullable Lease lease) {
         refuseGivenBack(lease);
+        Outcome begun;
         try {
-            connection.executeUntraced(
+            begun = connection.executeUntraced(
                     Statement.of(options.beginText()),
                     RequestOptions.builder().cancelHandle(begin).build(),
+                    new WireConnection.Delivery(),
                     lease);
         } catch (MnemicException refused) {
             Stop why = stopped.get();
@@ -199,10 +202,17 @@ final class Batches {
             throw new BatchException(failedAt, outcomes, failure);
         }
         refuseGivenBack(lease);
+        UUID transaction = begun.transactionId().orElse(null);
         try {
-            connection.executeUntraced(COMMIT, RequestOptions.none(), lease);
-        } catch (MnemicException refused) {
+            connection.executeUntraced(COMMIT, RequestOptions.none(), new WireConnection.Delivery(transaction), lease);
+        } catch (MnemicException answered) {
+            MnemicException refused =
+                    transaction == null ? answered : TransactionOutcomeUnknownException.ofCommit(answered, transaction);
             rollback(connection, lease);
+            if (refused instanceof TransactionOutcomeUnknownException) {
+                // A batch's exception says that nothing committed, which an unknown outcome does not.
+                throw refused;
+            }
             throw new BatchException(statements.size(), outcomes, refused);
         }
         return outcomes;
@@ -236,8 +246,8 @@ final class Batches {
             return;
         }
         try {
-            WireConnection.withInterruptSetAside(
-                    () -> connection.executeUntraced(ROLLBACK, RequestOptions.none(), lease));
+            WireConnection.withInterruptSetAside(() ->
+                    connection.executeUntraced(ROLLBACK, RequestOptions.none(), new WireConnection.Delivery(), lease));
         } catch (Lease.GivenBack refused) {
             // Given back while the ROLLBACK was on its way: the pool's reset rolled back, on a connection no longer
             // ours.

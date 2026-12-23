@@ -51,9 +51,14 @@ public record RetryPolicy(int attempts, Duration initialDelay, Duration maxDelay
         return new RetryPolicy(attempts, DEFAULT.initialDelay, DEFAULT.maxDelay, DEFAULT.errorClasses);
     }
 
-    /** Whether a failure is one to run the transaction again for: the server's error, of one of the policy's classes. */
+    /**
+     * Whether a failure is one to run the transaction again for: the server's error, of one of the policy's classes, and
+     * never an unknown outcome, whatever its class, since running the work again could apply it twice.
+     */
     public boolean retries(Throwable failure) {
-        return failure instanceof ServerException server && errorClasses.contains(server.errorClass());
+        return failure instanceof ServerException server
+                && !(failure instanceof TransactionOutcomeUnknownException)
+                && errorClasses.contains(server.errorClass());
     }
 
     /** The wait after the failed attempt {@code attempt}, counted from 1, before the next one. */

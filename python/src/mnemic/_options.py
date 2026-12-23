@@ -69,6 +69,9 @@ class ConnectOptions:
     session_parameters: Iterable[SessionParameter] = ()
     """The session parameters every connection's session starts with, beside those the URL gives, which join them here."""
     on_statement_answered: Callable[[StatementAnswer], None] | None = None
+    report_unknown_commit_outcomes: bool = False
+    """Whether a commit's request that was written and never answered is of unknown outcome, not the connection's
+    failure."""
     _trust: TlsOptions = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

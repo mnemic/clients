@@ -45,6 +45,7 @@ import socket
 import struct
 import threading
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -74,6 +75,8 @@ class Log:
     cancels: list[int] = field(default_factory=list)
     statements: list[tuple[int, str]] = field(default_factory=list)
     closed_connections: int = 0
+    named: list[tuple[int, uuid.UUID | None]] = field(default_factory=list)
+    """Every statement's flags and the transaction it named, if any."""
     history: list[tuple[int, str]] = field(default_factory=list)
     """Every statement's text and every ResetSession, as `RESET_MARK`, with its connection, in the order each
     connection read them."""
@@ -193,12 +196,17 @@ class _Session:
                 self.subscriptions.clear()
                 self.send(harness.reset_ok(request_id, self.engine.schema_level))
             else:
-                (length,) = struct.unpack_from("<i", body, 5)
-                text = body[9 : 9 + length].decode()
+                flags = body[4]
+                start = 5 + (8 if flags & 0x04 else 0)
+                name = uuid.UUID(bytes=body[start : start + 16]) if flags & 0x10 else None
+                start += 16 if flags & 0x10 else 0
+                (length,) = struct.unpack_from("<i", body, start)
+                text = body[start + 4 : start + 4 + length].decode()
                 with self.engine.lock:
+                    self.engine.log.named.append((flags, name))
                     self.engine.log.statements.append((self.index, text))
                     self.engine.log.history.append((self.index, text))
-                self.parameter = _first_string_parameter(body, 9 + length)
+                self.parameter = _first_string_parameter(body, start + 4 + length)
                 if not self.statement(request_id, text):
                     return
 
@@ -247,6 +255,11 @@ class _Session:
         if in_transaction and self.aborted and command not in ("ROLLBACK", "COMMIT"):
             self._error(request_id, ErrorClass.USER, "TX_ABORTED", "Current transaction is aborted.")
             return True
+        if command == "BEGIN" and self.engine.lose_begins:
+            with self.engine.lock:
+                self.engine.lose_begins -= 1
+            self.end()
+            return False
         if command == "BEGIN":
             self.state |= 0x01
             self.aborted = False
@@ -426,6 +439,8 @@ class FakeEngine:
         self.conflicts: dict[str, int] = defaultdict(int)
         self.doubt_commits = False
         """When set, a COMMIT is answered `COMMIT_OUTCOME_UNKNOWN`."""
+        self.lose_begins = 0
+        """`BEGIN TRANSACTION`s still to close the connection without an answer."""
         self.lose_commits = False
         """When set, a COMMIT closes the connection without an answer: its outcome is unknown."""
         self.terminate_commits = 0

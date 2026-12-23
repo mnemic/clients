@@ -185,6 +185,7 @@ class AsyncRows:
             self._finish()
         else:
             self.schema = first
+            answer.streamed = True
             self._finalizer = weakref.finalize(self, _dropped, weakref.ref(connection), answer.request_id)
 
     @property
@@ -394,7 +395,7 @@ class AsyncTransaction:
         statement = begin_statement(self.isolation)
         if self._given_back:
             raise self._refuse(statement)
-        outcome = await self._connection.execute(statement)
+        outcome = await self._connection._execute(statement, own=True)
         self.tx_id = outcome.tx_id
         self._open = True
 
@@ -409,7 +410,7 @@ class AsyncTransaction:
     ) -> Outcome:
         """Run a statement of the transaction; see `AsyncConnection.execute` and `Transaction.execute`."""
         self._check(statement)
-        return await self._connection.execute(statement, parameters, options=options, timeout=timeout, cancel=cancel)
+        return await self._connection._execute(statement, parameters, options, timeout, cancel, own=True)
 
     async def query(
         self,
@@ -422,7 +423,7 @@ class AsyncTransaction:
     ) -> AsyncRows:
         """Run a statement of the transaction and stream its rows; see `AsyncConnection.query`."""
         self._check(statement)
-        return await self._connection.query(statement, parameters, options=options, timeout=timeout, cancel=cancel)
+        return await self._connection._query(statement, parameters, options, timeout, cancel, own=True)
 
     def _check(self, statement: Statement) -> None:
         """Refuse a statement once the transaction is not active, an operation that failed all the same."""
@@ -444,7 +445,9 @@ class AsyncTransaction:
             raise self._refuse(COMMIT)
         connection = self._connection
         try:
-            answer, unregister = await connection._send(COMMIT, None, None, None, None)
+            answer, unregister = await connection._send(
+                COMMIT, None, None, None, None, own=True, commits=self.tx_id
+            )
         except BaseException as error:
             # An exception refused it unwritten, as every statement on a connection that had ended, by the end it
             # reports; a cancelled task stops waiting to write a COMMIT the core has queued already.
@@ -474,7 +477,7 @@ class AsyncTransaction:
             return
         self._open = False
         if not self._given_back:
-            await self._connection.execute(ROLLBACK)
+            await self._connection._execute(ROLLBACK, own=True)
 
     async def _abandon(self, error: BaseException) -> Exception | None:
         """End the transaction after `error`; see `Transaction._abandon`. A cancelled task's rollback is sent behind
@@ -526,6 +529,7 @@ class AsyncConnection:
             unread_limit=options.max_unread_notifications,
             cancel_row_bytes=options.cancel_row_bytes,
             on_statement_answered=options.on_statement_answered,
+            report_unknown_commit_outcomes=options.report_unknown_commit_outcomes,
         )
         self._grace = options.cancel_grace
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
@@ -556,6 +560,7 @@ class AsyncConnection:
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
         session_parameters: Iterable[SessionParameter] = (),
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
     ) -> AsyncConnection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -576,6 +581,7 @@ class AsyncConnection:
                 connect_answer_timeout,
                 session_parameters,
                 on_statement_answered,
+                report_unknown_commit_outcomes,
             )
         )
 
@@ -679,7 +685,19 @@ class AsyncConnection:
         `timeout` bounds the whole answer, the rows included, and `cancel` cancels it from another task or thread;
         either ends the rows as the statement's answer says. Cancelling the awaiting task cancels the statement too.
         """
-        answer, unregister = await self._send(statement, parameters, options, timeout, cancel)
+        return await self._query(statement, parameters, options, timeout, cancel)
+
+    async def _query(
+        self,
+        statement: Statement,
+        parameters: Parameters | None,
+        options: RequestOptions | None,
+        timeout: float | None,
+        cancel: CancelHandle | None,
+        *,
+        own: bool = False,
+    ) -> AsyncRows:
+        answer, unregister = await self._send(statement, parameters, options, timeout, cancel, own=own)
         try:
             first = first_answer(answer, await self._next(answer))
         except BaseException as error:
@@ -723,8 +741,13 @@ class AsyncConnection:
         timeout: float | None = None,
         cancel: CancelHandle | None = None,
         instrument: bool = True,
+        *,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
     ) -> Outcome:
-        answer, unregister = await self._send(statement, parameters, options, timeout, cancel, instrument)
+        answer, unregister = await self._send(
+            statement, parameters, options, timeout, cancel, instrument, own=own, commits=commits
+        )
         return await self._finish(answer, unregister)
 
     async def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
@@ -971,7 +994,9 @@ class AsyncConnection:
 
         if given_back():
             raise lease_released()
-        begun = await self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False)
+        begun = await self._execute(
+            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True
+        )
         answers: list[PendingAnswer] = []
         unregister = nothing
         try:
@@ -979,7 +1004,7 @@ class AsyncConnection:
                 raise lease_released()
             self._session.check_open()
             for mql, bound in compiled:
-                answer = self._session.execute(mql, bound, None)
+                answer = self._session.execute(mql, bound, None, own=True)
                 answer.deadline = deadline
                 answers.append(answer)
             self._flush()
@@ -1003,7 +1028,9 @@ class AsyncConnection:
         if given_back():
             raise lease_released()
         try:
-            await self._execute(COMMIT, timeout=remaining(), instrument=False)
+            await self._execute(
+                COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id
+            )
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():
@@ -1057,7 +1084,7 @@ class AsyncConnection:
     def _roll_back_behind(self) -> None:
         """Send a ROLLBACK behind what is pending, whose answer is read and dropped."""
         if self._session.usable:
-            self._session.discard(self._session.execute(ROLLBACK, None, None))
+            self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
             self._flush()
 
     async def _end_transaction(self, *, instrument: bool = True) -> Exception | None:
@@ -1066,7 +1093,7 @@ class AsyncConnection:
         if self.closed or not holds_transaction(self.session_state):
             return None
         try:
-            answer, unregister = await self._send(ROLLBACK, None, None, None, None, instrument)
+            answer, unregister = await self._send(ROLLBACK, None, None, None, None, instrument, own=True)
         except MnemicError:
             # Refused unwritten: the connection ended first, which rolled the transaction back, or it cannot send the
             # ROLLBACK, and closing it does.
@@ -1138,6 +1165,8 @@ class AsyncConnection:
         instrument: bool = True,
         *,
         subscribe: bool = False,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
     ) -> tuple[PendingAnswer, Callable[[], None]]:
         """Queue a statement and write it, returning its answer and the function that unregisters it from `cancel`,
         which runs once the answer settled; a statement given a handle already cancelled is never queued."""
@@ -1156,7 +1185,7 @@ class AsyncConnection:
             if subscribe:
                 answer = self._session.subscribe(mql, bound, options)
             else:
-                answer = self._session.execute(mql, bound, options)
+                answer = self._session.execute(mql, bound, options, own=own, commits=commits)
             attempt = self._attempt
             if attempt is not None:
                 attempt.sent(answer)

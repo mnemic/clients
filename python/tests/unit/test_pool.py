@@ -630,9 +630,9 @@ def test_async_pool_reruns_a_transaction_whose_commit_or_rollback_the_window_hel
         execute = session.execute
 
         def execute_then_drop(
-            mql: str, parameters: Mapping[str, object] | None, options: mnemic.RequestOptions | None
+            mql: str, parameters: Mapping[str, object] | None, options: mnemic.RequestOptions | None, **own: Any
         ) -> PendingAnswer:
-            answer = execute(mql, parameters, options)
+            answer = execute(mql, parameters, options, **own)
             if mql == ending:
                 # The other task's statements fill the window, the function's having answered, and this one waits.
                 assert session.protocol.pending_requests == MAX_PENDING_REQUESTS + 1

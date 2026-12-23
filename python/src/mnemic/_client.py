@@ -15,11 +15,12 @@ import threading
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, NoReturn
 
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
 from mnemic.errors import (
+    COMMIT_OUTCOME_UNKNOWN,
     CancellationError,
     ConnectionClosedError,
     ErrorClass,
@@ -27,8 +28,10 @@ from mnemic.errors import (
     MnemicError,
     RequestTimeoutError,
     ServerError,
+    SessionEndedError,
     SessionTerminatedError,
     answers_cancellation,
+    outcome_unknown,
 )
 from mnemic.protocol.connect import FEATURES_READ, SessionParameter
 from mnemic.protocol.connection import ClientProtocol, ConnectionState
@@ -79,6 +82,9 @@ Notification = ChangeNotification | PluginNotification
 
 
 _PING: Final = struct.Struct(">Q")
+
+_HOLDS: Final = SessionState.TRANSACTION | SessionState.JOINED_TRANSACTION | SessionState.MIGRATION
+"""What a session holds that refuses, and ends with, a statement that names a transaction."""
 
 TERMINAL: Final = (ConnectOk, ResetOk, ResultEnd, MqlOk, ErrorFrame, RequestFailed)
 
@@ -182,6 +188,7 @@ class PendingAnswer:
 
     __slots__ = (
         "abandoned",
+        "commits",
         "deadline",
         "done",
         "events",
@@ -191,6 +198,7 @@ class PendingAnswer:
         "reason",
         "request_id",
         "settler",
+        "streamed",
         "terminal",
         "timer",
         "unsent",
@@ -223,6 +231,11 @@ class PendingAnswer:
         """The request's OpenTelemetry operation, when it is instrumented."""
         self.unsent = False
         """Whether the connection's end failed the request before the transport took it to write: it never ran."""
+        self.commits: uuid.UUID | None = None
+        """The transaction whose commit is of unknown outcome when the request is written and never answered, on a
+        connection that reports it: the one the request named, or a `COMMIT`'s; `None` for any other request."""
+        self.streamed = False
+        """Whether the caller reads the answer's rows, which began: a connection that ends then cut its rows short."""
 
     def take(self) -> Answer | Pong:
         """The answer's next event, which the caller reads, releasing what a row of it held."""
@@ -364,7 +377,9 @@ class Session:
         unread_limit: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
     ) -> None:
+        self._report_unknown = report_unknown_commit_outcomes
         self._on_statement_answered = on_statement_answered
         self._annotations: dict[int, Mapping[str, str | int | bool]] = {}
         """The values of a StatementAnnotations, until the terminal frame right behind it."""
@@ -414,11 +429,38 @@ class Session:
         return self._track(self.protocol.reset_session())
 
     def execute(
-        self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
+        self,
+        mql: str,
+        parameters: Mapping[str, object] | None,
+        options: RequestOptions | None,
+        *,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
     ) -> PendingAnswer:
+        """An ExecuteMql. `own` marks a transaction's own statement, its `BEGIN TRANSACTION`, `COMMIT` and `ROLLBACK`
+        among them, which names no transaction to commit in, and `commits` is the transaction a `COMMIT` commits."""
+        if self._report_unknown:
+            options = self._asking(options, own)
+            commits = commits or options.tx_id
+        else:
+            commits = None
         answer = self._track(self.protocol.execute(mql, parameters, options))
         answer.mql = mql
+        answer.commits = commits
         return answer
+
+    def _asking(self, options: RequestOptions | None, own: bool) -> RequestOptions:
+        """The request's options, asking for the outcome of its commit, and naming a fresh transaction for a statement
+        sent on its own: while the session holds no transaction, joined transaction or migration, as the answer read
+        last reports it, and no request awaits its answer, which could change what the session holds before the
+        statement runs, since a named statement inside a transaction is refused and ends it. A statement's text never
+        decides."""
+        options = options or RequestOptions()
+        named = options.tx_id
+        alone = not own and not self.protocol.session_state & _HOLDS and not self.protocol.pending_requests
+        if named is None and alone:
+            named = uuid.uuid4()
+        return replace(options, report_commit_outcome=True, tx_id=named)
 
     def subscribe(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
@@ -639,10 +681,20 @@ def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | 
 
 
 def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
-    """The exception an answer's failure is reported as: an error that answers the request's cancellation is one, never an
-    error to retry, and a cancellation its timeout caused is a timeout."""
+    """The exception an answer's failure is reported as: an error that answers the request's cancellation is one, never
+    an error to retry, a cancellation its timeout caused is a timeout, and a request written and never answered whose
+    commit the connection reports on is of unknown outcome, cancelled or not."""
     if isinstance(event, (ErrorFrame, RequestFailed)):
         error = event.to_exception() if isinstance(event, ErrorFrame) else event.error
+        if (
+            isinstance(event, RequestFailed)
+            and event.written
+            and answer.commits is not None
+            and not answer.streamed
+            # The notice that ends a session fails only requests that never ran.
+            and not isinstance(error, (SessionTerminatedError, SessionEndedError))
+        ):
+            return _unanswered(answer.commits, error)
         if answer.reason is None or not isinstance(error, ServerError) or not answers_cancellation(error):
             return error
         kind = RequestTimeoutError if answer.reason is CancelReason.TIMEOUT else CancellationError
@@ -654,6 +706,20 @@ def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
         cancelled.__cause__ = error
         return cancelled
     return InterfaceError(f"The answer {type(event).__name__} was not expected here.")
+
+
+def _unanswered(tx_id: uuid.UUID, cause: MnemicError) -> MnemicError:
+    """The unknown outcome of `tx_id`'s commit, whose request was written and never answered."""
+    error = outcome_unknown(
+        "The connection ended after the request was written and before its answer arrived, so its transaction may have "
+        "committed.",
+        ErrorClass.CANCELLATION,
+        COMMIT_OUTCOME_UNKNOWN,
+        tx_id,
+        answered=False,
+    )
+    error.__cause__ = cause
+    return error
 
 
 def sent_failure(answer: PendingAnswer) -> MnemicError | None:

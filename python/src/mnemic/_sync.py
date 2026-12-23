@@ -257,6 +257,7 @@ class Rows:
             self._finish()
         else:
             self.schema = first
+            answer.streamed = True
             self._finished = False
             self._finalizer = weakref.finalize(self, connection._session.abandoned.append, answer.request_id)
 
@@ -485,7 +486,7 @@ class Transaction:
         statement = begin_statement(self.isolation)
         if self._given_back:
             raise self._refuse(statement)
-        outcome = self._connection._execute(statement, via=self._lease)
+        outcome = self._connection._execute(statement, own=True, via=self._lease)
         self.tx_id = outcome.tx_id
         self._open = True
 
@@ -501,7 +502,9 @@ class Transaction:
         """Run a statement of the transaction; see `Connection.execute`. Once the transaction is not active, it ended or
         never began, a statement is refused with `InterfaceError` before it is sent."""
         self._check(statement)
-        return self._connection._execute(statement, parameters, options, timeout, cancel, via=self._lease)
+        return self._connection._execute(
+            statement, parameters, options, timeout, cancel, own=True, via=self._lease
+        )
 
     def query(
         self,
@@ -514,7 +517,7 @@ class Transaction:
     ) -> Rows:
         """Run a statement of the transaction and stream its rows; see `Connection.query` and `execute`."""
         self._check(statement)
-        return self._connection._query(statement, parameters, options, timeout, cancel, via=self._lease)
+        return self._connection._query(statement, parameters, options, timeout, cancel, own=True, via=self._lease)
 
     def _check(self, statement: Statement) -> None:
         """Refuse a statement once the transaction is not active, an operation that failed all the same."""
@@ -543,7 +546,9 @@ class Transaction:
             raise self._refuse(COMMIT)
         connection = self._connection
         # A connection that had ended refuses the COMMIT unwritten, as every statement, by the end it reports.
-        answer, unregister = connection._send(COMMIT, None, None, None, None, via=self._lease)
+        answer, unregister = connection._send(
+            COMMIT, None, None, None, None, own=True, commits=self.tx_id, via=self._lease
+        )
         try:
             return connection._finish(answer, unregister)
         except ServerError as answered:
@@ -570,7 +575,7 @@ class Transaction:
         if self._given_back:
             return
         try:
-            self._connection._execute(ROLLBACK, via=self._lease)
+            self._connection._execute(ROLLBACK, own=True, via=self._lease)
         except InterfaceError:
             # Given back while the ROLLBACK was on its way: the pool's reset rolled the transaction back, and the
             # ROLLBACK was refused unsent, as that of a transaction that already ended sends nothing.
@@ -624,8 +629,10 @@ class Connection:
         self._address = address
         self._session_parameters = tuple(options.session_parameters)
         self._session = Session(
-            unread_limit=options.max_unread_notifications, cancel_row_bytes=options.cancel_row_bytes,
-            on_statement_answered=options.on_statement_answered
+            unread_limit=options.max_unread_notifications,
+            cancel_row_bytes=options.cancel_row_bytes,
+            on_statement_answered=options.on_statement_answered,
+            report_unknown_commit_outcomes=options.report_unknown_commit_outcomes,
         )
         self._grace = options.cancel_grace
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
@@ -670,6 +677,7 @@ class Connection:
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
         session_parameters: Iterable[SessionParameter] = (),
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
     ) -> Connection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -684,6 +692,14 @@ class Connection:
         until its terminal frame before the connection closes for the same reason. `max_unread_notifications` is how
         many notifications a subscription holds unread before the connection stops reading for it. With OpenTelemetry
         installed, `trace_query_text` records each statement's text on its span as `db.query.text`.
+
+        `session_parameters` are the parameters the session starts with, beside the URL's, `on_statement_answered` is
+        called with each statement's answer before its caller sees it, and what it raises is dropped, and
+        `report_unknown_commit_outcomes` raises a `COMMIT`, and a statement sent on its own, that was written and never
+        answered as a `TransactionOutcomeUnknownError` naming the transaction that may have committed, in place of the
+        connection's failure, which is its cause. Every request then asks for its commit's outcome, and a statement
+        sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse with
+        `MALFORMED_REQUEST`; a read is reported so too, since the client never reads a statement's text.
         """
         return cls._open(
             ConnectOptions(
@@ -698,6 +714,7 @@ class Connection:
                 connect_answer_timeout,
                 session_parameters,
                 on_statement_answered,
+                report_unknown_commit_outcomes,
             )
         )
 
@@ -782,10 +799,11 @@ class Connection:
         timeout: float | None,
         cancel: CancelHandle | None,
         *,
+        own: bool = False,
         via: Lease | None = None,
     ) -> Rows:
         """`query`, made through the lease `via` when one is given, which refuses it unsent once given back."""
-        answer, unregister = self._send(statement, parameters, options, timeout, cancel, via=via)
+        answer, unregister = self._send(statement, parameters, options, timeout, cancel, own=own, via=via)
         try:
             first = first_answer(answer, self._next(answer))
         except BaseException as error:
@@ -830,10 +848,14 @@ class Connection:
         cancel: CancelHandle | None = None,
         instrument: bool = True,
         *,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
         via: Lease | None = None,
     ) -> Outcome:
         """`execute`, made through the lease `via` when one is given, which refuses it unsent once given back."""
-        answer, unregister = self._send(statement, parameters, options, timeout, cancel, instrument, via=via)
+        answer, unregister = self._send(
+            statement, parameters, options, timeout, cancel, instrument, own=own, commits=commits, via=via
+        )
         return self._finish(answer, unregister)
 
     def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
@@ -1140,7 +1162,9 @@ class Connection:
 
         if given_back():
             raise lease_released()
-        begun = self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, via=lease)
+        begun = self._execute(
+            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease
+        )
         answers: list[PendingAnswer] = []
         unregister = nothing
         try:
@@ -1150,7 +1174,7 @@ class Connection:
                 self._admit(lease)
                 self._session.check_open()
                 for mql, bound in compiled:
-                    answer = self._session.execute(mql, bound, None)
+                    answer = self._session.execute(mql, bound, None, own=True)
                     answer.deadline = deadline
                     answers.append(answer)
             self._flush()
@@ -1174,7 +1198,9 @@ class Connection:
         if given_back():
             raise lease_released()
         try:
-            self._execute(COMMIT, timeout=remaining(), instrument=False, via=lease)
+            self._execute(
+                COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id, via=lease
+            )
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():
@@ -1225,7 +1251,7 @@ class Connection:
             cancelled = [answer for answer in answers if self._session.abandon(answer)]
             if self._session.usable and self._admits(lease):
                 # Behind the cancelled statements, so it runs once they settled; its answer is read and dropped.
-                self._session.discard(self._session.execute(ROLLBACK, None, None))
+                self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
         for answer in cancelled:
             self._arm_grace(answer)
         self._flush()
@@ -1245,7 +1271,7 @@ class Connection:
         if self.closed or not holds_transaction(self.session_state):
             return None
         try:
-            answer, unregister = self._send(ROLLBACK, None, None, None, None, instrument, via=via)
+            answer, unregister = self._send(ROLLBACK, None, None, None, None, instrument, own=True, via=via)
         except MnemicError:
             if via is not None and via.released:
                 return None
@@ -1321,6 +1347,8 @@ class Connection:
         instrument: bool = True,
         *,
         subscribe: bool = False,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
         via: Lease | None = None,
     ) -> tuple[PendingAnswer, Callable[[], None]]:
         if timeout is not None and not timeout > 0:
@@ -1340,7 +1368,7 @@ class Connection:
                 if subscribe:
                     answer = self._session.subscribe(mql, bound, options)
                 else:
-                    answer = self._session.execute(mql, bound, options)
+                    answer = self._session.execute(mql, bound, options, own=own, commits=commits)
                 if timeout is not None:
                     answer.deadline = time.monotonic() + timeout
                 attempt = self._attempt
@@ -1809,6 +1837,7 @@ def connect(
     connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
     session_parameters: Iterable[SessionParameter] = (),
     on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+    report_unknown_commit_outcomes: bool = False,
 ) -> Connection:
     """Open a `Connection` from a `tcps://` or `tcp://` URL; see `Connection.connect`."""
     return Connection.connect(
@@ -1825,4 +1854,5 @@ def connect(
         connect_answer_timeout=connect_answer_timeout,
         session_parameters=session_parameters,
         on_statement_answered=on_statement_answered,
+        report_unknown_commit_outcomes=report_unknown_commit_outcomes,
     )

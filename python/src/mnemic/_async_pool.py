@@ -253,6 +253,7 @@ class AsyncConnectionPool:
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
         session_parameters: Iterable[SessionParameter] = (),
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
         name: str | None = None,
     ) -> None:
         self.options = PoolOptions(
@@ -277,6 +278,7 @@ class AsyncConnectionPool:
             connect_answer_timeout,
             session_parameters,
             on_statement_answered,
+            report_unknown_commit_outcomes,
         )
         self.name = self._connect.pool_name(name)
         """The pool's name in its `db.client.connection.*` metrics."""

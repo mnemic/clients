@@ -1,24 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What a connection asks its server for and gives it, over both transports' shared session: session parameters from the
-URL and the options, statement answers with their annotations, the notices and answers that stop a cancelled request, and
-a commit answered in doubt."""
+"""What a connection asks its server for and gives it: session parameters from the URL and the options, statement
+answers with their annotations, the notices and answers that stop a cancelled request, and a commit in doubt, over both
+transports' shared session, and a commit never answered over both transports."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
-from mnemic import SessionEndedError, SessionParameter, StatementAnswer, TransactionOutcomeUnknownError
-from mnemic._client import CancelReason, Session, failure
+import mnemic
+from mnemic import (
+    SessionEndedError,
+    SessionParameter,
+    StatementAnswer,
+    TransactionOutcomeUnknownError,
+    _telemetry,
+)
+from mnemic._client import CancelReason, PendingAnswer, Session, failure, first_answer
 from mnemic._options import ConnectOptions
 from mnemic._transaction import RetryPolicy, commit_failure, reports_the_end
 from mnemic._url import parse_url
-from mnemic.errors import CancellationError, ErrorClass, MnemicError, RequestTimeoutError, server_error
+from mnemic.errors import (
+    CancellationError,
+    ConnectionClosedError,
+    ConnectionLostError,
+    ErrorClass,
+    MnemicError,
+    RequestTimeoutError,
+    server_error,
+)
 from mnemic.protocol.connect import FEATURES_READ
-from mnemic.protocol.frames import Opcode, SessionEnded, encode_connect, frame
+from mnemic.protocol.frames import Opcode, RequestOptions, SessionEnded, encode_connect, frame
+from mnemic.types import SessionState
 from support import harness
+from support.fake_engine import FakeEngine
 
 TX = uuid.UUID("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13")
 ANNOTATED = b"\x03\x08kit.note\x01\x02\x00\x00\x00hi\x06kit.at\x03" + (-7).to_bytes(8, "little", signed=True)
@@ -84,7 +103,10 @@ def test_each_statement_answer_reaches_the_application_with_its_annotations() ->
     session.reset_session()
     session.execute("INSERT 3", None, None)
     session.receive(session.protocol.receive_eof())
-    assert seen == [StatementAnswer("INSERT 1", True, {"kit.note": "hi", "kit.at": -7}), StatementAnswer("INSERT 2", False, {})]
+    assert seen == [
+        StatementAnswer("INSERT 1", True, {"kit.note": "hi", "kit.at": -7}),
+        StatementAnswer("INSERT 2", False, {}),
+    ]
 
 
 def _cancelled(reason: CancelReason, answered: bytes | str) -> MnemicError:
@@ -135,3 +157,203 @@ def test_a_commit_answered_in_doubt_names_its_transaction_and_is_never_retried()
     assert not policy.retries(unknown)
     conflict = server_error("Lost.", ErrorClass.CONFLICT, "TX_CONFLICT_FWW")
     assert commit_failure(conflict, TX) is conflict
+
+
+# Commits that were sent and never answered
+
+
+def _named(session: Session) -> list[tuple[int, uuid.UUID | None]]:
+    """The flags and the named transaction of each ExecuteMql the session has written since the last call."""
+    data = session.protocol.data_to_send()
+    found = []
+    while data:
+        length = int.from_bytes(data[:4], "little")
+        body = data[5 : 4 + length]
+        found.append((body[4], uuid.UUID(bytes=body[5:21]) if body[4] & 0x10 else None))
+        data = data[4 + length :]
+    return found
+
+
+def test_a_statement_names_its_transaction_when_asked() -> None:
+    session = _connected(report_unknown_commit_outcomes=True)
+    first = session.execute("INSERT 1", None, None).request_id
+    # Behind an unanswered request, which could change what the session holds, a statement names nothing.
+    second = session.execute("INSERT 2", None, None).request_id
+    ((flags, name), behind) = _named(session)
+    assert flags == 0x18
+    assert name is not None
+    assert behind == (0x08, None)
+    _server(session, harness.mql_ok(first), harness.mql_ok(second))
+    third = session.execute("INSERT 3", None, RequestOptions(include_total_count=True)).request_id
+    ((flags, other),) = _named(session)
+    assert flags == 0x19
+    assert other not in (None, name)
+    _server(session, harness.mql_ok(third))
+    given = session.execute("INSERT 4", None, RequestOptions(tx_id=TX)).request_id
+    assert _named(session) == [(0x18, TX)]
+    _server(session, harness.mql_ok(given))
+    own = session.execute("BEGIN TRANSACTION", None, None, own=True).request_id
+    assert _named(session) == [(0x08, None)]
+    for state in (SessionState.TRANSACTION, SessionState.JOINED_TRANSACTION, SessionState.MIGRATION):
+        _server(session, harness.mql_ok(own, state=int(state)))
+        own = session.execute("INSERT 5", None, None).request_id
+        assert _named(session) == [(0x08, None)]
+    _server(session, harness.mql_ok(own, state=int(SessionState.SETTINGS)))
+    session.execute("INSERT 6", None, None)
+    assert _named(session)[0][0] == 0x18
+
+
+def test_a_statement_sets_no_flag_unless_asked() -> None:
+    session = _connected()
+    answer = session.execute("INSERT", None, None)
+    assert _named(session) == [(0, None)]
+    session.receive(session.protocol.receive_eof())
+    assert answer.terminal is not None
+    assert isinstance(failure(answer, answer.terminal), ConnectionLostError)
+
+
+def _unanswered(session: Session, answer: PendingAnswer) -> MnemicError:
+    session.receive(session.protocol.receive_eof())
+    assert answer.terminal is not None
+    return failure(answer, answer.terminal)
+
+
+@pytest.mark.parametrize("reason", [None, CancelReason.REQUESTED, CancelReason.TIMEOUT])
+def test_a_statement_never_answered_is_unknown_when_asked(reason: CancelReason | None) -> None:
+    """Cancelled or not: a cancellation says that nothing took effect."""
+    session = _connected(report_unknown_commit_outcomes=True)
+    answer = session.execute("INSERT", None, None)
+    ((_, name),) = _named(session)
+    if reason is not None:
+        session.cancel(answer, reason)
+    error = _unanswered(session, answer)
+    assert isinstance(error, TransactionOutcomeUnknownError)
+    assert (error.tx_id, error.error_class, error.code) == (name, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN")
+    assert not error.answered
+    assert isinstance(error.__cause__, ConnectionLostError)
+    assert not isinstance(error, TimeoutError)
+    assert not RetryPolicy(error_classes=frozenset(ErrorClass)).retries(error)
+
+
+def test_what_never_ran_or_streams_already_is_no_unknown_outcome() -> None:
+    unwritten = _connected(report_unknown_commit_outcomes=True)
+    assert isinstance(_unanswered(unwritten, unwritten.execute("INSERT", None, None)), ConnectionClosedError)
+    ended = _connected(report_unknown_commit_outcomes=True)
+    answer = ended.execute("INSERT", None, None)
+    ended.protocol.data_to_send()
+    _server(ended, frame(Opcode.SESSION_ENDED, ENDED))
+    assert answer.terminal is not None
+    assert isinstance(failure(answer, answer.terminal), SessionEndedError)
+
+
+@pytest.fixture
+def engine() -> Iterator[FakeEngine]:
+    with FakeEngine() as engine:
+        yield engine
+
+
+BEGUN = uuid.UUID(bytes=bytes(range(16)))
+"""The transaction the fake engine's `BEGIN TRANSACTION` names."""
+
+
+def _run(engine: FakeEngine, asynchronous: bool, how: str, ask: bool = True) -> MnemicError:
+    """What a statement the engine ends the connection under raises, sent `how` through one API or the other."""
+    options: Any = {"heartbeat_interval": None, "report_unknown_commit_outcomes": ask}
+
+    def blocking() -> None:
+        with mnemic.connect(engine.url, **options) as connection:
+            if how == "execute":
+                connection.execute("CLOSE")
+            elif how == "query":
+                connection.query("CLOSE")
+            elif how == "transaction":
+                with connection.transaction() as transaction:
+                    transaction.execute("INSERT")
+            elif how == "run_transaction":
+                connection.run_transaction(lambda transaction: transaction.execute("INSERT"))
+            elif how == "batch":
+                connection.batch(["INSERT"])
+        if how == "pool":
+            with mnemic.ConnectionPool(engine.url, **options) as pool:
+                pool.run_transaction(lambda transaction: transaction.execute("INSERT"))
+
+    async def concurrent() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, **options) as connection:
+            if how == "execute":
+                await connection.execute("CLOSE")
+            elif how == "query":
+                await connection.query("CLOSE")
+            elif how == "transaction":
+                async with connection.transaction() as transaction:
+                    await transaction.execute("INSERT")
+            elif how == "run_transaction":
+                await connection.run_transaction(lambda transaction: transaction.execute("INSERT"))
+            elif how == "batch":
+                await connection.batch(["INSERT"])
+        if how == "pool":
+            async with mnemic.AsyncConnectionPool(engine.url, **options) as pool:
+                await pool.run_transaction(lambda transaction: transaction.execute("INSERT"))
+
+    with pytest.raises(MnemicError) as raised:
+        if asynchronous:
+            asyncio.run(concurrent())
+        else:
+            blocking()
+    return raised.value
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("how", ["execute", "query", "transaction", "run_transaction", "batch", "pool"])
+def test_a_commit_never_answered_names_its_transaction_when_asked(
+    engine: FakeEngine, how: str, asynchronous: bool
+) -> None:
+    engine.lose_commits = True
+    error = _run(engine, asynchronous, how)
+    assert isinstance(error, TransactionOutcomeUnknownError)
+    alone = how in ("execute", "query")
+    named = engine.log.named[-1][1]
+    assert error.tx_id == (named if alone else BEGUN)
+    assert isinstance(error.__cause__, ConnectionLostError)
+    # Telemetry names the connection's failure, since the server answered nothing.
+    assert _telemetry.error_type(error) == "ConnectionFailed"
+    assert {flags & 0x08 for flags, _ in engine.log.named} == {0x08}
+    assert [name for _, name in engine.log.named if name is not None] == ([named] if alone else [])
+    assert engine.log.texts().count("COMMIT") == (0 if alone else 1)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_commit_never_answered_is_the_connections_failure_unless_asked(
+    engine: FakeEngine, asynchronous: bool
+) -> None:
+    engine.lose_commits = True
+    assert isinstance(_run(engine, asynchronous, "transaction", ask=False), ConnectionLostError)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_transaction_whose_begin_was_never_answered_runs_again(engine: FakeEngine, asynchronous: bool) -> None:
+    engine.lose_begins = 1
+    options: Any = {"heartbeat_interval": None, "report_unknown_commit_outcomes": True}
+
+    async def concurrent() -> None:
+        async with mnemic.AsyncConnectionPool(engine.url, **options) as pool:
+            await pool.run_transaction(lambda transaction: transaction.execute("INSERT"))
+
+    if asynchronous:
+        asyncio.run(concurrent())
+    else:
+        with mnemic.ConnectionPool(engine.url, **options) as pool:
+            pool.run_transaction(lambda transaction: transaction.execute("INSERT"))
+    assert engine.log.texts() == ["BEGIN TRANSACTION", "BEGIN TRANSACTION", "INSERT", "COMMIT"]
+
+
+@pytest.mark.parametrize("executed", [False, True], ids=["query", "execute"])
+def test_rows_cut_short_are_unknown_only_where_the_client_kept_them(executed: bool) -> None:
+    """Rows already on their way to the caller end in the connection's failure; those `execute` drops are an answer
+    that never came."""
+    session = _connected(report_unknown_commit_outcomes=True)
+    answer = session.execute("INSERT RETURNING", None, None)
+    session.protocol.data_to_send()
+    _server(session, harness.result_schema(answer.request_id, harness.INT32_ID_SCHEMA))
+    first_answer(answer, answer.take())
+    answer.streamed = not executed
+    assert isinstance(_unanswered(session, answer), TransactionOutcomeUnknownError) is executed

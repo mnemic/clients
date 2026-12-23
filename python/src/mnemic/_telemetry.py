@@ -33,6 +33,7 @@ from mnemic.errors import (
     PoolExhaustedError,
     ProtocolError,
     ServerError,
+    TransactionOutcomeUnknownError,
     TransportError,
 )
 from mnemic.protocol.schema import is_blank
@@ -94,10 +95,14 @@ def error_type(error: BaseException, *, sent: bool = True) -> str:
     it holds, for a limit or on a handle the application finished, such as a pool it closed. One refused because its
     connection had already ended, one the end kept from being written included, reports that end, as the
     `ConnectionClosedError` it failed with carries it (`ended_as`), and so does a sent one its connection's close cut
-    short; the SessionTerminated error of a terminated session is the notice's class and code.
+    short, and one of unknown outcome because its answer never came; the SessionTerminated error of a terminated session
+    is the notice's class and code.
     """
     if isinstance(error, BatchError):
         return error_type(error.error, sent=sent)
+    if isinstance(error, TransactionOutcomeUnknownError) and not error.answered and error.__cause__ is not None:
+        # The server answered nothing: the failure is the connection's.
+        return error_type(error.__cause__, sent=sent)
     if isinstance(error, ServerError):
         if error.answered:
             return f"{error.error_class.mql_name}/{error.code}"

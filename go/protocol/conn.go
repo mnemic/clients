@@ -63,18 +63,19 @@ func (k RequestKind) String() string {
 var ErrWithdrawn = errors.New("mnemic: the statement was withdrawn before it was written")
 
 type request struct {
-	id         uint32
-	kind       RequestKind
-	frame      []byte
-	size       int
-	database   string
+	id    uint32
+	kind  RequestKind
+	frame []byte
+	size  int
+	// connect is what a Connect carries, held until its answer, in place of which it may go again.
+	connect    ConnectRequest
 	totalCount bool
 	// commitOutcome is set for a statement that asked for its commit outcome, which decides the layout of an Error
 	// answering it.
 	commitOutcome bool
 	written       bool
-	cancelSent bool
-	decoder    *RowDecoder
+	cancelSent    bool
+	decoder       *RowDecoder
 }
 
 // Options are limits of a Conn that a test may narrow.
@@ -105,6 +106,7 @@ type Conn struct {
 	database      string
 	schemaLevel   int32
 	serverVersion string
+	features      Features
 	sessionState  SessionState
 	holdsState    bool
 	reusable      bool
@@ -157,6 +159,10 @@ func (c *Conn) SchemaLevel() int32 { return c.schemaLevel }
 
 // ServerVersion is the server's release from the last Connect-Ok, for diagnostics only.
 func (c *Conn) ServerVersion() string { return c.serverVersion }
+
+// Features are the features the last successful Connect asked for: none once a server refused them and the Connect went
+// again without them.
+func (c *Conn) Features() Features { return c.features }
 
 // SessionState is the session-state byte of the last terminal answer, 0 after a successful Connect or ResetSession.
 func (c *Conn) SessionState() SessionState { return c.sessionState }
@@ -276,12 +282,36 @@ func CheckExecute(req ExecuteMql) error {
 	return fitFrame(RequestExecute, frame, MaxFrameLength)
 }
 
-// Connect sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
-// An empty or white-space database opens a server-level connection.
+// Connect sends a Connect that asks for no feature (ConnectWith).
 func (c *Conn) Connect(database, user, password string) (uint32, error) {
-	return c.submit(&request{kind: RequestConnect, database: database}, func(id uint32) ([]byte, error) {
-		return AppendConnect(nil, id, database, user, password)
+	return c.ConnectWith(ConnectRequest{Database: database, User: user, Password: password})
+}
+
+// ConnectWith sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
+// An empty or white-space database opens a server-level connection. A Connect that asks for something its server does
+// not know is sent again without it, as the event ConnectRepeated says.
+func (c *Conn) ConnectWith(req ConnectRequest) (uint32, error) {
+	return c.submit(&request{kind: RequestConnect, connect: req}, func(id uint32) ([]byte, error) {
+		return AppendConnectRequest(nil, id, req)
 	})
+}
+
+// repeatConnect queues, ahead of every waiting request, the Connect that goes in place of r, which refusal answered,
+// and reports whether one does.
+func (c *Conn) repeatConnect(r *request, refusal *ErrorFrame) bool {
+	req, again := r.connect.without(refusal)
+	if !again || c.nextID > math.MaxUint32 {
+		return false
+	}
+	id := uint32(c.nextID)
+	frame, err := AppendConnectRequest(nil, id, req)
+	if err != nil {
+		return false
+	}
+	c.nextID++
+	c.queue = slices.Insert(c.queue, 0, &request{id: id, kind: RequestConnect, connect: req, frame: frame, size: len(frame) - 5})
+	c.events = append(c.events, ConnectRepeated{RequestID: r.id, RepeatedAs: id})
+	return true
 }
 
 // Reset sends a ResetSession and returns its identifier.
@@ -661,8 +691,12 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	}
 	if errFrame != nil {
 		state := errFrame.SessionState
+		if r.kind == RequestConnect && c.repeatConnect(r, errFrame) {
+			c.settle(r, &state)
+			return nil
+		}
 		c.settle(r, &state)
-		c.events = append(c.events, ErrorReceived{Frame: *errFrame, Cancelled: r.cancelSent && errFrame.Class == ClassCancellation})
+		c.events = append(c.events, ErrorReceived{Frame: *errFrame, Cancelled: r.cancelSent && errFrame.Err().AnswersCancellation()})
 		if r.kind == RequestReset {
 			c.resetFailed(errFrame.Err())
 		}
@@ -691,14 +725,15 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 // onConnectOk takes a Connect-Ok. A Connect naming, byte for byte, the database the connection is bound to binds it
 // again, whose level is never below one read for it; any other binding starts the levels anew (push.md#schemachanged).
 func (c *Conn) onConnectOk(r *request, ok ConnectOk) *ProtocolError {
-	again := c.authenticated && c.bound && r.database == c.database
+	again := c.authenticated && c.bound && r.connect.Database == c.database
 	if again && ok.SchemaLevel < c.schemaLevel {
 		return faultf(FaultBody, "a Connect-Ok binding the database again reports the schema level %d, below the %d already read for it", ok.SchemaLevel, c.schemaLevel)
 	}
 	c.authenticated = true
 	c.phase = PhaseReady
-	c.bound = !IsBlank(r.database)
-	c.database = r.database
+	c.bound = !IsBlank(r.connect.Database)
+	c.database = r.connect.Database
+	c.features = r.connect.Features
 	c.schemaLevel = ok.SchemaLevel
 	c.serverVersion = ok.ServerVersion
 	// A rebinding Connect replaces the whole session: no push of the old session's subscriptions follows it.

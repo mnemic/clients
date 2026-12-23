@@ -98,7 +98,7 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 	}
 	c := newConn(*cfg, nc)
 	c.mu.Lock()
-	id, err := c.core.Connect(cfg.Database, cfg.User, cfg.Password)
+	id, err := c.core.ConnectWith(cfg.connectRequest())
 	var r *request
 	if err == nil {
 		r = c.track(id, protocol.RequestConnect, false)
@@ -670,6 +670,14 @@ func (c *Conn) dispatch(events []protocol.Event) {
 			if r := lookup(e.RequestID); r != nil {
 				r.finish(func() { r.connectOk = &e })
 			}
+		case protocol.ConnectRepeated:
+			c.mu.Lock()
+			if r := c.reqs[e.RequestID]; r != nil {
+				delete(c.reqs, e.RequestID)
+				r.id = e.RepeatedAs
+				c.reqs[r.id] = r
+			}
+			c.mu.Unlock()
 		case protocol.ResetOk:
 			if r := lookup(e.RequestID); r != nil {
 				r.finish(func() { r.resetOk = &e })

@@ -27,6 +27,7 @@ func TestKitSessions(t *testing.T) {
 			servers++
 		}
 		t.Run(scenario.Kind+"/"+scenario.Name, func(t *testing.T) {
+			kit.Skip(t, scenario.Requires)
 			for _, index := range kit.ReplayOffline(t, scenario) {
 				// The client never writes a CancelRequest for a request that awaits no answer.
 				if op := scenario.Steps[index].Send.Opcode; op == nil || protocol.Opcode(*op) != protocol.OpCancelRequest {

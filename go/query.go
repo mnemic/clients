@@ -171,8 +171,9 @@ type Result struct {
 
 // outcome is the request's settled answer by the committed-outcome rule (requests.md#cancellation): an MqlOk, or rows
 // a ResultEnd marks as a statement's outcome, are the result even when the request was cancelled; the rows of a
-// query, a Cancellation error, and a request withdrawn before it was written are a cancellation; any other error is
-// that error. It reports whether the answer is a result.
+// query, an error that answers the cancellation (Error.AnswersCancellation), the notice that ended the session, and a
+// request withdrawn before it was written are a cancellation; any other error is that error. It reports whether the
+// answer is a result.
 func (r *request) outcome() (Result, error) {
 	result := Result{RowsAffected: -1, TotalCount: -1}
 	switch {
@@ -196,12 +197,15 @@ func (r *request) outcome() (Result, error) {
 		}
 		return result, nil
 	case r.serverErr != nil:
-		if r.cancelling && r.serverErr.Class == ClassCancellation {
+		if r.cancelling && r.serverErr.AnswersCancellation() {
 			return result, &CanceledError{Cause: r.cause, Server: r.serverErr, SessionState: r.serverErr.SessionState}
 		}
 		return result, r.serverErr
 	case errors.Is(r.failure, protocol.ErrWithdrawn):
 		return result, &CanceledError{Cause: r.cause, Outcome: OutcomeNotSent}
+	case r.cancelling && endNotice(r.failure) != nil:
+		// The notice fails only requests the session never started, so the statement stopped without an outcome.
+		return result, &CanceledError{Cause: r.cause, Server: endNotice(r.failure)}
 	}
 	return result, r.failure
 }
@@ -421,7 +425,8 @@ type CanceledError struct {
 	Cause error
 	// Outcome is OutcomeNotSent for a statement withdrawn before it was written, which therefore had no effect.
 	Outcome RequestOutcome
-	// Server is the server's Cancellation-class error, when it answered with one.
+	// Server is the error the server answered the cancelled statement with, when it did, of class Cancellation or of a
+	// drain that stopped the statement as it was cancelled, or the notice that ended the session.
 	Server *Error
 	// SessionState is what the session held once the statement settled, when the server answered.
 	SessionState SessionState

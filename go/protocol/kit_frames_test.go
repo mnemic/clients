@@ -78,7 +78,8 @@ type frameVector struct {
 	Frame     string         `json:"frame"`
 	Fields    map[string]any `json:"fields"`
 	// Answers is the request an Error answers when that decides its layout.
-	Answers string `json:"answers"`
+	Answers  string   `json:"answers"`
+	Requires []string `json:"requires"`
 }
 
 type malformedFrame struct {
@@ -86,7 +87,8 @@ type malformedFrame struct {
 	Opcode  int    `json:"opcode"`
 	Payload string `json:"payload"`
 	// Answers is the request an Ok answers, Connect or ResetSession, or an Error's, which decides the frame's layout.
-	Answers string `json:"answers"`
+	Answers  string   `json:"answers"`
+	Requires []string `json:"requires"`
 }
 
 // buildClientFrame is the whole frame a client frame's fields describe.
@@ -94,7 +96,7 @@ func buildClientFrame(tb testing.TB, opcode int, fields map[string]any) []byte {
 	tb.Helper()
 	switch protocol.Opcode(opcode) {
 	case protocol.OpConnect:
-		frame, err := protocol.AppendConnect(nil, uint32(kit.Number(tb, fields["requestId"])), fields["dbName"].(string), fields["user"].(string), fields["password"].(string))
+		frame, err := protocol.AppendConnectRequest(nil, uint32(kit.Number(tb, fields["requestId"])), kit.ConnectOf(tb, fields))
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -129,6 +131,7 @@ func TestKitFrames(t *testing.T) {
 	}
 	for _, v := range frames.Frames {
 		t.Run(v.Direction+"/"+v.Name, func(t *testing.T) {
+			kit.Skip(t, v.Requires)
 			frame := kit.FromHex(t, v.Frame)
 			if want := protocol.AppendFrame(nil, protocol.Opcode(v.Opcode), kit.FromHex(t, v.Payload)); hex.EncodeToString(want) != v.Frame {
 				t.Fatalf("the kit's frame %s is not its payload framed", v.Frame)
@@ -160,6 +163,7 @@ func TestKitFrames(t *testing.T) {
 	}
 	for _, m := range frames.Malformed {
 		t.Run("malformed/"+m.Name, func(t *testing.T) {
+			kit.Skip(t, m.Requires)
 			if protocol.Opcode(m.Opcode) == protocol.OpOk && m.Answers != "Connect" && m.Answers != "ResetSession" {
 				t.Fatalf("an Ok entry answers %q, not Connect or ResetSession", m.Answers)
 			}

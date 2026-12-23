@@ -88,20 +88,6 @@ func appendText16(b []byte, text, what string) ([]byte, error) {
 	return append(b, text...), nil
 }
 
-// connectBody is a Connect's body: protocol version 1, then the database name, the user name and the password.
-func connectBody(id uint32, database, user, password string) ([]byte, error) {
-	b := appendRequestID(make([]byte, 0, 16+len(database)+len(user)+len(password)), id)
-	b = binary.LittleEndian.AppendUint16(b, ProtocolVersion)
-	var err error
-	if b, err = appendText16(b, database, "the database name"); err != nil {
-		return nil, err
-	}
-	if b, err = appendText16(b, user, "the user name"); err != nil {
-		return nil, err
-	}
-	return appendText16(b, password, "the password")
-}
-
 // executeBody is an ExecuteMql's body: the identifier, the flags, the page, the transaction, the text and the
 // parameters.
 func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
@@ -132,15 +118,6 @@ func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(req.MQL)))
 	b = append(b, req.MQL...)
 	return appendParameters(b, req.Params)
-}
-
-// AppendConnect appends a whole Connect frame.
-func AppendConnect(dst []byte, id uint32, database, user, password string) ([]byte, error) {
-	body, err := connectBody(id, database, user, password)
-	if err != nil {
-		return nil, err
-	}
-	return AppendFrame(dst, OpConnect, body), nil
 }
 
 // AppendExecuteMql appends a whole ExecuteMql frame.

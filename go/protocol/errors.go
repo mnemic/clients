@@ -119,6 +119,17 @@ func (e *ServerError) Retryable() bool {
 	return !e.OutcomeUnknown && e.Class.Retryable()
 }
 
+// AnswersCancellation reports whether the error, answering a statement its caller cancelled, is that cancellation
+// (requests.md#cancellation, conventions.md#cancellation): one of class Cancellation, and the retryable answer of a
+// drain or a catalog publication that stopped the statement as its caller cancelled it, which left no outcome of its
+// own either. An error that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
+func (e *ServerError) AnswersCancellation() bool {
+	if e.OutcomeUnknown || e.Code == "COMMIT_OUTCOME_UNKNOWN" {
+		return false
+	}
+	return e.Class == ClassCancellation || e.Code == "STATEMENT_DRAINED" || e.Code == "CATALOG_PUBLICATION_RETRY"
+}
+
 // FaultCategory names the rule a server frame broke, in the conformance kit's terms (conformance.md#outcomes).
 type FaultCategory uint8
 

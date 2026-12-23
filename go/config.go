@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"mnemic.io/go/protocol"
 )
 
 // DefaultPort is the port a server listens on unless its operator chose another.
@@ -307,6 +309,11 @@ func (c *Config) fingerprint() string {
 		return c.CertificateFingerprint
 	}
 	return c.urlFingerprint
+}
+
+// connectRequest is the Connect of a connection the configuration opens, which asks for every feature the client reads.
+func (c *Config) connectRequest() protocol.ConnectRequest {
+	return protocol.ConnectRequest{Database: c.Database, User: c.User, Password: c.Password, Features: protocol.FeaturesRead}
 }
 
 func (c *Config) connectTimeout() time.Duration {

@@ -30,11 +30,19 @@ type ResultEnded struct {
 	Cancelled bool
 }
 
-// ErrorReceived is the Error that settles a request. Cancelled is set when the request was cancelled and the error is
-// of class Cancellation, which the cancellation table reports as cancellation.
+// ErrorReceived is the Error that settles a request. Cancelled is set when the request was cancelled and the error
+// answers its cancellation (ServerError.AnswersCancellation), which the cancellation table reports as cancellation.
 type ErrorReceived struct {
 	Frame     ErrorFrame
 	Cancelled bool
+}
+
+// ConnectRepeated is a Connect the server refused for something it asked for that the server does not know, which the
+// client sent again without it, on the same connection and with a new identifier: the answer to RepeatedAs is the
+// Connect's (connection.md#features).
+type ConnectRepeated struct {
+	RequestID  uint32
+	RepeatedAs uint32
 }
 
 // RequestFailed is a request that will get no answer: its connection faulted, ended, was terminated or was closed,
@@ -82,6 +90,7 @@ func (RowReceived) isEvent()        {}
 func (ResultEnded) isEvent()        {}
 func (ErrorReceived) isEvent()      {}
 func (RequestFailed) isEvent()      {}
+func (ConnectRepeated) isEvent()    {}
 func (Faulted) isEvent()            {}
 func (StreamEnded) isEvent()        {}
 func (ClientClosed) isEvent()       {}

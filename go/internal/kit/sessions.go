@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"mnemic.io/go/protocol"
@@ -56,6 +57,8 @@ type Scenario struct {
 	Section string   `json:"section"`
 	Kind    string   `json:"kind"`
 	Gate    string   `json:"gate"`
+	// Requires names the features the scenario needs (Skip).
+	Requires []string `json:"requires"`
 	Varies  []string `json:"varies"`
 	Steps   []Step   `json:"steps"`
 }
@@ -79,6 +82,28 @@ type SessionsKit struct {
 		Clock      string   `json:"clock"`
 	} `json:"setup"`
 	Scenarios []Scenario `json:"scenarios"`
+}
+
+// Skip skips an entry of the kit that needs a feature the client does not ask for, a name it does not know included
+// (conformance.md#features-a-client-asks-for).
+func Skip(t *testing.T, requires []string) {
+	t.Helper()
+	asked := strings.Split(protocol.FeaturesRead.String(), "|")
+	for _, name := range requires {
+		if !slices.Contains(asked, name) {
+			t.Skipf("the client does not ask for %s", name)
+		}
+	}
+}
+
+// ConnectOf is the Connect a frame's fields describe.
+func ConnectOf(tb testing.TB, fields map[string]any) protocol.ConnectRequest {
+	tb.Helper()
+	req := protocol.ConnectRequest{Database: fields["dbName"].(string), User: fields["user"].(string), Password: fields["password"].(string)}
+	if features, ok := fields["features"]; ok {
+		req.Features = protocol.Features(Number(tb, features))
+	}
+	return req
 }
 
 // Recorder turns one connection's events into the outcomes of the kit (conformance.md#outcomes), collecting each
@@ -235,7 +260,7 @@ func issue(tb testing.TB, core *protocol.Conn, frame *StepFrame) bool {
 	var err error
 	switch protocol.Opcode(*frame.Opcode) {
 	case protocol.OpConnect:
-		_, err = core.Connect(f["dbName"].(string), f["user"].(string), f["password"].(string))
+		_, err = core.ConnectWith(ConnectOf(tb, f))
 	case protocol.OpResetSession:
 		_, err = core.Reset()
 	case protocol.OpExecuteMql:

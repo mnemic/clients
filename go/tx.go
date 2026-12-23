@@ -440,8 +440,16 @@ func endedSession(err error) bool {
 // SESSION_TERMINATED without a session state, which an Error frame of that code always carries
 // (connection.md#session-termination).
 func sessionTerminated(err error) bool {
+	return endNotice(err) != nil
+}
+
+// endNotice is the SessionTerminated notice a failure reports, or nil.
+func endNotice(err error) *Error {
 	var server *Error
-	return errors.As(err, &server) && !server.HasSessionState && server.Code == "SESSION_TERMINATED"
+	if errors.As(err, &server) && !server.HasSessionState && server.Code == "SESSION_TERMINATED" {
+		return server
+	}
+	return nil
 }
 
 // mayHaveCommitted reports whether a failed COMMIT, sent when it was written to the stream, may have committed: one

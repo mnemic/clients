@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
+import io.mnemic.client.internal.protocol.ClientProtocol;
+import io.mnemic.client.internal.protocol.ConnectRequest;
+import io.mnemic.client.internal.transport.ConnectionUrl;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
@@ -59,6 +64,7 @@ public final class ConnectionOptions {
     private final int rowBufferBytes;
     private final int notificationBuffer;
     private final @Nullable Instrumentation instrumentation;
+    private final List<SessionParameter> sessionParameters;
 
     private ConnectionOptions(Builder builder) {
         this.user = builder.user;
@@ -75,6 +81,7 @@ public final class ConnectionOptions {
         this.rowBufferBytes = builder.rowBufferBytes;
         this.notificationBuffer = builder.notificationBuffer;
         this.instrumentation = builder.instrumentation;
+        this.sessionParameters = ConnectRequest.ordered(builder.sessionParameters);
     }
 
     /** Every option at its default. */
@@ -104,6 +111,7 @@ public final class ConnectionOptions {
         builder.rowBufferBytes = rowBufferBytes;
         builder.notificationBuffer = notificationBuffer;
         builder.instrumentation = instrumentation;
+        builder.sessionParameters.addAll(sessionParameters);
         return builder;
     }
 
@@ -174,7 +182,7 @@ public final class ConnectionOptions {
      *
      * @throws IllegalArgumentException when {@code url} is no {@code tcps://} URL and TLS options were given
      */
-    void refuseTlsOptionsWithoutTls(io.mnemic.client.internal.transport.ConnectionUrl url) {
+    void refuseTlsOptionsWithoutTls(ConnectionUrl url) {
         if (!url.tls() && tlsGiven) {
             throw new IllegalArgumentException(
                     "TLS options were given for a tcp:// URL, which connects without TLS. Use a"
@@ -202,6 +210,46 @@ public final class ConnectionOptions {
         return Optional.ofNullable(instrumentation);
     }
 
+    /** The session parameters a session starts with, beside the URL's, in the order a Connect gives them. */
+    public List<SessionParameter> sessionParameters() {
+        return sessionParameters;
+    }
+
+    /**
+     * The Connect to a URL's server with these options, whose user name and password replace the URL's, and whose session
+     * parameters join the URL's; refused before a socket opens.
+     *
+     * @throws IllegalArgumentException when both give a session parameter with other values, or the options give one as
+     *     optional that the URL gives, and for a Connect no server takes
+     */
+    ConnectRequest connectRequest(ConnectionUrl url) {
+        List<SessionParameter> joined = new ArrayList<>(sessionParameters);
+        for (SessionParameter parameter : url.sessionParameters()) {
+            SessionParameter other = null;
+            for (SessionParameter given : sessionParameters) {
+                if (MqlNames.same(given.name(), parameter.name())) {
+                    other = given;
+                }
+            }
+            if (other == null) {
+                joined.add(parameter);
+            } else if (other.optional() || !other.value().equals(parameter.value())) {
+                throw new IllegalArgumentException(
+                        "The connection URL and the options both give the session parameter '"
+                                + parameter.name()
+                                + "'; give it the same value in both, required in both, or give it once.");
+            }
+        }
+        ConnectRequest connect = new ConnectRequest(
+                url.database(),
+                Objects.requireNonNullElse(user, url.user()),
+                Objects.requireNonNullElse(password, url.password()),
+                0,
+                joined);
+        ClientProtocol.check(connect);
+        return connect;
+    }
+
     @Override
     public String toString() {
         return "ConnectionOptions[user=" + user + ", password=" + (password == null ? "none" : "given")
@@ -209,7 +257,8 @@ public final class ConnectionOptions {
                 + ", connectAnswerTimeout=" + connectAnswerTimeout + ", cancelledRowLimit=" + cancelledRowLimit
                 + ", heartbeatInterval=" + heartbeatInterval
                 + ", cancellationGrace=" + cancellationGrace + ", tls=" + tls + ", rowBuffer=" + rowBuffer
-                + ", rowBufferBytes=" + rowBufferBytes + "]";
+                + ", rowBufferBytes=" + rowBufferBytes + ", sessionParameters="
+                + sessionParameters.stream().map(SessionParameter::name).toList() + "]";
     }
 
     /** Builds {@link ConnectionOptions}. */
@@ -228,6 +277,7 @@ public final class ConnectionOptions {
         private int rowBufferBytes = DEFAULT_ROW_BUFFER_BYTES;
         private int notificationBuffer = DEFAULT_NOTIFICATION_BUFFER;
         private @Nullable Instrumentation instrumentation;
+        private final List<SessionParameter> sessionParameters = new ArrayList<>();
 
         private Builder() {}
 
@@ -321,7 +371,33 @@ public final class ConnectionOptions {
             return this;
         }
 
-        /** The options. */
+        /**
+         * Starts the session with this value of a session parameter, as a {@code SET} would give it, beside those the URL
+         * gives as {@code set.} parameters. {@code SET} overrides it, and a reset, a pool's included, returns to it. A
+         * database that does not have the parameter, or refuses its value, fails the connect. It is never a credential:
+         * {@code SHOW} reports its value.
+         */
+        public Builder sessionParameter(String name, String value) {
+            sessionParameters.add(new SessionParameter(name, value, false));
+            return this;
+        }
+
+        /**
+         * Starts the session with a session parameter as {@link #sessionParameter} does, and without it where the
+         * database does not have it or refuses its value, or the server predates session parameters at connect.
+         */
+        public Builder optionalSessionParameter(String name, String value) {
+            sessionParameters.add(new SessionParameter(name, value, true));
+            return this;
+        }
+
+        /**
+         * The options.
+         *
+         * @throws IllegalArgumentException for session parameters no server takes: more than 64, a name twice without
+         *     regard to case, a name that is not 1 to 127 ASCII letters, digits, {@code _} and {@code .}, or a value over
+         *     4,096 bytes
+         */
         public ConnectionOptions build() {
             return new ConnectionOptions(this);
         }

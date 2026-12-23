@@ -47,9 +47,19 @@ public final class FakeServer implements AutoCloseable {
         /** An ExecuteMql's text. */
         public String mql() {
             int flags = body[4] & 0xFF;
-            int at = 5 + ((flags & 0x04) != 0 ? 8 : 0);
+            int at = 5 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
             int length = Bytes.i32(body, at);
             return new String(body, at + 4, length, StandardCharsets.UTF_8);
+        }
+
+        /** An ExecuteMql's flags. */
+        public int flags() {
+            return body[4] & 0xFF;
+        }
+
+        /** The transaction an ExecuteMql names, or none. */
+        public UUID txId() {
+            return (flags() & 0x10) == 0 ? null : Bytes.guid(body, 5 + ((flags() & 0x04) != 0 ? 8 : 0));
         }
     }
 
@@ -169,7 +179,7 @@ public final class FakeServer implements AutoCloseable {
                     int opcode = frame[0] & 0xFF;
                     byte[] body = Arrays.copyOfRange(frame, 1, frame.length);
                     received.add(new Received(opcode, body));
-                    if (opcode == Frames.CONNECT) {
+                    if (opcode == Frames.CONNECT || opcode == Frames.CONNECT_WITH_SESSION_PARAMETERS) {
                         if (answerConnect) {
                             send(connectOk(Bytes.i32(body, 0) & 0xFFFF_FFFFL));
                         }

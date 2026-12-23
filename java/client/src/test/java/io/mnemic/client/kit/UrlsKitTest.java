@@ -4,8 +4,11 @@ package io.mnemic.client.kit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.mnemic.client.SessionParameter;
 import io.mnemic.client.internal.transport.ConnectionUrl;
 import io.mnemic.client.testing.Kit;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Named;
@@ -43,6 +46,14 @@ class UrlsKitTest {
         assertEquals(Kit.string(entry, "database"), url.database(), "database");
         assertEquals(entry.get("serverLevel"), url.serverLevel(), "serverLevel");
         assertEquals(entry.get("fingerprint"), url.fingerprint(), "fingerprint");
+        List<SessionParameter> parameters = new ArrayList<>();
+        if (entry.containsKey("sessionParameters")) {
+            for (Map<String, Object> parameter : Kit.objects(entry, "sessionParameters")) {
+                parameters.add(
+                        new SessionParameter(Kit.string(parameter, "name"), Kit.string(parameter, "value"), false));
+            }
+        }
+        assertEquals(parameters, url.sessionParameters(), "sessionParameters");
     }
 
     @ParameterizedTest

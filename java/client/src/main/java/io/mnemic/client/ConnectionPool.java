@@ -92,11 +92,13 @@ public final class ConnectionPool implements AutoCloseable {
      * A pool of connections to the server a URL names; it opens none until an acquire needs one.
      *
      * @throws IllegalArgumentException for a URL the grammar refuses, and for a URL's fingerprint that the options'
-     *     fingerprint, trust store or authorities contradict
+     *     fingerprint, trust store or authorities contradict, and for session parameters the URL and the options
+     *     cannot both give
      */
     public static ConnectionPool open(String url, PoolOptions options) {
         ConnectionUrl parsed = ConnectionUrl.parse(url);
         options.connection().refuseTlsOptionsWithoutTls(parsed);
+        options.connection().connectRequest(parsed);
         if (parsed.tls()) {
             // Every connection the pool opens trusts its server alike, so a contradiction is refused before the first.
             Tls.fingerprint(parsed, options.connection().tls());

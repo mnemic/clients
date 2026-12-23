@@ -103,11 +103,11 @@ final class WireConnection implements Connection {
     /**
      * Opens a connection: the TCP connection to the first address that accepts within the connect timeout, TLS for
      * {@code tcps://} within the handshake timeout, the server certificate's revocation check included, and the Connect
-     * within the Connect answer timeout. A fingerprint the URL and the options give is checked before any socket opens.
+     * within the Connect answer timeout. What the URL and the options give together, a fingerprint, session parameters and
+     * a Connect that fits its frame, is checked before any socket opens.
      */
     static WireConnection open(ConnectionUrl url, ConnectionOptions options) {
-        String user = options.user().orElse(url.user());
-        String password = options.password().orElse(url.password());
+        ConnectRequest connect = options.connectRequest(url);
         long deadline = System.nanoTime() + options.connectTimeout().toNanos();
         options.refuseTlsOptionsWithoutTls(url);
         Tls.Trust trust = null;
@@ -180,9 +180,7 @@ final class WireConnection implements Connection {
         connection.start();
         try {
             connection.authenticate(
-                    user,
-                    password,
-                    System.nanoTime() + options.connectAnswerTimeout().toNanos());
+                    connect, System.nanoTime() + options.connectAnswerTimeout().toNanos());
         } catch (RuntimeException failure) {
             connection.close();
             throw failure;
@@ -198,11 +196,11 @@ final class WireConnection implements Connection {
         }
     }
 
-    private void authenticate(String user, String password, long deadline) {
+    private void authenticate(ConnectRequest connect, long deadline) {
         Pending request;
         lock.lock();
         try {
-            request = register(core.connect(new ConnectRequest(url.database(), user, password, 0, List.of())), true);
+            request = register(core.connect(connect), true);
         } finally {
             lock.unlock();
         }

@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client.internal.transport;
 
+import io.mnemic.client.SessionParameter;
+import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Malformed;
 import io.mnemic.client.internal.protocol.Text;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 /**
  * A connection URL read by the grammar every client shares, the connection page's {@code URLs} section:
- * {@code scheme://[user[:password]@]host[:port][/[database]][?fingerprint=fingerprint]}, where the scheme is
- * {@code tcp} or {@code tcps} in any case, the user name, the password, the database and the fingerprint are
+ * {@code scheme://[user[:password]@]host[:port][/[database]][?fingerprint=fingerprint&set.name=value]}, where the
+ * scheme is {@code tcp} or {@code tcps} in any case, the user name, the password, the database and the fingerprint are
  * percent-decoded to strict UTF-8, the host is a name, an IPv4 address or an IPv6 address in brackets without a zone,
- * the port is 5150 when the URL names none, and the query, on a {@code tcps} URL alone, is one {@code fingerprint}
- * parameter, the server certificate's {@link Fingerprint} read by its one grammar.
+ * the port is 5150 when the URL names none, and the query holds, on a {@code tcps} URL alone, one {@code fingerprint}
+ * parameter, the server certificate's {@link Fingerprint} read by its one grammar, and on either scheme {@code set.}
+ * parameters, such as {@code set.slow_query_threshold=250ms}, each a session parameter the session starts with.
  *
  * @param tls whether the scheme is {@code tcps}
  * @param host the host name or address, without the brackets of an IPv6 literal
@@ -26,7 +30,9 @@ import org.jspecify.annotations.Nullable;
  * @param hasUserInfo whether the URL carries user information
  * @param hasPassword whether its user information holds a {@code :} and a password after it, which may be empty
  * @param fingerprint the canonical text of the URL's certificate fingerprint, its 64 hexadecimal digits in upper case,
- *     or {@code null} when the URL has no query
+ *     or {@code null} when it names none
+ * @param sessionParameters the session parameters its {@code set.} parameters give, each required, in the order a
+ *     Connect gives them
  */
 public record ConnectionUrl(
         boolean tls,
@@ -37,16 +43,21 @@ public record ConnectionUrl(
         String database,
         boolean hasUserInfo,
         boolean hasPassword,
-        @Nullable String fingerprint) {
+        @Nullable String fingerprint,
+        List<SessionParameter> sessionParameters) {
     /** The port a URL without one names. */
     public static final int DEFAULT_PORT = 5150;
 
     private static final String HOST_FORBIDDEN = ":/@[]%";
 
+    /** What the name of a query's session parameter begins with. */
+    private static final String SET = "set.";
+
     /**
      * A URL the grammar refuses, with the one rule it breaks, named as the kit's {@code urls.json} names it:
      * {@code scheme}, {@code query}, {@code fragment}, {@code path}, {@code at}, {@code user}, {@code percent},
-     * {@code utf8}, {@code host}, {@code ipv6}, {@code port}, {@code fingerprint}, {@code duplicate} or {@code tls}.
+     * {@code utf8}, {@code host}, {@code ipv6}, {@code port}, {@code fingerprint}, {@code duplicate}, {@code tls} or
+     * {@code set}.
      */
     public static final class Refused extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
@@ -102,8 +113,9 @@ public record ConnectionUrl(
      * Reads a URL, refusing before any connection opens a URL with another scheme, a fragment, a second path segment, a
      * second {@code @}, a {@code %} that two hexadecimal digits do not follow, decoded text that is not strict UTF-8,
      * an empty host, a bracketed host that is no IPv6 address, an empty {@code :port} and a port outside 1 to 65535,
-     * user information with an empty user name, a query that is anything but one {@code fingerprint} parameter, a
-     * fingerprint named twice or of another form, and a fingerprint on a {@code tcp} URL, which has no TLS to check it.
+     * user information with an empty user name, a query that is anything but one {@code fingerprint} and {@code set.}
+     * parameters, a fingerprint named twice or of another form, a fingerprint on a {@code tcp} URL, which has no TLS to
+     * check it, and session parameters no server takes.
      *
      * @throws Refused for a URL the grammar does not define, naming the rule it breaks
      */
@@ -194,6 +206,7 @@ public record ConnectionUrl(
             password = colon < 0 ? "" : decode(userInfo.substring(colon + 1), "password");
         }
         String database = decode(path, "database");
+        Query named = query == null ? new Query(null, List.of()) : query(query, scheme.equals("tcps"));
         return new ConnectionUrl(
                 scheme.equals("tcps"),
                 host,
@@ -203,22 +216,38 @@ public record ConnectionUrl(
                 database,
                 userInfo != null,
                 userInfo != null && userInfo.indexOf(':') >= 0,
-                query == null ? null : fingerprint(query, scheme.equals("tcps")));
+                named.fingerprint(),
+                named.sessionParameters());
     }
 
+    private record Query(@Nullable String fingerprint, List<SessionParameter> sessionParameters) {}
+
     /**
-     * The canonical text of the fingerprint a query, the URL's text after its {@code ?}, names: its one parameter,
-     * named {@code fingerprint} in lower case, on a {@code tcps} URL, whose value percent-decodes to a fingerprint.
+     * What a query, the URL's text after its {@code ?}, names: at most one {@code fingerprint} parameter, on a
+     * {@code tcps} URL, whose value percent-decodes to a fingerprint, given as its canonical text, and on either scheme
+     * the session parameters whose names follow {@code set.}; every name as written in lower case.
      */
-    private static String fingerprint(String query, boolean tls) {
+    private static Query query(String query, boolean tls) {
         String value = null;
+        List<SessionParameter> given = new ArrayList<>();
         for (String parameter : query.split("&", -1)) {
             int equals = parameter.indexOf('=');
             String name = equals < 0 ? parameter : parameter.substring(0, equals);
+            if (name.startsWith(SET)) {
+                if (equals < 0) {
+                    throw new Refused(
+                            "set", "A connection URL's set. parameter has a value; write it as set.<name>=<value>.");
+                }
+                given.add(new SessionParameter(
+                        decode(name.substring(SET.length()), "session parameter's name"),
+                        decode(parameter.substring(equals + 1), "session parameter's value"),
+                        false));
+                continue;
+            }
             if (!name.equals("fingerprint")) {
                 throw new Refused(
                         "query",
-                        "A connection URL's query holds only its fingerprint, named fingerprint in lower case;"
+                        "A connection URL's query holds only its fingerprint and set. parameters, named in lower case;"
                                 + " percent-encode a ? in credentials as %3F.");
             }
             if (value != null) {
@@ -226,14 +255,23 @@ public record ConnectionUrl(
             }
             value = equals < 0 ? "" : parameter.substring(equals + 1);
         }
+        List<SessionParameter> sessionParameters;
+        try {
+            sessionParameters = ConnectRequest.ordered(given);
+        } catch (IllegalArgumentException refused) {
+            throw new Refused("set", "The URL's session parameters are refused: " + refused.getMessage(), refused);
+        }
+        if (value == null) {
+            return new Query(null, sessionParameters);
+        }
         if (!tls) {
             throw new Refused("tls", "A tcp:// URL names a certificate fingerprint, which only a tcps:// URL checks.");
         }
-        byte[] fingerprint = Fingerprint.parse(decode(Objects.requireNonNull(value, "value"), "fingerprint"));
+        byte[] fingerprint = Fingerprint.parse(decode(value, "fingerprint"));
         if (fingerprint == null) {
             throw new Refused("fingerprint", "The URL's fingerprint is no fingerprint. " + Fingerprint.MALFORMED);
         }
-        return Fingerprint.text(fingerprint);
+        return new Query(Fingerprint.text(fingerprint), sessionParameters);
     }
 
     /** Percent-decodes: {@code %} and two hexadecimal digits are one byte, every other character its own UTF-8. */

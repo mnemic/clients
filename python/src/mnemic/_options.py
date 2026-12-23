@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final
 
 from mnemic._tls import TlsOptions, trusted
 from mnemic._url import Address
-from mnemic.protocol.connect import SessionParameter, order_session_parameters
+from mnemic.protocol.connect import FEATURES_READ, SessionParameter, order_session_parameters
 from mnemic.protocol.frames import encode_connect
 from mnemic.protocol.framing import MAX_UNAUTHENTICATED_FRAME_LENGTH
 from mnemic.protocol.schema import fold_case
@@ -105,12 +105,11 @@ class ConnectOptions:
                     "value in both, required in both, or give it once."
                 )
         parameters = order_session_parameters(named.values())
-        if parameters:
-            body = encode_connect(1, address.db_name, address.user or "", address.password or "", 0, parameters)
-            if len(body) + 1 > MAX_UNAUTHENTICATED_FRAME_LENGTH:
-                raise ValueError(
-                    "The session parameters do not fit the frame of a connect beside the database and the credentials."
-                )
+        body = encode_connect(1, address.db_name, address.user or "", address.password or "", FEATURES_READ, parameters)
+        if len(body) + 1 > MAX_UNAUTHENTICATED_FRAME_LENGTH:
+            raise ValueError(
+                "The database, the credentials and the session parameters do not fit the frame of a connect together."
+            )
         return parameters
 
     @property

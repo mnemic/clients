@@ -74,6 +74,11 @@ def test_the_options_join_the_urls_session_parameters() -> None:
         _options(session_parameters=[SessionParameter(name, "v" * 4096) for name in "abcd"])
 
 
+def test_a_connect_that_fits_no_frame_is_refused_before_a_socket_opens() -> None:
+    with pytest.raises(ValueError, match="frame"):
+        ConnectOptions(parse_url("tcp://app@h/" + "d" * 16_384))
+
+
 def test_a_connect_asks_for_what_the_client_reads_and_follows_its_repetition() -> None:
     session = Session()
     parameter = SessionParameter("kit.p", "x", optional=True)

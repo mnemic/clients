@@ -14,6 +14,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from mnemic.protocol.connect import FEATURES_READ
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import Field, Read, ReadMode, ResultSchema
 from mnemic.types import DateTime, MqlType, PinnedReference, TimeOnly
@@ -35,6 +36,17 @@ def client_field(frame: str, kit_name: str) -> str:
     if kit_name in KIT_FIELD_NAMES:
         return KIT_FIELD_NAMES[kit_name]
     return "".join(f"_{character.lower()}" if character.isupper() else character for character in kit_name)
+
+
+ANSWERS_OUTCOME = "ExecuteMql with flag 0x08"
+"""The `answers` of an Error entry whose request asked for its commit outcome."""
+
+
+def asked_for(entry: dict[str, Any]) -> bool:
+    """Whether the client asks for every feature an entry or a scenario needs, a name it does not know among those it
+    does not ask for (the conformance page's features a client asks for)."""
+    names = {feature.kit_name for feature in FEATURES_READ}
+    return names.issuperset(entry.get("requires", ()))
 
 
 @cache

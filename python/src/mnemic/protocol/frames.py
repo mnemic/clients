@@ -9,15 +9,17 @@ the pages, in Python's spelling.
 from __future__ import annotations
 
 import enum
+import re
 import struct
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
-from mnemic.errors import ErrorClass, ServerError, server_error
+from mnemic.errors import ErrorClass, ServerError, SessionEndedError, outcome_unknown, server_error
 from mnemic.protocol import _values
 from mnemic.protocol._wire import Reader, encode_text, malformed, text_u16
+from mnemic.protocol.connect import SessionParameter, order_session_parameters
 from mnemic.protocol.parameters import TAG_TYPES, ParameterTag, decode_value, encode_parameters
 from mnemic.protocol.schema import is_blank
 from mnemic.types import DateTime, MqlType, SessionState
@@ -37,7 +39,9 @@ __all__ = [
     "ResultEnd",
     "ResultKind",
     "SchemaChanged",
+    "SessionEnded",
     "SessionTerminated",
+    "StatementAnnotations",
     "SubscriptionEnded",
     "SubscriptionKind",
     "encode_cancel_request",
@@ -57,6 +61,8 @@ __all__ = [
     "parse_schema_changed",
     "parse_session_state",
     "parse_session_terminated",
+    "parse_session_ended",
+    "parse_statement_annotations",
     "parse_subscription_ended",
 ]
 
@@ -67,6 +73,13 @@ SUBSCRIPTION_ENDED_CODE: Final = "COLLECTION_NOT_FOUND"
 """The one code a SubscriptionEnded carries, with the class `User`."""
 SESSION_TERMINATED_CODE: Final = "SESSION_TERMINATED"
 """The one code a SessionTerminated carries, with the class `Cancellation`."""
+SESSION_ENDED_CODE: Final = "SESSION_ENDED"
+"""The one code a SessionEnded carries, with the class `Transient`."""
+MAX_ANNOTATIONS: Final = 16
+MAX_ANNOTATIONS_BODY: Final = 4096
+MAX_ANNOTATION_TEXT: Final = 256
+_ANNOTATION_NAME: Final = re.compile(r"[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}")
+_REASON: Final = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 _U32: Final = struct.Struct("<I")
 _I32: Final = struct.Struct("<i")
@@ -78,6 +91,7 @@ class Opcode(enum.IntEnum):
     CONNECT = 0x60
     RESET_SESSION = 0x61
     CANCEL_REQUEST = 0x62
+    CONNECT_WITH_SESSION_PARAMETERS = 0x63
     PING = 0x70
     EXECUTE_MQL = 0xA0
     PONG = 0x71
@@ -86,12 +100,14 @@ class Opcode(enum.IntEnum):
     PLUGIN_NOTIFICATION = 0x74
     SESSION_TERMINATED = 0x75
     SUBSCRIPTION_ENDED = 0x76
+    SESSION_ENDED = 0x77
     OK = 0x80
     ERROR = 0x81
     RESULT_END = 0xA2
     MQL_OK = 0xA3
     ROW = 0xA4
     RESULT_SCHEMA = 0xA5
+    STATEMENT_ANNOTATIONS = 0xA6
 
 
 SERVER_OPCODES: Final = frozenset(
@@ -102,6 +118,8 @@ SERVER_OPCODES: Final = frozenset(
         Opcode.PLUGIN_NOTIFICATION,
         Opcode.SESSION_TERMINATED,
         Opcode.SUBSCRIPTION_ENDED,
+        Opcode.SESSION_ENDED,
+        Opcode.STATEMENT_ANNOTATIONS,
         Opcode.OK,
         Opcode.ERROR,
         Opcode.RESULT_END,
@@ -151,7 +169,8 @@ _CHANGE_TYPES: Final = {change.value: change for change in ChangeType}
 
 @dataclass(frozen=True, slots=True)
 class RequestOptions:
-    """How a statement's result is delivered: its total count, its read sources, and which page of it.
+    """How a statement is answered, its total count, its read sources, which page of it and what its failure says of a
+    commit, and which transaction it commits in.
 
     None of them changes what the statement computes.
     """
@@ -164,6 +183,14 @@ class RequestOptions:
     """The offset of the page's first row, 0 to 2,147,483,647; given with `page_limit`."""
     page_limit: int | None = None
     """The number of rows in the page, 1 to 2,147,483,647; given with `page_offset`."""
+    report_commit_outcome: bool = False
+    """An error answering the statement says whether its failure left a commit in doubt, and is then a
+    `TransactionOutcomeUnknownError` naming the transaction. A server of the 1.0 releases refuses the statement as
+    malformed, so set it only for a server known to take it."""
+    tx_id: uuid.UUID | None = None
+    """The transaction the statement commits in on its own, so the program knows it before the commit. The server refuses
+    it, and ends what the session holds, inside a transaction or a migration. It identifies the commit and deduplicates
+    nothing."""
 
     def __post_init__(self) -> None:
         if (self.page_offset is None) != (self.page_limit is None):
@@ -172,6 +199,8 @@ class RequestOptions:
             raise ValueError(f"A page offset lies from 0 to 2147483647, not {self.page_offset}.")
         if self.page_limit is not None and not 1 <= self.page_limit <= 0x7FFFFFFF:
             raise ValueError(f"A page limit lies from 1 to 2147483647, not {self.page_limit}.")
+        if self.tx_id is not None and not self.tx_id.int:
+            raise ValueError("The transaction a statement names is not the all-zero identifier.")
 
     @property
     def flags(self) -> int:
@@ -180,6 +209,8 @@ class RequestOptions:
             (0x01 if self.include_total_count else 0)
             | (0x02 if self.read_sources else 0)
             | (0x04 if self.page_offset is not None else 0)
+            | (0x08 if self.report_commit_outcome else 0)
+            | (0x10 if self.tx_id is not None else 0)
         )
 
 
@@ -200,15 +231,34 @@ def _request_id(request_id: int) -> bytes:
 # Client frames
 
 
-def encode_connect(request_id: int, db_name: str, user: str, password: str) -> bytes:
-    """A Connect body: protocol version 1, then the database name, the user name and the password."""
-    return (
-        _request_id(request_id)
-        + struct.pack("<H", PROTOCOL_VERSION)
-        + text_u16(db_name, "The database name")
-        + text_u16(user, "The user name")
-        + text_u16(password, "The password")
-    )
+def encode_connect(
+    request_id: int,
+    db_name: str,
+    user: str,
+    password: str,
+    features: int = 0,
+    parameters: Iterable[SessionParameter] = (),
+) -> bytes:
+    """A Connect body: protocol version 1, then the database name, the user name, the password and the features asked
+    for, left out when none is; and with any `parameters` a ConnectWithSessionParameters body, whose features are
+    always present and whose parameters follow them in order."""
+    ordered = order_session_parameters(parameters)
+    parts = [
+        _request_id(request_id),
+        struct.pack("<H", PROTOCOL_VERSION),
+        text_u16(db_name, "The database name"),
+        text_u16(user, "The user name"),
+        text_u16(password, "The password"),
+    ]
+    if features or ordered:
+        parts.append(_U32.pack(features))
+    if ordered:
+        parts.append(struct.pack("<H", len(ordered)))
+    for parameter in ordered:
+        parts.append(b"\x01" if parameter.optional else b"\x00")
+        parts.append(text_u16(parameter.name, "A session parameter's name"))
+        parts.append(text_u16(parameter.value, "A session parameter's value"))
+    return b"".join(parts)
 
 
 def encode_reset_session(request_id: int) -> bytes:
@@ -239,6 +289,8 @@ def encode_execute_mql(
     if options.page_offset is not None:
         assert options.page_limit is not None
         parts.append(struct.pack("<ii", options.page_offset, options.page_limit))
+    if options.tx_id is not None:
+        parts.append(options.tx_id.bytes)
     parts.append(_I32.pack(len(text)))
     parts.append(text)
     parts.append(encode_parameters(parameters))
@@ -275,9 +327,17 @@ class ErrorFrame:
     message: str
     error_class: ErrorClass
     code: str
+    outcome: int | None = None
+    """For a request that asked for its commit outcome, `1` when the commit of `tx_id` may have taken effect and `0` when
+    the failure left nothing in doubt; `None` for any other, and for an answer of a server that does not know the
+    option."""
+    tx_id: uuid.UUID | None = None
 
     def to_exception(self) -> ServerError:
-        """The exception of the error's class."""
+        """The exception of the error's class, which is a `TransactionOutcomeUnknownError` too when it leaves a commit in
+        doubt."""
+        if self.tx_id is not None:
+            return outcome_unknown(self.message, self.error_class, self.code, self.tx_id, self.session_state)
         return server_error(self.message, self.error_class, self.code, self.session_state)
 
 
@@ -373,6 +433,31 @@ class SessionTerminated:
         return server_error(self.message, self.error_class, self.code)
 
 
+@dataclass(frozen=True, slots=True)
+class SessionEnded:
+    """The last frame of a connection whose session a server plugin ended for a reason of its own, once the session ran
+    no request and held no transaction or migration; none of the requests it fails ran."""
+
+    reason: str
+    """The plugin's reason, a stable code such as `MAINTENANCE`."""
+    message: str
+    error_class: ErrorClass
+    code: str
+
+    def to_exception(self) -> ServerError:
+        """A `SessionEndedError` with the plugin's reason."""
+        return SessionEndedError(self.message, error_class=self.error_class, code=self.code, reason=self.reason)
+
+
+@dataclass(frozen=True, slots=True)
+class StatementAnnotations:
+    """The values server plugins set on the answer to a statement, each a name and a `str`, an `int` or a `bool`, in the
+    order each name was first set; it comes right before the answer's terminal frame and ends nothing."""
+
+    request_id: int
+    annotations: tuple[tuple[str, str | int | bool], ...]
+
+
 def parse_session_state(value: int) -> SessionState:
     """The session-state byte: bits 0x01 to 0x10, with at most one of transaction, joined transaction and migration."""
     if value & ~0x1F or bin(value & 0x07).count("1") > 1:
@@ -427,15 +512,26 @@ def parse_reset_ok(body: bytes) -> ResetOk:
     return ResetOk(request_id, schema_level)
 
 
-def parse_error(body: bytes) -> ErrorFrame:
+def parse_error(body: bytes, *, with_outcome: bool = False) -> ErrorFrame:
+    """An Error; `with_outcome` for one answering a request that asked for its commit outcome, which ends with it. One
+    that ends after its code, whatever the code, is the answer of a server that does not know the option or had not read
+    the request, and names no transaction."""
     reader = Reader(body, "An Error")
     request_id = reader.u32("the request identifier")
     state = parse_session_state(reader.u8("the session state"))
     message = reader.text_u16("the message")
     error_class = _error_class(reader)
     code = _code(reader)
+    outcome: int | None = None
+    tx_id: uuid.UUID | None = None
+    if with_outcome and reader.remaining:
+        outcome = int(reader.marker("the commit outcome"))
+        if outcome:
+            tx_id = reader.guid("the transaction identifier")
+            if not tx_id.int:
+                malformed("An Error names the all-zero transaction.")
     reader.finish()
-    return ErrorFrame(request_id, state, message, error_class, code)
+    return ErrorFrame(request_id, state, message, error_class, code, outcome, tx_id)
 
 
 def parse_result_end(body: bytes) -> ResultEnd:
@@ -581,3 +677,51 @@ def parse_session_terminated(body: bytes) -> SessionTerminated:
             f"A SessionTerminated carries {error_class.mql_name}/{code}, not Cancellation/{SESSION_TERMINATED_CODE}."
         )
     return SessionTerminated(message, error_class, code)
+
+
+def parse_session_ended(body: bytes) -> SessionEnded:
+    reader = Reader(body, "A SessionEnded")
+    reason = reader.text_u8("the reason")
+    if not _REASON.fullmatch(reason):
+        malformed("A SessionEnded's reason is not 1 to 64 of A to Z, 0 to 9 and _, starting with a letter.")
+    message = reader.text_u16("the message")
+    error_class = _error_class(reader)
+    code = _code(reader)
+    reader.finish()
+    if error_class is not ErrorClass.TRANSIENT or code != SESSION_ENDED_CODE:
+        malformed(f"A SessionEnded carries {error_class.mql_name}/{code}, not Transient/{SESSION_ENDED_CODE}.")
+    return SessionEnded(reason, message, error_class, code)
+
+
+def parse_statement_annotations(body: bytes) -> StatementAnnotations:
+    if len(body) > MAX_ANNOTATIONS_BODY:
+        malformed(f"A StatementAnnotations of {len(body)} bytes is longer than {MAX_ANNOTATIONS_BODY}.")
+    reader = Reader(body, "A StatementAnnotations")
+    request_id = reader.u32("the request identifier")
+    count = reader.u8("the number of values")
+    if not 1 <= count <= MAX_ANNOTATIONS:
+        malformed(f"A StatementAnnotations carries {count} values, outside 1 to {MAX_ANNOTATIONS}.")
+    values: dict[str, str | int | bool] = {}
+    for _ in range(count):
+        name = reader.text_u8("a value's name")
+        if not _ANNOTATION_NAME.fullmatch(name):
+            malformed(f"The value name {name!r} is not a namespace, a dot and a name.")
+        if name in values:
+            malformed(f"A StatementAnnotations names the value {name!r} twice.")
+        values[name] = _annotation(reader)
+    reader.finish()
+    return StatementAnnotations(request_id, tuple(values.items()))
+
+
+def _annotation(reader: Reader) -> str | int | bool:
+    tag = reader.u8("a value's tag")
+    if tag == 1:
+        length = reader.i32("a value's text length")
+        if not 0 <= length <= MAX_ANNOTATION_TEXT:
+            malformed(f"A value's text is {length} bytes, outside 0 to {MAX_ANNOTATION_TEXT}.")
+        return reader.text(length, "a value's text")
+    if tag == 3:
+        return reader.i64("a value's integer")
+    if tag == 5:
+        return reader.marker("a value's flag")
+    malformed(f"A value has the tag {tag}, which is none of text, integer and flag.")

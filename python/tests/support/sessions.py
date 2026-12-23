@@ -13,9 +13,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from mnemic.errors import ConnectionLostError, ErrorClass, InterfaceError, ProtocolError, ServerError
+from mnemic.errors import ConnectionLostError, InterfaceError, ProtocolError, ServerError, answers_cancellation
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.connection import ClientProtocol
-from mnemic.protocol.events import ConnectionClosed, RequestFailed, RowReceived, SchemaReceived
+from mnemic.protocol.events import ConnectionClosed, ConnectRepeated, RequestFailed, RowReceived, SchemaReceived
 from mnemic.protocol.frames import (
     ChangeNotification,
     ConnectOk,
@@ -28,7 +29,9 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     SchemaChanged,
+    SessionEnded,
     SessionTerminated,
+    StatementAnnotations,
     SubscriptionEnded,
 )
 from mnemic.protocol.rows import Row
@@ -52,7 +55,17 @@ def options_of(fields: dict[str, Any]) -> RequestOptions:
         read_sources=fields["readSources"],
         page_offset=fields.get("pageOffset"),
         page_limit=fields.get("pageLimit"),
+        report_commit_outcome=bool(fields["flags"] & 0x08),
+        tx_id=uuid.UUID(fields["txId"]) if fields.get("txId") else None,
     )
+
+
+def session_parameters_of(fields: dict[str, Any]) -> list[SessionParameter]:
+    """The session parameters a Connect's fields give, in the other order, since the frame orders them by name."""
+    return [
+        SessionParameter(entry["name"], entry["value"], optional=entry["flags"] == 1)
+        for entry in reversed(fields.get("parameters", []))
+    ]
 
 
 def parameters_of(fields: dict[str, Any]) -> dict[str, object]:
@@ -78,12 +91,22 @@ class Connection:
     requests: dict[int, _Request] = field(default_factory=dict)
     closed_here: bool = False
     ended: bool = False
+    annotations: dict[int, dict[str, Any]] = field(default_factory=dict)
+    """The values of a StatementAnnotations, until the answer it came before."""
+    repeated: bool = False
+    """Whether the core sent a Connect on its own in place of a refused one."""
 
     def send(self, fields: dict[str, Any], opcode: int) -> bool:
         """Issue the command a `send` step describes; whether the client's API issues such a frame at all."""
         core = self.core
-        if opcode == Opcode.CONNECT:
-            request_id = core.connect(fields["dbName"], fields["user"], fields["password"])
+        if opcode in (Opcode.CONNECT, Opcode.CONNECT_WITH_SESSION_PARAMETERS):
+            request_id = core.connect(
+                fields["dbName"],
+                fields["user"],
+                fields["password"],
+                fields.get("features", 0),
+                session_parameters_of(fields),
+            )
             self.requests[request_id] = _Request("connect")
         elif opcode == Opcode.RESET_SESSION:
             self.requests[core.reset_session()] = _Request("reset")
@@ -108,7 +131,19 @@ class Connection:
         """The outcomes a step's events amount to."""
         reached: list[dict[str, Any]] = []
         for event in events:
+            if isinstance(event, ConnectRepeated):
+                self.repeated = True
+                self.requests[event.repeated_as] = self.requests[event.request_id]
+                continue
+            if isinstance(event, StatementAnnotations):
+                self.annotations[event.request_id] = {
+                    name: {"type": _ANNOTATION_TYPES[type(value)], "value": str(value) if type(value) is int else value}
+                    for name, value in event.annotations
+                }
+                continue
             outcome = self._outcome(event)
+            if outcome is not None and "sessionState" in outcome and outcome["answer"] in self.annotations:
+                outcome["annotations"] = self.annotations.pop(outcome["answer"])
             if outcome is not None and not self.closed_here:
                 reached.append(outcome)
         return reached
@@ -159,7 +194,7 @@ class Connection:
             return ok
         if isinstance(event, ErrorFrame):
             request = self.requests[event.request_id]
-            if request.cancelled and event.error_class is ErrorClass.CANCELLATION:
+            if request.cancelled and answers_cancellation(event.to_exception()):
                 return {"answer": event.request_id, "result": "cancelled", "sessionState": int(event.session_state)}
             return {
                 "answer": event.request_id,
@@ -211,6 +246,14 @@ class Connection:
         if isinstance(event, SessionTerminated):
             self.ended = True
             return {"terminated": True, "errorClass": int(event.error_class), "code": event.code}
+        if isinstance(event, SessionEnded):
+            self.ended = True
+            return {
+                "terminated": True,
+                "errorClass": int(event.error_class),
+                "code": event.code,
+                "reason": event.reason,
+            }
         if isinstance(event, ConnectionClosed):
             if isinstance(event.error, ProtocolError):
                 self.ended = True
@@ -224,6 +267,9 @@ class Connection:
                 return {"closed": True}
             return None
         return None
+
+
+_ANNOTATION_TYPES = {str: "STRING", int: "INT64", bool: "BOOL"}
 
 
 def _key_matches(expected: Any, actual: Any) -> bool:
@@ -281,7 +327,9 @@ def replay(scenario: dict[str, Any]) -> None:
         events: list[object] = []
         if "send" in step:
             send = step["send"]
-            issued = connection.send(send["fields"], send["opcode"])
+            # The Connect the core sent on its own in place of a refused one is the next send step.
+            issued = connection.repeated or connection.send(send["fields"], send["opcode"])
+            connection.repeated = False
             written = connection.core.data_to_send()
             want = send["frame"] if issued else ""
             assert written.hex() == want, f"{scenario['name']}, step {index}: the frame written"

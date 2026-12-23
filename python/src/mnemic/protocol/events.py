@@ -25,7 +25,9 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     SchemaChanged,
+    SessionEnded,
     SessionTerminated,
+    StatementAnnotations,
     SubscriptionEnded,
 )
 from mnemic.protocol.rows import Row
@@ -33,6 +35,7 @@ from mnemic.protocol.schema import ResultSchema
 
 __all__ = [
     "Answer",
+    "ConnectRepeated",
     "ConnectionClosed",
     "Event",
     "Push",
@@ -59,6 +62,15 @@ class RowReceived:
     row: Row
     size: int = 0
     """The length of the row's frame body, in bytes, which a client holding rows counts against its bound."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectRepeated:
+    """A Connect the server refused for something it carried that the server does not know, which the client sent again
+    without it: the answer to `repeated_as` is the Connect's."""
+
+    request_id: int
+    repeated_as: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +103,15 @@ class ConnectionClosed:
 Answer: TypeAlias = ConnectOk | ResetOk | SchemaReceived | RowReceived | ResultEnd | MqlOk | ErrorFrame | RequestFailed
 """An event that carries a request identifier."""
 
-Push: TypeAlias = Pong | ChangeNotification | PluginNotification | SubscriptionEnded | SchemaChanged | SessionTerminated
+Push: TypeAlias = (
+    Pong
+    | ChangeNotification
+    | PluginNotification
+    | SubscriptionEnded
+    | SchemaChanged
+    | SessionTerminated
+    | SessionEnded
+)
 """A frame the server sent without a request."""
 
-Event: TypeAlias = Answer | Push | RouteClosed | ConnectionClosed
+Event: TypeAlias = Answer | StatementAnnotations | ConnectRepeated | Push | RouteClosed | ConnectionClosed

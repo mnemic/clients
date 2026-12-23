@@ -15,7 +15,8 @@ from __future__ import annotations
 import enum
 import struct
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from mnemic.errors import (
@@ -27,7 +28,9 @@ from mnemic.errors import (
     ProtocolError,
 )
 from mnemic.protocol._wire import malformed
+from mnemic.protocol.connect import Features, SessionParameter, order_session_parameters
 from mnemic.protocol.events import (
+    ConnectRepeated,
     ConnectionClosed,
     Event,
     RequestFailed,
@@ -43,6 +46,7 @@ from mnemic.protocol.frames import (
     RequestOptions,
     ResetOk,
     ResultEnd,
+    SessionEnded,
     SessionTerminated,
     SubscriptionKind,
     encode_cancel_request,
@@ -60,7 +64,9 @@ from mnemic.protocol.frames import (
     parse_reset_ok,
     parse_result_end,
     parse_schema_changed,
+    parse_session_ended,
     parse_session_terminated,
+    parse_statement_annotations,
     parse_subscription_ended,
 )
 from mnemic.protocol.framing import MAX_FRAME_LENGTH, MAX_UNAUTHENTICATED_FRAME_LENGTH, FrameReader
@@ -107,7 +113,7 @@ class RequestKind(enum.Enum):
 
 
 class _Request:
-    __slots__ = ("body", "cancel", "db_name", "decoder", "flags", "id", "kind", "opcode", "size", "written")
+    __slots__ = ("annotated", "body", "cancel", "connect", "decoder", "flags", "id", "kind", "opcode", "size", "written")
 
     def __init__(self, request_id: int, kind: RequestKind, opcode: int, body: bytes) -> None:
         self.id = request_id
@@ -119,7 +125,39 @@ class _Request:
         self.cancel = False
         self.decoder: RowDecoder | None = None
         self.flags = 0
-        self.db_name = ""
+        self.connect: _Connect | None = None
+        """What a Connect carries, held until its answer, in place of which it may go again."""
+        self.annotated = False
+        """Whether the answer's StatementAnnotations was read, behind which only its terminal frame comes."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Connect:
+    """What a Connect carries."""
+
+    db_name: str
+    user: str
+    password: str = field(repr=False)
+    features: int
+    parameters: tuple[SessionParameter, ...]
+
+    def without(self, refusal: ErrorFrame) -> _Connect | None:
+        """The Connect to send in place of this one once a server refused it with `refusal`, or `None` for none.
+
+        A server that predates ConnectWithSessionParameters refuses its opcode, and one of the 1.0 releases the features
+        as a malformed request, and each keeps the connection open. So parameters that are all optional are left out,
+        since the session may start without them, and then the features, and the session reads what that server
+        answers. Any other refusal, and that of a required parameter, is the server's answer.
+        """
+        if refusal.error_class is not ErrorClass.USER:
+            return None
+        if self.parameters:
+            if refusal.code == "UNKNOWN_OPCODE" and all(parameter.optional for parameter in self.parameters):
+                return replace(self, parameters=())
+            return None
+        if self.features and refusal.code == "MALFORMED_REQUEST":
+            return replace(self, features=0)
+        return None
 
 
 class ClientProtocol:
@@ -136,7 +174,8 @@ class ClientProtocol:
         """Requests in the window whose frames are in `_out`, which the transport has not taken yet."""
         self._state = ConnectionState.OPEN
         self._end: MnemicError | TimeoutError | None = None
-        self._terminated: SessionTerminated | None = None
+        self._terminated: SessionTerminated | SessionEnded | None = None
+        self._features = 0
         self._authenticated = False
         self._bound = False
         self._db_name: str | None = None
@@ -209,20 +248,42 @@ class ClientProtocol:
         bounds passed; `None` once the application closed it or the stream ended behind a SessionTerminated notice."""
         return self._end
 
+    @property
+    def features(self) -> int:
+        """The features the last successful Connect asked for: none once a server refused them and it went again without."""
+        return self._features
+
     # Requests
 
-    def connect(self, db_name: str, user: str, password: str) -> int:
-        """Queue a Connect; an empty or white-space database name opens a server-level connection."""
+    def connect(
+        self,
+        db_name: str,
+        user: str,
+        password: str,
+        features: int = 0,
+        parameters: Iterable[SessionParameter] = (),
+    ) -> int:
+        """Queue a Connect; an empty or white-space database name opens a server-level connection.
+
+        It asks for `features` and gives the session `parameters` to start with. A Connect that carries something its
+        server does not know is sent again without it, as the event `ConnectRepeated` says.
+        """
         self._check_open()
+        asked = _Connect(db_name, user, password, features, order_session_parameters(parameters))
+        return self._submit(self._connect_request(asked))
+
+    def _connect_request(self, asked: _Connect) -> _Request:
         request_id = self._allocate()
         request = _Request(
             request_id,
             RequestKind.CONNECT,
-            Opcode.CONNECT,
-            encode_connect(request_id, db_name, user, password),
+            Opcode.CONNECT_WITH_SESSION_PARAMETERS if asked.parameters else Opcode.CONNECT,
+            encode_connect(
+                request_id, asked.db_name, asked.user, asked.password, asked.features, asked.parameters
+            ),
         )
-        request.db_name = db_name
-        return self._submit(request)
+        request.connect = asked
+        return request
 
     def reset_session(self) -> int:
         """Queue a ResetSession, which returns the session to the state a successful Connect leaves."""
@@ -376,7 +437,7 @@ class ClientProtocol:
     # Internals
 
     def _check_open(self) -> None:
-        """Refuse a request on a connection that is no longer open, by its end: a SessionTerminated notice fails every
+        """Refuse a request on a connection that is no longer open, by its end: the notice that ended the session fails every
         later request, also once the stream behind it ended or the client closed the connection after it; any other
         end is the cause of the `ConnectionClosedError` that refuses it."""
         if self._state is ConnectionState.OPEN:
@@ -437,7 +498,7 @@ class ClientProtocol:
 
     def _receive_frame(self, opcode: int, body: bytes, events: list[Event]) -> None:
         if self._state is ConnectionState.TERMINATED:
-            malformed(f"A frame with the opcode {opcode:#04x} follows SessionTerminated.")
+            malformed(f"A frame with the opcode {opcode:#04x} follows the notice that ended the session.")
         if opcode in _CORRELATED:
             self._receive_answer(opcode, body, events)
         elif opcode == Opcode.PONG:
@@ -477,15 +538,22 @@ class ClientProtocol:
             self._schema_level = changed.schema_level
             events.append(changed)
         elif opcode == Opcode.SESSION_TERMINATED:
-            terminated = parse_session_terminated(body)
-            self._terminated = terminated
-            events.append(terminated)
-            failure = terminated.to_exception
-            self._fail_all(events, failure, failure(), unwritten=failure)
-            self._state = ConnectionState.TERMINATED
-            self._out.clear()
+            self._end_session(parse_session_terminated(body), events)
+        elif opcode == Opcode.SESSION_ENDED:
+            ended_by_plugin = parse_session_ended(body)
+            if not self._features & Features.SESSION_ENDED:
+                malformed("A SessionEnded arrived on a session that did not ask for it.")
+            self._end_session(ended_by_plugin, events)
         else:
             malformed(f"{opcode:#04x} is no opcode a server sends.")
+
+    def _end_session(self, notice: SessionTerminated | SessionEnded, events: list[Event]) -> None:
+        self._terminated = notice
+        events.append(notice)
+        failure = notice.to_exception
+        self._fail_all(events, failure, failure(), unwritten=failure)
+        self._state = ConnectionState.TERMINATED
+        self._out.clear()
 
     def _route(self, subscription_id: str, kind: SubscriptionKind) -> bool:
         """Whether a push reaches a routed subscription; one its subscription's kind does not allow is malformed."""
@@ -499,13 +567,15 @@ class ClientProtocol:
     def _receive_answer(self, opcode: int, body: bytes, events: list[Event]) -> None:
         if len(body) < 4:
             malformed("An answer is too short to carry a request identifier.")
+        if opcode == Opcode.STATEMENT_ANNOTATIONS and not self._features & Features.STATEMENT_ANNOTATIONS:
+            malformed("A StatementAnnotations arrived on a session that did not ask for it.")
         request_id: int = _U32.unpack_from(body, 0)[0]
         request = self._in_flight.get(request_id)
         if request is None:
             malformed(f"An answer names request {request_id}, which awaits no answer.")
         error: ErrorFrame | None = None
         if opcode == Opcode.ERROR:
-            error = parse_error(body)
+            error = parse_error(body, with_outcome=bool(request.flags & 0x08))
         if request_id != next(iter(self._in_flight)) and not (
             error is not None
             and error.error_class is ErrorClass.RESOURCE_PRESSURE
@@ -513,6 +583,14 @@ class ClientProtocol:
         ):
             malformed(f"Request {request_id} was answered before the requests sent ahead of it.")
         if error is not None:
+            again = request.connect.without(error) if request.connect is not None and not self.exhausted else None
+            if again is not None:
+                # Ahead of every request that waits, since the Connect answers them all.
+                repeated = self._connect_request(again)
+                self._deferred.appendleft(repeated)
+                events.append(ConnectRepeated(request.id, repeated.id))
+                self._settle(request, error.session_state)
+                return
             self._settle(request, error.session_state)
             events.append(error)
             if request.kind is RequestKind.RESET_SESSION:
@@ -528,7 +606,12 @@ class ClientProtocol:
             self._reset(request, parse_reset_ok(body), events)
 
     def _receive_statement_answer(self, request: _Request, opcode: int, body: bytes, events: list[Event]) -> None:
-        if opcode == Opcode.ROW:
+        if request.annotated and opcode not in (Opcode.RESULT_END, Opcode.MQL_OK):
+            malformed("A frame other than its terminal one follows an answer's StatementAnnotations.")
+        if opcode == Opcode.STATEMENT_ANNOTATIONS:
+            events.append(parse_statement_annotations(body))
+            request.annotated = True
+        elif opcode == Opcode.ROW:
             if request.decoder is None:
                 malformed("A Row arrived before its ResultSchema.")
             events.append(RowReceived(request.id, request.decoder.decode(body, 4), len(body)))
@@ -565,7 +648,9 @@ class ClientProtocol:
     def _connected(self, request: _Request, ok: ConnectOk, events: list[Event]) -> None:
         # A Connect naming, byte for byte, the database the connection is bound to binds it again, whose level never
         # falls; any other binding starts its levels anew.
-        again = self._bound and request.db_name == self._db_name
+        assert request.connect is not None
+        db_name = request.connect.db_name
+        again = self._bound and db_name == self._db_name
         if again and ok.schema_level < self._schema_floor:
             malformed(
                 f"A Connect-Ok of the database already bound reports level {ok.schema_level}, below the "
@@ -575,8 +660,9 @@ class ClientProtocol:
         self._session_state = SessionState.NONE
         self._session_dirty = False
         self._authenticated = True
-        self._bound = not is_blank(request.db_name)
-        self._db_name = request.db_name
+        self._features = request.connect.features
+        self._bound = not is_blank(db_name)
+        self._db_name = db_name
         self._server_version = ok.server_version
         self._schema_level = ok.schema_level
         self._schema_floor = max(self._schema_floor, ok.schema_level) if again else ok.schema_level
@@ -663,5 +749,13 @@ class ClientProtocol:
 
 
 _CORRELATED: Final = frozenset(
-    {Opcode.OK, Opcode.ERROR, Opcode.RESULT_SCHEMA, Opcode.ROW, Opcode.RESULT_END, Opcode.MQL_OK}
+    {
+        Opcode.OK,
+        Opcode.ERROR,
+        Opcode.RESULT_SCHEMA,
+        Opcode.ROW,
+        Opcode.RESULT_END,
+        Opcode.MQL_OK,
+        Opcode.STATEMENT_ANNOTATIONS,
+    }
 )

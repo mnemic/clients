@@ -19,6 +19,7 @@ does for an argument it refuses.
 from __future__ import annotations
 
 import enum
+import uuid
 from typing import Final, Self
 
 from mnemic.types import SessionState
@@ -42,8 +43,10 @@ __all__ = [
     "ResourcePressureError",
     "RollbackFailedError",
     "ServerError",
+    "SessionEndedError",
     "SessionTerminatedError",
     "StructuralCorruptionError",
+    "TransactionOutcomeUnknownError",
     "TransientError",
     "TransportError",
     "UserError",
@@ -313,6 +316,64 @@ class SessionTerminatedError(CancellationError):
     """
 
 
+class SessionEndedError(TransientError):
+    """A server plugin ended the session for a reason of its own, `reason`, once it ran no request and held no transaction.
+
+    Every request on the connection fails with it, and so does every later request; none of them ran, so they may be sent
+    again on a new connection, which `run_transaction` on a pool does.
+    """
+
+    reason: str
+    """Why the plugin ended the session, a stable code such as `MAINTENANCE`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        error_class: ErrorClass = ErrorClass.TRANSIENT,
+        code: str = "SESSION_ENDED",
+    ) -> None:
+        super().__init__(message, error_class=error_class, code=code)
+        self.reason = reason
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_session_ended, (self.message, self.reason))
+
+
+def _rebuild_session_ended(message: str, reason: str) -> SessionEndedError:
+    return SessionEndedError(message, reason=reason)
+
+
+class TransactionOutcomeUnknownError(ServerError):
+    """Whether a commit took effect cannot be known: running the work again may apply it twice, and dropping it may lose
+    it.
+
+    `tx_id` names the transaction that may have committed. The error is still the one the server answered, with its
+    class and code, and an exception of that class, so an `except` that caught it goes on catching it. It is raised for
+    an error the server marked with the transaction it left in doubt, and for a `COMMIT` answered
+    `COMMIT_OUTCOME_UNKNOWN`; and, on a connection opened with `report_unknown_commit_outcomes`, for a `COMMIT` or a
+    statement sent on its own that was written and never answered, a `CancellationError` with the code
+    `COMMIT_OUTCOME_UNKNOWN` whose `__cause__` is the connection's failure. No transaction function runs its work again
+    after one.
+    """
+
+    tx_id: uuid.UUID
+    """The transaction that may have committed."""
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (
+            _rebuild_outcome_unknown,
+            (self.message, int(self.error_class), self.code, self.tx_id, self.session_state, self.answered),
+        )
+
+
+def _rebuild_outcome_unknown(
+    message: str, error_class: int, code: str, tx_id: uuid.UUID, session_state: SessionState | None, answered: bool
+) -> ServerError:
+    return outcome_unknown(message, ErrorClass(error_class), code, tx_id, session_state, answered=answered)
+
+
 class ValidationError(ServerError):
     """A schema or constraint validation failure."""
 
@@ -363,3 +424,47 @@ def server_error(
     else:
         cls = _BY_CLASS[error_class]
     return cls(message, error_class=error_class, code=code, session_state=session_state)
+
+
+_UNKNOWN_BY_CLASS: dict[ErrorClass, type[TransactionOutcomeUnknownError]] = {
+    error_class: type(
+        TransactionOutcomeUnknownError.__name__,
+        (TransactionOutcomeUnknownError, cls),
+        {"__module__": __name__, "__doc__": TransactionOutcomeUnknownError.__doc__},
+    )
+    for error_class, cls in _BY_CLASS.items()
+}
+"""The unknown outcome of each error class, which is an exception of that class too."""
+
+
+def outcome_unknown(
+    message: str,
+    error_class: ErrorClass,
+    code: str,
+    tx_id: uuid.UUID,
+    session_state: SessionState | None = None,
+    *,
+    answered: bool = True,
+) -> TransactionOutcomeUnknownError:
+    """The unknown outcome of `tx_id`'s commit, an exception of the class `error_class` names too."""
+    error = _UNKNOWN_BY_CLASS[error_class](
+        message, error_class=error_class, code=code, session_state=session_state, answered=answered
+    )
+    error.tx_id = tx_id
+    return error
+
+
+COMMIT_OUTCOME_UNKNOWN: Final = "COMMIT_OUTCOME_UNKNOWN"
+"""The server's code for a commit whose outcome it cannot know, which the client gives one it never heard answered."""
+
+_STOPPED_WITHOUT_OUTCOME: Final = frozenset({"STATEMENT_DRAINED", "CATALOG_PUBLICATION_RETRY", "SESSION_ENDED"})
+
+
+def answers_cancellation(error: ServerError) -> bool:
+    """Whether an error, answering a request its caller cancelled, is that cancellation: one of class `Cancellation`, and
+    the retryable answer of a drain or a catalog publication that stopped the statement as its caller cancelled it, or of
+    the end of a session a server plugin ended, which left no outcome of its own either. One that leaves a commit in
+    doubt never is, since a cancellation says that nothing took effect."""
+    if isinstance(error, TransactionOutcomeUnknownError) or error.code == COMMIT_OUTCOME_UNKNOWN:
+        return False
+    return error.error_class is ErrorClass.CANCELLATION or error.code in _STOPPED_WITHOUT_OUTCOME

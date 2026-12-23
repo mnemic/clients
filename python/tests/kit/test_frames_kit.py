@@ -17,12 +17,13 @@ from mnemic.protocol.events import ConnectionClosed, RequestFailed
 from mnemic.protocol.frames import Opcode, RequestOptions
 from mnemic.types import DateTime, MqlType, Typed
 from support import harness
-from support.kit import client_field, kit_value, load
+from support.kit import ANSWERS_OUTCOME, asked_for, client_field, kit_value, load
+from support.sessions import session_parameters_of
 
 KIT = load("frames.json")
-CLIENT = [frame for frame in KIT["frames"] if frame["direction"] == "client"]
-SERVER = [frame for frame in KIT["frames"] if frame["direction"] == "server"]
-MALFORMED: list[dict[str, Any]] = KIT["malformed"]
+CLIENT = [frame for frame in KIT["frames"] if frame["direction"] == "client" and asked_for(frame)]
+SERVER = [frame for frame in KIT["frames"] if frame["direction"] == "server" and asked_for(frame)]
+MALFORMED: list[dict[str, Any]] = [frame for frame in KIT["malformed"] if asked_for(frame)]
 
 
 def _ids(entry: dict[str, Any]) -> str:
@@ -30,8 +31,17 @@ def _ids(entry: dict[str, Any]) -> str:
 
 
 def _build(opcode: int, fields: dict[str, Any]) -> bytes:
-    if opcode == Opcode.CONNECT:
-        return f.encode_connect(fields["requestId"], fields["dbName"], fields["user"], fields["password"])
+    if opcode in (Opcode.CONNECT, Opcode.CONNECT_WITH_SESSION_PARAMETERS):
+        parameters = session_parameters_of(fields)
+        assert bool(parameters) == (opcode == Opcode.CONNECT_WITH_SESSION_PARAMETERS)
+        return f.encode_connect(
+            fields["requestId"],
+            fields["dbName"],
+            fields["user"],
+            fields["password"],
+            fields.get("features", 0),
+            parameters,
+        )
     if opcode == Opcode.RESET_SESSION:
         return f.encode_reset_session(fields["requestId"])
     if opcode == Opcode.CANCEL_REQUEST:
@@ -44,13 +54,15 @@ def _build(opcode: int, fields: dict[str, Any]) -> bytes:
             read_sources=fields["readSources"],
             page_offset=fields.get("pageOffset"),
             page_limit=fields.get("pageLimit"),
+            report_commit_outcome=bool(fields["flags"] & 0x08),
+            tx_id=uuid.UUID(fields["txId"]) if "txId" in fields else None,
         )
         assert options.flags == fields["flags"]
-        parameters = {
+        bound = {
             parameter["name"]: Typed(MqlType[parameter["type"]], kit_value(parameter["type"], parameter["value"]))
             for parameter in fields["parameters"]
         }
-        return f.encode_execute_mql(fields["requestId"], fields["mql"], parameters, options)
+        return f.encode_execute_mql(fields["requestId"], fields["mql"], bound, options)
     raise AssertionError(f"No client frame {opcode:#04x}")
 
 
@@ -71,10 +83,14 @@ _PARSERS: dict[int, Callable[[bytes], object]] = {
     Opcode.PLUGIN_NOTIFICATION: f.parse_plugin_notification,
     Opcode.SUBSCRIPTION_ENDED: f.parse_subscription_ended,
     Opcode.SESSION_TERMINATED: f.parse_session_terminated,
+    Opcode.SESSION_ENDED: f.parse_session_ended,
+    Opcode.STATEMENT_ANNOTATIONS: f.parse_statement_annotations,
 }
 
 
-def _parse(opcode: int, fields: dict[str, Any], body: bytes) -> object:
+def _parse(opcode: int, fields: dict[str, Any], body: bytes, answers: str | None = None) -> object:
+    if answers == ANSWERS_OUTCOME:
+        return f.parse_error(body, with_outcome=True)
     if opcode == Opcode.OK:
         return f.parse_connect_ok(body) if "protocolVersion" in fields else f.parse_reset_ok(body)
     return _PARSERS[opcode](body)
@@ -97,6 +113,8 @@ def _decoded(frame_name: str, kit_name: str, expected: Any, actual: Any) -> tupl
         return bytes.fromhex(expected), actual
     if kit_name in ("sessionState", "resultKind", "errorClass", "subscriptionKind"):
         return expected, (None if actual is None else int(actual))
+    if kit_name == "annotations":
+        return [(value["name"], kit_value(value["type"], value["value"])) for value in expected], list(actual)
     return expected, actual
 
 
@@ -104,7 +122,7 @@ def _decoded(frame_name: str, kit_name: str, expected: Any, actual: Any) -> tupl
 def test_server_frame_parses_to_its_fields(entry: dict[str, Any]) -> None:
     body = bytes.fromhex(entry["payload"])
     assert f.frame(entry["opcode"], body).hex() == entry["frame"]
-    parsed = _parse(entry["opcode"], entry["fields"], body)
+    parsed = _parse(entry["opcode"], entry["fields"], body, entry.get("answers"))
     frame_name = type(parsed).__name__
     for kit_name, expected in entry["fields"].items():
         actual = getattr(parsed, client_field(frame_name, kit_name))
@@ -120,6 +138,8 @@ def _malformed_parser(entry: dict[str, Any]) -> Callable[[bytes], object]:
     """The parser of a malformed entry: an Ok's by the request it `answers`, which decides its layout."""
     if entry["opcode"] == Opcode.OK:
         return f.parse_connect_ok if entry["answers"] == "Connect" else f.parse_reset_ok
+    if entry.get("answers") == ANSWERS_OUTCOME:
+        return lambda body: f.parse_error(body, with_outcome=True)
     return _PARSERS[entry["opcode"]]
 
 
@@ -154,7 +174,7 @@ def test_malformed_payload_faults_the_connection(entry: dict[str, Any]) -> None:
         scenario.written()
     elif opcode == Opcode.OK:
         pass
-    elif opcode in (Opcode.MQL_OK, Opcode.RESULT_END, Opcode.ERROR):
+    elif opcode in (Opcode.MQL_OK, Opcode.RESULT_END, Opcode.ERROR, Opcode.STATEMENT_ANNOTATIONS):
         request_id = struct.unpack_from("<I", body)[0]
         _awaiting(scenario, request_id)
         if opcode == Opcode.RESULT_END:

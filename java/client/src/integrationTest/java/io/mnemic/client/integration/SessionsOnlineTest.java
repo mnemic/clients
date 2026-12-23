@@ -36,8 +36,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * The pinned kit's {@code sessions.json} server scenarios without a {@code gate} against the live plaintext server,
- * over raw sockets: every {@code send} step's bytes written as they are, a raw step's included, with the kit's root
- * password replaced by the test server's in each Connect, and every frame received compared with the scenario's next
+ * over raw sockets: every {@code send} step's bytes written as they are, a raw step's always, with the kit's root
+ * password replaced by the test server's in each other Connect, and every frame received compared with the scenario's next
  * {@code receive} step on that connection, binding what {@code varies} lists. Each scenario runs on a fresh database of
  * this run's own name in place of the kit's {@code shop}, as the conformance page's "the database's name" lets a run:
  * a step that names the database, a Connect's {@code dbName} or a statement's {@code [shop]}, is built from its fields
@@ -108,12 +108,15 @@ class SessionsOnlineTest {
     }
 
     /**
-     * The bytes a send step writes: its frame as the kit wrote it, or, for a step that names the kit's root password
-     * or database, built from its fields with the test server's password and this run's database.
+     * The bytes a send step writes: its frame as the kit wrote it, a raw step's always, or, for a step that names the
+     * kit's root password or database, built from its fields with the test server's password and this run's database.
      */
-    private byte[] bytesOf(Map<String, Object> send) {
+    private byte[] bytesOf(Map<String, Object> send, boolean raw) {
         if (!send.containsKey("frame")) {
             return Kit.hex(Kit.string(send, "bytes"));
+        }
+        if (raw) {
+            return Kit.hex(Kit.string(send, "frame"));
         }
         Map<String, Object> fields = Kit.object(send, "fields");
         int opcode = Kit.integer(send, "opcode");
@@ -152,7 +155,7 @@ class SessionsOnlineTest {
                 String at = name + ", step " + index;
                 if (step.containsKey("send")) {
                     OutputStream out = socket.getOutputStream();
-                    out.write(bytesOf(Kit.object(step, "send")));
+                    out.write(bytesOf(Kit.object(step, "send"), Boolean.TRUE.equals(step.get("raw"))));
                     out.flush();
                 } else if (step.containsKey("receive")) {
                     Map<String, Object> receive = Kit.object(step, "receive");

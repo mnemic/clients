@@ -4,16 +4,19 @@ package io.mnemic.client.kotlin
 import io.mnemic.client.CancelledException
 import io.mnemic.client.ChangeNotification
 import io.mnemic.client.Connection
+import io.mnemic.client.ConnectionOptions
 import io.mnemic.client.ConnectionPool
 import io.mnemic.client.Mnemic
 import io.mnemic.client.Outcome
 import io.mnemic.client.PoolStatistics
 import io.mnemic.client.ServerException
 import io.mnemic.client.Statement
+import io.mnemic.client.TransactionOutcomeUnknownException
 import io.mnemic.client.internal.protocol.Frames
 import io.mnemic.client.testing.FakeEngine
 import io.mnemic.client.testing.FakeServer
 import java.io.IOException
+import java.time.Duration
 import java.util.concurrent.Executors
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -234,6 +237,27 @@ class CoroutinesTest {
             }
         }
     }
+
+    @Test
+    fun `a cancelled coroutine's statement of unknown outcome is thrown as it is, not as the cancellation`(): Unit =
+        runBlocking {
+            val engine = FakeEngine()
+            engine.script = FakeEngine.Script { _, _, _ -> true }
+            val options =
+                ConnectionOptions.builder()
+                    .reportUnknownCommitOutcomes(true)
+                    .cancellationGrace(Duration.ofMillis(20))
+                    .build()
+            FakeServer(engine).use { server ->
+                connect(server.url("shop"), options).use { connection ->
+                    var thrown: Throwable? = null
+                    val job = launch { thrown = runCatching { connection.awaitExecute("INSERT") }.exceptionOrNull() }
+                    waitFor { engine.statements.contains("INSERT") }
+                    job.cancelAndJoin()
+                    assertTrue(thrown is TransactionOutcomeUnknownException, "$thrown")
+                }
+            }
+        }
 
     @Test
     fun `a pool's transaction runs again on a new connection when its connection ended before the COMMIT`(): Unit =

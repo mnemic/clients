@@ -76,6 +76,8 @@ type request struct {
 	written       bool
 	cancelSent    bool
 	decoder       *RowDecoder
+	// annotated is set once the answer's StatementAnnotations was read, behind which only its terminal frame comes.
+	annotated bool
 }
 
 // Options are limits of a Conn that a test may narrow.
@@ -572,7 +574,7 @@ func (c *Conn) handle(f Frame) *ProtocolError {
 		return faultf(FaultGrammar, "a frame of opcode %s followed the notice that ended the session", f.Opcode)
 	}
 	switch f.Opcode {
-	case OpOk, OpError, OpResultSchema, OpRow, OpResultEnd, OpMqlOk:
+	case OpOk, OpError, OpResultSchema, OpRow, OpResultEnd, OpMqlOk, OpStatementAnnotations:
 		return c.handleAnswer(f)
 	case OpPong:
 		pong, err := ParsePong(f.Body)
@@ -693,6 +695,9 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	if len(f.Body) < 4 {
 		return faultf(FaultBody, "a %s is too short to carry a request identifier", f.Opcode)
 	}
+	if f.Opcode == OpStatementAnnotations && !c.asked(FeatureStatementAnnotations) {
+		return faultf(FaultBody, "a StatementAnnotations arrived on a session that did not ask for it")
+	}
 	id := binary.LittleEndian.Uint32(f.Body)
 	r := c.byID[id]
 	if r == nil {
@@ -783,7 +788,17 @@ func (c *Conn) onResetOk(r *request, ok ResetOk) *ProtocolError {
 
 func (c *Conn) handleExecuteAnswer(r *request, f Frame) *ProtocolError {
 	id := r.id
+	if r.annotated && f.Opcode != OpResultEnd && f.Opcode != OpMqlOk {
+		return faultf(FaultGrammar, "a %s answers request %d after its StatementAnnotations, behind which only the answer's end comes", f.Opcode, id)
+	}
 	switch f.Opcode {
+	case OpStatementAnnotations:
+		annotations, err := ParseStatementAnnotations(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		r.annotated = true
+		c.events = append(c.events, annotations)
 	case OpResultSchema:
 		if r.decoder != nil {
 			return faultf(FaultGrammar, "a second ResultSchema answers request %d", id)

@@ -4,7 +4,8 @@ package protocol
 
 // Event is what a Conn reports, in the order it read the frames: an answer to a request, a push, or the end of the
 // connection. The concrete types are the frame types ConnectOk, ResetOk, MqlOk, Pong, ChangeNotification,
-// PluginNotification, SubscriptionEnded, SchemaChanged, SessionTerminated and SessionEnded, and the types below.
+// PluginNotification, SubscriptionEnded, SchemaChanged, StatementAnnotations, SessionTerminated and
+// SessionEnded, and the types below.
 type Event interface {
 	isEvent()
 }
@@ -76,23 +77,24 @@ type RouteDropped struct {
 	Err            error
 }
 
-func (ConnectOk) isEvent()          {}
-func (ResetOk) isEvent()            {}
-func (MqlOk) isEvent()              {}
-func (Pong) isEvent()               {}
-func (ChangeNotification) isEvent() {}
-func (PluginNotification) isEvent() {}
-func (SubscriptionEnded) isEvent()  {}
-func (SchemaChanged) isEvent()      {}
-func (SessionTerminated) isEvent()  {}
-func (SessionEnded) isEvent()       {}
-func (SchemaReceived) isEvent()     {}
-func (RowReceived) isEvent()        {}
-func (ResultEnded) isEvent()        {}
-func (ErrorReceived) isEvent()      {}
-func (RequestFailed) isEvent()      {}
-func (ConnectRepeated) isEvent()    {}
-func (Faulted) isEvent()            {}
-func (StreamEnded) isEvent()        {}
-func (ClientClosed) isEvent()       {}
-func (RouteDropped) isEvent()       {}
+func (ConnectOk) isEvent()            {}
+func (ResetOk) isEvent()              {}
+func (MqlOk) isEvent()                {}
+func (Pong) isEvent()                 {}
+func (ChangeNotification) isEvent()   {}
+func (PluginNotification) isEvent()   {}
+func (SubscriptionEnded) isEvent()    {}
+func (SchemaChanged) isEvent()        {}
+func (SessionTerminated) isEvent()    {}
+func (SessionEnded) isEvent()         {}
+func (StatementAnnotations) isEvent() {}
+func (SchemaReceived) isEvent()       {}
+func (RowReceived) isEvent()          {}
+func (ResultEnded) isEvent()          {}
+func (ErrorReceived) isEvent()        {}
+func (RequestFailed) isEvent()        {}
+func (ConnectRepeated) isEvent()      {}
+func (Faulted) isEvent()              {}
+func (StreamEnded) isEvent()          {}
+func (ClientClosed) isEvent()         {}
+func (RouteDropped) isEvent()         {}

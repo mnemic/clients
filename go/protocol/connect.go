@@ -29,12 +29,15 @@ const (
 	// loss names, such as those a fenced database's COMMIT fails with, in place of User/TX_ABORTED, so a transaction
 	// function runs it again when that class is a retryable one.
 	FeatureLostTransactionRefusal
+	// FeatureStatementAnnotations reads a StatementAnnotations frame before the terminal frame of each statement's answer
+	// whose values a server plugin set.
+	FeatureStatementAnnotations
 )
 
 // FeaturesRead is every feature this client reads, which each of its connections asks for.
-const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded | FeatureLostTransactionRefusal
+const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded | FeatureLostTransactionRefusal | FeatureStatementAnnotations
 
-var featureNames = [...]string{"StatementDrained", "SessionEnded", "LostTransactionRefusal"}
+var featureNames = [...]string{"StatementDrained", "SessionEnded", "LostTransactionRefusal", "StatementAnnotations"}
 
 // String names the features that are set, as the connection page does, such as "StatementDrained", or "None".
 func (f Features) String() string {

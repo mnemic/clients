@@ -17,6 +17,17 @@ func keyOrNil(k protocol.Key, has bool) any {
 	return KeyJSON(k)
 }
 
+// annotationJSON is an annotation's type and value in the kit's form.
+func annotationJSON(a protocol.Annotation) (string, any) {
+	switch v := a.Value.(type) {
+	case int64:
+		return "INT64", strconv.FormatInt(v, 10)
+	case bool:
+		return "BOOL", v
+	}
+	return "STRING", a.Value
+}
+
 func optional[T any](present bool, v T) any {
 	if !present {
 		return nil
@@ -80,6 +91,14 @@ func ServerFields(opcode int, payload []byte, answers string) (map[string]any, e
 	case protocol.OpSubscriptionEnded:
 		f, err := protocol.ParseSubscriptionEnded(payload)
 		return map[string]any{"subscriptionId": f.SubscriptionID, "message": f.Message, "errorClass": f.Class, "code": f.Code}, err
+	case protocol.OpStatementAnnotations:
+		f, err := protocol.ParseStatementAnnotations(payload)
+		annotations := []any{}
+		for _, a := range f.Values {
+			kind, value := annotationJSON(a)
+			annotations = append(annotations, map[string]any{"name": a.Name, "type": kind, "value": value})
+		}
+		return map[string]any{"requestId": f.RequestID, "annotations": annotations}, err
 	case protocol.OpSessionTerminated:
 		f, err := protocol.ParseSessionTerminated(payload)
 		return map[string]any{"message": f.Message, "errorClass": f.Class, "code": f.Code}, err

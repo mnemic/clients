@@ -107,6 +107,26 @@ func SessionTerminated() []byte {
 	return protocol.AppendFrame(nil, protocol.OpSessionTerminated, append(body, "SESSION_TERMINATED"...))
 }
 
+// Annotations is a StatementAnnotations frame of values, each a string, an int64 or a bool.
+func Annotations(id uint32, values ...protocol.Annotation) []byte {
+	body := append(u32(id), byte(len(values)))
+	for _, a := range values {
+		body = append(append(body, byte(len(a.Name))), a.Name...)
+		switch v := a.Value.(type) {
+		case string:
+			body = append(append(append(body, 1), u32(uint32(len(v)))...), v...)
+		case int64:
+			body = binary.LittleEndian.AppendUint64(append(body, 3), uint64(v))
+		case bool:
+			body = append(body, 5, 0)
+			if v {
+				body[len(body)-1] = 1
+			}
+		}
+	}
+	return protocol.AppendFrame(nil, protocol.OpStatementAnnotations, body)
+}
+
 // SessionEnded is the SessionEnded frame of a session a server plugin ended for reason.
 func SessionEnded(reason string) []byte {
 	body := append([]byte{byte(len(reason))}, reason...)

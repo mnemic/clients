@@ -39,6 +39,8 @@ const (
 	OpMqlOk              Opcode = 0xA3
 	OpRow                Opcode = 0xA4
 	OpResultSchema       Opcode = 0xA5
+	// OpStatementAnnotations carries the values server plugins set on the answer whose terminal frame it comes before.
+	OpStatementAnnotations Opcode = 0xA6
 )
 
 // String names the opcode as the framing page does.
@@ -82,6 +84,8 @@ func (o Opcode) String() string {
 		return "Row"
 	case OpResultSchema:
 		return "ResultSchema"
+	case OpStatementAnnotations:
+		return "StatementAnnotations"
 	}
 	return "0x" + hexByte(uint8(o))
 }

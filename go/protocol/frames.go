@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -331,6 +333,28 @@ func (f SessionTerminated) Err() *ServerError {
 	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message}
 }
 
+// Annotation is a value a server plugin set on the answer to a statement: its name, the plugin's namespace, a dot and a
+// name of the plugin's own, and its value, a string, an int64 or a bool. The protocol gives no name a meaning.
+type Annotation struct {
+	Name  string
+	Value any
+}
+
+// The limits of a StatementAnnotations (requests.md#statementannotations).
+const (
+	maxAnnotations          = 16
+	maxAnnotationsBody      = 4096
+	maxAnnotationNamePart   = 63
+	maxAnnotationTextLength = 256
+)
+
+// StatementAnnotations carries the values server plugins set on the answer to a statement, in the order each name was
+// first set; it comes at most once for a statement, right before its answer's terminal frame, and ends nothing.
+type StatementAnnotations struct {
+	RequestID uint32
+	Values    []Annotation
+}
+
 // SessionEnded is the last frame of a connection whose session a server plugin ended for a reason of its own, once the
 // session ran no request and held no transaction or migration (push.md#sessionended). None of the requests it fails ran.
 type SessionEnded struct {
@@ -619,4 +643,72 @@ func ParseSessionEnded(body []byte) (SessionEnded, error) {
 		r.failf("it carries %s/%s, not Transient/SESSION_ENDED", f.Class, f.Code)
 	}
 	return f, r.result()
+}
+
+// ParseStatementAnnotations parses the body of a StatementAnnotations frame.
+func ParseStatementAnnotations(body []byte) (StatementAnnotations, error) {
+	r := newReader(body, "a StatementAnnotations")
+	if len(body) > maxAnnotationsBody {
+		r.failf("its body is %d bytes, more than %d", len(body), maxAnnotationsBody)
+	}
+	f := StatementAnnotations{RequestID: r.u32("the request identifier")}
+	count := int(r.u8("the number of values"))
+	if r.ok() && (count < 1 || count > maxAnnotations) {
+		r.failf("it carries %d values, outside 1 to %d", count, maxAnnotations)
+	}
+	for i := 0; i < count && r.ok(); i++ {
+		a := Annotation{Name: annotationName(r), Value: annotationValue(r)}
+		if r.ok() && slices.ContainsFunc(f.Values, func(other Annotation) bool { return other.Name == a.Name }) {
+			r.failf("it names the value %q twice", a.Name)
+		}
+		f.Values = append(f.Values, a)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// annotationName reads a value's name: two parts joined by one dot, each a lower-case ASCII letter or _ and then such
+// letters, digits and _, at most 63 characters.
+func annotationName(r *reader) string {
+	name := string(r.take(int(r.u8("a value's name length")), "a value's name"))
+	if !r.ok() {
+		return ""
+	}
+	parts := strings.Split(name, ".")
+	if len(parts) != 2 || !isAnnotationNamePart(parts[0]) || !isAnnotationNamePart(parts[1]) {
+		r.failf("the value name %q is not a namespace, a dot and a name", name)
+		return ""
+	}
+	return name
+}
+
+func isAnnotationNamePart(part string) bool {
+	if part == "" || len(part) > maxAnnotationNamePart {
+		return false
+	}
+	for i := range len(part) {
+		c := part[i]
+		if letter := c == '_' || ('a' <= c && c <= 'z'); !letter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func annotationValue(r *reader) any {
+	switch tag := Tag(r.u8("a value's tag")); tag {
+	case TagString:
+		n := r.lengthI32("a value's text length")
+		if n > maxAnnotationTextLength {
+			r.failf("a value's text is %d bytes, more than %d", n, maxAnnotationTextLength)
+		}
+		return r.text(n, "a value's text")
+	case TagInt64:
+		return r.i64("a value's integer")
+	case TagBool:
+		return r.marker("a value's flag")
+	default:
+		r.failf("a value has the tag %d, which is none of text, integer and flag", tag)
+		return nil
+	}
 }

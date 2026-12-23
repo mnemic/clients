@@ -711,7 +711,9 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 			failedAt, failure = i, err
 			break
 		}
-		requests = append(requests, c.track(id, protocol.RequestExecute, true))
+		r := c.track(id, protocol.RequestExecute, true)
+		r.mql = req.MQL
+		requests = append(requests, r)
 	}
 	c.flushLocked()
 	events := c.core.TakeEvents()

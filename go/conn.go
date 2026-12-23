@@ -694,6 +694,10 @@ func (c *Conn) dispatch(events []protocol.Event) {
 			if r := lookup(e.RequestID); r != nil {
 				r.deliverRow(e.Row, e.Size)
 			}
+		case protocol.StatementAnnotations:
+			if r := lookup(e.RequestID); r != nil {
+				r.annotations = e.Values
+			}
 		case protocol.ResultEnded:
 			if r := lookup(e.End.RequestID); r != nil {
 				r.finish(func() { r.end = &e.End })
@@ -801,6 +805,10 @@ type request struct {
 	// subscribe marks a SUBSCRIBE whose MqlOk makes sub.
 	subscribe bool
 	sub       *Subscription
+	// mql is a statement's text and annotations the values that came before its terminal frame, for StatementAnswered;
+	// only the goroutine that dispatches the connection's events uses the annotations.
+	mql         string
+	annotations []protocol.Annotation
 	// measured ends the request's telemetry operation; onFinish run once it settled.
 	measured func(error)
 	onFinish []func()
@@ -894,12 +902,29 @@ func (r *request) finish(set func()) {
 	if measured != nil {
 		measured(outcome)
 	}
+	r.reportAnswer()
 	r.c.untrack(r.id)
 	close(r.finishedCh)
 	notify(r.signal)
 	for _, hook := range hooks {
 		hook()
 	}
+}
+
+// reportAnswer hands the application a statement's answer, before its caller sees the answer end, and nothing for a
+// request that is no statement or failed without its answer. What the handler panics with is dropped: an observer of the
+// answers never stops one from reaching its caller.
+func (r *request) reportAnswer() {
+	handler := r.c.cfg.StatementAnswered
+	if handler == nil || r.kind != protocol.RequestExecute || (r.ok == nil && r.end == nil && r.serverErr == nil) {
+		return
+	}
+	answer := StatementAnswer{MQL: r.mql, Succeeded: r.serverErr == nil, Annotations: make(map[string]any, len(r.annotations))}
+	for _, a := range r.annotations {
+		answer.Annotations[a.Name] = a.Value
+	}
+	defer func() { _ = recover() }()
+	handler(answer)
 }
 
 // whenFinished runs hook once the request settled, at once when it already has.

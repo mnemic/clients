@@ -119,6 +119,8 @@ func ConnectOf(tb testing.TB, fields map[string]any) protocol.ConnectRequest {
 // answer's rows until its end.
 type Recorder struct {
 	rows map[uint32]*answerRows
+	// annotations are the values of a StatementAnnotations, until the answer it came before.
+	annotations map[uint32]map[string]any
 }
 
 type answerRows struct {
@@ -129,11 +131,18 @@ type answerRows struct {
 // Outcomes are the outcomes the events reach, in the kit's form.
 func (r *Recorder) Outcomes(events []protocol.Event) []map[string]any {
 	if r.rows == nil {
-		r.rows = map[uint32]*answerRows{}
+		r.rows, r.annotations = map[uint32]*answerRows{}, map[uint32]map[string]any{}
 	}
 	var out []map[string]any
 	for _, event := range events {
 		if outcome := r.outcome(event); outcome != nil {
+			if id, ok := outcome["answer"].(uint32); ok && r.annotations[id] != nil {
+				// A request its connection's end failed has no answer of its own, and none of its values.
+				if _, answered := outcome["sessionState"]; answered {
+					outcome["annotations"] = r.annotations[id]
+				}
+				delete(r.annotations, id)
+			}
 			out = append(out, outcome)
 		}
 	}
@@ -166,6 +175,13 @@ func (r *Recorder) outcome(event protocol.Event) map[string]any {
 		if answer := r.rows[e.RequestID]; answer != nil {
 			answer.rows = append(answer.rows, RowJSON(answer.schema, e.Row))
 		}
+	case protocol.StatementAnnotations:
+		values := map[string]any{}
+		for _, a := range e.Values {
+			kind, value := annotationJSON(a)
+			values[a.Name] = map[string]any{"type": kind, "value": value}
+		}
+		r.annotations[e.RequestID] = values
 	case protocol.ResultEnded:
 		answer := r.rows[e.End.RequestID]
 		delete(r.rows, e.End.RequestID)

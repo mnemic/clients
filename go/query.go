@@ -129,6 +129,7 @@ func (c *Conn) submitCompiled(ctx context.Context, req protocol.ExecuteMql, opts
 		r = c.track(id, protocol.RequestExecute, opts.discard)
 		r.subscribe = opts.subscribe
 		r.measured = measured
+		r.mql = req.MQL
 		c.flushLocked()
 	}
 	events := c.core.TakeEvents()

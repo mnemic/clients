@@ -59,7 +59,7 @@ func TestAServerOfOneZeroGetsAConnectWithoutFeatures(t *testing.T) {
 
 // TestTheFeaturesThisClientReads names each one, in the order of their bits.
 func TestTheFeaturesThisClientReads(t *testing.T) {
-	if got := (protocol.FeaturesRead | 1<<31).String(); got != "StatementDrained|SessionEnded|LostTransactionRefusal|0x80000000" {
+	if got := (protocol.FeaturesRead | 1<<31).String(); got != "StatementDrained|SessionEnded|LostTransactionRefusal|StatementAnnotations|0x80000000" {
 		t.Fatalf("the client reads %s", got)
 	}
 }

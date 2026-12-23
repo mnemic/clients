@@ -454,8 +454,11 @@ func compareFrame(t *testing.T, pointer string, receive *kit.StepFrame, live []b
 	if receive.Opcode == nil || int(live[4]) != *receive.Opcode {
 		t.Fatalf("%s: the opcode 0x%02x, the kit %v", pointer, live[4], receive.Opcode)
 	}
-	_, connectOk := receive.Fields["protocolVersion"]
-	fields, err := kit.ServerFields(int(live[4]), live[5:], connectOk)
+	answers := ""
+	if _, connectOk := receive.Fields["protocolVersion"]; connectOk {
+		answers = "Connect"
+	}
+	fields, err := kit.ServerFields(int(live[4]), live[5:], answers)
 	if err != nil {
 		t.Fatalf("%s: %v", pointer, err)
 	}

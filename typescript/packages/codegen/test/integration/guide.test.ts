@@ -10,7 +10,7 @@
 // command fails. A titled block is written into the folder, at the path its title names; an untitled TypeScript block is a
 // program, run with Node.js; a generated-file block is compared with the file the last generator command wrote; a Worker runs
 // inside workerd. A text block after a paragraph that ends "It prints:" is compared, by the grammar of the manual's
-// .github/STYLE.md#what-an-output-matches, with what the program or command before it printed, in which the run's database is
+// .tooling/STYLE.md#what-an-output-matches, with what the program or command before it printed, in which the run's database is
 // shown as `shop`, the name a reader's MNEMIC_URL names.
 //
 // Every program and command runs on the test's own Node.js, which must be Node.js 24, the release the README names as the one that
@@ -1308,11 +1308,11 @@ describe("the guide test's own checks", () => {
   });
 });
 
-describe('the output grammar every harness shares (.github/STYLE.md#what-an-output-matches)', () => {
+describe('the output grammar every harness shares (.tooling/STYLE.md#what-an-output-matches)', () => {
   // The walkthrough's fixture page of the grammar: its first section matches by every form the grammar names, and each later
   // section holds one line the grammar refuses.
   const name = 'placeholders.md';
-  const markdown = readPage(join(manual, '.github', 'walkthrough', 'fixtures', 'pages', name));
+  const markdown = readPage(join(manual, '.tooling', 'walkthrough', 'fixtures', 'pages', name));
   const cases = grammarCases({ name, markdown, blocks: blocks(name, markdown) });
 
   it.each(cases.map((grammar, index) => ({ ...grammar, matches: index === 0 })))(

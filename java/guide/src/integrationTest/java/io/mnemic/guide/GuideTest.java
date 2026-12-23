@@ -88,7 +88,7 @@ import org.opentest4j.AssertionFailedError;
  * and a {@code gradle --quiet <task>} line runs that task in the page's project.
  *
  * <p>A {@code text} block after a paragraph that ends "It prints:" is compared with what the page's last program or
- * command printed on standard output, by the grammar of the manual's {@code .github/STYLE.md}, "What an output
+ * command printed on standard output, by the grammar of the manual's {@code .tooling/STYLE.md}, "What an output
  * matches", and every program shows its output. The harness's own tests run it on the guides of the
  * {@code guide-fixtures} resources and the output grammar on the walkthrough's {@code placeholders.md}.
  */
@@ -427,7 +427,7 @@ class GuideTest {
      */
     @TestFactory
     Stream<DynamicTest> theOutputGrammarIsStyleMds() throws IOException {
-        Path page = manual().resolve(".github/walkthrough/fixtures/pages/placeholders.md");
+        Path page = manual().resolve(".tooling/walkthrough/fixtures/pages/placeholders.md");
         List<Block> blocks = blocks("placeholders.md", Files.readString(page).replace("\r\n", "\n"), false);
         List<DynamicTest> cases = new ArrayList<>();
         for (int index = 0; index + 1 < blocks.size(); index++) {

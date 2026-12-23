@@ -48,7 +48,7 @@ order:
   written into it, rather than to `MNEMIC_URL`, fails, and so does a command given `--url`; a URL that constants alone
   make and that the client refuses before any socket opens, which a program only parses, stays allowed.
 - A `text` block after a paragraph that ends "It prints:" is compared with what the block before it printed on standard
-  output, by the grammar the manual's `.github/STYLE.md#what-an-output-matches` owns. Every program and command of the
+  output, by the grammar the manual's `.tooling/STYLE.md#what-an-output-matches` owns. Every program and command of the
   README is followed by one, and so is the first of every other page, its lead example.
 
 The README installs the client as the test mirrors it, its first `## Install` block `pip install mnemic` alone. Once
@@ -1275,7 +1275,7 @@ def _bash() -> str:
     _fault(f"The output grammar's matrix finds no Git Bash beside {git}.")
 
 
-_PLACEHOLDERS_PAGE: Final = pathlib.PurePosixPath(".github/walkthrough/fixtures/pages/placeholders.md")
+_PLACEHOLDERS_PAGE: Final = pathlib.PurePosixPath(".tooling/walkthrough/fixtures/pages/placeholders.md")
 _CARRIAGE_PAGE: Final = (
     "# A carriage return inside a line of the page\n\n"
     "## The same carriage return\n\n```bash\nprintf 'carriage before\\rcarriage after\\n'\n```\n\n"
@@ -1304,7 +1304,7 @@ def _grammar_cases() -> list[Any]:
 
 @pytest.mark.parametrize(("page", "heading", "matches"), _grammar_cases())
 def test_the_output_grammar_is_the_walkers(page: str, heading: str, matches: bool, tmp_path: pathlib.Path) -> None:
-    """The output grammar belongs to the manual's `.github/STYLE.md#what-an-output-matches`, which the walker and every
+    """The output grammar belongs to the manual's `.tooling/STYLE.md#what-an-output-matches`, which the walker and every
     guide harness follow, so this harness runs the walker's own cases: each section of the walker's fixture page and of
     the page with a carriage return inside a line, which this test writes as the walker's fixture test does, runs its
     bash block, and its output block matches what the block printed in the sections the grammar accepts alone."""

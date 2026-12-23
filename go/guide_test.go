@@ -1313,7 +1313,7 @@ func guidePrintedBy(block string) (string, error) {
 }
 
 // TestGuideOutputGrammar holds the harness's output comparison to the grammar its owner states, STYLE.md's "What an
-// output matches" (spec/.github/STYLE.md#what-an-output-matches), through the walkthrough's fixture of it: the first
+// output matches" (spec/.tooling/STYLE.md#what-an-output-matches), through the walkthrough's fixture of it: the first
 // section of walkthrough/fixtures/pages/placeholders.md prints every form the grammar matches, and each later section
 // prints the one line it refuses. A page the test writes itself holds a carriage return inside a line, which stays part
 // of that line on the page and in what a program prints, while one before a line feed is dropped.
@@ -1322,7 +1322,7 @@ func TestGuideOutputGrammar(t *testing.T) {
 	if dir := os.Getenv("MNEMIC_GUIDE_DIR"); dir != "" {
 		manual = filepath.Join(dir, "..", "..")
 	}
-	page := filepath.Join(manual, ".github", "walkthrough", "fixtures", "pages", "placeholders.md")
+	page := filepath.Join(manual, ".tooling", "walkthrough", "fixtures", "pages", "placeholders.md")
 	text, err := guideRead(page)
 	if err != nil {
 		t.Fatalf("the output grammar's fixture is missing: %v", err)

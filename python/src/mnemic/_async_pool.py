@@ -9,12 +9,13 @@ import collections
 import contextlib
 import time
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from types import TracebackType
 from typing import Self, TypeVar
 
+from mnemic.protocol.connect import SessionParameter
 from mnemic._async import AsyncConnection, AsyncRows, AsyncSubscription, AsyncTransaction
-from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, lease_released
+from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, StatementAnswer, lease_released
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -250,6 +251,8 @@ class AsyncConnectionPool:
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
         max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
+        session_parameters: Iterable[SessionParameter] = (),
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
         name: str | None = None,
     ) -> None:
         self.options = PoolOptions(
@@ -272,6 +275,8 @@ class AsyncConnectionPool:
             cancel_row_bytes,
             max_unread_notifications,
             connect_answer_timeout,
+            session_parameters,
+            on_statement_answered,
         )
         self.name = self._connect.pool_name(name)
         """The pool's name in its `db.client.connection.*` metrics."""

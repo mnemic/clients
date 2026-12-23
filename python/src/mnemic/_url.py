@@ -11,6 +11,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
+from mnemic.protocol.connect import SessionParameter, order_session_parameters
 from mnemic._certificate import read_fingerprint
 
 __all__ = ["DEFAULT_PORT", "Address", "UrlError", "parse_url", "with_database"]
@@ -58,6 +59,8 @@ class Address:
     """The database the connection binds; empty, or only white space, for a server-level connection."""
     fingerprint: bytes | None = None
     """The certificate fingerprint the URL's `?fingerprint=` names, as its 32 bytes, or `None` when it names none."""
+    session_parameters: tuple[SessionParameter, ...] = ()
+    """The session parameters the URL's `set.` parameters give, each required, in the order a client writes them."""
 
 
 DEFAULT_PORT: Final = 5150
@@ -132,39 +135,56 @@ def _host_and_port(text: str) -> tuple[str, int]:
     return host, _port(port) if colon else DEFAULT_PORT
 
 
-def _fingerprint(query: str, tls: bool) -> bytes:
-    """The fingerprint a URL's query, its text after the `?`, names: one `fingerprint` parameter, its name in lower
-    case, on a `tcps://` URL, whose percent-decoded value is 64 hexadecimal digits with an optional `:` between two
-    pairs."""
+def _query(query: str, tls: bool) -> tuple[bytes | None, tuple[SessionParameter, ...]]:
+    """What a URL's query, its text after the `?`, names: at most one `fingerprint` parameter, on a `tcps://` URL, whose
+    percent-decoded value is 64 hexadecimal digits with an optional `:` between two pairs, and session parameters whose
+    names follow `set.`, on either scheme; every name as written in lower case."""
     value: str | None = None
+    given: list[SessionParameter] = []
     for parameter in query.split("&"):
-        name, _, given = parameter.partition("=")
-        if name != "fingerprint":
-            raise UrlError("query", "A connection URL's query holds one parameter, fingerprint, and nothing else.")
-        if value is not None:
+        name, equals, text = parameter.partition("=")
+        if name.startswith("set."):
+            if not equals:
+                raise UrlError("set", "A connection URL's set. parameter is written set.<name>=<value>.")
+            given.append(
+                SessionParameter(
+                    _decode(name[len("set.") :], "session parameter's name"),
+                    _decode(text, "session parameter's value"),
+                )
+            )
+        elif name != "fingerprint":
+            raise UrlError("query", "A connection URL's query holds a fingerprint, set. parameters and nothing else.")
+        elif value is not None:
             raise UrlError("duplicate", "A connection URL names its fingerprint once.")
-        value = given
+        else:
+            value = text
+    try:
+        parameters = order_session_parameters(given)
+    except ValueError as error:
+        raise UrlError("set", f"A connection URL's session parameters are refused: {error}") from None
+    if value is None:
+        return None, parameters
     if not tls:
         raise UrlError("tls", "A tcp:// URL has no TLS to check a certificate fingerprint against; use tcps://.")
-    assert value is not None
     fingerprint = read_fingerprint(_decode(value, "fingerprint"))
     if fingerprint is None:
         raise UrlError(
             "fingerprint",
             "A connection URL's fingerprint is 64 hexadecimal digits, with an optional ':' between two pairs.",
         )
-    return fingerprint
+    return fingerprint, parameters
 
 
 def parse_url(url: str) -> Address:
     """Decode a connection URL by the grammar of the connection page's URLs section, refusing what it does not define.
 
-    `scheme://[userinfo@]host[:port][/[database]][?fingerprint=<fingerprint>]`: the scheme is `tcp` or `tcps` in any
+    `scheme://[userinfo@]host[:port][/[database]][?fingerprint=<fingerprint>&set.<name>=<value>]`: the scheme is `tcp` or `tcps` in any
     case; the user name, never empty, and after its first `:` the password are percent-decoded, as is the one database
     segment, into strict UTF-8; the host is a name, an IPv4 address or an IPv6 address in brackets, in any RFC 4291 text
     form, without a zone, and like every part is text, which a lone surrogate is not; the port is 5150 when left out;
-    and the query, on a `tcps` URL alone, is one `fingerprint` parameter, the server certificate's fingerprint,
-    percent-decoded, by the grammar every fingerprint the client is given is read by. Anything else raises `UrlError`
+    and the query holds, on a `tcps` URL alone, one `fingerprint` parameter, the server certificate's fingerprint,
+    percent-decoded, by the grammar every fingerprint the client is given is read by, and on either scheme `set.`
+    parameters, each a session parameter the session starts with. Anything else raises `UrlError`
     naming the rule it breaks, before any connection opens.
     """
     if not isinstance(url, str):
@@ -189,8 +209,8 @@ def parse_url(url: str) -> Address:
     user = _decode(user_text, "user name") if at else None
     password = _decode(password_text, "password") if colon else None
     database = _decode(path, "database")
-    fingerprint = _fingerprint(query, tls) if question else None
-    return Address(tls, host, port, user, password, database, fingerprint)
+    fingerprint, parameters = _query(query, tls) if question else (None, ())
+    return Address(tls, host, port, user, password, database, fingerprint, parameters)
 
 
 def with_database(url: str, database: str) -> str:

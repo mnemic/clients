@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import enum
 import random
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
@@ -12,6 +13,7 @@ from typing import Final, TypeAlias
 from mnemic._client import PendingAnswer, sent_failure
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
+    COMMIT_OUTCOME_UNKNOWN,
     ConnectionClosedError,
     ErrorClass,
     InterfaceError,
@@ -19,7 +21,10 @@ from mnemic.errors import (
     ProtocolError,
     RollbackFailedError,
     ServerError,
+    SessionEndedError,
     SessionTerminatedError,
+    TransactionOutcomeUnknownError,
+    outcome_unknown,
     TransportError,
 )
 from mnemic.protocol.frames import encode_execute_mql
@@ -34,6 +39,7 @@ __all__ = [
     "RetryPolicy",
     "batch_texts",
     "begin_statement",
+    "commit_failure",
     "compile_batch",
     "reports_the_end",
     "transaction_not_active",
@@ -100,6 +106,10 @@ class RetryPolicy:
     def retries(self, error: BaseException) -> bool:
         """Whether a failure is one to run the transaction again for: a `RollbackFailedError` answers as the
         transaction's failure it holds, though the transaction that raised it runs nothing again."""
+        failure = error.failure if isinstance(error, RollbackFailedError) else error
+        if isinstance(failure, TransactionOutcomeUnknownError):
+            # Running the work again could apply it twice, whatever the class.
+            return False
         return isinstance(error, (ServerError, RollbackFailedError)) and error.error_class in self.error_classes
 
     def delay(self, attempt: int) -> float:
@@ -129,7 +139,17 @@ def reports_the_end(error: BaseException) -> bool:
     the statement was sent: a value refused for what it holds, or a misuse such as beginning a transaction twice, is
     the function's own failure, whatever became of the connection meanwhile.
     """
-    return isinstance(error, (TransportError, ProtocolError, SessionTerminatedError, ConnectionClosedError))
+    return isinstance(
+        error, (TransportError, ProtocolError, SessionTerminatedError, SessionEndedError, ConnectionClosedError)
+    )
+
+
+def commit_failure(error: ServerError, tx_id: uuid.UUID | None) -> ServerError:
+    """The failure of the `COMMIT` of the transaction `tx_id`, which its `BEGIN TRANSACTION` returned: one answered
+    `COMMIT_OUTCOME_UNKNOWN` is a `TransactionOutcomeUnknownError` naming the transaction, and any other is itself."""
+    if tx_id is None or isinstance(error, TransactionOutcomeUnknownError) or error.code != COMMIT_OUTCOME_UNKNOWN:
+        return error
+    return outcome_unknown(error.message, error.error_class, error.code, tx_id, error.session_state)
 
 
 class Rerun(enum.Enum):

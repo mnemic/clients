@@ -8,12 +8,13 @@ condition or a task on a future, and does its own reads and writes.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import struct
 import threading
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final, NoReturn
 
@@ -25,9 +26,14 @@ from mnemic.errors import (
     InterfaceError,
     MnemicError,
     RequestTimeoutError,
+    ServerError,
+    SessionTerminatedError,
+    answers_cancellation,
 )
+from mnemic.protocol.connect import FEATURES_READ, SessionParameter
 from mnemic.protocol.connection import ClientProtocol, ConnectionState
 from mnemic.protocol.events import (
+    ConnectRepeated,
     Answer,
     ConnectionClosed,
     Event,
@@ -47,7 +53,9 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     ResultKind,
+    SessionEnded,
     SessionTerminated,
+    StatementAnnotations,
     SubscriptionEnded,
     SubscriptionKind,
 )
@@ -145,6 +153,19 @@ class Outcome:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StatementAnswer:
+    """The answer to a statement, as `on_statement_answered` receives it."""
+
+    mql: str
+    """The statement's text."""
+    succeeded: bool
+    """Whether the server answered with rows or an acknowledgement, not with an error."""
+    annotations: Mapping[str, str | int | bool]
+    """The values the server's plugins set on the answer, by name, a plugin's namespace, a dot and a name; empty, never
+    missing, when the answer carried none."""
+
+
 class CancelReason(enum.Enum):
     """Why a request was cancelled, which decides what its cancellation is reported as."""
 
@@ -165,6 +186,7 @@ class PendingAnswer:
         "done",
         "events",
         "held",
+        "mql",
         "operation",
         "reason",
         "request_id",
@@ -177,6 +199,8 @@ class PendingAnswer:
 
     def __init__(self, request_id: int) -> None:
         self.request_id = request_id
+        self.mql: str | None = None
+        """The statement's text, of an ExecuteMql."""
         self.events: deque[Answer | Pong] = deque()
         self.held = 0
         """Bytes of rows queued unread since the request was cancelled, which its connection bounds."""
@@ -339,7 +363,11 @@ class Session:
         *,
         unread_limit: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
     ) -> None:
+        self._on_statement_answered = on_statement_answered
+        self._annotations: dict[int, Mapping[str, str | int | bool]] = {}
+        """The values of a StatementAnnotations, until the terminal frame right behind it."""
         self.unread_limit = unread_limit
         """Notifications a subscription holds unread before the transport stops reading for it."""
         self.unread_resume = unread_limit // 4
@@ -352,7 +380,7 @@ class Session:
         """When the transport last read bytes, on its clock; a pool skips its health check right after."""
         self.answers: dict[int, PendingAnswer] = {}
         self.closed: ConnectionClosed | None = None
-        self.terminated: SessionTerminated | None = None
+        self.terminated: SessionTerminated | SessionEnded | None = None
         self.abandoned: deque[int] = deque()
         """Answers a garbage-collected result no longer reads; appended from finalizers, so without a lock."""
         self._notify = notify
@@ -376,8 +404,11 @@ class Session:
         error = self.protocol.error
         raise ConnectionClosedError("The connection is closed.") from error
 
-    def connect(self, db_name: str, user: str, password: str) -> PendingAnswer:
-        return self._track(self.protocol.connect(db_name, user, password))
+    def connect(
+        self, db_name: str, user: str, password: str, parameters: Iterable[SessionParameter] = ()
+    ) -> PendingAnswer:
+        """A Connect that asks for every answer the client reads and gives the session `parameters` to start with."""
+        return self._track(self.protocol.connect(db_name, user, password, FEATURES_READ, parameters))
 
     def reset_session(self) -> PendingAnswer:
         return self._track(self.protocol.reset_session())
@@ -385,7 +416,9 @@ class Session:
     def execute(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
     ) -> PendingAnswer:
-        return self._track(self.protocol.execute(mql, parameters, options))
+        answer = self._track(self.protocol.execute(mql, parameters, options))
+        answer.mql = mql
+        return answer
 
     def subscribe(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
@@ -538,7 +571,15 @@ class Session:
                 waiter = self._ping_waiters.pop(event.echo, None)
                 if waiter is not None:
                     pongs.append((event.echo, waiter, event))
-            elif isinstance(event, SessionTerminated):
+            elif isinstance(event, StatementAnnotations):
+                self._annotations[event.request_id] = dict(event.annotations)
+            elif isinstance(event, ConnectRepeated):
+                # The Connect went again without what its server does not know: its answer is the second one's.
+                repeated = self.answers.pop(event.request_id, None)
+                if repeated is not None:
+                    repeated.request_id = event.repeated_as
+                    self.answers[event.repeated_as] = repeated
+            elif isinstance(event, (SessionTerminated, SessionEnded)):
                 self.terminated = event
             elif isinstance(event, ConnectionClosed):
                 self.closed = event
@@ -556,6 +597,7 @@ class Session:
             del self.answers[request_id]
             if isinstance(event, RequestFailed) and not event.written:
                 answer.unsent = True
+            self._report(answer, event)
         if not answer.abandoned:
             answer.events.append(event)
             if answer.reason is not None and isinstance(event, RowReceived):
@@ -567,6 +609,16 @@ class Session:
         elif answer.done and self._notify is not None:
             # Nobody reads an abandoned answer's events, but a transaction settling its statements waits for its end.
             self._notify(answer)
+
+    def _report(self, answer: PendingAnswer, event: Answer) -> None:
+        """Hand the application a statement's answer before its caller sees it end, and nothing for a request that is no
+        statement or whose connection ended before its answer. What the handler raises is dropped."""
+        annotations = self._annotations.pop(answer.request_id, None)
+        handler = self._on_statement_answered
+        if handler is None or answer.mql is None or isinstance(event, RequestFailed):
+            return
+        with contextlib.suppress(Exception):
+            handler(StatementAnswer(answer.mql, not isinstance(event, ErrorFrame), annotations or {}))
 
     def failure(self) -> MnemicError:
         """The error a request fails with once the connection closed under it, caused by how the connection ended."""
@@ -587,15 +639,20 @@ def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | 
 
 
 def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
-    """The exception an answer's failure is reported as: a cancellation its timeout caused is a timeout."""
-    if isinstance(event, ErrorFrame):
-        if answer.reason is CancelReason.TIMEOUT and event.error_class is ErrorClass.CANCELLATION:
-            return RequestTimeoutError(
-                event.message, error_class=event.error_class, code=event.code, session_state=event.session_state
-            )
-        return event.to_exception()
-    if isinstance(event, RequestFailed):
-        return event.error
+    """The exception an answer's failure is reported as: an error that answers the request's cancellation is one, never an
+    error to retry, and a cancellation its timeout caused is a timeout."""
+    if isinstance(event, (ErrorFrame, RequestFailed)):
+        error = event.to_exception() if isinstance(event, ErrorFrame) else event.error
+        if answer.reason is None or not isinstance(error, ServerError) or not answers_cancellation(error):
+            return error
+        kind = RequestTimeoutError if answer.reason is CancelReason.TIMEOUT else CancellationError
+        if isinstance(error, SessionTerminatedError) or (kind is CancellationError and isinstance(error, kind)):
+            return error
+        cancelled = kind(
+            error.message, error_class=ErrorClass.CANCELLATION, code=error.code, session_state=error.session_state
+        )
+        cancelled.__cause__ = error
+        return cancelled
     return InterfaceError(f"The answer {type(event).__name__} was not expected here.")
 
 

@@ -21,11 +21,13 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
+from mnemic.protocol.connect import SessionParameter
 from mnemic._client import (
+    StatementAnswer,
     RESET_UNANSWERED,
     CancelHandle,
     CancelReason,
@@ -68,6 +70,7 @@ from mnemic._transaction import (
     RetryPolicy,
     batch_texts,
     begin_statement,
+    commit_failure,
     compile_batch,
     holds_transaction,
     note_rollback,
@@ -543,12 +546,15 @@ class Transaction:
         answer, unregister = connection._send(COMMIT, None, None, None, None, via=self._lease)
         try:
             return connection._finish(answer, unregister)
-        except ServerError as error:
+        except ServerError as answered:
+            error = commit_failure(answered, self.tx_id)
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction.
             rollback_error = connection._end_transaction(via=self._lease)
             if rollback_error is not None:
                 raise RollbackFailedError(error, rollback_error) from None
+            if error is not answered:
+                raise error from None
             raise
         except BaseException:
             # Written, and the connection ended before its answer, it may have committed; kept from being written by
@@ -616,8 +622,10 @@ class Connection:
         heartbeat_interval = options.heartbeat_interval
         self._transport = transport
         self._address = address
+        self._session_parameters = tuple(options.session_parameters)
         self._session = Session(
-            unread_limit=options.max_unread_notifications, cancel_row_bytes=options.cancel_row_bytes
+            unread_limit=options.max_unread_notifications, cancel_row_bytes=options.cancel_row_bytes,
+            on_statement_answered=options.on_statement_answered
         )
         self._grace = options.cancel_grace
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
@@ -660,6 +668,8 @@ class Connection:
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
         max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
+        session_parameters: Iterable[SessionParameter] = (),
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
     ) -> Connection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -686,6 +696,8 @@ class Connection:
                 cancel_row_bytes,
                 max_unread_notifications,
                 connect_answer_timeout,
+                session_parameters,
+                on_statement_answered,
             )
         )
 
@@ -1285,7 +1297,9 @@ class Connection:
     def _authenticate(self, deadline: float | None) -> None:
         address = self._address
         with self._cond:
-            answer = self._session.connect(address.db_name, address.user or "", address.password or "")
+            answer = self._session.connect(
+                address.db_name, address.user or "", address.password or "", self._session_parameters
+            )
         self._flush()
         try:
             event = self._wait(answer, deadline)
@@ -1790,6 +1804,8 @@ def connect(
     cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
     max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
     connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
+    session_parameters: Iterable[SessionParameter] = (),
+    on_statement_answered: Callable[[StatementAnswer], None] | None = None,
 ) -> Connection:
     """Open a `Connection` from a `tcps://` or `tcp://` URL; see `Connection.connect`."""
     return Connection.connect(
@@ -1804,4 +1820,6 @@ def connect(
         cancel_row_bytes=cancel_row_bytes,
         max_unread_notifications=max_unread_notifications,
         connect_answer_timeout=connect_answer_timeout,
+        session_parameters=session_parameters,
+        on_statement_answered=on_statement_answered,
     )

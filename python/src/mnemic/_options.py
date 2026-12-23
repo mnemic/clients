@@ -10,11 +10,19 @@ request waits 5 seconds for its terminal frame and holds 1 MiB of row frames unt
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from mnemic.protocol.connect import SessionParameter, order_session_parameters
+from mnemic.protocol.frames import encode_connect
+from mnemic.protocol.framing import MAX_UNAUTHENTICATED_FRAME_LENGTH
+from mnemic.protocol.schema import fold_case
 from mnemic._tls import TlsOptions, trusted
 from mnemic._url import Address
+
+if TYPE_CHECKING:
+    from mnemic._client import StatementAnswer
 
 __all__ = [
     "DEFAULT_CANCEL_GRACE",
@@ -58,12 +66,16 @@ class ConnectOptions:
     cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES
     max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS
     connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT
+    session_parameters: Iterable[SessionParameter] = ()
+    """The session parameters every connection's session starts with, beside those the URL gives, which join them here."""
+    on_statement_answered: Callable[[StatementAnswer], None] | None = None
     _trust: TlsOptions = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # The URL's fingerprint and the options' trust meet here, once, before any connection opens: a refusal of the
         # conventions page's certificate fingerprints raises `ValueError` before a socket does.
         object.__setattr__(self, "_trust", trusted(self.tls, self.address.fingerprint) or TlsOptions())
+        object.__setattr__(self, "session_parameters", self._joined_parameters())
         if self.connect_timeout is not None and not self.connect_timeout > 0:
             raise ValueError("The connect timeout is a positive number of seconds, or None for no bound.")
         if self.connect_answer_timeout is not None and not self.connect_answer_timeout > 0:
@@ -74,6 +86,28 @@ class ConnectOptions:
             raise ValueError("The rows a cancelled request holds are a positive number of bytes.")
         if not self.max_unread_notifications > 0:
             raise ValueError("The unread notifications a subscription holds are a positive number.")
+
+    def _joined_parameters(self) -> tuple[SessionParameter, ...]:
+        """The options' session parameters and the URL's, refusing with `ValueError`, before a socket opens, a name both
+        give unless both give the same value and require it, and parameters that do not fit a Connect."""
+        given = order_session_parameters(self.session_parameters)
+        named = {fold_case(parameter.name): parameter for parameter in given}
+        address = self.address
+        for parameter in address.session_parameters:
+            other = named.setdefault(fold_case(parameter.name), parameter)
+            if other.optional or other.value != parameter.value:
+                raise ValueError(
+                    f"The URL and the options both give the session parameter {parameter.name!r}; give it the same value "
+                    "in both, required in both, or give it once."
+                )
+        parameters = order_session_parameters(named.values())
+        if parameters:
+            body = encode_connect(1, address.db_name, address.user or "", address.password or "", 0, parameters)
+            if len(body) + 1 > MAX_UNAUTHENTICATED_FRAME_LENGTH:
+                raise ValueError(
+                    "The session parameters do not fit the frame of a connect beside the database and the credentials."
+                )
+        return parameters
 
     @property
     def tls_options(self) -> TlsOptions:

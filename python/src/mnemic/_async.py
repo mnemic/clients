@@ -15,11 +15,13 @@ import ssl
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self, TypeVar
 
+from mnemic.protocol.connect import SessionParameter
 from mnemic._client import (
+    StatementAnswer,
     RESET_UNANSWERED,
     CancelHandle,
     CancelReason,
@@ -63,6 +65,7 @@ from mnemic._transaction import (
     RetryPolicy,
     batch_texts,
     begin_statement,
+    commit_failure,
     compile_batch,
     holds_transaction,
     note_rollback,
@@ -449,12 +452,15 @@ class AsyncTransaction:
             raise
         try:
             return await connection._finish(answer, unregister)
-        except ServerError as error:
+        except ServerError as answered:
+            error = commit_failure(answered, self.tx_id)
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction.
             rollback_error = await connection._end_transaction()
             if rollback_error is not None:
                 raise RollbackFailedError(error, rollback_error) from None
+            if error is not answered:
+                raise error from None
             raise
         except BaseException:
             # Written, and the connection ended, or the task stopped waiting, before its answer: it may have committed.
@@ -514,10 +520,12 @@ class AsyncConnection:
         self._protocol = protocol
         self._transport = transport
         self._address = address
+        self._session_parameters = tuple(options.session_parameters)
         self._session = Session(
             self._notify,
             unread_limit=options.max_unread_notifications,
             cancel_row_bytes=options.cancel_row_bytes,
+            on_statement_answered=options.on_statement_answered,
         )
         self._grace = options.cancel_grace
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
@@ -546,6 +554,8 @@ class AsyncConnection:
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
         max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
+        session_parameters: Iterable[SessionParameter] = (),
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
     ) -> AsyncConnection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -564,6 +574,8 @@ class AsyncConnection:
                 cancel_row_bytes,
                 max_unread_notifications,
                 connect_answer_timeout,
+                session_parameters,
+                on_statement_answered,
             )
         )
 
@@ -1105,7 +1117,9 @@ class AsyncConnection:
 
     async def _authenticate(self) -> None:
         address = self._address
-        answer = self._session.connect(address.db_name, address.user or "", address.password or "")
+        answer = self._session.connect(
+            address.db_name, address.user or "", address.password or "", self._session_parameters
+        )
         self._flush()
         event = await self._wait(answer)
         if not isinstance(event, ConnectOk):

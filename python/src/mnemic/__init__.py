@@ -15,6 +15,8 @@ Python 3.14 turns each interpolation into a parameter.
 
 from __future__ import annotations
 
+from mnemic._client import StatementAnswer
+from mnemic.protocol.connect import SessionParameter
 from mnemic._async import AsyncConnection, AsyncRows, AsyncSubscription, AsyncTransaction
 from mnemic._async_pool import AsyncConnectionPool, AsyncLease
 from mnemic._client import CancelHandle, Outcome, OutcomeKind
@@ -43,8 +45,10 @@ from mnemic.errors import (
     ResourcePressureError,
     RollbackFailedError,
     ServerError,
+    SessionEndedError,
     SessionTerminatedError,
     StructuralCorruptionError,
+    TransactionOutcomeUnknownError,
     TransientError,
     TransportError,
     UserError,
@@ -108,14 +112,18 @@ __all__ = [
     "Row",
     "Rows",
     "ServerError",
+    "SessionEndedError",
+    "SessionParameter",
     "SessionState",
     "SessionTerminatedError",
+    "StatementAnswer",
     "StructuralCorruptionError",
     "Subscription",
     "SubscriptionKind",
     "TimeOnly",
     "TlsOptions",
     "Transaction",
+    "TransactionOutcomeUnknownError",
     "TransientError",
     "TransportError",
     "Typed",

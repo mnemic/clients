@@ -72,12 +72,31 @@ export interface ConnectOptions {
    * required in both.
    */
   readonly sessionParameters?: readonly SessionParameter[];
+  /**
+   * Receives each statement's answer as the client reads it, before its caller sees it, with the values the server's plugins set on
+   * it. A transaction's, a batch's and a subscription's own statements are among them; a statement whose connection ended before its
+   * answer is not. What it throws, or rejects with, is dropped.
+   */
+  readonly onStatementAnswered?: (answer: StatementAnswer) => void;
   /** Spans and metrics, when `@opentelemetry/api` is installed or given; see `TelemetryOptions`. */
   readonly telemetry?: TelemetryOptions;
   /** Aborts opening the connection. */
   readonly signal?: AbortSignal;
   /** Opens the byte stream; the runtime's own transport by default. */
   readonly transport?: TransportFactory;
+}
+
+/** The answer to a statement, as `onStatementAnswered` receives it. */
+export interface StatementAnswer {
+  /** The statement's text. */
+  readonly mql: string;
+  /** Whether the server answered with rows or an acknowledgement, not with an error. */
+  readonly succeeded: boolean;
+  /**
+   * The values the server's plugins set on the answer, by name, a plugin's namespace, a dot and a name; empty when it carried none.
+   * An `INT64` is a `bigint`.
+   */
+  readonly annotations: ReadonlyMap<string, string | bigint | boolean>;
 }
 
 const DEFAULT_CONNECT_TIMEOUT = 5_000;
@@ -123,6 +142,10 @@ export interface Delivery {
 
 /** One request awaiting its answer. */
 interface Pending {
+  /** The statement's text, or `null` for a Connect or ResetSession. */
+  readonly mql: string | null;
+  /** The values of the answer's StatementAnnotations, which its terminal frame follows. */
+  annotations: ReadonlyMap<string, string | bigint | boolean>;
   readonly sink: RequestSink;
   readonly signal: AbortSignal | undefined;
   onAbort: (() => void) | null;
@@ -154,6 +177,7 @@ export interface ConnectionSettings {
   readonly cancelledRowsLimit: number;
   readonly heartbeatInterval: number;
   readonly cancellationGrace: number;
+  readonly onStatementAnswered: ((answer: StatementAnswer) => unknown) | null;
   readonly transport: TransportFactory;
   /** The instruments every connection of these settings reports to, once found. */
   readonly telemetry: Promise<Telemetry | null>;
@@ -205,6 +229,7 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     cancelledRowsLimit,
     heartbeatInterval,
     cancellationGrace,
+    onStatementAnswered: options.onStatementAnswered ?? null,
     transport: options.transport ?? defaults.transport,
     telemetry: resolveTelemetry(options.telemetry, defaults.loadTelemetry),
   };
@@ -727,6 +752,8 @@ export class Connection implements AsyncDisposable {
       delivery.state = 'sent';
     }
     const pending: Pending = {
+      mql,
+      annotations: NO_ANNOTATIONS,
       sink,
       signal,
       onAbort: null,
@@ -1008,6 +1035,7 @@ export class Connection implements AsyncDisposable {
           if (pending === undefined) {
             break;
           }
+          this.#report(pending, true);
           // The core decides by the cancellation table whether the answer is the cancellation; rows a statement that completed
           // returned are its result.
           if (event.cancelled && pending.cancelReason !== null) {
@@ -1027,6 +1055,7 @@ export class Connection implements AsyncDisposable {
         case 'mqlOk': {
           // An MqlOk is the statement's result, a cancel or not: a write that completed is never reported cancelled.
           const pending = this.#settle(event.requestId);
+          this.#report(pending, true);
           pending?.operation?.end(null);
           pending?.sink.onOk(event.frame);
           break;
@@ -1034,6 +1063,7 @@ export class Connection implements AsyncDisposable {
         case 'error': {
           const { frame } = event;
           const pending = this.#settle(event.requestId);
+          this.#report(pending, false);
           const error = new MnemicError(frame.message, frame.errorClass, frame.code, frame.sessionState);
           pending?.operation?.end(error);
           pending?.sink.onFail(event.cancelled && pending.cancelReason !== null ? pending.cancelReason : error);
@@ -1069,8 +1099,13 @@ export class Connection implements AsyncDisposable {
           }
           break;
         }
-        case 'statementAnnotations':
+        case 'statementAnnotations': {
+          const pending = this.#requests.get(event.requestId);
+          if (pending !== undefined) {
+            pending.annotations = new Map(event.frame.annotations.map(({ name, value }) => [name, value]));
+          }
           break;
+        }
         case 'sessionTerminated':
         case 'sessionEnded':
           this.#failure ??= event.error;
@@ -1110,6 +1145,23 @@ export class Connection implements AsyncDisposable {
     }
   }
 
+  /** Hands the application a statement's answer before its caller sees it end, and nothing for a Connect or ResetSession. */
+  #report(pending: Pending | undefined, succeeded: boolean): void {
+    const handler = this.#settings.onStatementAnswered;
+    if (handler === null || pending === undefined || pending.mql === null) {
+      return;
+    }
+    try {
+      const returned = handler({ mql: pending.mql, succeeded, annotations: pending.annotations });
+      if (returned instanceof Promise) {
+        // An async handler's rejection is dropped as what a handler throws is, rather than left unhandled.
+        returned.catch(() => undefined);
+      }
+    } catch {
+      // Nothing a handler throws fails the answer it was told of.
+    }
+  }
+
   #settle(requestId: number): Pending | undefined {
     const pending = this.#requests.get(requestId);
     if (pending === undefined) {
@@ -1130,6 +1182,8 @@ export class Connection implements AsyncDisposable {
   }
 }
 
+const NO_ANNOTATIONS: ReadonlyMap<string, string | bigint | boolean> = new Map();
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -1137,6 +1191,8 @@ function asError(error: unknown): Error {
 /** The record of a Connect or ResetSession, which settles on its Ok or fails on its Error. */
 function controlRequest(resolve: (value: undefined) => void, reject: (error: Error) => void): Pending {
   return {
+    mql: null,
+    annotations: NO_ANNOTATIONS,
     sink: { onSchema: () => undefined, onRow: () => undefined, onEnd: () => undefined, onOk: () => undefined, onFail: reject },
     signal: undefined,
     onAbort: null,

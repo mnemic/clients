@@ -2,14 +2,21 @@
 // What a connection asks its server for and gives it: session parameters from the URL and the options, the features whose answers
 // it reads, and what it makes of those answers.
 import { describe, expect, it } from 'vitest';
-import { connect, createClient, MnemicSessionEndedError, type ConnectOptions, type SessionParameter } from '../../src/index.ts';
+import {
+  connect,
+  createClient,
+  MnemicSessionEndedError,
+  type ConnectOptions,
+  type SessionParameter,
+  type StatementAnswer,
+} from '../../src/index.ts';
 import { FEATURES_READ } from '../../src/protocol/connect.ts';
 import { buildConnect, framePayload } from '../../src/protocol/client-frames.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import { FakeEngine, type Answer } from '../support/fake-engine.ts';
 import { requestIdOf, type FakeServer } from '../support/fake-server.ts';
 import { toHex } from '../support/kit.ts';
-import { errorBody } from '../support/server-frames.ts';
+import { errorBody, ID_SCHEMA, resultEnd, resultSchema, statementAnnotations } from '../support/server-frames.ts';
 
 const URL_TEXT = 'tcp://sa:secret@fake:5150/kit';
 
@@ -145,5 +152,80 @@ describe('the end a server plugin asked for', () => {
     expect(runs).toBe(met === 'BEGIN TRANSACTION' ? 1 : 2);
     expect(engines.map((engine) => engine.texts.at(-1))).toEqual([met, 'COMMIT']);
     await client.close();
+  });
+});
+
+describe('statement answers', () => {
+  /** Each answer a handler is told of, as text, a handler that fails each time in one way or the other. */
+  function recording(): { readonly seen: string[]; readonly onStatementAnswered: (answer: StatementAnswer) => void } {
+    const seen: string[] = [];
+    return {
+      seen,
+      onStatementAnswered: ({ mql, succeeded, annotations }) => {
+        seen.push([mql, succeeded, ...[...annotations].map(([name, value]) => `${name}=${String(value)}`)].join(' '));
+        if (seen.length % 2 === 0) {
+          throw new Error('the handler failed');
+        }
+        return Promise.reject(new Error('the handler failed later')) as unknown as undefined;
+      },
+    };
+  }
+
+  it('reach the application with their values before the caller sees them end', async () => {
+    const { seen, onStatementAnswered } = recording();
+    const { engine, options } = serving({ onStatementAnswered });
+    engine.script = (mql) => {
+      const { requestId } = engine.statements.at(-1)!;
+      const annotate = (): void => {
+        engine.server.send(Opcode.StatementAnnotations, statementAnnotations(requestId, mql));
+      };
+      if (mql.startsWith('FROM')) {
+        engine.server.send(Opcode.ResultSchema, resultSchema(requestId, ID_SCHEMA));
+        annotate();
+        engine.server.send(Opcode.ResultEnd, resultEnd(requestId));
+        return { kind: 'hold' };
+      }
+      if (mql === 'INSERT 2') {
+        annotate();
+        return { kind: 'error', errorClass: 'User', code: 'UNIQUE_VIOLATION' };
+      }
+      return undefined;
+    };
+    const db = await connect(URL_TEXT, options);
+    await db.query('FROM [A].[B]').all();
+    expect(seen).toEqual(['FROM [A].[B] true kit.note=FROM [A].[B]']);
+    await db.execute('INSERT 1');
+    expect(seen.at(-1)).toBe('INSERT 1 true');
+    await expect(db.execute('INSERT 2')).rejects.toMatchObject({ code: 'UNIQUE_VIOLATION' });
+    expect(seen.at(-1)).toBe('INSERT 2 false kit.note=INSERT 2');
+    await db.close();
+  });
+
+  it('are told once for every statement the client sends, and never for a reset, one never sent or one never answered', async () => {
+    const { seen, onStatementAnswered } = recording();
+    const { engine, options } = serving({ onStatementAnswered });
+    engine.script = (mql) =>
+      mql === 'FAIL' ? { kind: 'error', errorClass: 'User', code: 'X' } : mql === 'DROP' ? { kind: 'close' } : undefined;
+    const db = await connect(URL_TEXT, options);
+    await db.transaction((transaction) => transaction.execute('INSERT'));
+    await expect(db.batch(['UPDATE', 'FAIL'])).rejects.toThrow();
+    const subscription = await db.subscribe('SUBSCRIBE TO [A].[B]');
+    await subscription.unsubscribe();
+    await db.reset();
+    await expect(db.execute('NEVER', undefined, { signal: AbortSignal.abort() })).rejects.toThrow();
+    await expect(db.execute('DROP')).rejects.toThrow();
+    await expect(db.execute('AFTER')).rejects.toThrow();
+    expect(seen).toEqual([
+      'BEGIN TRANSACTION true',
+      'INSERT true',
+      'COMMIT true',
+      'BEGIN TRANSACTION true',
+      'UPDATE true',
+      'FAIL false',
+      'ROLLBACK true',
+      'SUBSCRIBE TO [A].[B] true',
+      'UNSUBSCRIBE @subscriptionId true',
+    ]);
+    await db.close();
   });
 });

@@ -118,6 +118,13 @@ class _Session:
             except OSError:
                 self.ended.set()
 
+    def end(self) -> None:
+        """End the connection. It is shut down first: closing a socket the reader is still reading on Linux leaves the
+        connection open until that read returns, so the client would never see it end."""
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
     # The reader
 
     def read(self) -> None:
@@ -227,7 +234,7 @@ class _Session:
                 self.aborted = True
             return True
         if command == "CLOSE":
-            self.sock.close()
+            self.end()
             return False
         if command == "HANG":
             self.ended.wait()
@@ -253,7 +260,7 @@ class _Session:
             elif command == "COMMIT" and self.engine.doubt_commits:
                 self._error(request_id, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN", "The outcome is not known.")
             elif command == "COMMIT" and self.engine.lose_commits:
-                self.sock.close()
+                self.end()
                 return False
             elif command == "COMMIT" and self.engine.terminate_commits:
                 with self.engine.lock:
@@ -269,9 +276,7 @@ class _Session:
             elif command == "ROLLBACK" and self.engine.terminate_rollbacks:
                 return self._terminate()
             elif command == "ROLLBACK" and self.engine.end_rollbacks:
-                with contextlib.suppress(OSError):
-                    self.sock.shutdown(socket.SHUT_RDWR)
-                self.sock.close()
+                self.end()
                 return False
             elif command == "ROLLBACK" and self.engine.fail_rollbacks is not None:
                 self.state |= 0x01
@@ -476,9 +481,7 @@ class FakeEngine:
         with self.lock:
             sessions = list(self._sessions)
         for session in sessions:
-            with contextlib.suppress(OSError):
-                session.sock.shutdown(socket.SHUT_RDWR)
-            session.sock.close()
+            session.end()
 
     def drop_before_the_next_write(self, connection: Connection) -> None:
         """End every connection from the server's side, and have `connection` read that end after it queued its next

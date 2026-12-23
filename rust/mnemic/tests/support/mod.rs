@@ -221,6 +221,17 @@ impl Peer {
         self.send_raw(&terminated());
     }
 
+    /// A `StatementAnnotations` of one text value, `kit.note`.
+    pub fn annotated(&mut self, id: u32, note: &str) {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&[1, 8]);
+        body.extend_from_slice(b"kit.note");
+        body.push(1);
+        body.extend_from_slice(&u32::try_from(note.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(note.as_bytes());
+        self.send(0xA6, &body);
+    }
+
     /// The server's `SessionEnded`, for the reason `MAINTENANCE`.
     pub fn end_session(&mut self) {
         let mut body = vec![11];
@@ -330,10 +341,15 @@ impl Peer {
     pub fn accept_reset(&mut self) -> u32 {
         let body = self.expect(RESET);
         let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        self.reset_ok(id);
+        id
+    }
+
+    /// The Reset-Ok of schema level 1.
+    pub fn reset_ok(&mut self, id: u32) {
         let mut ok = id.to_le_bytes().to_vec();
         ok.extend_from_slice(&1i32.to_le_bytes());
         self.send(0x80, &ok);
-        id
     }
 
     /// Answers rows of the orders schema and their end.

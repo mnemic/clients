@@ -6,19 +6,21 @@
 //! how it ends, and how the core's failures become errors. A transport reads and writes the bytes, keeps the clock
 //! and wakes the callers this reports.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use mnemic_protocol::{
-    Cancel, CommandError, Connect, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param, Parameter, Phase,
-    RequestOptions, ResetOk, ResultEnd, ResultSchema, Row as CoreRow, ServerError, SessionState, Value,
+    AnnotationValue, Cancel, CommandError, Connect, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param,
+    Parameter, Phase, RequestOptions, ResetOk, ResultEnd, ResultSchema, Row as CoreRow, ServerError, SessionState,
+    Value,
 };
 
 use crate::config::Config;
 use crate::error::{CancelReason, Cancelled, ConnectionError, Error, ProtocolFault, RequestOutcome, Result};
 use crate::notification::Notification;
+use crate::outcome::{AnswerHandler, StatementAnswer};
 use crate::transaction::Shared as Watch;
 
 /// The terminal answer of a request.
@@ -63,6 +65,11 @@ struct Slot {
     /// The record of the transaction the request is a statement of, which learns how the statement failed as its
     /// answer is read, whether or not anyone reads the answer (`conventions.md#retrying-transactions`).
     watch: Option<Watch>,
+    /// The statement's text, until its answer is reported; none for a `Connect` or a `ResetSession`, and without a
+    /// handler to report to.
+    mql: Option<String>,
+    /// The values the server's plugins set on the answer, which its terminal frame follows.
+    annotations: BTreeMap<String, AnnotationValue>,
 }
 
 /// How a subscription ended: by the application, quietly, or by the server or the connection, with an error read
@@ -124,6 +131,8 @@ pub(crate) struct Session {
     unwritten: HashSet<u32>,
     /// The `Connect` the core sent again without what its server does not know, and the one its caller awaits.
     repeated: Option<(u32, u32)>,
+    /// What receives each statement's answer.
+    handler: Option<AnswerHandler>,
 }
 
 fn outcome(written: bool) -> RequestOutcome {
@@ -160,6 +169,7 @@ impl Session {
             idle_waker: None,
             unwritten: HashSet::new(),
             repeated: None,
+            handler: config.statement_answered.clone(),
         }
     }
 
@@ -355,7 +365,8 @@ impl Session {
         let timeout = timeout.map(|t| (now.checked_add(t).unwrap_or(now + Duration::from_secs(86_400 * 365)), t));
         self.timers_changed |= timeout.is_some();
         let paused = self.is_paused();
-        self.slots.insert(id, Slot { timeout, ..slot });
+        let mql = self.handler.is_some().then(|| request.mql.clone());
+        self.slots.insert(id, Slot { timeout, mql, ..slot });
         // A request awaiting its answer makes the connection read past a full subscription.
         if paused && !self.is_paused() {
             self.resume = true;
@@ -713,6 +724,16 @@ impl Session {
         self.wake(id);
     }
 
+    /// Hands the application a statement's answer before its caller sees it end.
+    fn report(&mut self, id: u32, succeeded: bool) {
+        if let Some(handler) = &self.handler
+            && let Some(slot) = self.slots.get_mut(&id)
+            && let Some(mql) = slot.mql.take()
+        {
+            handler.call(&StatementAnswer { mql, succeeded, annotations: std::mem::take(&mut slot.annotations) });
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn dispatch(&mut self, now: Instant) {
         while let Some(event) = self.core.poll_event() {
@@ -758,8 +779,14 @@ impl Session {
                         }
                     }
                 }
+                Event::Annotations(annotated) => {
+                    if let Some(slot) = self.slots.get_mut(&annotated.request_id) {
+                        slot.annotations = annotated.annotations.into_iter().collect();
+                    }
+                }
                 Event::ResultEnd { end, cancelled } => {
                     let id = end.request_id;
+                    self.report(id, true);
                     if let Some(slot) = self.slots.get_mut(&id) {
                         if cancelled {
                             let error = Error::Cancelled(Cancelled {
@@ -780,11 +807,13 @@ impl Session {
                     }
                 }
                 Event::MqlOk(ok) => {
+                    self.report(ok.request_id, true);
                     self.answered(&ok, now);
                     self.settle(ok.request_id, Ok(Terminal::Ok(ok)));
                 }
                 Event::Error { frame, cancelled } => {
                     let id = frame.request_id;
+                    self.report(id, false);
                     let error = if cancelled {
                         let reason = self.slots.get(&id).and_then(|s| s.reason).unwrap_or(CancelReason::Abandoned);
                         Error::Cancelled(Cancelled {
@@ -846,8 +875,7 @@ impl Session {
                 }
                 // The connection's end fails its requests through RequestFailed and its subscriptions through
                 // RouteDropped; the schema level is the core's.
-                Event::Annotations(_)
-                | Event::SessionTerminated(_)
+                Event::SessionTerminated(_)
                 | Event::SessionEnded(_)
                 | Event::Faulted(_)
                 | Event::Closed(_)

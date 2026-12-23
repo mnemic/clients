@@ -12,6 +12,7 @@ use mnemic_protocol::{Connect, Connection as Core, SessionParameter, order_sessi
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
+use crate::outcome::{AnswerHandler, StatementAnswer};
 use crate::telemetry::Telemetry;
 
 /// The port a server listens on unless its operator chose another.
@@ -208,6 +209,7 @@ pub struct Config {
     pub(crate) row_buffer_bytes: usize,
     pub(crate) subscription_buffer: usize,
     pub(crate) telemetry: Option<Arc<dyn Telemetry>>,
+    pub(crate) statement_answered: Option<AnswerHandler>,
 }
 
 impl fmt::Debug for Config {
@@ -233,6 +235,7 @@ impl fmt::Debug for Config {
             .field("row_buffer_bytes", &self.row_buffer_bytes)
             .field("subscription_buffer", &self.subscription_buffer)
             .field("telemetry", &self.telemetry.as_ref().map(|_| "<set>"))
+            .field("statement_answered", &self.statement_answered.as_ref().map(|_| "<set>"))
             .finish()
     }
 }
@@ -459,6 +462,7 @@ impl Config {
             row_buffer_bytes: DEFAULT_ROW_BUFFER_BYTES,
             subscription_buffer: DEFAULT_SUBSCRIPTION_BUFFER,
             telemetry: None,
+            statement_answered: None,
         })
     }
 
@@ -684,6 +688,16 @@ impl Config {
     #[must_use]
     pub fn telemetry(&self) -> Option<&Arc<dyn Telemetry>> {
         self.telemetry.as_ref()
+    }
+
+    /// Hands `handler` each statement's answer as the connection reads it, before its caller sees it end, with the values
+    /// the server's plugins set on it. The statements a transaction, a batch and a subscription send are among them; one
+    /// whose connection ended before its answer is not. The connections of a pool call it side by side, each where it
+    /// reads, so it returns at once and never uses the connection, which waits for it. What it panics with is dropped.
+    #[must_use]
+    pub fn with_statement_answered(mut self, handler: impl Fn(&StatementAnswer) + Send + Sync + 'static) -> Self {
+        self.statement_answered = Some(AnswerHandler(Arc::new(handler)));
+        self
     }
 
     /// Refuses, before any socket opens, what the connection could not do as asked.

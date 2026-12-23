@@ -6,6 +6,7 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mnemic::blocking::{Connection, Pool};
@@ -13,7 +14,7 @@ use mnemic::protocol::{Connect, Features, connect_body};
 use mnemic::{
     CancelReason, Config, Error, ErrorClass, PoolConfig, RetryPolicy, SessionParameter, Statement, TransactionOptions,
 };
-use support::{CANCEL, CONNECT, CONNECT_WITH_SESSION_PARAMETERS, EXECUTE, Peer, serve, serve_each};
+use support::{CANCEL, CONNECT, CONNECT_WITH_SESSION_PARAMETERS, EXECUTE, Peer, RESET, serve, serve_each};
 
 const USER: u8 = 0;
 const TRANSIENT: u8 = 1;
@@ -132,6 +133,7 @@ fn a_session_a_plugin_ended_names_its_reason_for_the_statement_it_met_and_every_
         assert!(failure.is_retryable());
     }
     assert!(!conn.is_open());
+    drop(conn);
     server.join().unwrap();
 }
 
@@ -175,4 +177,91 @@ fn a_transaction_runs_again_on_a_new_connection_where_a_session_a_plugin_ended_m
         pool.close();
         server.join().unwrap();
     }
+}
+
+// Statement answers
+
+/// A handler that records each answer it is told of, as text, and then panics.
+fn recording(config: &Config) -> (Config, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&seen);
+    let config = config.clone().with_statement_answered(move |answer| {
+        let values: Vec<_> = answer.annotations.iter().map(|(name, value)| format!(" {name}={value:?}")).collect();
+        told.lock().unwrap().push(format!("{} {}{}", answer.mql, answer.succeeded, values.concat()));
+        std::panic::resume_unwind(Box::new("the handler failed"));
+    });
+    (config, seen)
+}
+
+#[test]
+fn a_statements_answer_reaches_the_application_with_its_values_before_its_caller_sees_it_end() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let (id, _) = peer.statement();
+        peer.schema(id);
+        peer.annotated(id, "rows");
+        peer.end(id, false);
+        let (id, _) = peer.statement();
+        peer.mql_ok(id, Some(1));
+        let (id, _) = peer.statement();
+        peer.annotated(id, "refused");
+        peer.error(id, USER, "UNIQUE_VIOLATION");
+        peer.drain();
+    });
+    let (config, seen) = recording(&config(&url));
+    let conn = Connection::connect_with(&config).unwrap();
+    conn.execute("FROM [A].[B]").unwrap();
+    assert_eq!(*seen.lock().unwrap(), [r#"FROM [A].[B] true kit.note=Text("rows")"#]);
+    conn.execute("INSERT 1").unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap(), "INSERT 1 true");
+    conn.execute("INSERT 2").unwrap_err();
+    assert_eq!(seen.lock().unwrap().last().unwrap(), r#"INSERT 2 false kit.note=Text("refused")"#);
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn every_statement_the_client_sends_is_told_once_and_never_a_reset_one_never_sent_or_one_never_answered() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        while let Some((opcode, body)) = peer.read() {
+            if opcode == RESET {
+                peer.reset_ok(u32::from_le_bytes(body[..4].try_into().unwrap()));
+                continue;
+            }
+            let (id, mql) = support::statement_of(&body);
+            match mql.split(' ').next().unwrap() {
+                "BEGIN" => peer.begun(id),
+                "FAIL" => peer.error_state(id, 0x01, USER, "X"),
+                "SUBSCRIBE" => peer.subscribed(id, "sub_1", 1),
+                "UPDATE" => peer.mql_ok_state(id, 0x01, Some(1)),
+                "DROP" => return,
+                _ => peer.mql_ok(id, None),
+            }
+        }
+    });
+    let (config, seen) = recording(&config(&url));
+    let conn = Connection::connect_with(&config).unwrap();
+    conn.transaction(TransactionOptions::default(), |tx| tx.execute("UPDATE 1")).unwrap();
+    conn.batch(["UPDATE 2", "FAIL"]).unwrap_err();
+    conn.subscribe("SUBSCRIBE TO [A].[B]").unwrap().unsubscribe().unwrap();
+    conn.reset().unwrap();
+    conn.execute(Statement::new("NEVER").with_page(0, 0)).unwrap_err();
+    conn.execute("DROP").unwrap_err();
+    conn.execute("AFTER").unwrap_err();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "BEGIN TRANSACTION true",
+            "UPDATE 1 true",
+            "COMMIT true",
+            "BEGIN TRANSACTION true",
+            "UPDATE 2 true",
+            "FAIL false",
+            "ROLLBACK true",
+            "SUBSCRIBE TO [A].[B] true",
+            "UNSUBSCRIBE @subscription true",
+        ]
+    );
+    server.join().unwrap();
 }

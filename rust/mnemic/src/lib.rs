@@ -75,7 +75,7 @@ pub use crate::error::{
     RequestOutcome, Result, RollbackFailed,
 };
 pub use crate::notification::{Change, Notification, PluginEvent};
-pub use crate::outcome::{Outcome, OutcomeKind};
+pub use crate::outcome::{Outcome, OutcomeKind, StatementAnswer};
 pub use crate::pool_state::{
     DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_EVICTION_INTERVAL, DEFAULT_HEALTH_CHECK_BYPASS, DEFAULT_HEALTH_CHECK_TIMEOUT,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_POOL_SIZE, DEFAULT_RESET_TIMEOUT, PoolConfig,
@@ -88,9 +88,9 @@ pub use crate::typed::{__derive, Collection, FromObject, FromRow, Meta};
 pub use mnemic_macros::{FromObject, FromRow, mql};
 pub use mnemic_protocol as protocol;
 pub use mnemic_protocol::{
-    ChangeType, DateOnly, DateTime, Decimal, ErrorClass, FaultCategory, Field, Key, Object, Param, PinnedReference,
-    ResultSchema, ServerError, SessionParameter, SessionState, SubscriptionKind, SubscriptionRef, TimeOnly, Type, Uuid,
-    Value,
+    AnnotationValue, ChangeType, DateOnly, DateTime, Decimal, ErrorClass, FaultCategory, Field, Key, Object, Param,
+    PinnedReference, ResultSchema, ServerError, SessionParameter, SessionState, SubscriptionKind, SubscriptionRef,
+    TimeOnly, Type, Uuid, Value,
 };
 
 /// The client's release, the version of its instrumentation scope.

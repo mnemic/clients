@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Transactions and batches over one connection, as the requests page prescribes: statements only behind a successful BEGIN,
 // COMMIT only once every statement succeeded, and on the first failure cancel what is unanswered and roll back.
-import { MnemicConnectionError, MnemicError, MnemicProtocolError, refusedWithoutEnding, type ErrorClass } from '../errors.ts';
+import {
+  MnemicConnectionError,
+  MnemicError,
+  MnemicProtocolError,
+  MnemicSessionEndedError,
+  refusedWithoutEnding,
+  type ErrorClass,
+} from '../errors.ts';
 import { SessionState } from '../protocol/constants.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf } from './abort.ts';
@@ -101,12 +108,13 @@ export function isRetryableError(error: unknown): boolean {
 
 /**
  * Whether a failure is the end of the session: the connection failed, faulted or ended, or the server ended the session with a
- * SessionTerminated notice; a refusal on a connection that has not ended, or on a client the application closed, is none.
+ * SessionTerminated or SessionEnded notice; a refusal on a connection that has not ended, or on a client the application closed, is none.
  */
 function endedTheSession(error: unknown): boolean {
   return (
     (error instanceof MnemicConnectionError && !refusedWithoutEnding(error)) ||
     error instanceof MnemicProtocolError ||
+    error instanceof MnemicSessionEndedError ||
     (error instanceof MnemicError && error.sessionState === null && error.code === 'SESSION_TERMINATED')
   );
 }

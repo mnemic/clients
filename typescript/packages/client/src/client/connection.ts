@@ -284,6 +284,7 @@ export async function openConnection(settings: ConnectionSettings, signal?: Abor
         dbName: target.database,
         user: settings.user,
         password: settings.password,
+        features: FEATURES_READ,
         parameters: settings.sessionParameters,
       },
       combined,
@@ -1049,7 +1050,9 @@ export class Connection implements AsyncDisposable {
             pending.delivery.state = withdrawn ? 'refused' : 'ended';
           }
           pending?.operation?.end(failure, withdrawn);
-          pending?.sink.onFail(failure);
+          // The notice that ends a session fails a cancelled request as its cancellation: the session never ran it to an outcome.
+          const stopped = event.error instanceof MnemicError ? pending?.cancelReason : null;
+          pending?.sink.onFail(stopped ?? failure);
           break;
         }
         case 'pong': {

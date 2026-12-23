@@ -5,6 +5,7 @@ import { scanTokens } from '../../src/client/brackets.ts';
 import type { ErrorClass } from '../../src/errors.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import type { Frame } from '../../src/protocol/framer.ts';
+import { guidFromBytes } from '../../src/protocol/guid.ts';
 import { decodeStrictUtf8 } from '../../src/protocol/utf8.ts';
 import { FakeServer, requestIdOf } from './fake-server.ts';
 import {
@@ -17,6 +18,7 @@ import {
   resultEnd,
   resultSchema,
   row,
+  sessionEnded,
   sessionTerminated,
 } from './server-frames.ts';
 
@@ -28,7 +30,9 @@ export type Answer =
   | { readonly kind: 'hold' }
   | { readonly kind: 'close' }
   /** The server ends the session: SessionTerminated, then the end of the stream. */
-  | { readonly kind: 'terminate' };
+  | { readonly kind: 'terminate' }
+  /** A server plugin ends the session: SessionEnded, then the end of the stream. */
+  | { readonly kind: 'end' };
 
 export interface Received {
   readonly requestId: number;
@@ -37,11 +41,18 @@ export interface Received {
 
 export const TX_ID = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
 
+/** The flags of an ExecuteMql payload, the transaction it names, or null, and where its text begins. */
+export function flagsOf(payload: Uint8Array): { readonly flags: number; readonly txId: string | null; readonly mqlAt: number } {
+  const flags = payload[4] ?? 0;
+  const at = (flags & 0x04) !== 0 ? 13 : 5;
+  const named = (flags & 0x10) !== 0;
+  return { flags, txId: named ? guidFromBytes(payload.subarray(at, at + 16)) : null, mqlAt: named ? at + 16 : at };
+}
+
 /** The statement text of an ExecuteMql payload. */
 export function mqlOf(payload: Uint8Array): string {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const flags = payload[4] ?? 0;
-  const at = (flags & 0x04) !== 0 ? 13 : 5;
+  const { mqlAt: at } = flagsOf(payload);
   const length = view.getInt32(at, true);
   return decodeStrictUtf8(payload.subarray(at + 4, at + 4 + length), 'mql');
 }
@@ -78,6 +89,7 @@ export class FakeEngine {
   #onFrame(frame: Frame, server: FakeServer): void {
     switch (frame.opcode) {
       case Opcode.Connect:
+      case Opcode.ConnectWithSessionParameters:
         server.send(Opcode.Ok, connectOk(requestIdOf(frame.payload), 1, '1.0.0-test'));
         return;
       case Opcode.Ping:
@@ -128,6 +140,10 @@ export class FakeEngine {
         return;
       case 'terminate':
         server.send(Opcode.SessionTerminated, sessionTerminated('The session was terminated: the server is stopping.'));
+        server.end();
+        return;
+      case 'end':
+        server.send(Opcode.SessionEnded, sessionEnded());
         server.end();
         return;
       case 'error':

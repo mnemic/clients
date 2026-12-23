@@ -2,32 +2,26 @@
 // What a connection asks its server for and gives it: session parameters from the URL and the options, the features whose answers
 // it reads, and what it makes of those answers.
 import { describe, expect, it } from 'vitest';
-import { connect, createClient, type ConnectOptions, type SessionParameter } from '../../src/index.ts';
+import { connect, createClient, MnemicSessionEndedError, type ConnectOptions, type SessionParameter } from '../../src/index.ts';
+import { FEATURES_READ } from '../../src/protocol/connect.ts';
 import { buildConnect, framePayload } from '../../src/protocol/client-frames.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
-import { FakeServer, requestIdOf } from '../support/fake-server.ts';
+import { FakeEngine, type Answer } from '../support/fake-engine.ts';
+import { requestIdOf, type FakeServer } from '../support/fake-server.ts';
 import { toHex } from '../support/kit.ts';
-import { connectOk } from '../support/server-frames.ts';
+import { errorBody } from '../support/server-frames.ts';
 
 const URL_TEXT = 'tcp://sa:secret@fake:5150/kit';
 
-/** A server that answers a Connect of either opcode, and the options that connect to it. */
-function serving(options: ConnectOptions = {}): { server: FakeServer; options: ConnectOptions; opened: () => number } {
-  const server = new FakeServer();
-  const fallback = server.onFrame;
-  server.onFrame = (f, s) => {
-    if (f.opcode === Opcode.ConnectWithSessionParameters) {
-      s.send(Opcode.Ok, connectOk(requestIdOf(f.payload), 1));
-    } else {
-      fallback(f, s);
-    }
-  };
+/** An engine behind an in-memory transport, and the options that connect to it. */
+function serving(options: ConnectOptions = {}): { engine: FakeEngine; options: ConnectOptions; opened: () => number } {
+  const engine = new FakeEngine();
   let opened = 0;
   const transport = (): Promise<FakeServer> => {
     opened++;
-    return Promise.resolve(server);
+    return Promise.resolve(engine.server);
   };
-  return { server, options: { heartbeatInterval: 0, transport, ...options }, opened: () => opened };
+  return { engine, options: { heartbeatInterval: 0, transport, ...options }, opened: () => opened };
 }
 
 describe('session parameters at connect', () => {
@@ -36,17 +30,17 @@ describe('session parameters at connect', () => {
       { name: 'Slow_Query_Threshold', value: '250ms' },
       { name: 'kit.p', value: 'x', optional: true },
     ];
-    const { server, options } = serving({ sessionParameters: own });
+    const { engine, options } = serving({ sessionParameters: own });
     const opening = connect(`${URL_TEXT}?set.slow_query_threshold=250ms&set.a=1`, options);
     own.push({ name: 'late', value: 'y' });
     const db = await opening;
-    const [sent] = server.framesOf(Opcode.ConnectWithSessionParameters);
+    const [sent] = engine.server.framesOf(Opcode.ConnectWithSessionParameters);
     const parameters = [
       { name: 'a', value: '1' },
       { name: 'kit.p', value: 'x', optional: true },
       { name: 'Slow_Query_Threshold', value: '250ms' },
     ];
-    const asked = buildConnect({ requestId: 1, dbName: 'kit', user: 'sa', password: 'secret', parameters });
+    const asked = buildConnect({ requestId: 1, dbName: 'kit', user: 'sa', password: 'secret', features: FEATURES_READ, parameters });
     expect(toHex(sent!.payload)).toBe(toHex(framePayload(asked)));
     await db.close();
   });
@@ -68,5 +62,88 @@ describe('session parameters at connect', () => {
     await expect(connect(url, options)).rejects.toThrow(/session parameter|limit in force/u);
     expect(() => createClient(url, options)).toThrow(/session parameter|limit in force/u);
     expect(opened()).toBe(0);
+  });
+});
+
+describe('the features a connection asks for', () => {
+  it('are every one the client reads, and none where a 1.0 server refuses them', async () => {
+    const { engine, options } = serving();
+    const fallback = engine.server.onFrame;
+    engine.server.onFrame = (f, s) => {
+      if (f.opcode === Opcode.Connect && s.framesOf(Opcode.Connect).length === 1) {
+        s.send(Opcode.Error, errorBody(requestIdOf(f.payload), 0, 'Malformed.', 'User', 'MALFORMED_REQUEST'));
+      } else {
+        fallback(f, s);
+      }
+    };
+    const db = await connect(URL_TEXT, options);
+    const connects = engine.server.framesOf(Opcode.Connect).map((f) => toHex(f.payload));
+    const asked = { dbName: 'kit', user: 'sa', password: 'secret' };
+    expect(connects).toEqual([
+      toHex(framePayload(buildConnect({ requestId: 1, ...asked, features: FEATURES_READ }))),
+      toHex(framePayload(buildConnect({ requestId: 2, ...asked }))),
+    ]);
+    expect((await db.execute('INSERT')).kind).toBe('affected');
+    await db.close();
+  });
+});
+
+describe('what stops a cancelled statement', () => {
+  it.each<[string, Answer]>([
+    ['a drain', { kind: 'error', errorClass: 'Transient', code: 'STATEMENT_DRAINED' }],
+    ['a catalog publication', { kind: 'error', errorClass: 'Transient', code: 'CATALOG_PUBLICATION_RETRY' }],
+    ['the end a plugin asked for', { kind: 'end' }],
+    ['the end of the session', { kind: 'terminate' }],
+  ])('is its cancellation: %s', async (_, answer) => {
+    const { engine, options } = serving();
+    engine.script = () => ({ kind: 'hold' });
+    const db = await connect(URL_TEXT, options);
+    const controller = new AbortController();
+    const running = db.execute('INSERT', undefined, { signal: controller.signal });
+    controller.abort(new Error('enough'));
+    engine.release(2, answer);
+    await expect(running).rejects.toThrow('enough');
+    await db.close();
+  });
+});
+
+describe('the end a server plugin asked for', () => {
+  it('names its reason, for the statement it met and every later one', async () => {
+    const { engine, options } = serving();
+    engine.script = () => ({ kind: 'end' });
+    const db = await connect(URL_TEXT, options);
+    for (let i = 0; i < 2; i++) {
+      const failure = await db.execute('INSERT').catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(MnemicSessionEndedError);
+      expect(failure).toMatchObject({ reason: 'MAINTENANCE', errorClass: 'Transient', code: 'SESSION_ENDED', sessionState: null });
+    }
+    expect(db.closed).toBe(true);
+    await db.close();
+  });
+
+  it.each(['INSERT', 'COMMIT', 'BEGIN TRANSACTION'])('runs a transaction again on a new connection, met by its %s', async (met) => {
+    const engines: FakeEngine[] = [];
+    const client = createClient(URL_TEXT, {
+      heartbeatInterval: 0,
+      transport: () => {
+        const engine = new FakeEngine();
+        if (engines.length === 0) {
+          engine.script = (mql) => (mql === met ? { kind: 'end' } : undefined);
+        }
+        engines.push(engine);
+        return Promise.resolve(engine.server);
+      },
+    });
+    let runs = 0;
+    await client.transaction(
+      async (transaction) => {
+        runs++;
+        await transaction.execute('INSERT');
+      },
+      { retry: { initialDelay: 0 } },
+    );
+    expect(runs).toBe(met === 'BEGIN TRANSACTION' ? 1 : 2);
+    expect(engines.map((engine) => engine.texts.at(-1))).toEqual([met, 'COMMIT']);
+    await client.close();
   });
 });

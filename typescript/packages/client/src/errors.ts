@@ -69,7 +69,38 @@ export class MnemicSessionEndedError extends MnemicError {
   }
 }
 
-/** The server's code for a commit whose outcome it cannot know. */
+/**
+ * Whether a commit took effect cannot be known (conventions.md#unknown-commit-outcomes): running the work again may apply it twice,
+ * and dropping it may lose it. `txId` names the transaction that may have committed. It is still the error the server answered, with
+ * its class and code, for an error the server marked with the transaction it left in doubt and for a `COMMIT` answered
+ * `COMMIT_OUTCOME_UNKNOWN`. On a connection opened with `reportUnknownCommitOutcomes` it is also the failure of a `COMMIT`, or of a
+ * statement sent on its own, that was written and never answered: `Cancellation / COMMIT_OUTCOME_UNKNOWN`, whose `cause` is the
+ * connection's failure. No transaction function runs its work again after one, and `isRetryableError` says no.
+ */
+export class MnemicTransactionOutcomeUnknownError extends MnemicError {
+  override readonly name: string = 'MnemicTransactionOutcomeUnknownError';
+  /** The transaction that may have committed. */
+  readonly txId: string;
+
+  constructor(message: string, errorClass: ErrorClass, code: string, sessionState: number | null, txId: string, options?: ErrorOptions) {
+    super(message, errorClass, code, sessionState, options);
+    this.txId = txId;
+  }
+}
+
+/** The unknown outcome of `txId`'s commit whose request was written and never answered, since the connection failed with `cause`. */
+export function unansweredCommit(txId: string, cause: Error): MnemicTransactionOutcomeUnknownError {
+  return new MnemicTransactionOutcomeUnknownError(
+    'The connection ended after the request was written and before its answer arrived, so its transaction may have committed.',
+    'Cancellation',
+    COMMIT_OUTCOME_UNKNOWN,
+    null,
+    txId,
+    { cause },
+  );
+}
+
+/** The server's code for a commit whose outcome it cannot know, which the client gives one it never heard answered. */
 export const COMMIT_OUTCOME_UNKNOWN = 'COMMIT_OUTCOME_UNKNOWN';
 
 const STOPPED_WITHOUT_OUTCOME: ReadonlySet<string> = new Set(['STATEMENT_DRAINED', 'CATALOG_PUBLICATION_RETRY', 'SESSION_ENDED']);

@@ -2,7 +2,13 @@
 // OpenTelemetry, after the database-client semantic conventions: a client span and a `db.client.operation.duration` measurement
 // per statement, and the pool's `db.client.connection.*` metrics. The `@opentelemetry/api` package is an optional peer: the
 // client finds it when it is installed, or takes it from the options, and without it records nothing and pays nothing.
-import { MnemicConnectionError, MnemicError, MnemicProtocolError, refusedWithoutEnding } from '../errors.ts';
+import {
+  MnemicConnectionError,
+  MnemicError,
+  MnemicProtocolError,
+  MnemicTransactionOutcomeUnknownError,
+  refusedWithoutEnding,
+} from '../errors.ts';
 import { isBlank } from '../protocol/fold.ts';
 import { CLIENT_VERSION } from '../version.ts';
 import { leadingWord } from './brackets.ts';
@@ -98,6 +104,10 @@ export function operationName(mql: string): string | null {
  * application finished, a connection that used every request identifier and a client it closed among them, is `Refused`.
  */
 export function errorType(error: unknown): string {
+  if (error instanceof MnemicTransactionOutcomeUnknownError && error.cause !== undefined) {
+    // The server answered nothing: the failure is the connection's.
+    return errorType(error.cause);
+  }
   if (error instanceof MnemicError) {
     return `${error.errorClass}/${error.code}`;
   }
@@ -224,7 +234,7 @@ export class Telemetry {
           const type = cancelled && !(error instanceof MnemicError) ? own : errorType(error);
           measured['error.type'] = type;
           span.setAttribute('error.type', type);
-          if (error instanceof MnemicError) {
+          if (error instanceof MnemicError && !(error instanceof MnemicTransactionOutcomeUnknownError && error.cause !== undefined)) {
             measured['db.response.status_code'] = error.code;
             span.setAttribute('db.response.status_code', error.code);
           }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The public connection: the protocol core driven over a transport, with the heartbeat, backpressure and cancellation.
-import { MnemicConnectionError, MnemicError } from '../errors.ts';
+import { MnemicConnectionError, MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
 import { PROTOCOL_VERSION, SessionState } from '../protocol/constants.ts';
 import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
@@ -78,6 +78,14 @@ export interface ConnectOptions {
    * answer is not. What it throws, or rejects with, is dropped.
    */
   readonly onStatementAnswered?: (answer: StatementAnswer) => void;
+  /**
+   * Reports a `COMMIT`, and a statement sent on its own, that was written and never answered as a
+   * `MnemicTransactionOutcomeUnknownError` naming the transaction that may have committed, in place of the connection's failure, which
+   * is its cause; false by default. Every request then asks for its commit's outcome, and a statement sent on its own names the
+   * transaction it commits in, which servers of the 1.0 releases refuse with `MALFORMED_REQUEST`. A read is reported so too, since
+   * the client never reads a statement's text.
+   */
+  readonly reportUnknownCommitOutcomes?: boolean;
   /** Spans and metrics, when `@opentelemetry/api` is installed or given; see `TelemetryOptions`. */
   readonly telemetry?: TelemetryOptions;
   /** Aborts opening the connection. */
@@ -146,6 +154,11 @@ interface Pending {
   readonly mql: string | null;
   /** The values of the answer's StatementAnnotations, which its terminal frame follows. */
   annotations: ReadonlyMap<string, string | bigint | boolean>;
+  /**
+   * The transaction whose commit is of unknown outcome when the request is written and never answered, on a connection that reports
+   * it: the one the statement named, or a `COMMIT`'s; `null` for any other request.
+   */
+  readonly commits: string | null;
   readonly sink: RequestSink;
   readonly signal: AbortSignal | undefined;
   onAbort: (() => void) | null;
@@ -178,6 +191,7 @@ export interface ConnectionSettings {
   readonly heartbeatInterval: number;
   readonly cancellationGrace: number;
   readonly onStatementAnswered: ((answer: StatementAnswer) => unknown) | null;
+  readonly reportUnknownCommitOutcomes: boolean;
   readonly transport: TransportFactory;
   /** The instruments every connection of these settings reports to, once found. */
   readonly telemetry: Promise<Telemetry | null>;
@@ -230,6 +244,7 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     heartbeatInterval,
     cancellationGrace,
     onStatementAnswered: options.onStatementAnswered ?? null,
+    reportUnknownCommitOutcomes: options.reportUnknownCommitOutcomes ?? false,
     transport: options.transport ?? defaults.transport,
     telemetry: resolveTelemetry(options.telemetry, defaults.loadTelemetry),
   };
@@ -533,8 +548,9 @@ export class Connection implements AsyncDisposable {
   }
 
   /**
-   * @internal Runs a statement and returns its whole answer; `traced` false leaves it out of telemetry, as a batch's are, and
-   * `delivery` follows whether it was sent. A statement the client refuses throws here, before it returns.
+   * @internal Runs a statement and returns its whole answer; `traced` false leaves it out of telemetry, as a batch's are,
+   * `delivery` follows whether it was sent, and `commits` is as `submit` takes it. A statement the client refuses throws here, before
+   * it returns.
    */
   run(
     mql: string,
@@ -542,9 +558,10 @@ export class Connection implements AsyncDisposable {
     options: QueryOptions | undefined,
     traced: boolean,
     delivery?: Delivery,
+    commits?: string | null,
   ): Promise<ExecuteResult> {
     const sink = new ExecuteSink();
-    this.submit(mql, parameters, options, sink, traced, delivery);
+    this.submit(mql, parameters, options, sink, traced, delivery, commits);
     return sink.result;
   }
 
@@ -708,7 +725,8 @@ export class Connection implements AsyncDisposable {
 
   /**
    * @internal Sends one statement for a sink; the batch and the transaction build on it. An untraced one has no span, and
-   * `delivery`, when given, follows whether the statement was sent and, when it was not, why.
+   * `delivery`, when given, follows whether the statement was sent and, when it was not, why. `commits` marks a statement a
+   * transaction or a batch sends of its own, as `delivery` does: the transaction a `COMMIT` commits, and `null` for any other.
    */
   submit(
     mql: string,
@@ -717,12 +735,15 @@ export class Connection implements AsyncDisposable {
     sink: RequestSink,
     traced = true,
     delivery?: Delivery,
+    commits?: string | null,
   ): number {
     const signal = options?.signal;
     const { host, port, database } = this.#settings.target;
     // The span starts before anything is checked, so a statement on a connection that stopped, one whose signal aborted before it
     // was sent and one the client refuses are each an operation that failed.
     const operation = this.#telemetry === null || !traced ? null : this.#telemetry.start(mql, { host, port, database });
+    const asks = this.#settings.reportUnknownCommitOutcomes;
+    let txId = options?.txId;
     let id: number;
     try {
       try {
@@ -737,12 +758,17 @@ export class Connection implements AsyncDisposable {
       if (signal?.aborted === true) {
         throw abortReason(signal);
       }
+      if (asks && txId === undefined && delivery === undefined && commits === undefined && this.#commitsAlone()) {
+        txId = crypto.randomUUID();
+      }
       id = this.#core.execute({
         mql,
         ...(parameters === undefined ? {} : { parameters }),
         ...(options?.includeTotalCount === undefined ? {} : { includeTotalCount: options.includeTotalCount }),
         ...(options?.readSources === undefined ? {} : { readSources: options.readSources }),
         ...(options?.page === undefined ? {} : { page: options.page }),
+        ...(asks || options?.reportCommitOutcome === true ? { reportCommitOutcome: true } : {}),
+        ...(txId === undefined ? {} : { txId }),
       });
     } catch (error) {
       operation?.end(error, isAbortOf(error, signal));
@@ -754,6 +780,7 @@ export class Connection implements AsyncDisposable {
     const pending: Pending = {
       mql,
       annotations: NO_ANNOTATIONS,
+      commits: asks ? (commits ?? txId ?? null) : null,
       sink,
       signal,
       onAbort: null,
@@ -773,6 +800,17 @@ export class Connection implements AsyncDisposable {
     this.#requests.set(id, pending);
     this.#flush();
     return id;
+  }
+
+  /**
+   * Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined transaction or
+   * migration, as the answer read last reports it, and no request awaits its answer, which could change what the session holds before
+   * the statement runs. A named statement the session runs inside a transaction is refused and ends it, and a statement's text never
+   * decides.
+   */
+  #commitsAlone(): boolean {
+    const held = SessionState.Transaction | SessionState.JoinedTransaction | SessionState.Migration;
+    return (this.sessionState & held) === 0 && this.#requests.size === 0;
   }
 
   /**
@@ -1064,7 +1102,10 @@ export class Connection implements AsyncDisposable {
           const { frame } = event;
           const pending = this.#settle(event.requestId);
           this.#report(pending, false);
-          const error = new MnemicError(frame.message, frame.errorClass, frame.code, frame.sessionState);
+          const error =
+            frame.txId === null
+              ? new MnemicError(frame.message, frame.errorClass, frame.code, frame.sessionState)
+              : new MnemicTransactionOutcomeUnknownError(frame.message, frame.errorClass, frame.code, frame.sessionState, frame.txId);
           pending?.operation?.end(error);
           pending?.sink.onFail(event.cancelled && pending.cancelReason !== null ? pending.cancelReason : error);
           break;
@@ -1074,6 +1115,22 @@ export class Connection implements AsyncDisposable {
           // The client's own cancel withdrew it unwritten, by its signal or by leaving its result early: the core fails it with an
           // AbortError, which no server answered, and the caller is told the signal's reason where it has one.
           const withdrawn = pending?.cancelled === true && event.outcome === 'not-sent';
+          // Written and never answered, a commit the connection reports on is of unknown outcome, cancelled or not. The notice that
+          // ends a session fails only requests that never ran, and rows already on their way to the caller end in the failure itself.
+          const streamed = pending?.sink instanceof ResultStream && pending.sink.started;
+          const commits = pending?.commits ?? null;
+          if (
+            pending !== undefined &&
+            commits !== null &&
+            event.outcome === 'unknown' &&
+            !(event.error instanceof MnemicError) &&
+            !streamed
+          ) {
+            const unknown = unansweredCommit(commits, event.error);
+            pending.operation?.end(unknown);
+            pending.sink.onFail(unknown);
+            break;
+          }
           const failure = withdrawn ? (pending.cancelReason ?? event.error) : event.error;
           if (pending?.delivery !== undefined && event.outcome === 'not-sent') {
             // Never written: withdrawn by the client's cancel, or failed by the connection's end before its turn came.
@@ -1193,6 +1250,7 @@ function controlRequest(resolve: (value: undefined) => void, reject: (error: Err
   return {
     mql: null,
     annotations: NO_ANNOTATIONS,
+    commits: null,
     sink: { onSchema: () => undefined, onRow: () => undefined, onEnd: () => undefined, onOk: () => undefined, onFail: reject },
     signal: undefined,
     onAbort: null,

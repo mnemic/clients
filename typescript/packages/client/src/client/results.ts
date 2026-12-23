@@ -140,6 +140,7 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
   #iterated = false;
   #wake: (() => void) | null = null;
   readonly #schema = deferred<ResultSchema | null>();
+  #started = false;
   readonly #summary = deferred<ResultSummary>();
 
   constructor(host: ResultHost) {
@@ -176,7 +177,13 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
     return this.#schema.promise;
   }
 
+  /** Whether the answer's rows began, which the application may read already. */
+  get started(): boolean {
+    return this.#started;
+  }
+
   onSchema(schema: ResultSchema): void {
+    this.#started = true;
     this.#schema.resolve(schema);
   }
 

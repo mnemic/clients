@@ -23,10 +23,22 @@ export function resetOk(requestId: number, schemaLevel = 0): Uint8Array {
   return new ByteWriter().u32(requestId).i32(schemaLevel).finish();
 }
 
-export function errorBody(requestId: number, sessionState: number, message: string, errorClass: ErrorClass, code: string): Uint8Array {
+/** An Error's body, which `inDoubt` ends with the transaction it leaves in doubt, for a request that asked for its commit's outcome. */
+export function errorBody(
+  requestId: number,
+  sessionState: number,
+  message: string,
+  errorClass: ErrorClass,
+  code: string,
+  inDoubt?: string,
+): Uint8Array {
   const writer = new ByteWriter().u32(requestId).u8(sessionState).text16(message, 'message').u8(ERROR_CLASSES.indexOf(errorClass));
   const encoded = new TextEncoder().encode(code);
-  return writer.u8(encoded.length).bytes(encoded).finish();
+  writer.u8(encoded.length).bytes(encoded);
+  if (inDoubt !== undefined) {
+    writer.u8(1).bytes(guidToBytes(inDoubt));
+  }
+  return writer.finish();
 }
 
 export interface MqlOkOptions {

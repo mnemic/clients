@@ -5,15 +5,20 @@ import { describe, expect, it } from 'vitest';
 import {
   connect,
   createClient,
+  isRetryableError,
+  MnemicConnectionError,
   MnemicSessionEndedError,
+  MnemicTransactionOutcomeUnknownError,
+  type Connection,
   type ConnectOptions,
   type SessionParameter,
   type StatementAnswer,
 } from '../../src/index.ts';
+import { errorType } from '../../src/client/telemetry.ts';
 import { FEATURES_READ } from '../../src/protocol/connect.ts';
 import { buildConnect, framePayload } from '../../src/protocol/client-frames.ts';
-import { Opcode } from '../../src/protocol/constants.ts';
-import { FakeEngine, type Answer } from '../support/fake-engine.ts';
+import { Opcode, SessionState } from '../../src/protocol/constants.ts';
+import { FakeEngine, flagsOf, TX_ID, type Answer } from '../support/fake-engine.ts';
 import { requestIdOf, type FakeServer } from '../support/fake-server.ts';
 import { toHex } from '../support/kit.ts';
 import { errorBody, ID_SCHEMA, resultEnd, resultSchema, statementAnnotations } from '../support/server-frames.ts';
@@ -227,5 +232,175 @@ describe('statement answers', () => {
       'UNSUBSCRIBE @subscriptionId true',
     ]);
     await db.close();
+  });
+});
+
+describe('a commit whose outcome the client cannot know', () => {
+  /** The flags and the named transaction of each statement the engine received. */
+  function named(engine: FakeEngine): { flags: number; txId: string | null }[] {
+    return engine.server.framesOf(Opcode.ExecuteMql).map((f) => {
+      const { flags, txId } = flagsOf(f.payload);
+      return { flags, txId };
+    });
+  }
+
+  /** Requires a failure to be the unknown outcome of `txId`'s commit, and never one to retry. */
+  function expectUnknown(failure: unknown, txId: string | null, errorClass: string, code: string): MnemicTransactionOutcomeUnknownError {
+    expect(failure).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    expect(failure).toMatchObject({ txId, errorClass, code });
+    expect(isRetryableError(failure)).toBe(false);
+    return failure as MnemicTransactionOutcomeUnknownError;
+  }
+
+  const asked: ConnectOptions = { reportUnknownCommitOutcomes: true };
+
+  it('is asked of every request, and named by a statement sent on its own', async () => {
+    const { engine, options } = serving(asked);
+    const db = await connect(URL_TEXT, options);
+    // The second is behind an unanswered request, which could change what the session holds.
+    await Promise.all([db.execute('INSERT 1'), db.execute('INSERT 2')]);
+    await db.execute('INSERT 3', undefined, { includeTotalCount: true });
+    await db.execute('INSERT 4', undefined, { txId: TX_ID });
+    await db.transaction((transaction) => transaction.execute('INSERT 5'));
+    await db.batch(['INSERT 6']);
+    for (const state of [SessionState.JoinedTransaction, SessionState.Migration, SessionState.Settings]) {
+      engine.extraState = state;
+      await db.execute('SET');
+      await db.execute('INSERT 7');
+      engine.extraState = 0;
+      await db.execute('CLEAR');
+    }
+    const requests = named(engine);
+    const own = Array.from({ length: 6 }, () => 0x08);
+    expect(requests.map((r) => r.flags)).toEqual([0x18, 0x08, 0x19, 0x18, ...own, 0x18, 0x08, 0x08, 0x18, 0x08, 0x08, 0x18, 0x18, 0x18]);
+    expect(requests[3]?.txId).toBe(TX_ID);
+    const fresh = requests.flatMap((r) => (r.txId === null || r.txId === TX_ID ? [] : [r.txId]));
+    expect(new Set(fresh).size).toBe(fresh.length);
+    await db.close();
+  });
+
+  it('sets no flag and reports the connection’s failure unless asked', async () => {
+    const { engine, options } = serving();
+    engine.script = () => ({ kind: 'close' });
+    const db = await connect(URL_TEXT, options);
+    await expect(db.execute('INSERT')).rejects.toMatchObject({ name: 'MnemicConnectionError', outcome: 'unknown' });
+    expect(named(engine)).toEqual([{ flags: 0, txId: null }]);
+    await db.close();
+  });
+
+  it.each<[string, (db: Connection) => Promise<unknown>]>([
+    ['execute', (db) => db.execute('INSERT')],
+    ['query', (db) => db.query('INSERT').all()],
+  ])('is a statement’s written and never answered, by %s', async (_, send) => {
+    const { engine, options } = serving(asked);
+    engine.script = () => ({ kind: 'close' });
+    const db = await connect(URL_TEXT, options);
+    const failure = await send(db).catch((error: unknown) => error);
+    const unknown = expectUnknown(failure, named(engine)[0]!.txId, 'Cancellation', 'COMMIT_OUTCOME_UNKNOWN');
+    expect(unknown.cause).toBeInstanceOf(MnemicConnectionError);
+    // Telemetry names the connection's failure, since the server answered nothing.
+    expect(errorType(unknown)).toBe('ConnectionFailed');
+    await db.close();
+  });
+
+  it('is a cancelled statement’s never answered, since a cancellation says that nothing took effect', async () => {
+    const { engine, options } = serving({ ...asked, cancellationGrace: 20 });
+    engine.script = () => ({ kind: 'hold' });
+    const db = await connect(URL_TEXT, options);
+    const controller = new AbortController();
+    const running = db.execute('INSERT', undefined, { signal: controller.signal }).catch((error: unknown) => error);
+    controller.abort();
+    expectUnknown(await running, named(engine)[0]!.txId, 'Cancellation', 'COMMIT_OUTCOME_UNKNOWN');
+    await db.close();
+  });
+
+  it('is never one the session’s end failed, nor rows already on their way', async () => {
+    for (const answer of [{ kind: 'end' }, { kind: 'terminate' }] as const) {
+      const { engine, options } = serving(asked);
+      engine.script = () => answer;
+      const db = await connect(URL_TEXT, options);
+      expect(await db.execute('INSERT').catch((error: unknown) => error)).not.toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+      await db.close();
+    }
+    for (const [how, streamed] of [
+      ['query', true],
+      ['execute', false],
+    ] as const) {
+      const { engine, options } = serving(asked);
+      engine.script = () => {
+        engine.server.send(Opcode.ResultSchema, resultSchema(2, ID_SCHEMA));
+        return { kind: 'close' };
+      };
+      const db = await connect(URL_TEXT, options);
+      const failure = await (how === 'query' ? db.query('INSERT').all() : db.execute('INSERT')).catch((error: unknown) => error);
+      expect(failure instanceof MnemicTransactionOutcomeUnknownError).toBe(!streamed);
+      await db.close();
+    }
+  });
+
+  it.each([false, true])('is an error the server marked, cancelled: %s', async (cancelled) => {
+    const { engine, options } = serving();
+    engine.script = () => ({ kind: 'hold' });
+    const db = await connect(URL_TEXT, options);
+    const controller = new AbortController();
+    const running = db
+      .execute('INSERT', undefined, { reportCommitOutcome: true, signal: controller.signal })
+      .catch((error: unknown) => error);
+    if (cancelled) {
+      controller.abort();
+    }
+    const [errorClass, code] = cancelled
+      ? (['Cancellation', 'COMMIT_OUTCOME_UNKNOWN'] as const)
+      : (['Transient', 'WAL_FLUSH_FAILED'] as const);
+    engine.server.send(Opcode.Error, errorBody(2, 0, 'In doubt.', errorClass, code, TX_ID));
+    const unknown = expectUnknown(await running, TX_ID, errorClass, code);
+    expect(unknown.cause).toBeUndefined();
+    expect(errorType(unknown)).toBe(`${errorClass}/${code}`);
+    await db.close();
+  });
+
+  it.each<[string, (db: Connection) => Promise<unknown>]>([
+    ['a transaction', (db) => db.transaction((transaction) => transaction.execute('INSERT'))],
+    ['a batch', (db) => db.batch(['INSERT'])],
+  ])('is the COMMIT of %s, answered so always and never answered when asked', async (_, send) => {
+    const doubt: Answer = { kind: 'error', errorClass: 'Cancellation', code: 'COMMIT_OUTCOME_UNKNOWN' };
+    for (const [ask, answer] of [
+      [{}, doubt],
+      [asked, doubt],
+      [asked, { kind: 'close' }],
+      [{}, { kind: 'close' }],
+    ] as const) {
+      const { engine, options } = serving(ask);
+      engine.script = (mql) => (mql === 'COMMIT' ? answer : undefined);
+      const db = await connect(URL_TEXT, options);
+      const failure = await send(db).catch((error: unknown) => error);
+      if (ask === asked || answer === doubt) {
+        const unknown = expectUnknown(failure, TX_ID, 'Cancellation', 'COMMIT_OUTCOME_UNKNOWN');
+        expect(unknown.cause === undefined).toBe(answer === doubt);
+      } else {
+        expect(failure).not.toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+      }
+      expect(engine.texts.filter((mql) => mql === 'COMMIT')).toHaveLength(1);
+      await db.close();
+    }
+  });
+
+  it('is none of a BEGIN TRANSACTION never answered, whose transaction runs again on a new connection', async () => {
+    const engines: FakeEngine[] = [];
+    const client = createClient(URL_TEXT, {
+      ...asked,
+      heartbeatInterval: 0,
+      transport: () => {
+        const engine = new FakeEngine();
+        if (engines.length === 0) {
+          engine.script = () => ({ kind: 'close' });
+        }
+        engines.push(engine);
+        return Promise.resolve(engine.server);
+      },
+    });
+    await client.transaction((transaction) => transaction.execute('INSERT'), { retry: { initialDelay: 0 } });
+    expect(engines.map((engine) => engine.texts)).toEqual([['BEGIN TRANSACTION'], ['BEGIN TRANSACTION', 'INSERT', 'COMMIT']]);
+    await client.close();
   });
 });

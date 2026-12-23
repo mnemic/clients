@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Everything the package exports whatever the runtime; each entry adds `connect` and `createClient` with its own transport.
-export { MnemicConnectionError, MnemicError, MnemicProtocolError, MnemicSessionEndedError } from './errors.ts';
+export {
+  MnemicConnectionError,
+  MnemicError,
+  MnemicProtocolError,
+  MnemicSessionEndedError,
+  MnemicTransactionOutcomeUnknownError,
+} from './errors.ts';
 export { MnemicUrlError, parseConnectionUrl } from './client/url.ts';
 export type { ConnectionUrl, UrlRule } from './client/url.ts';
 export type { ConnectionErrorReason, ErrorClass, ProtocolFaultCategory, RequestOutcome } from './errors.ts';

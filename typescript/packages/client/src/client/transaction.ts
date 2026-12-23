@@ -2,10 +2,12 @@
 // Transactions and batches over one connection, as the requests page prescribes: statements only behind a successful BEGIN,
 // COMMIT only once every statement succeeded, and on the first failure cancel what is unanswered and roll back.
 import {
+  COMMIT_OUTCOME_UNKNOWN,
   MnemicConnectionError,
   MnemicError,
   MnemicProtocolError,
   MnemicSessionEndedError,
+  MnemicTransactionOutcomeUnknownError,
   refusedWithoutEnding,
   type ErrorClass,
 } from '../errors.ts';
@@ -49,7 +51,8 @@ export type BatchStatement = Statement | string | readonly [text: string, parame
 
 /**
  * A batch that stopped: the statement at `index` failed, or was cancelled, and nothing the batch sent committed. `index` is -1
- * when `BEGIN TRANSACTION` failed and the number of statements when `COMMIT` did; `results` holds the answers before it.
+ * when `BEGIN TRANSACTION` failed and the number of statements when `COMMIT` did; `results` holds the answers before it. A `COMMIT` of
+ * unknown outcome is no such error: the batch then throws the `MnemicTransactionOutcomeUnknownError`.
  */
 export class MnemicBatchError extends Error {
   override readonly name: string = 'MnemicBatchError';
@@ -97,11 +100,16 @@ export class MnemicRollbackFailedError extends AggregateError {
 /**
  * Whether a failure is of a class a retry of the whole transaction can cure: an error the server reported of a retryable class,
  * `Transient`, `Conflict` or `ResourcePressure`, decided by its class alone, never another class, such as `TX_ABORTED`'s `User`,
- * whose first failure's own class decides; a `MnemicRollbackFailedError` answers as its attempt's failure. A transaction function
+ * whose first failure's own class decides, and never an unknown outcome, whatever its class, since a retry could apply the work
+ * twice; a `MnemicRollbackFailedError` answers as its attempt's failure. A transaction function
  * runs its work again after such a failure, but not once the `ROLLBACK` after it failed too, and also runs it again, on a new
  * connection, when the connection ended before its `COMMIT` was written.
  */
 export function isRetryableError(error: unknown): boolean {
+  const failure = error instanceof MnemicRollbackFailedError ? error.failure : error;
+  if (failure instanceof MnemicTransactionOutcomeUnknownError) {
+    return false;
+  }
   const errorClass = error instanceof MnemicError || error instanceof MnemicRollbackFailedError ? error.errorClass : null;
   return errorClass === 'Transient' || errorClass === 'Conflict' || errorClass === 'ResourcePressure';
 }
@@ -125,11 +133,30 @@ function delivery(): Delivery {
 }
 
 /**
- * Whether a failed `COMMIT` may have committed: it was written and its answer never came, because the connection ended. An Error
- * answering it committed nothing, nor did a `COMMIT` the client never sent, nor one a SessionTerminated notice failed, which the
+ * The failure of the `COMMIT` of the transaction `txId`, which its `BEGIN TRANSACTION` returned: one answered
+ * `COMMIT_OUTCOME_UNKNOWN` is a `MnemicTransactionOutcomeUnknownError` naming the transaction, and any other is itself.
+ */
+function commitFailure(error: unknown, txId: string | null): unknown {
+  if (
+    txId === null ||
+    !(error instanceof MnemicError) ||
+    error instanceof MnemicTransactionOutcomeUnknownError ||
+    error.code !== COMMIT_OUTCOME_UNKNOWN
+  ) {
+    return error;
+  }
+  return new MnemicTransactionOutcomeUnknownError(error.message, error.errorClass, error.code, error.sessionState, txId);
+}
+
+/**
+ * Whether a failed `COMMIT` may have committed: its outcome is unknown, or it was written and its answer never came, because the
+ * connection ended. Any other Error answering it committed nothing, nor did a `COMMIT` the client never sent, nor one a SessionTerminated notice failed, which the
  * session never started.
  */
 function commitMayHaveCommitted(error: unknown, sent: Delivery, connection: Connection, signal: AbortSignal | undefined): boolean {
+  if (error instanceof MnemicTransactionOutcomeUnknownError) {
+    return true;
+  }
   if (sent.state !== 'sent' || error instanceof MnemicError) {
     return false;
   }
@@ -182,8 +209,8 @@ export function beginText(isolation: Isolation | undefined): string {
 }
 
 /**
- * Runs a transaction-control statement, which takes no parameters, under the caller's signal; a batch's go untraced, and `sent`
- * follows whether it was sent.
+ * Runs a transaction-control statement, which takes no parameters, under the caller's signal; a batch's go untraced, `sent`
+ * follows whether it was sent, and `commits` is the transaction a `COMMIT` commits.
  */
 function control(
   connection: Connection,
@@ -191,9 +218,10 @@ function control(
   signal: AbortSignal | undefined,
   traced = true,
   sent: Delivery = delivery(),
+  commits: string | null = null,
 ): Promise<ExecuteResult> {
   try {
-    return connection.run(text, undefined, signal === undefined ? undefined : { signal }, traced, sent);
+    return connection.run(text, undefined, signal === undefined ? undefined : { signal }, traced, sent, commits);
   } catch (error) {
     return Promise.reject(error instanceof Error ? error : new Error(String(error)));
   }
@@ -485,8 +513,9 @@ async function attempt<T>(
     }
     const sent = delivery();
     try {
-      await control(connection, 'COMMIT', signal, true, sent);
-    } catch (error) {
+      await control(connection, 'COMMIT', signal, true, sent, begin.txId);
+    } catch (answered) {
+      const error = commitFailure(answered, begin.txId);
       // A COMMIT the server answered with an error, or one never written, committed nothing; one written and not answered may have.
       const committedNothing = !commitMayHaveCommitted(error, sent, connection, signal);
       const rollbackFailure = await rollback(connection, true, lease);
@@ -680,9 +709,10 @@ async function batchOn(
   signal: AbortSignal | undefined,
   lease: LeaseGuard | null,
 ): Promise<ExecuteResult[]> {
+  let begin: ExecuteResult;
   try {
     refuseReleased(connection, lease, text, false);
-    await control(connection, text, signal, false);
+    begin = await control(connection, text, signal, false);
   } catch (error) {
     if (signal?.aborted === true) {
       throw abortReason(signal);
@@ -697,7 +727,7 @@ async function batchOn(
     try {
       refuseReleased(connection, lease, mql, false);
       const sink = new ExecuteSink();
-      ids.push(connection.submit(mql, parameters, undefined, sink, false));
+      ids.push(connection.submit(mql, parameters, undefined, sink, false, undefined, null));
       sinks.push(sink);
     } catch (error) {
       failure = { index, error };
@@ -737,10 +767,12 @@ async function batchOn(
     throw new MnemicBatchError(statements.length, results, error);
   }
   try {
-    await control(connection, 'COMMIT', signal, false);
-  } catch (error) {
+    await control(connection, 'COMMIT', signal, false, delivery(), begin.txId);
+  } catch (answered) {
+    const error = commitFailure(answered, begin.txId);
     await rollback(connection, false, lease);
-    if (isAbortOf(error, signal)) {
+    // A batch's error says that nothing committed, which an unknown outcome does not.
+    if (isAbortOf(error, signal) || error instanceof MnemicTransactionOutcomeUnknownError) {
       throw error;
     }
     throw new MnemicBatchError(statements.length, results, error);

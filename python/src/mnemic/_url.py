@@ -31,6 +31,7 @@ UrlRule = Literal[
     "fingerprint",
     "duplicate",
     "tls",
+    "set",
 ]
 """The rules of the connection page's URL grammar a refused URL breaks, as the kit's `urls.json` names them."""
 

@@ -79,8 +79,9 @@ def order_session_parameters(parameters: Iterable[SessionParameter]) -> tuple[Se
         if not isinstance(parameter, SessionParameter):
             raise TypeError(f"A session parameter is a SessionParameter, not {type(parameter).__name__}.")
         name, value = parameter.name, parameter.value
-        if not isinstance(name, str) or not isinstance(value, str):
-            raise TypeError("A session parameter's name and value are each a str.")
+        for text in (name, value):
+            if not isinstance(text, str):
+                raise TypeError("A session parameter's name and value are each a str.")
         if not name:
             raise ValueError("A session parameter has an empty name.")
         if not _NAME.fullmatch(name):

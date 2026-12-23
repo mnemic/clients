@@ -550,14 +550,15 @@ class Transaction:
         try:
             return connection._finish(answer, unregister)
         except ServerError as answered:
-            error = commit_failure(answered, self.tx_id)
+            failed = commit_failure(answered, self.tx_id)
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
-            # either way nothing committed, and a refused COMMIT already ended the transaction.
+            # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
+            # because its answer never came has no connection left to roll back on.
             rollback_error = connection._end_transaction(via=self._lease)
             if rollback_error is not None:
-                raise RollbackFailedError(error, rollback_error) from None
-            if error is not answered:
-                raise error from None
+                raise RollbackFailedError(failed, rollback_error) from None
+            if failed is not answered:
+                raise failed from None
             raise
         except BaseException:
             # Written, and the connection ended before its answer, it may have committed; kept from being written by

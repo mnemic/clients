@@ -37,7 +37,7 @@
 //!   that changes it puts it back, a current version's validity included, so each example prints what its page shows
 //!   whichever programs ran before it, and when it runs again.
 //! - A `text` block after a paragraph that ends "It prints:" is compared with what the program before it printed, by
-//!   the grammar of the manual's `.github/STYLE.md#what-an-output-matches`. Each program of the README and each page's
+//!   the grammar of the manual's `.tooling/STYLE.md#what-an-output-matches`. Each program of the README and each page's
 //!   first program shows what it prints.
 //! - A `mnemic-codegen` line runs the command once the programs before it have run, since it reads the catalog they
 //!   leave, with `MNEMIC_URL` as the programs get it, and must succeed; a block titled with the file it wrote and
@@ -1505,14 +1505,14 @@ fn the_harness_fails_a_guide_at_its_fault() {
     }
 }
 
-/// The output grammar has one owner, the manual's `.github/STYLE.md#what-an-output-matches`, and the walkthrough's
-/// fixture page `.github/walkthrough/fixtures/pages/placeholders.md` holds its cases: its first section's output
+/// The output grammar has one owner, the manual's `.tooling/STYLE.md#what-an-output-matches`, and the walkthrough's
+/// fixture page `.tooling/walkthrough/fixtures/pages/placeholders.md` holds its cases: its first section's output
 /// matches by every form the grammar names, and each later section's fails at the one line the grammar refuses. The
 /// harness reads each section's block as bash prints it, and a page the test writes with a carriage return inside a
 /// line, which stays part of the line, and with a carriage return before each line feed, which is dropped.
 #[test]
 fn the_output_grammar_is_the_style_guides() {
-    let page = ".github/walkthrough/fixtures/pages/placeholders.md";
+    let page = ".tooling/walkthrough/fixtures/pages/placeholders.md";
     let text = std::fs::read_to_string(manual(&guide_dir()).join(page)).unwrap_or_else(|_| {
         panic!("FAIL: {page} is missing from the manual: check out the manual, or set MNEMIC_GUIDE_DIR")
     });

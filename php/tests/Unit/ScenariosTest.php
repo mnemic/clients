@@ -32,7 +32,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class ScenariosTest extends TestCase
 {
-    private const array FILES = ['commits.json', 'statements.json'];
+    private const array FILES = ['cancellations.json', 'commits.json', 'statements.json'];
     private const float TIMEOUT = 0.3;
 
     /** @var array<int, resource> */

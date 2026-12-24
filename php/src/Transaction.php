@@ -30,6 +30,11 @@ final class Transaction
     /** The first failure of a statement the transaction wrote to the stream, by its request identifier. */
     private ?\Throwable $failure = null;
     private int $failureId = \PHP_INT_MAX;
+    /**
+     * Whether nothing may run the attempt again: the caller had cancelled the statement whose failure is `$failure`,
+     * whatever answered it, or nothing at all.
+     */
+    private bool $final = false;
     private bool $cleanup = false;
     /** @var list<\Throwable> the failures of statements refused unwritten because the connection had ended */
     private array $ends = [];
@@ -230,6 +235,7 @@ final class Transaction
         if ($this->failure === null || $pending->id < $this->failureId) {
             $this->failure = $error;
             $this->failureId = $pending->id;
+            $this->final = $pending->cancelled !== null;
         }
     }
 
@@ -272,6 +278,12 @@ final class Transaction
     }
 
     /** @internal */
+    public function isFinal(): bool
+    {
+        return $this->final;
+    }
+
+    /** @internal whether a statement of the transaction failed with `ROLLBACK_CLEANUP_FAILED` */
     public function cleanupFailed(): bool
     {
         return $this->cleanup;

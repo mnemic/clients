@@ -125,7 +125,7 @@ final class TransactionRunner
             [$decisive, $sessionEnded] = $statement !== null
                 ? [$statement, Failures::endedSession($statement)]
                 : [$failure, $transaction->reportsEnd($failure)];
-            return self::failed($failure, $decisive, $sessionEnded, $transaction->rollbackIfHeld(), true, $transaction->cleanupFailed());
+            return self::failed($failure, $decisive, $sessionEnded, $transaction->rollbackIfHeld(), true, $transaction->cleanupFailed() || $transaction->isFinal());
         }
         try {
             // The work gave its lease back: the pool's reset rolled the transaction back.
@@ -144,15 +144,16 @@ final class TransactionRunner
     }
 
     /**
-     * An attempt's failure once its `ROLLBACK` ran: a written `ROLLBACK` that failed, and a `ROLLBACK_CLEANUP_FAILED`
-     * anywhere in the attempt, stop the retries.
+     * An attempt's failure once its `ROLLBACK` ran: a written `ROLLBACK` that failed stops the retries, and so do, as
+     * `$final`, a `ROLLBACK_CLEANUP_FAILED` anywhere in the attempt and a statement its caller had cancelled, whatever
+     * answered it.
      */
-    private static function failed(\Throwable $failure, \Throwable $decisive, bool $sessionEnded, ?\Throwable $rollback, bool $committedNothing, bool $cleanup): Attempt
+    private static function failed(\Throwable $failure, \Throwable $decisive, bool $sessionEnded, ?\Throwable $rollback, bool $committedNothing, bool $final): Attempt
     {
         if ($rollback !== null) {
             return Attempt::failed(new RollbackFailedException($failure, $rollback), $committedNothing, false, false, true);
         }
-        if ($cleanup || Failures::cleanupFailed($failure) || Failures::cleanupFailed($decisive)) {
+        if ($final || Failures::cleanupFailed($failure) || Failures::cleanupFailed($decisive)) {
             return Attempt::failed($failure, $committedNothing, false, false, true);
         }
         return Attempt::failed($failure, $committedNothing, Failures::retryable($decisive), $sessionEnded, false);

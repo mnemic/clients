@@ -9,11 +9,7 @@ namespace Mnemic\Internal;
 use Mnemic\CancelHandle;
 use Mnemic\Connection;
 use Mnemic\Exception\CancelledException;
-use Mnemic\Exception\ConnectionException;
-use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\RollbackFailedException;
-use Mnemic\Exception\ServerException;
-use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Lease;
 use Mnemic\TransactionOptions;
 use Mnemic\Transport\Waiter;
@@ -117,6 +113,10 @@ final class TransactionRunner
             $failure = $error;
         }
         $statement = $transaction->settle();
+        if ($transaction->isEndedByWork()) {
+            // What the work ended is done: no COMMIT follows, and nothing runs again, whatever failed after it.
+            return $failure === null ? Attempt::succeeded($value) : Attempt::failed($failure, false, false, false, true);
+        }
         $failure ??= $statement;
         if ($failure === null && $cancel?->isCancelled() === true) {
             $failure = new CancelledException('The transaction was cancelled, so it was not committed.', true);
@@ -138,7 +138,7 @@ final class TransactionRunner
             $connection->run('COMMIT', [], null, null, null, true, $pending, own: true, commits: $transaction->id());
         } catch (\Throwable $error) {
             $sent = $pending !== null && $pending->wasSent();
-            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !self::mayHaveCommitted($error, $sent), false);
+            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !Failures::mayHaveCommitted($error, $sent), false);
         }
         return Attempt::succeeded($value);
     }
@@ -157,20 +157,5 @@ final class TransactionRunner
             return Attempt::failed($failure, $committedNothing, false, false, true);
         }
         return Attempt::failed($failure, $committedNothing, Failures::retryable($decisive), $sessionEnded, false);
-    }
-
-    /**
-     * Whether a failed `COMMIT` may have committed: one written whose answer never came, and one whose answer says that
-     * its outcome is unknown. Any other Error answering it, a SessionTerminated or SessionEnded notice failing it, which fails only requests the session never started, a cancellation the
-     * server reported and a `COMMIT` never written committed nothing.
-     */
-    private static function mayHaveCommitted(\Throwable $error, bool $sent): bool
-    {
-        return match (true) {
-            $error instanceof TransactionOutcomeUnknownException => true,
-            !$sent, $error instanceof CancelledException, $error instanceof ServerException => false,
-            $error instanceof ConnectionException, $error instanceof ProtocolException => true,
-            default => true,
-        };
     }
 }

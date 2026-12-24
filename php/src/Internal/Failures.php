@@ -92,4 +92,19 @@ final class Failures
         }
         return null;
     }
+
+    /**
+     * Whether a failed `COMMIT` may have committed: one written whose answer never came, and one whose answer says that
+     * its outcome is unknown. Any other Error answering it, a SessionTerminated or SessionEnded notice failing it, which fails only requests the session never started, a cancellation the
+     * server reported and a `COMMIT` never written committed nothing.
+     */
+    public static function mayHaveCommitted(\Throwable $error, bool $sent): bool
+    {
+        return match (true) {
+            $error instanceof TransactionOutcomeUnknownException => true,
+            !$sent, $error instanceof CancelledException, $error instanceof ServerException => false,
+            $error instanceof ConnectionException, $error instanceof ProtocolException => true,
+            default => true,
+        };
+    }
 }

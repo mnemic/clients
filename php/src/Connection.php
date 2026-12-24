@@ -420,7 +420,7 @@ final class Connection implements Session
      *
      * @internal
      */
-    public function rollbackIfHeld(): ?\Throwable
+    public function rollbackIfHeld(?Pending &$pending = null): ?\Throwable
     {
         if ($this->isEnded() || !$this->link->core->sessionState()->holdsTransaction()) {
             return null;

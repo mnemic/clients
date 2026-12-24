@@ -92,7 +92,7 @@ final class Pending
     public bool $reportsUnanswered = false;
     /** Whether the caller reads the rows as they arrive, so rows cut short are the connection's failure. */
     public bool $streams = false;
-    /** A statement's text, kept when the application is told of its answer. */
+    /** A statement's text. */
     public ?string $text = null;
     /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
     public array $annotations = [];

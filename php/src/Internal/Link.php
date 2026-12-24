@@ -164,7 +164,7 @@ final class Link
         $pending->reportsUnanswered = $reports;
         $pending->discard = $discard;
         $pending->subscribe = $subscribe;
-        $pending->text = $this->options->onStatementAnswered === null ? null : $mql;
+        $pending->text = $mql;
         return $this->track($pending, $read);
     }
 

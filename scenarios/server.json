@@ -1,0 +1,48 @@
+{
+  "about": [
+    "This file is the server, and every other file here holds scenarios: one script played to every client, so that two clients that answer the same server differently are found by a test: what a client reports, how often a transaction function runs its work, and what the server received.",
+    "server: what the server sends for a request, by Connect, ConnectWithSessionParameters, ResetSession, a statement's whole text or, where that has no entry, its first word. Each entry of the answer is the name of a frame, or (close), which ends the connection. '(cancel) TEXT' is what it sends once it reads the cancellation of an unanswered TEXT. A request without an entry, or with an empty one, is never answered. An answer that is a list of lists is one answer for each time the server reads the statement, over all connections, the last for every later time. A Ping is always answered.",
+    "frames: whole frames in hexadecimal. A frame whose opcode, its fifth byte, is 0x80 or more carries the request's identifier in the four bytes behind it, zero here, little-endian.",
+    "connections: what differs from server on the first connection, the second and so on. A later connection has no difference.",
+    "url: a query added to the URL, which names the database Shop.",
+    "options: the client's options. A client's cancellation grace is one second in all of them, and a pool gives the connections.",
+    "run: transaction is a transaction function whose work runs these steps, one after another, in every run, at most three times and without a delay between them. execute runs a statement to its end, query reads it as its rows arrive. With timeout, the caller stops waiting after 300 milliseconds, by the client's own timeout or its language's cancellation. With leave, the work reads one row and leaves the others. With catch, the work catches what the statement fails with and goes on. pause waits until the server ended the connection and 100 milliseconds longer. batch runs the statements as one batch.",
+    "then.outcome: success; cancellation, the error of a request its caller cancelled; unknown, the error of its own for a commit whose outcome is unknown, naming the transaction where the client knows it; connection, the failure of the connection; fault, the failure of a connection the server broke the protocol on; <Class>/<CODE>, the server's error, or a batch's error that holds it; any failure. 'may have committed' behind either says that the message holds 'outcome of the commit is unknown' and 'apply it twice'.",
+    "then.runs: how often the work ran.",
+    "then.received: what each connection received, in order: a statement's text up to its first space, or whole where it has an entry of its own, and (cancel). ResetSession and Ping are left out, and so is the connect, unless the scenario names it."
+  ],
+  "frames": {
+    "connected": "1200000080000000000100000001000500312e312e30",
+    "reset": "09000000800000000001000000",
+    "began": "23000000a300000000010200000000000000000000010193f2a17b5c7d118e2a91b7c4d05f1300",
+    "done, in the transaction": "13000000a3000000000102000000000000000000000000",
+    "done, no transaction": "13000000a3000000000002000000000000000000000000",
+    "schema": "16000000a500000000ff01010000000000010001020002004964",
+    "row": "0a000000a4000000000007000000",
+    "Cancellation/CANCELLED": "1b0000008100000000010800526566757365642e030943414e43454c4c4544",
+    "Transient/STATEMENT_DRAINED": "230000008100000000010800526566757365642e011153544154454d454e545f445241494e4544",
+    "Transient/CATALOG_PUBLICATION_RETRY": "2b0000008100000000010800526566757365642e0119434154414c4f475f5055424c49434154494f4e5f5245545259",
+    "Transient/SESSION_ENDED": "1f0000008100000000010800526566757365642e010d53455353494f4e5f454e444544",
+    "User/SYNTAX_ERROR": "1e0000008100000000010800526566757365642e000c53594e5441585f4552524f52",
+    "Conflict/TX_CONFLICT_FWW, in the transaction": "210000008100000000010800526566757365642e020f54585f434f4e464c4943545f465757",
+    "Conflict/TX_CONFLICT_FWW, no transaction": "210000008100000000000800526566757365642e020f54585f434f4e464c4943545f465757",
+    "Transient/BUSY, no transaction": "160000008100000000000800526566757365642e010442555359",
+    "Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction": "280000008100000000000800526566757365642e0316434f4d4d49545f4f5554434f4d455f554e4b4e4f574e",
+    "Cancellation/COMMIT_OUTCOME_UNKNOWN, in the transaction": "280000008100000000010800526566757365642e0316434f4d4d49545f4f5554434f4d455f554e4b4e4f574e",
+    "Transient/BUSY marked unknown, no transaction": "270000008100000000000800526566757365642e010442555359010193f2a17b5c7d118e2a91b7c4d05f13",
+    "SessionEnded": "35000000770b4d41494e54454e414e43451700546865207365727665722069732073746f7070696e672e010d53455353494f4e5f454e444544",
+    "SessionTerminated": "2e000000751700546865207365727665722069732073746f7070696e672e031253455353494f4e5f5445524d494e41544544",
+    "a frame no server sends": "020000005578"
+  },
+  "server": {
+    "Connect": ["connected"],
+    "ConnectWithSessionParameters": ["connected"],
+    "ResetSession": ["reset"],
+    "BEGIN": ["began"],
+    "COMMIT": ["done, no transaction"],
+    "ROLLBACK": ["done, no transaction"],
+    "WORK": ["done, in the transaction"],
+    "SLOW": [],
+    "ROWS": ["schema", "row"]
+  }
+}

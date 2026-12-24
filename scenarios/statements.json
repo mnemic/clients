@@ -1,0 +1,33 @@
+{
+  "scenarios": [
+    {
+      "name": "a statement on its own, collected, whose connection ends after some of its rows, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"ROWS": ["schema", "row", "(close)"]}],
+      "run": {"execute": "ROWS"},
+      "then": {"outcome": "unknown", "received": [["ROWS"]]}
+    },
+    {
+      "name": "the same rows read as they arrive",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"ROWS": ["schema", "row", "(close)"]}],
+      "run": {"query": "ROWS"},
+      "then": {"outcome": "connection", "received": [["ROWS"]]}
+    },
+    {
+      "name": "a statement on its own past its timeout, never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "run": {"execute": "SLOW", "timeout": true},
+      "then": {"outcome": "unknown", "received": [["SLOW", "(cancel)"]]}
+    },
+    {"name": "a statement on its own past its timeout, never answered", "run": {"execute": "SLOW", "timeout": true}, "then": {"outcome": "connection", "received": [["SLOW", "(cancel)"]]}},
+    {
+      "name": "a statement on its own failed by a SessionEnded notice, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"WORK": ["SessionEnded", "(close)"]}],
+      "run": {"execute": "WORK"},
+      "then": {"outcome": "Transient/SESSION_ENDED", "received": [["WORK"]]}
+    },
+    {"name": "a URL's session parameters reach the server", "url": "set.kit.p=x", "run": {"execute": "WORK"}, "then": {"outcome": "success", "received": [["ConnectWithSessionParameters", "WORK"]]}}
+  ]
+}

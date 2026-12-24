@@ -1,0 +1,196 @@
+{
+  "scenarios": [
+    {
+      "name": "a statement past its timeout, answered by its cancellation: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Cancellation/CANCELLED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by STATEMENT_DRAINED: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/STATEMENT_DRAINED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by CATALOG_PUBLICATION_RETRY: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/CATALOG_PUBLICATION_RETRY"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by SESSION_ENDED: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/SESSION_ENDED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by a SessionEnded notice: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["SessionEnded", "(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by a SessionTerminated notice: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["SessionTerminated", "(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by the end of its connection: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by another retryable error: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Conflict/TX_CONFLICT_FWW, in the transaction"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "Conflict/TX_CONFLICT_FWW", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, answered by nothing within the grace: the work does not run again",
+      "connections": [{"(cancel) SLOW": []}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by its cancellation: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Cancellation/CANCELLED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by STATEMENT_DRAINED: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/STATEMENT_DRAINED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by CATALOG_PUBLICATION_RETRY: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/CATALOG_PUBLICATION_RETRY"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by SESSION_ENDED: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Transient/SESSION_ENDED"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by a SessionEnded notice: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["SessionEnded", "(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by a SessionTerminated notice: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["SessionTerminated", "(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by the end of its connection: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["(close)"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by another retryable error: the work does not run again",
+      "connections": [{"(cancel) SLOW": ["Conflict/TX_CONFLICT_FWW, in the transaction"]}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "Conflict/TX_CONFLICT_FWW", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a statement past its timeout, whose failure the work catches, answered by nothing within the grace: the work does not run again",
+      "connections": [{"(cancel) SLOW": []}],
+      "run": {"transaction": [{"execute": "SLOW", "timeout": true, "catch": true}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "rows left before their end, answered by its cancellation: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["Cancellation/CANCELLED"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "rows left before their end, answered by STATEMENT_DRAINED: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["Transient/STATEMENT_DRAINED"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "rows left before their end, answered by CATALOG_PUBLICATION_RETRY: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["Transient/CATALOG_PUBLICATION_RETRY"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "rows left before their end, answered by SESSION_ENDED: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["Transient/SESSION_ENDED"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "rows left before their end, answered by a SessionEnded notice: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["SessionEnded", "(close)"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)"]]}
+    },
+    {
+      "name": "rows left before their end, answered by a SessionTerminated notice: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["SessionTerminated", "(close)"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "cancellation", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)"]]}
+    },
+    {
+      "name": "rows left before their end, answered by the end of its connection: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["(close)"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "any failure", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)"]]}
+    },
+    {
+      "name": "rows left before their end, answered by another retryable error: the work does not run again",
+      "connections": [{"(cancel) ROWS": ["Conflict/TX_CONFLICT_FWW, in the transaction"]}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "Conflict/TX_CONFLICT_FWW", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "rows left before their end, answered by nothing within the grace: the work does not run again",
+      "connections": [{"(cancel) ROWS": []}],
+      "run": {"transaction": [{"query": "ROWS", "leave": true}]},
+      "then": {"outcome": "any failure", "runs": 1, "received": [["BEGIN", "ROWS", "(cancel)"]]}
+    },
+    {
+      "name": "a statement nobody cancelled, answered by STATEMENT_DRAINED: the work runs again",
+      "connections": [{"WORK": [["Transient/STATEMENT_DRAINED"], ["done, in the transaction"]]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "ROLLBACK", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a statement nobody cancelled, answered by CATALOG_PUBLICATION_RETRY: the work runs again",
+      "connections": [{"WORK": [["Transient/CATALOG_PUBLICATION_RETRY"], ["done, in the transaction"]]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "ROLLBACK", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a statement nobody cancelled, answered by a SessionEnded notice: the work runs again on another connection",
+      "connections": [{"WORK": ["SessionEnded", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK"], ["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a statement nobody cancelled, answered by a SessionTerminated notice: the work runs again on another connection",
+      "connections": [{"WORK": ["SessionTerminated", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK"], ["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a statement nobody cancelled, answered by the end of its connection: the work runs again on another connection",
+      "connections": [{"WORK": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK"], ["BEGIN", "WORK", "COMMIT"]]}
+    }
+  ]
+}

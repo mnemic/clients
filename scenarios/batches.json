@@ -1,0 +1,67 @@
+{
+  "scenarios": [
+    {
+      "name": "a batch's COMMIT never answered",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered by a frame no server sends",
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "fault, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered by a frame no server sends, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT past the batch's timeout, never answered",
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "WORK"], "timeout": true},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch's COMMIT past the batch's timeout, never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "WORK"], "timeout": true},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered COMMIT_OUTCOME_UNKNOWN",
+      "connections": [{"COMMIT": ["Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT refused",
+      "connections": [{"COMMIT": ["Conflict/TX_CONFLICT_FWW, no transaction"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "Conflict/TX_CONFLICT_FWW", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT failed by a SessionEnded notice",
+      "connections": [{"COMMIT": ["SessionEnded", "(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "Transient/SESSION_ENDED", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose statement fails",
+      "connections": [{"BAD": ["User/SYNTAX_ERROR"]}],
+      "run": {"batch": ["BAD", "WORK"]},
+      "then": {"outcome": "User/SYNTAX_ERROR", "received": [["BEGIN", "BAD", "WORK", "ROLLBACK"]]}
+    }
+  ]
+}

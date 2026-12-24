@@ -791,16 +791,18 @@ type request struct {
 	abandoned  bool
 	cause      error
 	finished   bool
-	gaveUp     bool
-	written    bool
-	connectOk  *protocol.ConnectOk
-	resetOk    *protocol.ResetOk
-	end        *protocol.ResultEnd
-	ok         *protocol.MqlOk
-	serverErr  *protocol.ServerError
-	failure    error
-	stopCtx    func() bool
-	grace      *time.Timer
+	// released is set once the caller may see the answer end: its operation ended and StatementAnswered was told of it.
+	released  bool
+	gaveUp    bool
+	written   bool
+	connectOk *protocol.ConnectOk
+	resetOk   *protocol.ResetOk
+	end       *protocol.ResultEnd
+	ok        *protocol.MqlOk
+	serverErr *protocol.ServerError
+	failure   error
+	stopCtx   func() bool
+	grace     *time.Timer
 	// unbounded lifts the row budget, for rows nobody will read before the answers behind them are needed.
 	unbounded bool
 	// subscribe marks a SUBSCRIBE whose MqlOk makes sub.
@@ -810,8 +812,8 @@ type request struct {
 	// only the goroutine that dispatches the connection's events uses the annotations.
 	mql         string
 	annotations []protocol.Annotation
-	// released is closed once the caller of a request that settled no longer waits for StatementAnswered to return.
-	released chan struct{}
+	// unawaited is closed once the caller of a request that settled no longer waits for StatementAnswered to return.
+	unawaited chan struct{}
 	// named is the transaction a statement named for its own commit, whose outcome is unknown once the statement was
 	// written and never answered; nil for a statement that named none or whose client did not ask for unknown outcomes.
 	named *UUID
@@ -829,7 +831,7 @@ func newRequest(c *Conn, id uint32, kind protocol.RequestKind) *request {
 	return &request{
 		c: c, id: id, kind: kind,
 		signal: make(chan struct{}, 1), space: make(chan struct{}, 1), finishedCh: make(chan struct{}),
-		released: make(chan struct{}),
+		unawaited: make(chan struct{}),
 	}
 }
 
@@ -908,6 +910,7 @@ func (r *request) finish(set func()) {
 	}
 	r.reportAnswer()
 	r.mu.Lock()
+	r.released = true
 	stop := r.stopCtx
 	r.mu.Unlock()
 	if stop != nil {
@@ -943,7 +946,7 @@ func (r *request) reportAnswer() {
 	}()
 	select {
 	case <-returned:
-	case <-r.released:
+	case <-r.unawaited:
 	}
 }
 
@@ -974,7 +977,7 @@ func (r *request) cancel(cause error) {
 	if r.finished || r.cancelling {
 		if r.finished && !r.gaveUp {
 			r.gaveUp = true
-			close(r.released)
+			close(r.unawaited)
 		}
 		r.mu.Unlock()
 		return

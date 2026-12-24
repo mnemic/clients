@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,5 +170,34 @@ func TestAHandlerOfStatementAnswersHoldsNoCallerPastItsContext(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The caller of a query learns that its rows ended only once the handler was told, however late it reads them.
+func TestTheRowsOfAnAnswerEndAfterTheirHandlerReturned(t *testing.T) {
+	engine := newEngine(t)
+	cfg := engine.config()
+	var told atomic.Bool
+	cfg.StatementAnswered = func(answer mnemic.StatementAnswer) {
+		if answer.MQL == "ROWSCONFLICT" {
+			time.Sleep(300 * time.Millisecond)
+			told.Store(true)
+		}
+	}
+	c, err := mnemic.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rows, err := c.Query(context.Background(), "ROWSCONFLICT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if rows.Next() || rows.Err() != nil || !told.Load() {
+		t.Errorf("the rows ended with %v before the handler returned", rows.Err())
 	}
 }

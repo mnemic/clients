@@ -320,9 +320,9 @@ func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease, in
 	for {
 		r.mu.Lock()
 		switch {
-		case r.cancelling && !r.finished:
+		case r.cancelling && !r.released:
 			// Rows that arrive after a cancel are held until the answer says what they are.
-		case r.finished && (r.schema == nil || r.cancelling):
+		case r.released && (r.schema == nil || r.cancelling):
 			result, err := r.outcome()
 			schema := r.schema
 			r.mu.Unlock()
@@ -384,7 +384,7 @@ func (rs *Rows) Next() bool {
 	for {
 		r.mu.Lock()
 		// Once cancelled, rows are held until the terminal frame says whether they are a statement's outcome.
-		hold := r.cancelling && (!r.finished || r.end == nil || !r.end.StatementOutcome)
+		hold := r.cancelling && (!r.released || r.end == nil || !r.end.StatementOutcome)
 		if !hold && len(r.queue) > 0 {
 			next := r.queue[0]
 			r.queue[0] = queuedRow{}
@@ -395,7 +395,7 @@ func (rs *Rows) Next() bool {
 			rs.current = next.row
 			return true
 		}
-		if r.finished {
+		if r.released {
 			rs.result, rs.err = r.outcome()
 			r.queue = nil
 			r.mu.Unlock()

@@ -8,17 +8,27 @@ namespace Mnemic\Tests\Unit;
 
 use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
+use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Exception\SessionEndedException;
+use Mnemic\Exception\SessionTerminatedException;
+use Mnemic\Exception\TransientException;
 use Mnemic\Exception\UserException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
+use Mnemic\Protocol\Feature;
+use Mnemic\RetryPolicy;
 use Mnemic\SessionParameter;
+use Mnemic\Telemetry\ErrorType;
 use Mnemic\Tests\Support\EngineTestCase;
+use Mnemic\Transaction;
+use Mnemic\TransactionOptions;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
- * What a connection asks its server for and gives it, session parameters from the URL and the options, and what it makes
- * of the answers.
+ * What a connection asks its server for and gives it, session parameters from the URL and the options and the features
+ * whose answers it reads, and what it makes of those answers.
  */
 final class SessionFeaturesTest extends EngineTestCase
 {
@@ -91,14 +101,98 @@ final class SessionFeaturesTest extends EngineTestCase
 
     public function testASessionStartsWithoutOptionalParametersOnAServerThatPredatesThem(): void
     {
-        $this->engine->predatesParameters = true;
+        $this->engine->predatesParameters = $this->engine->predatesFeatures = true;
         $connection = $this->connect($this->options(sessionParameters: [new SessionParameter('kit.p', 'x', true)]));
-        self::assertSame([1, 0], array_map(static fn(array $asked): int => \count($asked['parameters']), $this->engine->asked));
+        self::assertSame([1, 0, 0], array_map(static fn(array $asked): int => \count($asked['parameters']), $this->engine->asked));
         self::assertSame(1, $connection->execute('INSERT')->affectedCount);
         $connection->close();
 
         $this->expectException(UserException::class);
         $this->expectExceptionMessage('Refused.');
         $this->connect($this->options(sessionParameters: [new SessionParameter('kit.p', 'x')]));
+    }
+
+    public function testAConnectionAsksForEveryFeatureTheClientReadsAndForNoneWhereAnOldServerRefusesThem(): void
+    {
+        $this->connect()->close();
+        $this->engine->predatesFeatures = true;
+        $connection = $this->connect();
+        self::assertSame([Feature::READ, Feature::READ, 0], array_column($this->engine->asked, 'features'));
+        self::assertSame(1, $connection->execute('INSERT')->affectedCount);
+        $connection->close();
+    }
+
+    /**
+     * @return array<string, array{string, class-string<ServerException>, string}>
+     */
+    public static function stops(): array
+    {
+        return [
+            'a drain' => ['STATEMENT_DRAINED', TransientException::class, 'Transient/STATEMENT_DRAINED'],
+            'a catalog publication' => ['CATALOG_PUBLICATION_RETRY', TransientException::class, 'Transient/CATALOG_PUBLICATION_RETRY'],
+            'the end a plugin asked for' => ['END', SessionEndedException::class, 'Transient/SESSION_ENDED'],
+            'the end of the session' => ['TERMINATE', SessionTerminatedException::class, 'Cancellation/SESSION_TERMINATED'],
+        ];
+    }
+
+    /**
+     * @param class-string<ServerException> $server
+     */
+    #[DataProvider('stops')]
+    public function testWhatStopsACancelledStatementIsItsCancellationAndRunsNothingAgain(string $stops, string $server, string $type): void
+    {
+        $this->engine->stops = $stops;
+        $pool = $this->pool();
+        $runs = 0;
+        try {
+            $pool->runTransaction(static function (Transaction $transaction) use (&$runs): void {
+                $runs++;
+                $transaction->execute('HANG', timeout: 0.05);
+            });
+            self::fail('The statement was not cancelled.');
+        } catch (RequestTimeoutException $error) {
+            self::assertInstanceOf($server, $error->server);
+            self::assertSame($type, ErrorType::of($error)[0]);
+        }
+        self::assertSame(1, $runs);
+        $pool->close();
+    }
+
+    public function testTheEndAPluginAskedForNamesItsReasonForTheStatementItMetAndEveryLaterOne(): void
+    {
+        $connection = $this->connect();
+        foreach (['END', 'INSERT'] as $statement) {
+            try {
+                $connection->execute($statement);
+                self::fail('The session went on.');
+            } catch (SessionEndedException $error) {
+                self::assertSame(['MAINTENANCE', 'SESSION_ENDED', null], [$error->reason, $error->errorCode, $error->sessionState]);
+            }
+        }
+        self::assertTrue($connection->isClosed());
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function met(): array
+    {
+        return ['a statement' => ['INSERT', 2], 'its COMMIT' => ['COMMIT', 2], 'its BEGIN' => ['BEGIN', 1]];
+    }
+
+    #[DataProvider('met')]
+    public function testATransactionTheEndMetRunsAgainOnANewConnection(string $command, int $expected): void
+    {
+        $this->engine->endsAt = $command;
+        $pool = $this->pool();
+        $runs = 0;
+        $pool->runTransaction(static function (Transaction $transaction) use (&$runs): void {
+            $runs++;
+            $transaction->execute('INSERT');
+        }, new TransactionOptions(retry: new RetryPolicy(initialDelay: 0.001)));
+        self::assertSame($expected, $runs);
+        self::assertCount(2, $this->engine->connections);
+        self::assertSame(['BEGIN', 'INSERT', 'COMMIT'], \array_slice($this->engine->commands(), -3));
+        $pool->close();
     }
 }

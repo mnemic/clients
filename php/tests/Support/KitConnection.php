@@ -6,11 +6,11 @@ declare(strict_types=1);
 
 namespace Mnemic\Tests\Support;
 
-use Mnemic\ErrorClass;
 use Mnemic\Exception\ConnectionClosedException;
 use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\ServerException;
+use Mnemic\Internal\Failures;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\ClientProtocol;
 use Mnemic\Protocol\ConnectOk;
@@ -197,7 +197,7 @@ final class KitConnection
             return $outcome;
         }
         if ($event instanceof ErrorFrame) {
-            if ($this->requests[$event->requestId]['cancelled'] && $event->errorClass === ErrorClass::Cancellation) {
+            if ($this->requests[$event->requestId]['cancelled'] && Failures::answersCancellation($event->toException())) {
                 return ['answer' => $event->requestId, 'result' => 'cancelled', 'sessionState' => $event->sessionState->bits];
             }
             return [

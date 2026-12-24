@@ -6,8 +6,6 @@ declare(strict_types=1);
 
 namespace Mnemic\Internal;
 
-use Mnemic\ErrorClass;
-use Mnemic\Exception\CancellationException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
@@ -107,9 +105,10 @@ final class Pending
 
     /**
      * The settled answer by the committed-outcome rule: an MqlOk, or rows a ResultEnd marks a statement's outcome, are
-     * the result even when the request was cancelled; the rows of a cancelled query, a `Cancellation`-class error
-     * answering a cancelled request and a request withdrawn before it was written are a `CancelledException`, a
-     * `RequestTimeoutException` when a timeout cancelled it; any other error is that error.
+     * the result even when the request was cancelled; the rows of a cancelled query, an error answering a cancelled
+     * request that says it stopped without an outcome, the notice that ended its session, which never ran it to one, and a
+     * request withdrawn before it was written are a `CancelledException`, a `RequestTimeoutException` when a timeout
+     * cancelled it; any other error is that error.
      *
      * @throws MnemicException
      */
@@ -127,7 +126,7 @@ final class Pending
         }
         if ($terminal instanceof ErrorFrame) {
             $error = $this->serverError ??= $terminal->toException();
-            if ($this->cancelled !== null && $error instanceof CancellationException && $terminal->errorClass === ErrorClass::Cancellation) {
+            if ($this->cancelled !== null && Failures::answersCancellation($error)) {
                 throw $this->cancellation(true, $error, $terminal->sessionState);
             }
             throw $error;
@@ -136,6 +135,9 @@ final class Pending
             throw $this->cancellation(false, null, null);
         }
         if ($this->failure !== null) {
+            if ($this->cancelled !== null && $this->failure instanceof ServerException) {
+                throw $this->cancellation($this->written, $this->failure, null);
+            }
             throw $this->failure;
         }
         throw new \LogicException('The request has not settled.');
@@ -150,7 +152,7 @@ final class Pending
         return null;
     }
 
-    private function cancellation(bool $written, ?CancellationException $server, ?SessionState $state): CancelledException
+    private function cancellation(bool $written, ?ServerException $server, ?SessionState $state): CancelledException
     {
         $what = match ($this->cancelled) {
             self::TIMEOUT => 'its timeout passed',

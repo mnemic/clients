@@ -10,6 +10,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\ConnectionUrl;
 use Mnemic\Exception\ValueException;
 use Mnemic\Protocol\ClientProtocol;
+use Mnemic\Protocol\Feature;
 use Mnemic\SessionParameter;
 
 /**
@@ -43,7 +44,7 @@ final readonly class ConnectPlan
             $options->password ?? $url->password ?? '',
             self::join($url->sessionParameters, $options->sessionParameters),
         );
-        (new ClientProtocol())->connect($plan->database, $plan->user ?? '', $plan->password, sessionParameters: $plan->sessionParameters);
+        (new ClientProtocol())->connect($plan->database, $plan->user ?? '', $plan->password, Feature::READ, $plan->sessionParameters);
         return $plan;
     }
 

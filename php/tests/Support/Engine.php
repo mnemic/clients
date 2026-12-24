@@ -25,6 +25,7 @@ use Revolt\EventLoop;
  *     DEAF            no answer, a CancelRequest included
  *     DROP            the connection's end
  *     TERMINATE       SessionTerminated, and the connection's end
+ *     END             SessionEnded with the reason MAINTENANCE, and the connection's end
  *     FROM …          a result of three rows of [Id] INT32
  *     MANY n          a result of n rows
  *     STREAM          a result's schema and first row, then Cancellation/CANCELLED once a CancelRequest arrives
@@ -52,6 +53,10 @@ final class Engine
     public int $rollbackDrops = 0;
     public int $commitDrops = 0;
     public bool $failReset = false;
+    /** What a HANG is answered with once it is cancelled: the code of an error, or END or TERMINATE, the end of the session. */
+    public string $stops = 'CANCELLED';
+    /** The command whose next statement the session ends at with a SessionEnded, or null. */
+    public ?string $endsAt = null;
     /** The engine refuses a ConnectWithSessionParameters, whose opcode an older server does not know. */
     public bool $predatesParameters = false;
     /** The engine refuses a Connect that asks for features as malformed, as a server of the 1.0 releases does. */
@@ -177,6 +182,8 @@ final class Engine
         $this->conflicts = $this->terminations = $this->rollbackFailures = $this->rollbackDrops = $this->commitDrops = 0;
         $this->connects = $this->resets = $this->pings = $this->cancels = 0;
         $this->asked = [];
+        $this->stops = 'CANCELLED';
+        $this->endsAt = null;
         $this->predatesParameters = $this->predatesFeatures = false;
         $this->failReset = $this->muteConnect = $this->mutePings = false;
     }

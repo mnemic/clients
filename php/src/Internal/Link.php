@@ -24,6 +24,7 @@ use Mnemic\Protocol\Event\RequestFailed;
 use Mnemic\Protocol\Event\RouteClosed;
 use Mnemic\Protocol\Event\RowReceived;
 use Mnemic\Protocol\Event\SchemaReceived;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\MqlOk;
 use Mnemic\Protocol\PluginNotification;
 use Mnemic\Protocol\Pong;
@@ -154,11 +155,13 @@ final class Link
     }
 
     /**
+     * Send a Connect, which asks for every feature the core reads.
+     *
      * @param list<SessionParameter> $sessionParameters
      */
     public function connect(string $database, string $user, #[\SensitiveParameter] string $password, array $sessionParameters): Pending
     {
-        return $this->track(new Pending($this->core->connect($database, $user, $password, sessionParameters: $sessionParameters), RequestKind::Connect));
+        return $this->track(new Pending($this->core->connect($database, $user, $password, Feature::READ, $sessionParameters), RequestKind::Connect));
     }
 
     /** Send a ResetSession; unless `$read`, it is written as far as the stream takes it now and nothing is read. */
@@ -497,7 +500,7 @@ final class Link
             $this->lastReceive = $this->waiter->now();
             $this->dispatch($this->core->receiveData($data));
             if ($this->core->state() !== ConnectionState::Open) {
-                // A client that faulted, read SessionTerminated or saw its reset fail reads nothing more.
+                // A client that faulted, read the notice of its session's end or saw its reset fail reads nothing more.
                 $this->shut();
                 return;
             }

@@ -277,6 +277,10 @@ final class EngineConnection
         $this->engine->texts[] = $text;
         $command = strtoupper(Scanner::leadingWord($text) ?? '');
         $engine = $this->engine;
+        if ($command === $engine->endsAt) {
+            $engine->endsAt = null;
+            $command = 'END';
+        }
         switch ($command) {
             case 'SET':
                 $this->settings = true;
@@ -342,8 +346,8 @@ final class EngineConnection
                 $this->close();
                 return 'closed';
             case 'TERMINATE':
-                $this->send(Harness::sessionTerminated());
-                $this->close();
+            case 'END':
+                $this->end($command);
                 return 'closed';
             case 'FROM':
                 $this->rows($id, 3);
@@ -395,6 +399,13 @@ final class EngineConnection
         }
     }
 
+    /** End the session with its notice, `END` for a SessionEnded and `TERMINATE` for a SessionTerminated. */
+    private function end(string $command): void
+    {
+        $this->send($command === 'END' ? Harness::sessionEnded() : Harness::sessionTerminated());
+        $this->close();
+    }
+
     private function rows(int $id, int $count): void
     {
         $frames = Harness::resultSchema($id, Harness::INT32_ID_SCHEMA);
@@ -419,6 +430,13 @@ final class EngineConnection
         $state = $this->state();
         switch ($holding) {
             case 'hang':
+                if ($this->engine->stops === 'END' || $this->engine->stops === 'TERMINATE') {
+                    $this->end($this->engine->stops);
+                    return;
+                }
+                $class = \in_array($this->engine->stops, ['STATEMENT_DRAINED', 'CATALOG_PUBLICATION_RETRY'], true) ? ErrorClass::Transient : ErrorClass::Cancellation;
+                $this->send(Harness::error($target, $this->engine->stops, $class, $state, 'Statement stopped.'));
+                break;
             case 'stream':
                 $this->send(Harness::error($target, 'CANCELLED', ErrorClass::Cancellation, $state, 'Statement cancelled.'));
                 break;

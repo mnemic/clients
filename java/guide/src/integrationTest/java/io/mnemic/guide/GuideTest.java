@@ -1489,13 +1489,24 @@ class GuideTest {
     /**
      * Runs a task of the page's project as its Gradle command does, with this build's Gradle in a daemon of the run's
      * own, on the test's JDK, under the init script that holds the compilers to warnings as errors, and fails on a
-     * build script's warning or a Gradle deprecation; what the build printed on standard output.
+     * build script's warning or a Gradle deprecation; what the build printed on standard output. The project takes only
+     * files whose SHA-256 this repository's verification metadata holds, plugins and transitive ones included, but for the
+     * client's own, which this build made a moment ago.
      */
     private static String gradle(Path work, String task, Map<String, String> variables) throws Exception {
         Map<String, String> environment = new HashMap<>(variables);
         environment.put("JAVA_HOME", System.getProperty("java.home"));
         Path init = Path.of(Objects.requireNonNull(GuideTest.class.getResource("/guide.init.gradle"))
                 .toURI());
+        String metadata = Files.readString(Path.of(property("mnemic.guide.verification")));
+        String trusting = metadata.replace(
+                "   </configuration>",
+                "      <trusted-artifacts>\n         <trust group=\"io.mnemic\"/>\n      </trusted-artifacts>\n   </configuration>");
+        if (trusting.equals(metadata)) {
+            fail("The verification metadata has no <configuration> to trust the client's own artifacts in.");
+        }
+        Files.createDirectories(work.resolve("gradle"));
+        Files.writeString(work.resolve("gradle").resolve("verification-metadata.xml"), trusting);
         return execute(
                         work,
                         List.of(

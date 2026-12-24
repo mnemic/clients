@@ -345,10 +345,12 @@ export class Transaction {
    * work caught, since a statement that fails makes the transaction abort-only. A statement the client never sent aborted nothing:
    * `ended` holds the failures of those it refused, or failed unwritten, because the connection had ended, which report that end
    * when the work throws one, and `refused` the failures of those it refused for anything else, which are the work's own; each is
-   * nothing when the work catches it. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
+   * nothing when the work catches it. `stopped` tells that nothing follows that first failure: its statement's caller had cancelled
+   * it, whatever answered it, or nothing at all. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
    */
   async settle(): Promise<{
     readonly failure: unknown;
+    readonly stopped: boolean;
     readonly ended: ReadonlySet<unknown>;
     readonly refused: ReadonlySet<unknown>;
     readonly cleanupFailed: boolean;
@@ -358,6 +360,7 @@ export class Transaction {
       stream.unbound();
     }
     let failure: unknown = null;
+    let stopped = false;
     const ended = new Set<unknown>();
     const refused = new Set<unknown>();
     let cleanupFailed = false;
@@ -368,7 +371,10 @@ export class Transaction {
         // Why the client did not send a statement says what its failure is, never whether the connection had ended by then.
         switch (started.delivery.state) {
           case 'sent':
-            failure ??= error;
+            if (failure === null) {
+              failure = error;
+              stopped = started.delivery.cancelled === true;
+            }
             break;
           case 'ended':
             ended.add(error);
@@ -380,7 +386,7 @@ export class Transaction {
         cleanupFailed ||= isCleanupFailure(error);
       }
     }
-    return { failure, ended, refused, cleanupFailed };
+    return { failure, stopped, ended, refused, cleanupFailed };
   }
 
   /** @internal */
@@ -501,7 +507,7 @@ async function attempt<T>(
       // ended the attempt does: the work's own, a refusal it let through among them, or its signal's.
       const deciding = settled.failure ?? reported.error;
       const rollbackFailure = await rollback(connection, true, lease);
-      const final = rollbackFailure !== null || settled.cleanupFailed || isCleanupFailure(deciding);
+      const final = settled.stopped || rollbackFailure !== null || settled.cleanupFailed || isCleanupFailure(deciding);
       const next = settled.failure === null ? nextAfterWork(reported.error, settled.ended, settled.refused) : nextAfter(settled.failure);
       throw new AttemptFailure(withRollback(reported.error, rollbackFailure), final ? 'stop' : next);
     }

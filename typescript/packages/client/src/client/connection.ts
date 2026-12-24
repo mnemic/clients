@@ -94,6 +94,14 @@ export interface ConnectOptions {
   readonly transport?: TransportFactory;
 }
 
+/**
+ * What stopped a statement whose rows were left early, as the cancellation it is (conventions.md, "Cancellation"): the server's error
+ * where that is of class `Cancellation`, and otherwise, for a drain or the session's end, one of that class with its code and message.
+ */
+function leftEarly(error: MnemicError): MnemicError {
+  return error.errorClass === 'Cancellation' ? error : new MnemicError(error.message, 'Cancellation', error.code, error.sessionState);
+}
+
 /** The answer to a statement, as `onStatementAnswered` receives it. */
 export interface StatementAnswer {
   /** The statement's text. */
@@ -146,6 +154,8 @@ interface PingWaiter {
  */
 export interface Delivery {
   state: 'refused' | 'ended' | 'sent';
+  /** Whether its caller cancelled the statement, by its signal or by leaving its rows early, before its answer ended. */
+  cancelled?: boolean;
 }
 
 /** One request awaiting its answer. */
@@ -833,6 +843,9 @@ export class Connection implements AsyncDisposable {
       }
       pending.cancelled = true;
       pending.cancelReason = reason;
+      if (pending.delivery !== undefined) {
+        pending.delivery.cancelled = true;
+      }
       if (reason !== null) {
         pending.sink.onCancelling?.();
       }
@@ -1107,7 +1120,7 @@ export class Connection implements AsyncDisposable {
               ? new MnemicError(frame.message, frame.errorClass, frame.code, frame.sessionState)
               : new MnemicTransactionOutcomeUnknownError(frame.message, frame.errorClass, frame.code, frame.sessionState, frame.txId);
           pending?.operation?.end(error);
-          pending?.sink.onFail(event.cancelled && pending.cancelReason !== null ? pending.cancelReason : error);
+          pending?.sink.onFail(event.cancelled ? (pending.cancelReason ?? leftEarly(error)) : error);
           break;
         }
         case 'requestFailed': {
@@ -1138,8 +1151,8 @@ export class Connection implements AsyncDisposable {
           }
           pending?.operation?.end(failure, withdrawn);
           // The notice that ends a session fails a cancelled request as its cancellation: the session never ran it to an outcome.
-          const stopped = event.error instanceof MnemicError ? pending?.cancelReason : null;
-          pending?.sink.onFail(stopped ?? failure);
+          const stopped = pending?.cancelled === true && event.error instanceof MnemicError;
+          pending?.sink.onFail(stopped ? (pending.cancelReason ?? leftEarly(event.error)) : failure);
           break;
         }
         case 'pong': {

@@ -45,7 +45,7 @@ function read(name: string): unknown {
 }
 
 const SCRIPT = read('server') as { readonly frames: Record<string, string>; readonly server: Record<string, Actions> };
-const FILES = ['commits', 'statements'];
+const FILES = ['cancellations', 'commits', 'statements'];
 const SCENARIOS = FILES.flatMap((name) => (read(name) as { scenarios: Scenario[] }).scenarios);
 const TIMEOUT = 300;
 

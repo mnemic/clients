@@ -35,9 +35,11 @@ use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\StatementAnnotations;
 use Mnemic\Protocol\SubscriptionEnded;
 use Mnemic\SessionParameter;
+use Mnemic\SessionState;
 use Mnemic\StatementAnswer;
 use Mnemic\Subscription;
 use Mnemic\Transport\Waiter;
+use Mnemic\Uuid;
 
 /**
  * One connection's I/O over its protocol core: it writes what the core queues, reads what the server sends and routes
@@ -144,13 +146,22 @@ final class Link
     }
 
     /**
-     * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read.
+     * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read. `$own` marks
+     * a statement a transaction or a batch sends in or around its transaction, and `$commits` is the transaction its
+     * `COMMIT` ends: on a connection that reports unknown commit outcomes, any other names a fresh transaction when it
+     * commits in one of its own.
      *
      * @param array<array-key, mixed> $parameters
      */
-    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true): Pending
+    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true, bool $own = false, ?Uuid $commits = null): Pending
     {
+        $reports = $this->options->reportUnknownCommitOutcomes;
+        if ($reports) {
+            $options = ($options ?? new RequestOptions())->reporting(!$own && $this->commitsAlone() ? self::freshTransaction() : null);
+        }
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
+        $pending->commits = $commits ?? ($reports ? $options?->transactionId : null);
+        $pending->reportsUnanswered = $reports;
         $pending->discard = $discard;
         $pending->subscribe = $subscribe;
         $pending->text = $this->options->onStatementAnswered === null ? null : $mql;
@@ -375,6 +386,27 @@ final class Link
     private static function holds(\Closure $done): bool
     {
         return $done();
+    }
+
+    /**
+     * Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined
+     * transaction or migration, as the answer read last reports it, and no request awaits its answer, which could change
+     * what the session holds before the statement runs. A named statement the session runs inside a transaction is
+     * refused and ends it, and a statement's text never decides.
+     */
+    private function commitsAlone(): bool
+    {
+        return $this->core->pendingRequests() === 0
+            && ($this->core->sessionState()->bits & (SessionState::TRANSACTION | SessionState::JOINED_TRANSACTION | SessionState::MIGRATION)) === 0;
+    }
+
+    /** A random identifier, a UUID of version 4. */
+    private static function freshTransaction(): Uuid
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = \chr((\ord($bytes[6]) & 0x0F) | 0x40);
+        $bytes[8] = \chr((\ord($bytes[8]) & 0x3F) | 0x80);
+        return Uuid::fromBytes($bytes);
     }
 
     private function track(Pending $pending, bool $read = true): Pending

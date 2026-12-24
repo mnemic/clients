@@ -14,6 +14,7 @@ use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\ConnectPlan;
 use Mnemic\Internal\Failures;
@@ -125,7 +126,7 @@ final class Connection implements Session
         if ($lease?->isReleased() === true) {
             throw $this->refuse($text, Lease::releasedError());
         }
-        $outcome = $this->run($text, [], null, $timeout, $cancel, true);
+        $outcome = $this->run($text, [], null, $timeout, $cancel, true, own: true);
         return new Transaction($this, $outcome->transactionId, $lease);
     }
 
@@ -328,19 +329,20 @@ final class Connection implements Session
     }
 
     /**
-     * Run a statement to its outcome; `$pending` receives its request once the connection took it.
+     * Run a statement to its outcome; `$pending` receives its request once the connection took it. `$own` and `$commits`
+     * are as `Link::execute` takes them.
      *
      * @internal
      *
      * @param array<array-key, mixed> $parameters
      * @param-out Pending $pending
      */
-    public function run(string|Statement $statement, array $parameters, ?RequestOptions $options, ?float $timeout, ?CancelHandle $cancel, bool $traced, ?Pending &$pending = null, bool $subscribe = false): Outcome
+    public function run(string|Statement $statement, array $parameters, ?RequestOptions $options, ?float $timeout, ?CancelHandle $cancel, bool $traced, ?Pending &$pending = null, bool $subscribe = false, bool $own = false, ?Uuid $commits = null): Outcome
     {
         [$text, $parameters] = self::compile($statement, $parameters);
         $end = $traced ? $this->startOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, $text)) : null;
         try {
-            $pending = $this->submit($text, $parameters, $options, $cancel, true, $subscribe);
+            $pending = $this->submit($text, $parameters, $options, $cancel, true, $subscribe, $own, $commits);
             $this->settle($pending, self::deadline($this->link, $timeout), $cancel);
             $outcome = $pending->outcome();
         } catch (\Throwable $error) {
@@ -353,7 +355,7 @@ final class Connection implements Session
 
     /**
      * Run a statement and return once its answer began, with its rows to stream; `$settled` runs once the answer
-     * settled.
+     * settled. `$own` is as `Link::execute` takes it.
      *
      * @internal
      *
@@ -361,7 +363,7 @@ final class Connection implements Session
      * @param ?\Closure(?\Throwable): void $settled
      * @param-out Pending $pending
      */
-    public function rows(string|Statement $statement, array $parameters, ?RequestOptions $options, ?float $timeout, ?CancelHandle $cancel, ?Pending &$pending = null, ?\Closure $settled = null): Rows
+    public function rows(string|Statement $statement, array $parameters, ?RequestOptions $options, ?float $timeout, ?CancelHandle $cancel, ?Pending &$pending = null, ?\Closure $settled = null, bool $own = false): Rows
     {
         [$text, $parameters] = self::compile($statement, $parameters);
         $end = $this->startOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, $text));
@@ -372,7 +374,8 @@ final class Connection implements Session
             }
         };
         try {
-            $pending = $this->submit($text, $parameters, $options, $cancel, false, false);
+            $pending = $this->submit($text, $parameters, $options, $cancel, false, false, $own, null);
+            $pending->streams = true;
             $request = $pending;
             $deadline = self::deadline($this->link, $timeout);
             // Rows that arrive after a cancel are held until the answer says whether they are a statement's outcome.
@@ -424,7 +427,7 @@ final class Connection implements Session
         }
         $pending = null;
         try {
-            $this->run('ROLLBACK', [], null, 2 * $this->link->options->cancelGrace, null, true, $pending);
+            $this->run('ROLLBACK', [], null, 2 * $this->link->options->cancelGrace, null, true, $pending, own: true);
             return null;
         } catch (\Throwable $error) {
             if ($pending === null || !$pending->wasSent()) {
@@ -469,7 +472,7 @@ final class Connection implements Session
     {
         $end = $this->startOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, $text));
         try {
-            $pending = $this->link->execute($text, $parameters, null, true, false, false);
+            $pending = $this->link->execute($text, $parameters, null, true, false, false, own: true);
         } catch (\Throwable $error) {
             $end?->__invoke($error);
             if (!Failures::endedSession($error)) {
@@ -577,12 +580,12 @@ final class Connection implements Session
     /**
      * @param array<array-key, mixed> $parameters
      */
-    private function submit(string $text, array $parameters, ?RequestOptions $options, ?CancelHandle $cancel, bool $discard, bool $subscribe): Pending
+    private function submit(string $text, array $parameters, ?RequestOptions $options, ?CancelHandle $cancel, bool $discard, bool $subscribe, bool $own, ?Uuid $commits): Pending
     {
         if ($cancel?->isCancelled() === true) {
             throw new CancelledException('The statement was cancelled before it was sent, so it had no effect.', false);
         }
-        return $this->link->execute($text, $parameters, $options, $discard, $subscribe);
+        return $this->link->execute($text, $parameters, $options, $discard, $subscribe, own: $own, commits: $commits);
     }
 
     /**
@@ -664,7 +667,7 @@ final class Connection implements Session
             throw new BatchException(-1, [], Lease::releasedError());
         }
         try {
-            $this->run(Isolation::beginText($isolation), [], null, $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now()), $cancel, false);
+            $transaction = $this->run(Isolation::beginText($isolation), [], null, $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now()), $cancel, false, own: true)->transactionId;
         } catch (CancelledException $error) {
             throw $error;
         } catch (\Throwable $error) {
@@ -679,7 +682,7 @@ final class Connection implements Session
         }
         foreach ($statements as $index => [$text, $parameters]) {
             try {
-                $requests[] = $this->link->execute($text, $parameters, null, true);
+                $requests[] = $this->link->execute($text, $parameters, null, true, own: true);
             } catch (\Throwable $error) {
                 [$failedAt, $failure] = [$index, $error];
                 break;
@@ -719,10 +722,14 @@ final class Connection implements Session
             throw new BatchException(\count($statements), $outcomes, Lease::releasedError());
         }
         try {
-            $this->run('COMMIT', [], null, null, null, false);
+            $this->run('COMMIT', [], null, null, null, false, own: true, commits: $transaction);
         } catch (\Throwable $error) {
             if (!$released()) {
                 $this->rollbackIfHeld();
+            }
+            // A batch's error says that nothing of it committed, which nobody can tell here.
+            if ($error instanceof TransactionOutcomeUnknownException) {
+                throw $error;
             }
             throw new BatchException(\count($statements), $outcomes, $error);
         }

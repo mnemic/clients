@@ -10,7 +10,8 @@ use Mnemic\Outcome;
 
 /**
  * A batch that stopped: the statement at `$index` failed or was cancelled, and nothing the batch sent committed, unless
- * `$index` is the statement count and its `COMMIT`'s outcome is unknown. `$index` is -1 when `BEGIN TRANSACTION`
+ * `$index` is the statement count and its `COMMIT` was never answered, which a connection that reports unknown commit
+ * outcomes reports as a `TransactionOutcomeUnknownException` instead. `$index` is -1 when `BEGIN TRANSACTION`
  * failed; `getPrevious()` is the failure.
  */
 final class BatchException extends \RuntimeException implements MnemicException

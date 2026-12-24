@@ -23,7 +23,8 @@ use Revolt\EventLoop;
  *     CLEANUP         Transient/ROLLBACK_CLEANUP_FAILED
  *     HANG            no answer until a CancelRequest, then Cancellation/CANCELLED
  *     DEAF            no answer, a CancelRequest included
- *     DROP            the connection's end
+ *     DROP            the connection's end, and HALF a result's schema before it
+ *     DOUBT           Transient/WAL_FLUSH_FAILED, which leaves the commit of a transaction of twos in doubt
  *     TERMINATE       SessionTerminated, and the connection's end
  *     END             SessionEnded with the reason MAINTENANCE, and the connection's end
  *     FROM …          a result of three rows of [Id] INT32
@@ -57,6 +58,14 @@ final class Engine
     public bool $failReset = false;
     /** What a HANG is answered with once it is cancelled: the code of an error, or END or TERMINATE, the end of the session. */
     public string $stops = 'CANCELLED';
+    /** How many `COMMIT`s are answered Cancellation/COMMIT_OUTCOME_UNKNOWN, before those the drops meet. */
+    public int $doubts = 0;
+    /** Whether the next BEGIN ends the connection without an answer. */
+    public bool $dropsBegin = false;
+    /** State bits every answer reports beside the session's own. */
+    public int $extraState = 0;
+    /** @var list<array{int, ?string}> the flags of each ExecuteMql received, and the 16 bytes of the transaction it names */
+    public array $named = [];
     /** The command whose next statement the session ends at with a SessionEnded, or null. */
     public ?string $endsAt = null;
     /** The engine refuses a ConnectWithSessionParameters, whose opcode an older server does not know. */
@@ -185,6 +194,9 @@ final class Engine
         $this->connects = $this->resets = $this->pings = $this->cancels = 0;
         $this->asked = [];
         $this->stops = 'CANCELLED';
+        $this->doubts = $this->extraState = 0;
+        $this->dropsBegin = false;
+        $this->named = [];
         $this->endsAt = null;
         $this->predatesParameters = $this->predatesFeatures = false;
         $this->failReset = $this->muteConnect = $this->mutePings = false;

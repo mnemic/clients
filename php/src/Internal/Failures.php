@@ -13,6 +13,7 @@ use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\SessionEndedException;
 use Mnemic\Exception\SessionTerminatedException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 
 /**
  * What a failure says about a transaction's attempt, read through its chain of causes as the other clients read
@@ -22,8 +23,6 @@ use Mnemic\Exception\SessionTerminatedException;
  */
 final class Failures
 {
-    /** The server's code for a commit whose outcome it cannot know. */
-    public const string COMMIT_OUTCOME_UNKNOWN = 'COMMIT_OUTCOME_UNKNOWN';
     private const array STOPPED_WITHOUT_OUTCOME = ['STATEMENT_DRAINED', 'CATALOG_PUBLICATION_RETRY', 'SESSION_ENDED'];
 
     private function __construct() {}
@@ -51,7 +50,7 @@ final class Failures
 
     /**
      * Whether a retry may cure the failure: an error of the class `Transient`, `Conflict` or `ResourcePressure`, and never
-     * the caller's cancellation, whatever answered it.
+     * a commit of unknown outcome nor the caller's cancellation, whatever answered it.
      */
     public static function retryable(\Throwable $error): bool
     {
@@ -60,7 +59,7 @@ final class Failures
                 return false;
             }
             if ($cause instanceof ServerException) {
-                return $cause->errorClass->isRetryable();
+                return $cause->isRetryable();
             }
         }
         return false;
@@ -74,7 +73,7 @@ final class Failures
      */
     public static function answersCancellation(ServerException $error): bool
     {
-        return $error->errorCode !== self::COMMIT_OUTCOME_UNKNOWN
+        return !$error instanceof TransactionOutcomeUnknownException && $error->errorCode !== ServerException::COMMIT_OUTCOME_UNKNOWN
             && ($error->errorClass === ErrorClass::Cancellation || \in_array($error->errorCode, self::STOPPED_WITHOUT_OUTCOME, true));
     }
 

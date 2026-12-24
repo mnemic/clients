@@ -8,6 +8,7 @@ namespace Mnemic\Protocol;
 
 use Mnemic\ErrorClass;
 use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Protocol\Event\Answer;
 use Mnemic\Protocol\Internal\FrameFields;
 use Mnemic\Protocol\Internal\Reader;
@@ -55,9 +56,12 @@ final readonly class ErrorFrame implements Answer
         return new self($requestId, $state, $message, $class, $code, $outcome, $txId);
     }
 
-    /** The exception of the error's class. */
+    /** The exception of the error's class, or of a commit of unknown outcome where the error names its transaction. */
     public function toException(): ServerException
     {
+        if ($this->txId !== null) {
+            return new TransactionOutcomeUnknownException($this->message, $this->errorClass, $this->code, $this->txId, $this->sessionState);
+        }
         return ServerException::of($this->message, $this->errorClass, $this->code, $this->sessionState);
     }
 

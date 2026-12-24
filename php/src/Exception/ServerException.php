@@ -15,6 +15,9 @@ use Mnemic\SessionState;
  */
 abstract class ServerException extends \RuntimeException implements MnemicException
 {
+    /** The server's code for a commit whose outcome it cannot know. */
+    public const string COMMIT_OUTCOME_UNKNOWN = 'COMMIT_OUTCOME_UNKNOWN';
+
     public function __construct(
         string $message,
         public readonly ErrorClass $errorClass,
@@ -24,6 +27,15 @@ abstract class ServerException extends \RuntimeException implements MnemicExcept
         ?\Throwable $previous = null,
     ) {
         parent::__construct($message, 0, $previous);
+    }
+
+    /**
+     * Whether running the whole transaction again can help: an error of the class `Transient`, `Conflict` or
+     * `ResourcePressure`, and never one that leaves a commit's outcome unknown.
+     */
+    public function isRetryable(): bool
+    {
+        return $this->errorClass->isRetryable() && $this->errorCode !== self::COMMIT_OUTCOME_UNKNOWN;
     }
 
     /**

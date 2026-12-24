@@ -180,6 +180,9 @@ final class EngineConnection
             case Opcode::ExecuteMql->value:
                 $flags = \ord($body[4]);
                 $at = 5 + (($flags & 0x04) !== 0 ? 8 : 0);
+                $named = ($flags & 0x10) !== 0 ? substr($body, $at, 16) : null;
+                $this->engine->named[] = [$flags, $named];
+                $at += $named === null ? 0 : 16;
                 $length = Binary::i32($body, $at);
                 $this->queue[] = [Binary::u32($body, 0), 'execute', substr($body, $at + 4, $length)];
                 break;
@@ -191,7 +194,7 @@ final class EngineConnection
 
     private function state(): int
     {
-        return ($this->inTransaction ? 0x01 : 0) | ($this->settings ? 0x08 : 0) | ($this->subscriptions > 0 ? 0x10 : 0);
+        return ($this->inTransaction ? 0x01 : 0) | ($this->settings ? 0x08 : 0) | ($this->subscriptions > 0 ? 0x10 : 0) | $this->engine->extraState;
     }
 
     /** Answer requests from the head of the queue until one holds or the queue is empty. */
@@ -287,10 +290,21 @@ final class EngineConnection
                 $this->send(Harness::mqlOk($id, $this->state()));
                 return null;
             case 'BEGIN':
+                if ($engine->dropsBegin) {
+                    $engine->dropsBegin = false;
+                    $this->close();
+                    return 'closed';
+                }
                 $this->inTransaction = true;
                 $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat("\x11", 16)));
                 return null;
             case 'COMMIT':
+                if ($engine->doubts > 0) {
+                    $engine->doubts--;
+                    $this->inTransaction = false;
+                    $this->send(Harness::error($id, 'COMMIT_OUTCOME_UNKNOWN', ErrorClass::Cancellation, $this->state()));
+                    return null;
+                }
                 if ($engine->commitDrops > 0) {
                     $engine->commitDrops--;
                     $this->close();
@@ -342,6 +356,13 @@ final class EngineConnection
                 return 'hang';
             case 'DEAF':
                 return 'deaf';
+            case 'DOUBT':
+                $this->send(Harness::error($id, 'WAL_FLUSH_FAILED', ErrorClass::Transient, $this->state(), outcome: "\x01" . str_repeat("\x22", 16)));
+                return null;
+            case 'HALF':
+                $this->send(Harness::resultSchema($id, Harness::INT32_ID_SCHEMA));
+                $this->close();
+                return 'closed';
             case 'DROP':
                 $this->close();
                 return 'closed';
@@ -445,7 +466,8 @@ final class EngineConnection
                     return;
                 }
                 $class = \in_array($this->engine->stops, ['STATEMENT_DRAINED', 'CATALOG_PUBLICATION_RETRY'], true) ? ErrorClass::Transient : ErrorClass::Cancellation;
-                $this->send(Harness::error($target, $this->engine->stops, $class, $state, 'Statement stopped.'));
+                $doubt = $this->engine->stops === 'COMMIT_OUTCOME_UNKNOWN' ? "\x01" . str_repeat("\x22", 16) : '';
+                $this->send(Harness::error($target, $this->engine->stops, $class, $state, 'Statement stopped.', $doubt));
                 break;
             case 'stream':
                 $this->send(Harness::error($target, 'CANCELLED', ErrorClass::Cancellation, $state, 'Statement cancelled.'));

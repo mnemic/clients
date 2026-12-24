@@ -10,6 +10,7 @@ use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Outcome;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
@@ -21,6 +22,7 @@ use Mnemic\Protocol\Row;
 use Mnemic\Protocol\Schema\ResultSchema;
 use Mnemic\SessionState;
 use Mnemic\Subscription;
+use Mnemic\Uuid;
 
 /**
  * One request's answer as it arrives: its result schema, the rows not delivered yet, its terminal frame or the
@@ -81,6 +83,15 @@ final class Pending
     /** A SUBSCRIBE whose MqlOk makes `$subscription`. */
     public bool $subscribe = false;
     public ?Subscription $subscription = null;
+    /**
+     * The transaction the request may commit: the one a `COMMIT` ends, or, on a connection that reports unknown commit
+     * outcomes, the one the statement names.
+     */
+    public ?Uuid $commits = null;
+    /** Whether such a commit written and never answered is reported as one of unknown outcome. */
+    public bool $reportsUnanswered = false;
+    /** Whether the caller reads the rows as they arrive, so rows cut short are the connection's failure. */
+    public bool $streams = false;
     /** A statement's text, kept when the application is told of its answer. */
     public ?string $text = null;
     /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
@@ -112,7 +123,8 @@ final class Pending
      * the result even when the request was cancelled; the rows of a cancelled query, an error answering a cancelled
      * request that says it stopped without an outcome, the notice that ended its session, which never ran it to one, and a
      * request withdrawn before it was written are a `CancelledException`, a `RequestTimeoutException` when a timeout
-     * cancelled it; any other error is that error.
+     * cancelled it; any other error is that error, and one that leaves the commit of a transaction the client knows in
+     * doubt names it in a `TransactionOutcomeUnknownException`.
      *
      * @throws MnemicException
      */
@@ -129,7 +141,7 @@ final class Pending
             return Outcome::ofRows($terminal, $this->rowCount);
         }
         if ($terminal instanceof ErrorFrame) {
-            $error = $this->serverError ??= $terminal->toException();
+            $error = $this->serverError ??= $this->answeredError($terminal);
             if ($this->cancelled !== null && Failures::answersCancellation($error)) {
                 throw $this->cancellation(true, $error, $terminal->sessionState);
             }
@@ -142,6 +154,10 @@ final class Pending
             if ($this->cancelled !== null && $this->failure instanceof ServerException) {
                 throw $this->cancellation($this->written, $this->failure, null);
             }
+            // The notice that ends a session fails only requests that never ran.
+            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException && !($this->streams && $this->schema !== null)) {
+                throw TransactionOutcomeUnknownException::unanswered($this->commits, $this->failure);
+            }
             throw $this->failure;
         }
         throw new \LogicException('The request has not settled.');
@@ -151,9 +167,17 @@ final class Pending
     public function serverError(): ?ServerException
     {
         if ($this->terminal instanceof ErrorFrame) {
-            return $this->serverError ??= $this->terminal->toException();
+            return $this->serverError ??= $this->answeredError($this->terminal);
         }
         return null;
+    }
+
+    /** The server's error, which names the transaction of a `COMMIT` whose outcome the server cannot know. */
+    private function answeredError(ErrorFrame $error): ServerException
+    {
+        return $this->commits !== null && $error->txId === null && $error->code === ServerException::COMMIT_OUTCOME_UNKNOWN
+            ? new TransactionOutcomeUnknownException($error->message, $error->errorClass, $error->code, $this->commits, $error->sessionState)
+            : $error->toException();
     }
 
     private function cancellation(bool $written, ?ServerException $server, ?SessionState $state): CancelledException

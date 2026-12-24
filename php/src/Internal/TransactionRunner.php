@@ -13,6 +13,7 @@ use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\RollbackFailedException;
 use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Lease;
 use Mnemic\TransactionOptions;
 use Mnemic\Transport\Waiter;
@@ -24,7 +25,7 @@ use Mnemic\Transport\Waiter;
  * failure that ended the attempt, its `BEGIN`'s, the work's own or its `COMMIT`'s. An error of a retryable class runs
  * the attempt again on the same connection, or on another once that connection ended; the end of the session before
  * `COMMIT` was written runs it again on another connection; nothing runs again after any other failure, after a
- * `COMMIT` written and not answered, after a `ROLLBACK_CLEANUP_FAILED` from any statement of the attempt, or after a
+ * `COMMIT` written and not answered or answered with an unknown outcome, after a `ROLLBACK_CLEANUP_FAILED` from any statement of the attempt, or after a
  * written `ROLLBACK` that failed, which is thrown joined with the attempt's failure. Another connection is the next
  * one `$open` gives when `$reconnects` is set; without it the failure is thrown instead. On the connection of the
  * application's lease, given back while the work runs, the attempt's `BEGIN` and `COMMIT` are refused, no `ROLLBACK`
@@ -134,7 +135,7 @@ final class TransactionRunner
         }
         $pending = null;
         try {
-            $connection->run('COMMIT', [], null, null, null, true, $pending);
+            $connection->run('COMMIT', [], null, null, null, true, $pending, own: true, commits: $transaction->id());
         } catch (\Throwable $error) {
             $sent = $pending !== null && $pending->wasSent();
             return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !self::mayHaveCommitted($error, $sent), false);
@@ -158,13 +159,14 @@ final class TransactionRunner
     }
 
     /**
-     * Whether a failed `COMMIT` may have committed: one written whose answer never came. An Error answering it, a
-     * SessionTerminated notice failing it, which fails only requests the session never started, a cancellation the
+     * Whether a failed `COMMIT` may have committed: one written whose answer never came, and one whose answer says that
+     * its outcome is unknown. Any other Error answering it, a SessionTerminated or SessionEnded notice failing it, which fails only requests the session never started, a cancellation the
      * server reported and a `COMMIT` never written committed nothing.
      */
     private static function mayHaveCommitted(\Throwable $error, bool $sent): bool
     {
         return match (true) {
+            $error instanceof TransactionOutcomeUnknownException => true,
             !$sent, $error instanceof CancelledException, $error instanceof ServerException => false,
             $error instanceof ConnectionException, $error instanceof ProtocolException => true,
             default => true,

@@ -51,6 +51,17 @@ final readonly class RequestOptions
         }
     }
 
+    /**
+     * These options on a connection that reports unknown commit outcomes: they ask for the commit's outcome, and name
+     * `$transaction` where they name none.
+     *
+     * @internal
+     */
+    public function reporting(?Uuid $transaction): self
+    {
+        return new self($this->includeTotalCount, $this->readSources, $this->pageOffset, $this->pageLimit, true, $this->transactionId ?? $transaction);
+    }
+
     /** The `flags` byte of the ExecuteMql that carries these options. */
     public function flags(): int
     {

@@ -52,6 +52,7 @@ abstract class EngineTestCase extends TestCase
         ?Telemetry $telemetry = null,
         array $sessionParameters = [],
         ?\Closure $onStatementAnswered = null,
+        bool $reportUnknownCommitOutcomes = false,
     ): ConnectionOptions {
         return new ConnectionOptions(
             heartbeatInterval: $heartbeatInterval,
@@ -63,6 +64,7 @@ abstract class EngineTestCase extends TestCase
             telemetry: $telemetry,
             sessionParameters: $sessionParameters,
             onStatementAnswered: $onStatementAnswered,
+            reportUnknownCommitOutcomes: $reportUnknownCommitOutcomes,
         );
     }
 

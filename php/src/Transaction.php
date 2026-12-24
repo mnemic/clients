@@ -115,7 +115,7 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            return $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending);
+            return $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending, own: true);
         } catch (\Throwable $error) {
             $this->record($error, $pending);
             throw $error;
@@ -134,7 +134,7 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending);
+            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending, own: true);
         } catch (\Throwable $error) {
             $this->record($error, $pending);
             throw $error;
@@ -147,7 +147,8 @@ final class Transaction
 
     /**
      * Send `COMMIT` once every statement answered successfully; after a failed statement roll back instead and throw
-     * that failure. An Error answering `COMMIT` committed nothing. A `ROLLBACK` written after either failure that
+     * that failure. An Error answering `COMMIT` committed nothing, but a `TransactionOutcomeUnknownException`, which
+     * says that nobody can tell. A `ROLLBACK` written after either failure that
      * fails too closes the connection, whose end rolls the session back, and the failure is thrown in a
      * `RollbackFailedException` with the rollback's, which answers with the failure's class and code.
      *
@@ -164,7 +165,7 @@ final class Transaction
             throw $this->rolledBackAfter($failure);
         }
         try {
-            return $this->connection->run('COMMIT', [], null, $timeout, null, true);
+            return $this->connection->run('COMMIT', [], null, $timeout, null, true, own: true, commits: $this->id);
         } catch (\Throwable $error) {
             throw $this->rolledBackAfter($error);
         }

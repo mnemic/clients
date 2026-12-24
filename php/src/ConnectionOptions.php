@@ -79,6 +79,14 @@ final readonly class ConnectionOptions
          * it returns at once and never uses the connection, and what it throws is dropped.
          */
         public ?\Closure $onStatementAnswered = null,
+        /**
+         * A `COMMIT`, or a statement sent on its own, that was written and never answered fails with a
+         * `TransactionOutcomeUnknownException` naming its transaction, in place of the connection's failure, which the
+         * exception holds as its previous one. Each statement then asks for its commit's outcome and names the
+         * transaction it commits in, which servers of the 1.0 releases refuse with `MALFORMED_REQUEST`. A read is
+         * reported so too, since the client never reads a statement's text to decide.
+         */
+        public bool $reportUnknownCommitOutcomes = false,
     ) {
         $this->waiter = $waiter ?? new SelectWaiter();
         $this->sessionParameters = SessionParameter::ordered($sessionParameters);

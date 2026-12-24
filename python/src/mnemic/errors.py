@@ -168,7 +168,8 @@ def _rebuild_pool_error(
 
 
 class BatchError(MnemicError):
-    """A statement of a batch failed, so the batch committed nothing.
+    """A statement of a batch failed, so the batch committed nothing, unless a statement before it, such as a `COMMIT` of
+    its own, had ended the transaction. A batch whose own `COMMIT` failed raises that failure instead.
 
     `index` is the failed statement's position, `outcomes` the answers of the statements before it, and `error` the
     failure, which is also the exception's cause.

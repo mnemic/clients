@@ -68,6 +68,8 @@ from mnemic._transaction import (
     Isolation,
     Rerun,
     RetryPolicy,
+    batch_failure,
+    batch_in_doubt,
     batch_texts,
     begin_statement,
     commit_failure,
@@ -78,12 +80,12 @@ from mnemic._transaction import (
 )
 from mnemic._url import Address, parse_url
 from mnemic.errors import (
-    BatchError,
     CancellationError,
     ConnectionFailedError,
     ConnectionLostError,
     InterfaceError,
     MnemicError,
+    ProtocolError,
     RollbackFailedError,
     ServerError,
 )
@@ -1112,7 +1114,8 @@ class Connection:
         in order, and commits once all succeeded. At the first failure it cancels every statement still unanswered,
         reads their answers, rolls back and raises a `BatchError` naming the statement. Past `timeout`, or once
         `cancel` is cancelled, it stops the same way and raises the cancellation. Rows statements answer with are
-        counted and dropped.
+        counted and dropped. A `COMMIT` that was never answered raises the connection's failure, whose message says that
+        the batch may have committed, or, with `report_unknown_commit_outcomes`, a `TransactionOutcomeUnknownError`.
         """
         return self._batch_on(statements, timeout, cancel, None)
 
@@ -1204,6 +1207,8 @@ class Connection:
             raise lease_released()
         try:
             self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id, via=lease)
+        except (ConnectionLostError, ProtocolError) as lost:
+            raise batch_in_doubt(lost) from lost
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():
@@ -1223,12 +1228,7 @@ class Connection:
                 self._stop(answers[index + 1 :])
                 if answer.reason is not None and isinstance(error, CancellationError):
                     raise
-                raise BatchError(
-                    f"Statement {index} of the batch failed, so nothing was committed: {error}",
-                    index=index,
-                    outcomes=tuple(outcomes),
-                    error=error,
-                ) from error
+                raise batch_failure(index, answers, outcomes, error) from error
             self._settled(answer)
         return outcomes
 

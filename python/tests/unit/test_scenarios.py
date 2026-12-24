@@ -22,12 +22,11 @@ from mnemic.errors import ConnectionLostError, ProtocolError, RollbackFailedErro
 from mnemic.protocol.frames import Opcode, frame
 
 FOLDER = Path(__file__).parents[3] / "scenarios"
-FILES = ("cancellations", "commits", "own-commits", "statements")
 SERVER = json.loads((FOLDER / "server.json").read_text("utf-8"))
 SCENARIOS = {
     scenario["name"]: scenario
-    for file in FILES
-    for scenario in json.loads((FOLDER / f"{file}.json").read_text("utf-8"))["scenarios"]
+    for file in sorted(FOLDER.glob("*.json"))
+    for scenario in json.loads(file.read_text("utf-8")).get("scenarios", ())
 }
 TIMEOUT = 0.3
 GRACE = 1.0

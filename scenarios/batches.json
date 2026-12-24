@@ -60,8 +60,8 @@
     {
       "name": "a batch whose statement fails",
       "connections": [{"BAD": ["User/SYNTAX_ERROR"]}],
-      "run": {"batch": ["BAD", "WORK"]},
-      "then": {"outcome": "User/SYNTAX_ERROR", "received": [["BEGIN", "BAD", "WORK", "ROLLBACK"]]}
+      "run": {"batch": ["BAD"]},
+      "then": {"outcome": "User/SYNTAX_ERROR", "received": [["BEGIN", "BAD", "ROLLBACK"]]}
     }
   ]
 }

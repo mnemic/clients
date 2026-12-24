@@ -62,6 +62,8 @@ from mnemic._transaction import (
     Isolation,
     Rerun,
     RetryPolicy,
+    batch_failure,
+    batch_in_doubt,
     batch_texts,
     begin_statement,
     commit_failure,
@@ -71,12 +73,12 @@ from mnemic._transaction import (
     transaction_not_active,
 )
 from mnemic.errors import (
-    BatchError,
     CancellationError,
     ConnectionFailedError,
     ConnectionLostError,
     InterfaceError,
     MnemicError,
+    ProtocolError,
     RollbackFailedError,
     ServerError,
 )
@@ -1032,6 +1034,8 @@ class AsyncConnection:
             raise lease_released()
         try:
             await self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id)
+        except (ConnectionLostError, ProtocolError) as lost:
+            raise batch_in_doubt(lost) from lost
         except ServerError as answered:
             error = commit_failure(answered, begun.tx_id)
             if not given_back():
@@ -1051,12 +1055,7 @@ class AsyncConnection:
                 await self._stop(answers[index + 1 :])
                 if answer.reason is not None and isinstance(error, CancellationError):
                     raise
-                raise BatchError(
-                    f"Statement {index} of the batch failed, so nothing was committed: {error}",
-                    index=index,
-                    outcomes=tuple(outcomes),
-                    error=error,
-                ) from error
+                raise batch_failure(index, answers, outcomes, error) from error
             self._settled(answer)
         return outcomes
 

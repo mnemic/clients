@@ -15,6 +15,7 @@ from mnemic._lexer import leading_word
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
+    BatchError,
     ConnectionClosedError,
     ConnectionLostError,
     ErrorClass,
@@ -152,6 +153,31 @@ def commit_failure(error: ServerError, tx_id: uuid.UUID | None) -> ServerError:
     if tx_id is None or isinstance(error, TransactionOutcomeUnknownError) or error.code != COMMIT_OUTCOME_UNKNOWN:
         return error
     return outcome_unknown(error.message, error.error_class, error.code, tx_id, error.session_state)
+
+
+def batch_in_doubt(error: ConnectionLostError | ProtocolError) -> MnemicError:
+    """The failure of the connection under a batch's `COMMIT`, written and never answered, on a connection that does not
+    report unknown commit outcomes: an error of the same kind, never a `BatchError`, whose message says what running
+    the batch again may do."""
+    return type(error)(
+        "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and "
+        f"running the batch again may apply it twice: {error}"
+    )
+
+
+def batch_failure(
+    index: int, answers: Sequence[PendingAnswer], outcomes: Sequence[object], error: MnemicError
+) -> BatchError:
+    """The error of a batch whose statement `index` failed. It says that nothing was committed unless a statement before
+    it, such as a `COMMIT` of the batch's own, had left the session without the transaction."""
+    ended = any(
+        isinstance(answer.terminal, (MqlOk, ResultEnd)) and not holds_transaction(answer.terminal.session_state)
+        for answer in answers[:index]
+    )
+    known = ", after a statement before it had ended the transaction" if ended else ", so nothing was committed"
+    return BatchError(
+        f"Statement {index} of the batch failed{known}: {error}", index=index, outcomes=tuple(outcomes), error=error
+    )
 
 
 class Rerun(enum.Enum):

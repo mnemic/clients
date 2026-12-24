@@ -233,6 +233,24 @@ describe('statement answers', () => {
     ]);
     await db.close();
   });
+
+  it('go on to their callers whatever the handler throws, and one that uses its connection gets its own answer', async () => {
+    const noted: Promise<unknown>[] = [];
+    const thrown: unknown[] = [new Error('no'), 'no error at all', undefined];
+    const { options } = serving({
+      onStatementAnswered: ({ mql }) => {
+        if (mql === 'INSERT') {
+          noted.push(db.execute('NOTE'));
+          throw thrown.pop();
+        }
+      },
+    });
+    const db = await connect(URL_TEXT, options);
+    await Promise.all([db.execute('INSERT'), db.execute('INSERT'), db.execute('INSERT')]);
+    expect(noted).toHaveLength(3);
+    await Promise.all(noted);
+    await db.close();
+  });
 });
 
 describe('a commit whose outcome the client cannot know', () => {

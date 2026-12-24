@@ -66,6 +66,13 @@ final class WireConnection implements Connection {
     private final OutputStream out;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition readable = lock.newCondition();
+
+    /**
+     * What the reader read last while the handler of statement answers runs, which no caller sees before it returned, unless
+     * its caller stops waiting or the connection ends; guarded by {@link #lock}.
+     */
+    private List<Event> held = List.of();
+
     private final ReentrantLock writeLock = new ReentrantLock();
     private final ClientProtocol core = new ClientProtocol();
     private final Map<Long, Pending> pending = new HashMap<>();
@@ -373,6 +380,11 @@ final class WireConnection implements Connection {
      * to the core under.
      */
     private void admit(@Nullable Lease via) {
+        if (Thread.currentThread() == reader) {
+            throw new IllegalStateException(
+                    "The handler of statement answers cannot use the connection that calls it: note"
+                            + " what the answer says, return, and use the connection afterwards.");
+        }
         if (via != null && holder != via) {
             throw Lease.givenBack();
         }
@@ -1077,6 +1089,9 @@ final class WireConnection implements Connection {
         boolean write = false;
         lock.lock();
         try {
+            if (!held.isEmpty()) {
+                dispatch(List.of());
+            }
             if (request.terminal != null || request.reason != null || closed) {
                 return;
             }
@@ -1184,9 +1199,23 @@ final class WireConnection implements Connection {
             }
             boolean ended;
             boolean write;
+            List<Event> events;
+            List<StatementAnswer> answers;
             lock.lock();
             try {
-                ended = dispatch(count < 0 ? core.receiveEof() : core.receiveData(buffer, 0, count));
+                events = count < 0 ? core.receiveEof() : core.receiveData(buffer, 0, count);
+                answers = answers(events);
+                if (!answers.isEmpty()) {
+                    held = events;
+                    events = List.of();
+                }
+            } finally {
+                lock.unlock();
+            }
+            report(answers);
+            lock.lock();
+            try {
+                ended = dispatch(events);
                 write = core.hasDataToSend();
                 if (write) {
                     flushLater();
@@ -1233,6 +1262,19 @@ final class WireConnection implements Connection {
 
     /** Hands each event to the request it answers; whether the connection ended. Called under {@link #lock}. */
     private boolean dispatch(List<Event> events) {
+        if (held.isEmpty()) {
+            return deliver(events);
+        }
+        // What waits for the handler of statement answers goes first, whoever comes: a caller that stops waiting, or
+        // the
+        // connection's end, never waits for a handler that does not return.
+        List<Event> all = new ArrayList<>(held);
+        all.addAll(events);
+        held = List.of();
+        return deliver(all);
+    }
+
+    private boolean deliver(List<Event> events) {
         boolean ended = false;
         Pending overflow = null;
         for (Event event : events) {
@@ -1286,7 +1328,6 @@ final class WireConnection implements Connection {
                             // The feed opens before the next event: the first push can follow the answer at once.
                             feeds.put(ok.subscriptionId(), new Feed(ok.subscriptionId()));
                         }
-                        report(request, terminal);
                         settle(request, terminal);
                     }
                 }
@@ -1379,19 +1420,51 @@ final class WireConnection implements Connection {
     }
 
     /**
-     * Hands the application a statement's answer before its caller sees it end; nothing for a Connect, a reset, or a
-     * request that got no answer. Called under {@link #lock}.
+     * The answers of statements that end within the events, for the handler: none without one, and none for a Connect, a
+     * reset, or a request that got no answer. Called under {@link #lock}.
      */
-    private void report(Pending request, Event.Terminal terminal) {
+    private List<StatementAnswer> answers(List<Event> events) {
+        if (onStatementAnswered == null) {
+            return List.of();
+        }
+        List<StatementAnswer> answers = new ArrayList<>();
+        for (Event event : events) {
+            if (event instanceof Event.StatementAnnotations annotated) {
+                Pending request = pending.get(annotated.requestId());
+                if (request != null) {
+                    request.annotations = annotated.values();
+                }
+            } else if (event instanceof Event.Terminal terminal && !(terminal instanceof Event.RequestFailed)) {
+                Pending request = pending.get(terminal.requestId());
+                if (request == null) {
+                    continue;
+                }
+                String mql = request.mql;
+                if (mql != null) {
+                    answers.add(new StatementAnswer(mql, !(terminal instanceof Event.ErrorFrame), request.annotations));
+                }
+            }
+        }
+        return answers;
+    }
+
+    /**
+     * Hands the application the answers of statements, on the thread that reads the connection and without {@link #lock},
+     * before their callers see them end ({@link #held}).
+     */
+    private void report(List<StatementAnswer> answers) {
         Consumer<? super StatementAnswer> handler = onStatementAnswered;
-        String mql = request.mql;
-        if (handler == null || mql == null || terminal instanceof Event.RequestFailed) {
+        if (handler == null) {
             return;
         }
-        try {
-            handler.accept(new StatementAnswer(mql, !(terminal instanceof Event.ErrorFrame), request.annotations));
-        } catch (RuntimeException dropped) {
-            // Nothing a handler throws fails the answer it was told of.
+        for (StatementAnswer answer : answers) {
+            try {
+                handler.accept(answer);
+            } catch (Throwable dropped) {
+                // Nothing a handler throws fails the answer it was told of, or ends the thread that reads the
+                // connection: an
+                // Error does neither, nor an exception a language without checked exceptions throws here.
+            }
         }
     }
 

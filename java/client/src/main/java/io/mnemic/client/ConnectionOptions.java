@@ -415,8 +415,9 @@ public final class ConnectionOptions {
          * Hands this handler each statement's answer as the connection reads it, before its caller sees it end, with the
          * values the server's plugins set on it. The statements a transaction, a batch and a subscription send are among
          * them; one whose connection ended before its answer is not. The handler runs on the thread that reads the
-         * connection, which waits for it, so it returns at once and never waits for the connection. What it throws is
-         * dropped.
+         * connection, which waits for it, so it returns at once. What it throws is dropped, whatever it is. A request it
+         * makes on the connection that calls it is refused with an {@code IllegalStateException}, and a caller that stops
+         * waiting, by its timeout or its handle, does not wait for the handler either.
          */
         public Builder onStatementAnswered(Consumer<? super StatementAnswer> handler) {
             this.onStatementAnswered = Objects.requireNonNull(handler, "handler");

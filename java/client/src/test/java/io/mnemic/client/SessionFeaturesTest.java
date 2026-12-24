@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.internal.protocol.ConnectRequest;
@@ -21,7 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -178,6 +181,74 @@ class SessionFeaturesTest {
             seen.add(answer.mql() + " " + answer.succeeded() + " " + answer.annotations());
             throw new IllegalStateException("The handler failed.");
         }));
+    }
+
+    /** Throws anything, as a language without checked exceptions does. */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneak(Throwable thrown) throws T {
+        throw (T) thrown;
+    }
+
+    @Test
+    void aHandlerThatThrowsAnythingEndsNoReadingAndLosesNoAnswer() throws Exception {
+        for (Throwable thrown : List.of(new AssertionError("no"), new IOException("no"), new StackOverflowError())) {
+            FakeEngine engine = new FakeEngine();
+            ConnectionOptions options = options(
+                    with -> with.onStatementAnswered(answer -> SessionFeaturesTest.<RuntimeException>sneak(thrown)));
+            try (FakeServer server = new FakeServer(engine);
+                    Connection connection = Mnemic.connect(server.url("kit"), options)) {
+                assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+                    connection.execute("INSERT 1");
+                    connection.execute("INSERT 2");
+                    connection.runTransaction(transaction -> transaction.execute("INSERT 3"));
+                });
+            }
+        }
+    }
+
+    @Test
+    void aHandlerThatBlocksOrUsesItsConnectionHoldsNoCallerPastItsTimeout() throws Exception {
+        for (boolean blocks : new boolean[] {false, true}) {
+            FakeEngine engine = new FakeEngine();
+            AtomicReference<Connection> opened = new AtomicReference<>();
+            List<Throwable> refused = new CopyOnWriteArrayList<>();
+            CountDownLatch release = new CountDownLatch(1);
+            ConnectionOptions options = options(with -> with.cancellationGrace(Duration.ofMillis(500))
+                    .onStatementAnswered(answer -> {
+                        if (!answer.mql().equals("INSERT 1")) {
+                            return;
+                        }
+                        if (blocks) {
+                            awaitUnchecked(release);
+                            return;
+                        }
+                        try {
+                            opened.get().execute("INSERT 2");
+                        } catch (IllegalStateException failure) {
+                            refused.add(failure);
+                        }
+                    }));
+            try (FakeServer server = new FakeServer(engine);
+                    Connection connection = Mnemic.connect(server.url("kit"), options)) {
+                opened.set(connection);
+                RequestOptions limited =
+                        RequestOptions.builder().timeout(Duration.ofMillis(300)).build();
+                assertTimeoutPreemptively(
+                        Duration.ofSeconds(10), () -> connection.execute(Statement.of("INSERT 1"), limited));
+                release.countDown();
+                connection.execute("INSERT 3");
+                assertEquals(blocks ? 0 : 1, refused.size());
+                assertFalse(engine.statements.contains("INSERT 2"));
+            }
+        }
+    }
+
+    private static void awaitUnchecked(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException interrupted) {
+            throw new IllegalStateException(interrupted);
+        }
     }
 
     @Test

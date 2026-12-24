@@ -46,7 +46,7 @@ final class WorkloadTest extends IntegrationTestCase
         $text = str_repeat('x', $size);
         for ($start = 0; $start < $count; $start += 200) {
             $statements = [];
-            for ($id = $start; $id < $start + 200; $id++) {
+            foreach (range($start, $start + 199) as $id) {
                 $statements[] = \Mnemic\Statement::of('INSERT INTO [App].[Items] ([Id]: @id, [Text]: @text)', ['id' => $id, 'text' => $text]);
             }
             $connection->batch($statements);

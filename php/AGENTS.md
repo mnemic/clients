@@ -4,15 +4,15 @@
 
 ## Commands
 
-Run them in `php/`. There is no lock file: `composer update` resolves the dev tools for the PHP that runs it, PHPUnit 12 on 8.3 and 13 from 8.4.
+Run them in `php/`. `composer.lock` holds the commit of every dev tool, resolved on PHP 8.3, the oldest release the client supports, so one lock serves them all; the published package leaves it out ([renewing it](#renewing-the-dev-tools)).
 
 | Command | What it does |
 |---|---|
-| `composer update` | Install the dev tools into `vendor/`. |
+| `composer install --prefer-source` | Install the dev tools into `vendor/` from each one's repository at its locked commit, which git checks against its hash. |
 | `vendor/bin/phpunit` | Unit, kit and fuzz tests: no server needed. `--testsuite unit`, `kit` or `fuzz` runs one. |
 | `vendor/bin/phpunit --testsuite integration` | The integration suite and the kit against a live server, which `MNEMIC_TEST_URL`, `MNEMIC_TEST_TLS_URL` and `MNEMIC_TEST_TLS_FINGERPRINT` name ([testing against a server](../AGENTS.md#testing-against-a-server)); it fails, never skips, without them. It includes the guide, run as a reader runs it from `../spec/Clients/PHP/` or the folder `MNEMIC_GUIDE_DIR` names, which a missing page fails; it runs the README's Composer commands with `composer.phar` or `composer` on the path, or the one `COMPOSER_BINARY` names. |
 | `vendor/bin/php-cs-fixer check --diff` | PER Coding Style 3.0, every control-flow body on its own line in braces, and `declare(strict_types=1)` in every file. |
-| `vendor/bin/phpstan analyse --memory-limit=2G` | PHPStan at level max with the strict, deprecation and PHPUnit rules and bleeding edge, for PHP 8.3 to 8.6 whatever PHP runs it; it runs on 8.3, since PHPStan 2.3 does not start on 8.6. |
+| `vendor/bin/phpstan analyse --memory-limit=2G` | PHPStan at level max with the strict, deprecation and PHPUnit rules and bleeding edge, for PHP 8.3 to 8.6 whatever PHP runs it. |
 | `composer generate` | Rewrite `src/Protocol/NameCaseTable.php` from `../unicode/name-case-16.0.0.txt` and `src/Codegen/Internal/LowerCaseTable.php` from `../unicode/value-fold-16.0.0.txt`. |
 | `php bin/mnemic-codegen --help` | The code generator, which an application runs as `vendor/bin/mnemic-codegen`. |
 | `MNEMIC_UPDATE_GOLDEN=1 vendor/bin/phpunit --filter GoldenTree` | Write the golden trees `tests/Golden` and `tests/OddNames` anew from their catalogs; review the diff. |
@@ -25,6 +25,18 @@ archive="$(mktemp -d)/mnemic-client-$version.zip"
 git -C .. archive --format=zip --prefix="mnemic-client-$version/" --output="$archive" HEAD:php
 python3 ../scripts/mirror.py check-archive "$archive" --source HEAD:php
 bash ../scripts/composer-archive.sh "$archive" "$version"
+```
+
+### Renewing the dev tools
+
+`composer update --no-install` on PHP 8.3 renews `composer.lock`; review its diff, and then run `composer install --prefer-source` and the whole suite. Always install from source: GitHub's archives, which Packagist names beside each repository, come without a checksum, while a commit's hash is the hash of what it holds. PHPStan alone has no source on Packagist, so Composer installs its archive, and this compares it with the locked commit before anything runs it, printing and accepting no difference but the files its archive leaves out:
+
+```bash
+commit=$(jq -r '."packages-dev"[] | select(.name == "phpstan/phpstan").dist.reference' composer.lock)
+export GIT_DIR="$(mktemp -d)" GIT_WORK_TREE=vendor/phpstan/phpstan
+git init --quiet && git fetch --quiet --depth 1 https://github.com/phpstan/phpstan.git "$commit" && git read-tree "$commit"
+git diff --stat --exit-code --diff-filter=d && test -z "$(git ls-files --others)" && echo "PHPStan is what $commit holds"
+unset GIT_DIR GIT_WORK_TREE
 ```
 
 ## Layout

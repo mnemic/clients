@@ -415,7 +415,6 @@ final class Pool
                 if ($wait->handed) {
                     $this->handBack($wait);
                 }
-                // @phpstan-ignore identical.alwaysFalse (another fiber, a timer or a signal handler cancels the handle while a call waits)
                 if ($cancel?->isCancelled() === true) {
                     throw new CancelledException('The acquire was cancelled before a connection was leased.', false);
                 }

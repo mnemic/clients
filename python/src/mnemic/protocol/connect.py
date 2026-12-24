@@ -7,7 +7,7 @@ from __future__ import annotations
 import enum
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Final
 
@@ -61,7 +61,8 @@ class SessionParameter:
     """
 
     name: str
-    value: str
+    value: str = field(repr=False)
+    """The value, which no representation shows, since it may say more than a log should."""
     optional: bool = False
     """Start the session without the parameter where the database does not have it or refuses its value, or the server
     predates session parameters at connect; a parameter that is not optional fails the connect there."""

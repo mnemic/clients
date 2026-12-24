@@ -116,6 +116,14 @@ def test_every_way_to_connect_sends_the_urls_session_parameters(open_one: Callab
             open_one(url, session_parameters=[SessionParameter("kit.a", "z")])
 
 
+def test_no_representation_shows_a_session_parameters_value() -> None:
+    parameter = SessionParameter("kit.p", "v4lue")
+    address = parse_url("tcp://app@h/shop?set.kit.p=v4lue")
+    for shown in (repr(parameter), repr(address), repr(ConnectOptions(address, session_parameters=[parameter]))):
+        assert "kit.p" in shown
+        assert "v4lue" not in shown
+
+
 def test_the_options_join_the_urls_session_parameters() -> None:
     optional = SessionParameter("kit.p", "x", optional=True)
     joined = _options(session_parameters=[optional, SessionParameter("Slow_Query_Threshold", "250ms")])

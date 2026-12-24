@@ -14,7 +14,8 @@
 //!   as bash reads them. `cargo new <name> --vcs none` and `cd <name>` under the README's `## Install` make the project,
 //!   whose manifest takes this tree's crates in place of crates.io's through `[patch.crates-io]`, and each `cargo add`
 //!   runs in it as written, one of this tree's crates with `--path` and then with the dependency the published crate
-//!   would get. `mnemic-codegen` runs the generator, `cargo run` runs the program before it, `export` sets a variable to
+//!   would get, and any other at the version the workspace's `Cargo.lock` holds, from which the project starts, so a run
+//!   builds no release that this repository does not pin. `mnemic-codegen` runs the generator, `cargo run` runs the program before it, `export` sets a variable to
 //!   the test's value for it, and `cargo install mnemic-codegen` names the generator the test runs from this tree.
 //!   `openssl`, which Windows does not ship, fails, since a page makes a certificate in a program with a crate it adds, so
 //!   a program finds only the files its pages' commands and programs made. Any other command fails, a `no-run` block runs only its `export`s, and a `powershell` block, a bash block's twin, runs nowhere. The
@@ -836,6 +837,27 @@ fn local_crate(name: &str) -> Option<PathBuf> {
         .map(|(_, folder)| Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(folder).canonicalize().unwrap())
 }
 
+/// The workspace's lock file, which pins every crate the guide's pages add.
+fn lock_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")
+}
+
+/// The crate `spec` names, at the version `lock` holds where the page names none.
+fn pinned(spec: &str, lock: &str) -> String {
+    if spec.contains('@') {
+        return spec.to_owned();
+    }
+    let version = lock
+        .split("[[package]]")
+        .find_map(|package| {
+            let mut lines = package.trim_start().lines();
+            (lines.next()? == format!("name = \"{spec}\"")).then(|| lines.next())??.strip_prefix("version = \"")
+        })
+        .and_then(|version| version.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("a page adds the crate {spec}, which rust/Cargo.lock does not pin"));
+    format!("{spec}@{version}")
+}
+
 /// A manifest with each of this tree's crates its `[dependencies]` names by `path` named as `cargo add` names the
 /// published crate, by its version and features alone, which `[patch.crates-io]` then takes from this tree.
 fn published(manifest: &str) -> String {
@@ -938,6 +960,7 @@ impl Run<'_> {
                 let mut text = std::fs::read_to_string(&manifest).unwrap();
                 text.push_str(&patches());
                 std::fs::write(&manifest, text).unwrap();
+                std::fs::copy(lock_file(), created.join("Cargo.lock")).unwrap();
                 // A folder whose empty rustfmt.toml holds rustfmt to its defaults when it checks the programs.
                 std::fs::create_dir_all(created.join("fmt")).unwrap();
                 std::fs::write(created.join("fmt").join("rustfmt.toml"), "").unwrap();
@@ -950,12 +973,13 @@ impl Run<'_> {
             }
             Step::Add(arguments) => {
                 let project = self.project(label);
+                let lock = std::fs::read_to_string(lock_file()).unwrap();
                 for (spec, options) in add_commands(&arguments) {
                     let name = spec.split_once('@').map_or(spec.as_str(), |(name, _)| name);
                     let mut command = vec!["add".to_owned()];
                     match local_crate(name) {
                         Some(folder) => command.extend(["--path".to_owned(), folder.display().to_string()]),
-                        None => command.push(spec.clone()),
+                        None => command.push(pinned(&spec, &lock)),
                     }
                     command.extend(options);
                     cargo(&project, label, &command);
@@ -1570,6 +1594,13 @@ fn a_cargo_add_line_names_each_crate_with_its_own_options() {
         "[dependencies]\nmnemic = { version = \"0.1.0\", features = [\"jiff\"] }\n\
          tokio = { version = \"1\", features = [\"macros\"] }\nmnemic-codegen = \"0.1.0\"\n"
     );
+}
+
+#[test]
+fn a_crate_named_without_a_version_is_added_at_the_locked_one() {
+    let lock = "version = 4\n\n[[package]]\nname = \"serde_core\"\nversion = \"1.0.1\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.2\"\n";
+    assert_eq!(pinned("serde", lock), "serde@1.0.2");
+    assert_eq!(pinned("serde@1", lock), "serde@1");
 }
 
 #[test]

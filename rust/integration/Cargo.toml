@@ -16,10 +16,13 @@ rustls.workspace = true
 # Only the tests read the kit and speak raw frames; a path-only dev-dependency also leaves `cargo package --workspace`
 # nothing to resolve from crates.io for this unpublished crate.
 [dev-dependencies]
+# Three with the default features the guide adds them with, which the tests need not: the lock file then pins their crates too.
+jiff = { workspace = true, features = ["default"] }
+opentelemetry = { workspace = true, features = ["default"] }
 mnemic-codegen.workspace = true
 mnemic-kit.workspace = true
 mnemic-opentelemetry.workspace = true
-opentelemetry_sdk.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["default"] }
 rcgen.workspace = true
 mnemic-protocol.workspace = true
 serde_json.workspace = true

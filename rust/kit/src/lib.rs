@@ -7,7 +7,7 @@
 #![allow(missing_docs, clippy::missing_panics_doc, clippy::must_use_candidate)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mnemic_protocol::{
@@ -36,8 +36,16 @@ pub fn dir() -> PathBuf {
 
 /// One kit file, parsed.
 pub fn read(name: &str) -> Json {
-    let path = dir().join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    parse(&dir().join(name))
+}
+
+/// One file of the repository's `scenarios/`, which every client plays, parsed.
+pub fn scenario_file(name: &str) -> Json {
+    parse(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios").join(name))
+}
+
+fn parse(path: &Path) -> Json {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("parsing {}: {e}", path.display()))
 }
 

@@ -331,10 +331,13 @@ impl Transaction<'_> {
         match self.conn.execute_plain("COMMIT", &Sender::Commit(self.id)) {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
-            Err(failure) => match rollback(&self.conn) {
-                Ok(()) => Err(Finish::Commit(failure.of_commit(self.id))),
-                Err(rollback) => Err(failed(failure, rollback)),
-            },
+            Err(failure) => {
+                let failure = failure.of_commit(self.id);
+                match rollback(&self.conn) {
+                    Ok(()) => Err(Finish::Commit(failure)),
+                    Err(rollback) => Err(failed(failure, rollback)),
+                }
+            }
         }
     }
 

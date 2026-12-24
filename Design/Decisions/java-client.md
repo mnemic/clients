@@ -63,7 +63,7 @@ Every failure for a database reason is an unchecked `MnemicException`. `ServerEx
 
 ### A session's start, its answers and a commit in doubt
 
-A session parameter is given by `ConnectionOptions`' `sessionParameter` or `optionalSessionParameter` and joins the URL's when the options meet the URL, before a socket opens, for a pool when it is made. `onStatementAnswered` is a `Consumer` in the options rather than a listener on the connection, so no answer comes before it is there. The reader calls it under the connection's lock as it reads an answer's terminal frame, so the caller sees the answer end only behind it; it therefore returns at once and never waits for the connection, and what it throws is dropped. `TransactionOutcomeUnknownException` and `SessionEndedException` are `ServerException`s, so code that decides by the class and the code goes on deciding so, while `isRetryable()` and a `RetryPolicy` say no for an unknown outcome whatever its class. What a Connect goes with once more after a refusal is the core's decision, reported as an event, so the session scenarios test it.
+A session parameter is given by `ConnectionOptions`' `sessionParameter` or `optionalSessionParameter` and joins the URL's when the options meet the URL, before a socket opens, for a pool when it is made. `onStatementAnswered` is a `Consumer` in the options rather than a listener on the connection, so no answer comes before it is there. The reader calls it without the connection's lock and holds back what it read, so a caller sees the answer end behind it, or as it stops waiting; any `Throwable` is dropped, and a request on that connection refused. `TransactionOutcomeUnknownException` and `SessionEndedException` are `ServerException`s, so code that decides by the class and the code goes on deciding so, while `isRetryable()` and a `RetryPolicy` say no for an unknown outcome whatever its class. What a Connect goes with once more after a refusal is the core's decision, reported as an event, so the session scenarios test it.
 
 ### An interrupt cancels a wait, never a cleanup the client owes
 
@@ -79,7 +79,7 @@ An interrupt is Java's own cancellation, the one `StructuredTaskScope` sends and
 
 ### Batches follow the BEGIN-then-pipeline recipe
 
-`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancel by its handle or its timeout is a `CancelledException` or a `RequestTimeoutException`, and nothing of either committed.
+`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancel by its handle or its timeout is a `CancelledException` or a `RequestTimeoutException`, and nothing of either committed. A `COMMIT` never answered is the `ConnectionException`.
 
 ### Subscriptions end by the conventions' rules
 

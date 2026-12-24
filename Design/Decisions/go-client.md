@@ -86,7 +86,7 @@ A commit whose outcome the client cannot know is a `*mnemic.TxOutcomeUnknownErro
 
 The `Connect` asks for every feature the core reads, `protocol.FeaturesRead`, which the kit tests read too, so a feature the core gains is asked for and tested at once. The core sends a `Connect` again when a server predates something it carries, and reports it as `ConnectRepeated`, so the fallbacks are replayed from the kit with the rest of the protocol. Session parameters are a slice of `SessionParameter` in the `Config`, where `ParseConfig` puts a URL's, rather than a map, since each says whether it is optional. The configuration a connection or a pool keeps is a copy.
 
-`Config.StatementAnswered` is a function field, as `DialContext` is, called on the goroutine that reads the connection before the answer reaches its caller, so the value a next statement needs is there when the call returns. What it panics with is dropped.
+`Config.StatementAnswered` is a function field, as `DialContext` is, called before the answer reaches its caller, so the value a next statement needs is there when the call returns. It runs on a goroutine of its own, which the reading waits for only while the statement's caller does, so a handler that blocks holds nobody past a context, and one that panics or ends its goroutine loses no answer.
 
 ### A native pool with the conventions' lease guarantees
 

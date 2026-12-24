@@ -102,7 +102,7 @@ A model is a class whose constructor's parameters are its fields: one an applica
 
 ### A session's start, its answers and a commit in doubt
 
-`Internal\ConnectPlan` alone joins the session parameters of the URL and the options and refuses them, or a Connect that fits no frame, before a socket opens, for a pool when it is made. `onStatementAnswered` is a closure in the options, so no answer comes before it is there; it runs as the connection reads, so it never uses the connection. `TransactionOutcomeUnknownException` is one class whatever class was answered, since PHP inherits from one class: no `catch` of a class's own exception takes it, and `isRetryable` says no. The core decides what a refused Connect goes again without, so the kit tests it.
+`Internal\ConnectPlan` alone joins the session parameters of the URL and the options and refuses them, or a Connect that fits no frame, before a socket opens, for a pool when it is made. `onStatementAnswered` is a closure in the options, so no answer comes before it is there; it runs as the connection reads, which refuses its statements. `TransactionOutcomeUnknownException` is one class whatever class was answered, since PHP inherits from one class: no `catch` of a class's own exception takes it, and `isRetryable` says no. The core decides what a refused Connect goes again without, so the kit tests it.
 
 ### Errors
 

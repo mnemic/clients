@@ -32,7 +32,6 @@ use PHPUnit\Framework\TestCase;
  */
 final class ScenariosTest extends TestCase
 {
-    private const array FILES = ['cancellations.json', 'commits.json', 'own-commits.json', 'statements.json'];
     private const float TIMEOUT = 0.3;
 
     /** @var array<int, resource> */
@@ -45,11 +44,11 @@ final class ScenariosTest extends TestCase
      */
     public static function scenarios(): iterable
     {
-        foreach (self::FILES as $name) {
-            /** @var array{scenarios: list<Scenario>} $file */
-            $file = json_decode((string) file_get_contents(\dirname(__DIR__, 3) . '/scenarios/' . $name), true, 32, \JSON_THROW_ON_ERROR);
-            foreach ($file['scenarios'] as $scenario) {
-                yield $scenario['name'] => [$name, $scenario];
+        foreach ((array) glob(\dirname(__DIR__, 3) . '/scenarios/*.json') as $path) {
+            /** @var array{scenarios?: list<Scenario>} $file */
+            $file = json_decode((string) file_get_contents((string) $path), true, 32, \JSON_THROW_ON_ERROR);
+            foreach ($file['scenarios'] ?? [] as $scenario) {
+                yield $scenario['name'] => [basename((string) $path), $scenario];
             }
         }
     }

@@ -10,8 +10,10 @@ use Mnemic\Exception\BatchException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionClosedException;
 use Mnemic\Exception\ConnectionFailedException;
+use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
@@ -721,19 +723,36 @@ final class Connection implements Session
         if ($released()) {
             throw new BatchException(\count($statements), $outcomes, Lease::releasedError());
         }
+        $pending = null;
         try {
-            $this->run('COMMIT', [], null, null, null, false, own: true, commits: $transaction);
+            $left = $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now());
+            $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: $transaction);
         } catch (\Throwable $error) {
             if (!$released()) {
                 $this->rollbackIfHeld();
             }
             // A batch's error says that nothing of it committed, which nobody can tell here.
-            if ($error instanceof TransactionOutcomeUnknownException) {
+            if ($error instanceof TransactionOutcomeUnknownException || $error instanceof CancelledException) {
                 throw $error;
+            }
+            if (Failures::mayHaveCommitted($error, $pending !== null && $pending->wasSent())) {
+                throw self::batchInDoubt($error);
             }
             throw new BatchException(\count($statements), $outcomes, $error);
         }
         return $outcomes;
+    }
+
+    /**
+     * The connection's failure under a batch's `COMMIT`, written and never answered, on a connection that does not report
+     * unknown commit outcomes: the same kind of error, whose message says what running the batch again may do.
+     */
+    private static function batchInDoubt(\Throwable $error): MnemicException
+    {
+        $message = 'The connection ended before the batch\'s COMMIT was answered, so the outcome of the commit is unknown, and running the batch again may apply it twice: ' . $error->getMessage();
+        return $error instanceof ProtocolException
+            ? new ProtocolException($message, 0, $error)
+            : new ConnectionLostException($message, 0, $error);
     }
 
     private function failedOperation(Operation $operation, \Throwable $error): \Throwable

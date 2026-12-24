@@ -36,7 +36,6 @@ import org.junit.jupiter.api.TestFactory;
 
 /** The repository's {@code scenarios/}, whose {@code server.json} says how to read them, played to a pool. */
 class ScenariosTest {
-    private static final List<String> FILES = List.of("cancellations", "commits", "own-commits", "statements");
     private static final Path FOLDER = Kit.spec().resolveSibling("scenarios");
     private static final Map<String, Object> SCRIPT = read("server");
     private static final Duration TIMEOUT = Duration.ofMillis(300);
@@ -44,6 +43,21 @@ class ScenariosTest {
     private static Map<String, Object> read(String name) {
         try {
             return map(Json.parse(Files.readString(FOLDER.resolve(name + ".json"))));
+        } catch (IOException missing) {
+            throw new IllegalStateException(missing);
+        }
+    }
+
+    /** Every file of the folder but the server's, by name. */
+    private static Stream<String> files() {
+        try (Stream<Path> listed = Files.list(FOLDER)) {
+            List<String> names = listed.map(
+                            path -> path.getFileName().toString().replace(".json", ""))
+                    .filter(name -> !name.equals("server"))
+                    .sorted()
+                    .toList();
+            assertTrue(names.size() > 1, "no scenarios in " + FOLDER);
+            return names.stream();
         } catch (IOException missing) {
             throw new IllegalStateException(missing);
         }
@@ -61,8 +75,7 @@ class ScenariosTest {
 
     @TestFactory
     Stream<DynamicTest> theClientAnswersAScenarioAsEveryClientDoes() {
-        return FILES.stream()
-                .flatMap(file ->
+        return files().flatMap(file ->
                         ScenariosTest.<Map<String, Object>>list(read(file).get("scenarios")).stream())
                 // A transaction function's handle refuses a commit and a rollback of its own (TransactionTest).
                 .filter(scenario ->

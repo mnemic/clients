@@ -204,7 +204,11 @@ final class Batches {
         refuseGivenBack(lease);
         UUID transaction = begun.transactionId().orElse(null);
         try {
-            connection.executeUntraced(COMMIT, RequestOptions.none(), new WireConnection.Delivery(transaction), lease);
+            connection.executeUntraced(
+                    COMMIT,
+                    RequestOptions.builder().cancelHandle(begin).build(),
+                    new WireConnection.Delivery(transaction),
+                    lease);
         } catch (MnemicException answered) {
             MnemicException refused =
                     transaction == null ? answered : TransactionOutcomeUnknownException.ofCommit(answered, transaction);
@@ -212,6 +216,13 @@ final class Batches {
             if (refused instanceof TransactionOutcomeUnknownException) {
                 // A batch's exception says that nothing committed, which an unknown outcome does not.
                 throw refused;
+            }
+            if (Transactions.mayHaveCommitted(refused)) {
+                throw inDoubt(refused);
+            }
+            Stop late = stopped.get();
+            if (late != null && refused instanceof CancelledException) {
+                throw stoppedFailure(late, refused);
             }
             throw new BatchException(statements.size(), outcomes, refused);
         }
@@ -226,6 +237,19 @@ final class Batches {
         if (lease != null && lease.released()) {
             throw Lease.givenBack();
         }
+    }
+
+    /**
+     * The connection's failure under a batch's {@code COMMIT}, written and never answered, on a connection that does not
+     * report unknown commit outcomes: the same kind of exception, whose message says what running the batch again may do.
+     */
+    private static MnemicException inDoubt(MnemicException failure) {
+        String message =
+                "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown,"
+                        + " and running the batch again may apply it twice: " + failure.getMessage();
+        return failure instanceof ProtocolException fault
+                ? new ProtocolException(message, fault.category(), RequestOutcome.UNKNOWN, fault)
+                : new ConnectionException(message, RequestOutcome.UNKNOWN, failure);
     }
 
     private static MnemicException stoppedFailure(Stop why, @Nullable MnemicException cause) {

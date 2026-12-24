@@ -5,9 +5,13 @@ import java.io.Serial;
 import java.util.List;
 
 /**
- * A batch that stopped: the statement at {@link #index()} failed, and nothing the batch sent committed. The index is -1
- * when {@code BEGIN TRANSACTION} failed and the number of statements when {@code COMMIT} did; {@link #outcomes()}
- * holds the answers of the statements before it. The cause is the failure.
+ * A batch that stopped: the statement at {@link #index()} failed, and nothing the batch sent committed, unless a statement
+ * of it was a {@code COMMIT} of its own. The index is -1 when {@code BEGIN TRANSACTION} failed and the number of statements
+ * when {@code COMMIT} did; {@link #outcomes()} holds the answers of the statements before it. The cause is the failure.
+ *
+ * <p>A {@code COMMIT} whose outcome the client cannot know is no such exception: the batch then throws a
+ * {@link TransactionOutcomeUnknownException} or, for one written and never answered on a connection that does not report
+ * unknown commit outcomes, the connection's failure, whose message says that the batch may have committed.
  */
 public final class BatchException extends MnemicException {
     @Serial
@@ -28,7 +32,7 @@ public final class BatchException extends MnemicException {
         super(
                 "The batch stopped at "
                         + (index < 0 ? "BEGIN TRANSACTION" : "statement " + index)
-                        + ", and nothing it sent committed: "
+                        + ": "
                         + cause.getMessage(),
                 cause);
         this.index = index;

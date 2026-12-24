@@ -6,8 +6,11 @@ transports' shared session, and a commit never answered over both transports."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
+import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -59,6 +62,58 @@ def _connected(**given: Any) -> Session:
 
 def _server(session: Session, *frames: bytes) -> None:
     session.receive(session.protocol.receive_data(b"".join(frames)))
+
+
+def _blocking(url: str, **options: Any) -> None:
+    mnemic.connect(url, **options)
+
+
+def _pooled(url: str, **options: Any) -> None:
+    with mnemic.ConnectionPool(url, **options) as pool:
+        pool.execute("SELECT 1")
+
+
+def _async(url: str, **options: Any) -> None:
+    async def connect() -> None:
+        await mnemic.AsyncConnection.connect(url, **options)
+
+    asyncio.run(connect())
+
+
+def _async_pooled(url: str, **options: Any) -> None:
+    async def execute() -> None:
+        async with mnemic.AsyncConnectionPool(url, **options) as pool:
+            await pool.execute("SELECT 1")
+
+    asyncio.run(execute())
+
+
+@pytest.mark.parametrize("open_one", [_blocking, _pooled, _async, _async_pooled])
+def test_every_way_to_connect_sends_the_urls_session_parameters(open_one: Callable[..., None]) -> None:
+    received: list[bytes] = []
+
+    def accept(listener: socket.socket) -> None:
+        sock, _ = listener.accept()
+        with sock, sock.makefile("rb") as stream:
+            head = stream.read(4)
+            received.append(head + stream.read(int.from_bytes(head, "little")))
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        thread = threading.Thread(target=accept, args=(listener,))
+        thread.start()
+        url = f"tcp://app:secret@127.0.0.1:{listener.getsockname()[1]}/shop?set.kit.b=1&set.kit.a=x%20y"
+        with contextlib.suppress(mnemic.MnemicError):
+            open_one(url, session_parameters=[SessionParameter("kit.c", "2", optional=True)])
+        thread.join()
+        parameters = [
+            SessionParameter("kit.a", "x y"),
+            SessionParameter("kit.b", "1"),
+            SessionParameter("kit.c", "2", optional=True),
+        ]
+        body = encode_connect(1, "shop", "app", "secret", features=FEATURES_READ, parameters=parameters)
+        assert received == [frame(Opcode.CONNECT_WITH_SESSION_PARAMETERS, body)]
+        with pytest.raises(ValueError, match=r"kit\.a"):
+            open_one(url, session_parameters=[SessionParameter("kit.a", "z")])
 
 
 def test_the_options_join_the_urls_session_parameters() -> None:

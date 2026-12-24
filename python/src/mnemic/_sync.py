@@ -10,6 +10,7 @@ writes stay independent and every TLS record is written in the order it was made
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import ipaddress
 import os
@@ -1652,14 +1653,10 @@ def _address(url: str, user: str | None, password: str | None, tls: TlsOptions |
     parsed = parse_url(url)
     if tls is not None and not parsed.tls:
         raise ValueError("TLS options apply to a tcps:// URL.")
-    return Address(
-        parsed.tls,
-        parsed.host,
-        parsed.port,
-        (parsed.user or "") if user is None else user,
-        (parsed.password or "") if password is None else password,
-        parsed.db_name,
-        parsed.fingerprint,
+    return dataclasses.replace(
+        parsed,
+        user=(parsed.user or "") if user is None else user,
+        password=(parsed.password or "") if password is None else password,
     )
 
 

@@ -63,6 +63,15 @@ impl Shared {
         let (result, wakers, write, resume) = {
             let mut session = self.lock();
             let result = f(&mut session, Instant::now());
+            while let Some((token, handler, answer)) = session.take_telling() {
+                // The callers settled so far go on, and the handler runs without the lock.
+                let wakers = session.take_wakers();
+                drop(session);
+                wakers.into_iter().for_each(std::task::Waker::wake);
+                handler.call(&answer);
+                session = self.lock();
+                session.told(token, Instant::now());
+            }
             let write = session.core().has_outgoing() || session.is_stopped() || session.take_timers_changed();
             (result, session.take_wakers(), write, session.take_resume())
         };

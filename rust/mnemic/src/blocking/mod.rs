@@ -180,6 +180,7 @@ impl Inner {
         let (result, write) = {
             let mut session = self.lock();
             let result = f(&mut session, Instant::now());
+            let session = self.tell(session);
             (result, session.core().has_outgoing())
         };
         self.changed.notify_all();
@@ -187,6 +188,18 @@ impl Inner {
             self.flush();
         }
         result
+    }
+
+    /// Tells the handler of statement answers what the session has for it, without the lock.
+    fn tell<'a>(&'a self, mut session: MutexGuard<'a, Session>) -> MutexGuard<'a, Session> {
+        while let Some((token, handler, answer)) = session.take_telling() {
+            drop(session);
+            self.changed.notify_all();
+            handler.call(&answer);
+            session = self.lock();
+            session.told(token, Instant::now());
+        }
+        session
     }
 
     /// Writes whatever the session holds to write, in order.
@@ -203,6 +216,7 @@ impl Inner {
                 Ok(()) => session.sent(Instant::now()),
                 Err(e) => session.lost(e, Instant::now()),
             }
+            drop(self.tell(session));
         }
         self.changed.notify_all();
     }
@@ -226,7 +240,7 @@ impl Inner {
             }
             if session.next_deadline().is_some_and(|at| at <= now) {
                 session.on_timer(now);
-                drop(session);
+                drop(self.tell(session));
                 self.changed.notify_all();
                 self.flush();
                 session = self.lock();

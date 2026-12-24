@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use mnemic::blocking::{Connection, Pool};
@@ -531,4 +531,49 @@ fn a_begin_never_answered_is_of_no_unknown_outcome_and_its_transaction_runs_agai
     pool.transaction(options, |tx| tx.execute("INSERT")).unwrap();
     pool.close();
     server.join().unwrap();
+}
+
+/// A handler of statement answers that uses its connection, or blocks, holds up no caller past its timeout.
+#[test]
+fn a_handler_that_uses_its_connection_or_blocks_holds_no_caller_past_its_timeout() {
+    for blocks in [false, true] {
+        let (url, server) = serve(|peer| {
+            peer.accept_connect();
+            while let Some((_, id, _)) = next_statement(peer) {
+                peer.mql_ok(id, Some(0));
+            }
+        });
+        let slot: Arc<OnceLock<Connection>> = Arc::default();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let (inside, said) = (Arc::clone(&slot), Arc::clone(&refused));
+        let handler = move |answer: &mnemic::StatementAnswer| {
+            if answer.mql != "INSERT A" {
+                return;
+            }
+            if blocks {
+                std::thread::sleep(Duration::from_secs(4));
+            } else {
+                let connection = inside.get().expect("the connection is open");
+                assert!(connection.is_open());
+                said.lock().expect("no panic").push(connection.execute("INSERT B").map(drop));
+            }
+        };
+        let config = config(&url).with_statement_answered(handler).with_cancel_grace(Duration::from_millis(500));
+        let connection = Connection::connect_with(&config).unwrap();
+        assert!(slot.set(connection.clone()).is_ok());
+        let (tell, told) = std::sync::mpsc::channel();
+        let caller = connection.clone();
+        std::thread::spawn(move || {
+            let timeout = Duration::from_millis(300);
+            tell.send(caller.execute(Statement::new("INSERT A").with_timeout(timeout)).map(drop)).ok();
+        });
+        told.recv_timeout(Duration::from_secs(3)).expect("the caller waits past its timeout").expect("its answer");
+        if !blocks {
+            let refused = refused.lock().expect("no panic");
+            assert!(matches!(&refused[..], [Err(Error::Refused(_))]), "{refused:?}");
+            connection.execute("INSERT C").expect("the connection goes on");
+        }
+        connection.close().unwrap();
+        server.join().unwrap();
+    }
 }

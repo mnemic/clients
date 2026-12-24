@@ -696,7 +696,8 @@ impl Config {
     /// Hands `handler` each statement's answer as the connection reads it, before its caller sees it end, with the values
     /// the server's plugins set on it. The statements a transaction, a batch and a subscription send are among them; one
     /// whose connection ended before its answer is not. The connections of a pool call it side by side, each where it
-    /// reads, so it returns at once and never uses the connection, which waits for it. What it panics with is dropped.
+    /// reads, so it returns at once. What it panics with is dropped, and a statement it sends on the connection that calls
+    /// it is refused. In the blocking API, a call whose timeout passes stops waiting for it.
     #[must_use]
     pub fn with_statement_answered(mut self, handler: impl Fn(&StatementAnswer) + Send + Sync + 'static) -> Self {
         self.statement_answered = Some(AnswerHandler(Arc::new(handler)));

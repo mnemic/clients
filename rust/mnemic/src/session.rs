@@ -138,6 +138,14 @@ pub(crate) struct Session {
     repeated: Option<(u32, u32)>,
     /// What receives each statement's answer.
     handler: Option<AnswerHandler>,
+    /// The event the handler is being told of, which waits for it, as every event behind it does.
+    told_of: Option<Event>,
+    /// The answer the handler is still to be told of, by whoever lets the session's lock go next.
+    telling: Option<StatementAnswer>,
+    /// How many answers there were to tell: the token of the last.
+    tellings: u64,
+    /// The thread that runs the handler.
+    teller: Option<std::thread::ThreadId>,
     /// Whether a commit that was written and never answered is reported as one of unknown outcome.
     unknown_commit_outcomes: bool,
 }
@@ -177,6 +185,10 @@ impl Session {
             unwritten: HashSet::new(),
             repeated: None,
             handler: config.statement_answered.clone(),
+            told_of: None,
+            telling: None,
+            tellings: 0,
+            teller: None,
             unknown_commit_outcomes: config.unknown_commit_outcomes,
         }
     }
@@ -323,6 +335,7 @@ impl Session {
 
     /// Sends a `ResetSession` and returns its identifier.
     pub(crate) fn reset(&mut self) -> Result<u32> {
+        self.refuse_teller()?;
         let id = self.core.reset().map_err(|e| self.refusal(e))?;
         self.slots.insert(id, Slot::default());
         Ok(id)
@@ -384,6 +397,7 @@ impl Session {
         sender: &Sender,
         slot: Slot,
     ) -> Result<u32> {
+        self.refuse_teller()?;
         let mut commits = None;
         let sent = if self.unknown_commit_outcomes {
             let mut asking = request.clone();
@@ -501,6 +515,7 @@ impl Session {
 
     /// Sends a Ping whose Pong a caller awaits, returning the token its round trip is reported under.
     pub(crate) fn ping(&mut self, now: Instant) -> Result<u64> {
+        self.refuse_teller()?;
         let token = self.next_token;
         self.core.ping(&token.to_le_bytes()).map_err(|e| self.refusal(e))?;
         self.next_token += 1;
@@ -615,6 +630,12 @@ impl Session {
     /// Cancels a statement: one not written is withdrawn, one written gets one `CancelRequest`, and its own answer
     /// settles it unless the grace runs out first.
     pub(crate) fn cancel(&mut self, id: u32, reason: CancelReason, now: Instant) {
+        self.release(now);
+        if self.slots.get(&id).is_none_or(|slot| slot.terminal.is_some()) {
+            // Its answer waited for the handler of statement answers alone.
+            self.dispatch(now);
+            return;
+        }
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.reason.get_or_insert(reason);
             slot.timeout = None;
@@ -648,6 +669,7 @@ impl Session {
             self.cancel(id, CancelReason::Timeout(timeout), now);
         }
         if self.slots.values().any(|s| s.grace.is_some_and(|at| at <= now) && s.terminal.is_none()) {
+            self.release(now);
             self.grace_lapsed = true;
             self.core.close(Some("a cancelled request's answer did not arrive within the cancellation grace"));
             self.dispatch(now);
@@ -706,10 +728,10 @@ impl Session {
 
     /// Handles the frames already read, one at a time, while no buffer is full.
     pub(crate) fn process(&mut self, now: Instant) {
-        while !self.is_paused() && self.core.process_frame() {
+        while self.told_of.is_none() && !self.is_paused() && self.core.process_frame() {
             self.dispatch(now);
         }
-        if self.eof && !self.is_paused() && !self.core.is_stopped() {
+        if self.eof && self.told_of.is_none() && !self.is_paused() && !self.core.is_stopped() {
             self.core.receive_end();
         }
         self.dispatch(now);
@@ -718,6 +740,7 @@ impl Session {
     /// Takes a failure of the transport.
     pub(crate) fn lost(&mut self, error: std::io::Error, now: Instant) {
         let message = error.to_string();
+        self.release(now);
         self.lost = Some(Arc::new(error));
         self.core.connection_lost(&message);
         self.dispatch(now);
@@ -725,6 +748,7 @@ impl Session {
 
     /// Closes the connection here: every request still awaiting its answer fails, and it takes no more.
     pub(crate) fn close(&mut self, reason: Option<&str>, now: Instant) {
+        self.release(now);
         self.core.close(reason);
         self.dispatch(now);
     }
@@ -787,163 +811,73 @@ impl Session {
         }
     }
 
-    /// Hands the application a statement's answer before its caller sees it end.
-    fn report(&mut self, id: u32, succeeded: bool) {
-        if let Some(handler) = &self.handler
-            && let Some(slot) = self.slots.get_mut(&id)
-            && let Some(mql) = slot.mql.take()
-        {
-            handler.call(&StatementAnswer { mql, succeeded, annotations: std::mem::take(&mut slot.annotations) });
+    /// The answer to tell the application of before `event`, the terminal frame of a statement, reaches its caller.
+    fn answer_of(&mut self, event: &Event) -> Option<StatementAnswer> {
+        let (id, succeeded) = match event {
+            Event::ResultEnd { end, .. } => (end.request_id, true),
+            Event::MqlOk(ok) => (ok.request_id, true),
+            Event::Error { frame, .. } => (frame.request_id, false),
+            _ => return None,
+        };
+        self.handler.as_ref()?;
+        let slot = self.slots.get_mut(&id)?;
+        let mql = slot.mql.take()?;
+        Some(StatementAnswer { mql, succeeded, annotations: std::mem::take(&mut slot.annotations) })
+    }
+
+    /// The handler with the answer to tell it of, once, by whoever holds the session's lock and lets it go to call it:
+    /// the handler never runs under the lock. [`Session::told`] follows, with the token.
+    pub(crate) fn take_telling(&mut self) -> Option<(u64, AnswerHandler, StatementAnswer)> {
+        let answer = self.telling.take()?;
+        self.teller = Some(std::thread::current().id());
+        Some((self.tellings, self.handler.clone()?, answer))
+    }
+
+    /// The handler returned: the event it was told of, unless somebody could not wait for it, and those behind it go on
+    /// to their callers.
+    pub(crate) fn told(&mut self, token: u64, now: Instant) {
+        self.teller = None;
+        if token == self.tellings {
+            self.release(now);
+            self.process(now);
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Lets the event the handler is being told of go on to its caller without waiting for the handler: that caller
+    /// stops waiting, or the connection ends.
+    fn release(&mut self, now: Instant) {
+        if let Some(event) = self.told_of.take() {
+            self.handle(event, now);
+        }
+    }
+
+    /// Refuses a request the handler of statement answers makes on the connection that calls it, whose frames nobody
+    /// reads until it returns.
+    fn refuse_teller(&self) -> Result<()> {
+        if self.teller == Some(std::thread::current().id()) {
+            return Err(Error::refused(
+                "the handler of statement answers cannot use the connection that calls it: note what the answer says, \
+                 return, and use the connection afterwards",
+            ));
+        }
+        Ok(())
+    }
+
     fn dispatch(&mut self, now: Instant) {
-        while let Some(event) = self.core.poll_event() {
-            match event {
-                Event::ConnectOk(ok) => {
-                    // The heartbeat starts once a Connect succeeded.
-                    self.timers_changed = true;
-                    self.settle(ok.request_id, Ok(Terminal::Connected));
-                }
-                Event::ConnectRepeated { request_id, repeated_as } => {
-                    self.repeated = Some((repeated_as, self.asked_as(request_id)));
-                }
-                Event::ResetOk(ok) => self.settle(ok.request_id, Ok(Terminal::Reset(ok))),
-                Event::Schema { request_id, schema } => {
-                    if let Some(slot) = self.slots.get_mut(&request_id)
-                        && !slot.abandoned
-                    {
-                        slot.schema = Some(schema);
-                        self.wake(request_id);
-                    }
-                }
-                Event::Row { request_id, row, size } => {
-                    if let Some(slot) = self.slots.get_mut(&request_id)
-                        && !slot.abandoned
-                    {
-                        let cost = cost(&row, size);
-                        // A row frame's body is the request identifier and the row's document.
-                        let body = size + 4;
-                        slot.undelivered += body;
-                        if slot.grace.is_some() {
-                            // Rows that arrive after a cancel wait until the answer says whether they are its outcome,
-                            // up to a bound: past it the connection closes, and the request's outcome is unknown.
-                            slot.held.push((row, cost, body));
-                            if slot.undelivered > self.cancelled_rows_bytes {
-                                self.core.close(Some(
-                                    "a cancelled request's rows passed the bound held until its answer says what they are",
-                                ));
-                            }
-                        } else {
-                            slot.rows.push_back((row, cost, body));
-                            slot.bytes += cost;
-                            self.wake(request_id);
-                        }
-                    }
-                }
-                Event::Annotations(annotated) => {
-                    if let Some(slot) = self.slots.get_mut(&annotated.request_id) {
-                        slot.annotations = annotated.annotations.into_iter().collect();
-                    }
-                }
-                Event::ResultEnd { end, cancelled } => {
-                    let id = end.request_id;
-                    self.report(id, true);
-                    if let Some(slot) = self.slots.get_mut(&id) {
-                        if cancelled {
-                            let error = Error::Cancelled(Cancelled {
-                                reason: slot.reason.unwrap_or(CancelReason::Abandoned),
-                                sent: true,
-                                server: None,
-                                session_state: Some(end.session_state),
-                            });
-                            self.settle(id, Err(error));
-                        } else {
-                            let held = std::mem::take(&mut slot.held);
-                            for (row, cost, body) in held {
-                                slot.bytes += cost;
-                                slot.rows.push_back((row, cost, body));
-                            }
-                            self.settle(id, Ok(Terminal::End(end)));
-                        }
-                    }
-                }
-                Event::MqlOk(ok) => {
-                    self.report(ok.request_id, true);
-                    self.answered(&ok, now);
-                    self.settle(ok.request_id, Ok(Terminal::Ok(ok)));
-                }
-                Event::Error { frame, cancelled } => {
-                    let id = frame.request_id;
-                    self.report(id, false);
-                    let error = if cancelled {
-                        let reason = self.slots.get(&id).and_then(|s| s.reason).unwrap_or(CancelReason::Abandoned);
-                        Error::Cancelled(Cancelled {
-                            reason,
-                            sent: true,
-                            server: Some(frame.to_error()),
-                            session_state: Some(frame.session_state),
-                        })
-                    } else {
-                        Error::answered(frame.to_error())
-                    };
-                    self.settle(id, Err(error));
-                }
-                Event::RequestFailed { request_id, failure, written } => {
-                    if !written && !matches!(failure, Failure::Withdrawn) {
-                        self.unwritten.insert(request_id);
-                    }
-                    let reason = self.slots.get(&request_id).and_then(|s| s.reason);
-                    let error = self.failure_error(&failure, written, reason);
-                    // The notice that ends a session fails a cancelled request as its cancellation: the session never
-                    // ran it to an outcome, whether a caller still awaits it or dropped it, which is how it cancelled.
-                    let ended = matches!(failure, Failure::Terminated(_) | Failure::Ended(_));
-                    let error = match reason {
-                        Some(reason) if ended => Error::Cancelled(Cancelled {
-                            reason,
-                            sent: written,
-                            server: error.server_error().cloned(),
-                            session_state: None,
-                        }),
-                        _ => error,
-                    };
-                    self.settle(request_id, Err(self.in_doubt(request_id, error)));
-                }
-                Event::Pong(_) => {
-                    if let Some(Some(token)) = self.pings.pop_front()
-                        && let Some(wait) = self.ping_waits.get_mut(&token)
-                    {
-                        wait.result = Some(Ok(now.saturating_duration_since(wait.sent)));
-                        if let Some(waker) = wait.waker.take() {
-                            self.wakers.push(waker);
-                        }
-                    }
-                }
-                Event::Change(change) => {
-                    let id = change.subscription_id.clone();
-                    self.notify(&id, change.into());
-                }
-                Event::Plugin(event) => {
-                    let id = event.subscription_id.clone();
-                    self.notify(&id, event.into());
-                }
-                Event::SubscriptionEnded(ended) => {
-                    self.end_subscription(&ended.subscription_id, End::Failed(Error::Server(ended.error)));
-                }
-                Event::RouteDropped { subscription_id, failure, .. } => {
-                    let end = failure.map_or(End::Quiet, |f| End::Failed(self.failure_error(&f, false, None)));
-                    self.end_subscription(&subscription_id, end);
-                }
-                // The connection's end fails its requests through RequestFailed and its subscriptions through
-                // RouteDropped; the schema level is the core's.
-                Event::SessionTerminated(_)
-                | Event::SessionEnded(_)
-                | Event::Faulted(_)
-                | Event::Closed(_)
-                | Event::StreamEnded
-                | Event::SchemaChanged(_) => {}
+        // An event the handler is being told of goes to its caller before any behind it.
+        while self.told_of.is_none()
+            && let Some(event) = self.core.poll_event()
+        {
+            if let Some(answer) = self.answer_of(&event) {
+                self.tellings += 1;
+                self.telling = Some(answer);
+                self.told_of = Some(event);
+            } else {
+                self.handle(event, now);
             }
+        }
+        if self.told_of.is_some() {
+            return;
         }
         if !matches!(self.core.phase(), Phase::Ready | Phase::Unauthenticated) {
             self.fail_pings();
@@ -952,6 +886,152 @@ impl Session {
             && let Some(waker) = self.idle_waker.take()
         {
             self.wakers.push(waker);
+        }
+    }
+
+    /// Handles one event: settles the request it answers, or hands a push to its subscription.
+    #[allow(clippy::too_many_lines)]
+    fn handle(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::ConnectOk(ok) => {
+                // The heartbeat starts once a Connect succeeded.
+                self.timers_changed = true;
+                self.settle(ok.request_id, Ok(Terminal::Connected));
+            }
+            Event::ConnectRepeated { request_id, repeated_as } => {
+                self.repeated = Some((repeated_as, self.asked_as(request_id)));
+            }
+            Event::ResetOk(ok) => self.settle(ok.request_id, Ok(Terminal::Reset(ok))),
+            Event::Schema { request_id, schema } => {
+                if let Some(slot) = self.slots.get_mut(&request_id)
+                    && !slot.abandoned
+                {
+                    slot.schema = Some(schema);
+                    self.wake(request_id);
+                }
+            }
+            Event::Row { request_id, row, size } => {
+                if let Some(slot) = self.slots.get_mut(&request_id)
+                    && !slot.abandoned
+                {
+                    let cost = cost(&row, size);
+                    // A row frame's body is the request identifier and the row's document.
+                    let body = size + 4;
+                    slot.undelivered += body;
+                    if slot.grace.is_some() {
+                        // Rows that arrive after a cancel wait until the answer says whether they are its outcome,
+                        // up to a bound: past it the connection closes, and the request's outcome is unknown.
+                        slot.held.push((row, cost, body));
+                        if slot.undelivered > self.cancelled_rows_bytes {
+                            self.core.close(Some(
+                                "a cancelled request's rows passed the bound held until its answer says what they are",
+                            ));
+                        }
+                    } else {
+                        slot.rows.push_back((row, cost, body));
+                        slot.bytes += cost;
+                        self.wake(request_id);
+                    }
+                }
+            }
+            Event::Annotations(annotated) => {
+                if let Some(slot) = self.slots.get_mut(&annotated.request_id) {
+                    slot.annotations = annotated.annotations.into_iter().collect();
+                }
+            }
+            Event::ResultEnd { end, cancelled } => {
+                let id = end.request_id;
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    if cancelled {
+                        let error = Error::Cancelled(Cancelled {
+                            reason: slot.reason.unwrap_or(CancelReason::Abandoned),
+                            sent: true,
+                            server: None,
+                            session_state: Some(end.session_state),
+                        });
+                        self.settle(id, Err(error));
+                    } else {
+                        let held = std::mem::take(&mut slot.held);
+                        for (row, cost, body) in held {
+                            slot.bytes += cost;
+                            slot.rows.push_back((row, cost, body));
+                        }
+                        self.settle(id, Ok(Terminal::End(end)));
+                    }
+                }
+            }
+            Event::MqlOk(ok) => {
+                self.answered(&ok, now);
+                self.settle(ok.request_id, Ok(Terminal::Ok(ok)));
+            }
+            Event::Error { frame, cancelled } => {
+                let id = frame.request_id;
+                let error = if cancelled {
+                    let reason = self.slots.get(&id).and_then(|s| s.reason).unwrap_or(CancelReason::Abandoned);
+                    Error::Cancelled(Cancelled {
+                        reason,
+                        sent: true,
+                        server: Some(frame.to_error()),
+                        session_state: Some(frame.session_state),
+                    })
+                } else {
+                    Error::answered(frame.to_error())
+                };
+                self.settle(id, Err(error));
+            }
+            Event::RequestFailed { request_id, failure, written } => {
+                if !written && !matches!(failure, Failure::Withdrawn) {
+                    self.unwritten.insert(request_id);
+                }
+                let reason = self.slots.get(&request_id).and_then(|s| s.reason);
+                let error = self.failure_error(&failure, written, reason);
+                // The notice that ends a session fails a cancelled request as its cancellation: the session never
+                // ran it to an outcome, whether a caller still awaits it or dropped it, which is how it cancelled.
+                let ended = matches!(failure, Failure::Terminated(_) | Failure::Ended(_));
+                let error = match reason {
+                    Some(reason) if ended => Error::Cancelled(Cancelled {
+                        reason,
+                        sent: written,
+                        server: error.server_error().cloned(),
+                        session_state: None,
+                    }),
+                    _ => error,
+                };
+                self.settle(request_id, Err(self.in_doubt(request_id, error)));
+            }
+            Event::Pong(_) => {
+                if let Some(Some(token)) = self.pings.pop_front()
+                    && let Some(wait) = self.ping_waits.get_mut(&token)
+                {
+                    wait.result = Some(Ok(now.saturating_duration_since(wait.sent)));
+                    if let Some(waker) = wait.waker.take() {
+                        self.wakers.push(waker);
+                    }
+                }
+            }
+            Event::Change(change) => {
+                let id = change.subscription_id.clone();
+                self.notify(&id, change.into());
+            }
+            Event::Plugin(event) => {
+                let id = event.subscription_id.clone();
+                self.notify(&id, event.into());
+            }
+            Event::SubscriptionEnded(ended) => {
+                self.end_subscription(&ended.subscription_id, End::Failed(Error::Server(ended.error)));
+            }
+            Event::RouteDropped { subscription_id, failure, .. } => {
+                let end = failure.map_or(End::Quiet, |f| End::Failed(self.failure_error(&f, false, None)));
+                self.end_subscription(&subscription_id, end);
+            }
+            // The connection's end fails its requests through RequestFailed and its subscriptions through
+            // RouteDropped; the schema level is the core's.
+            Event::SessionTerminated(_)
+            | Event::SessionEnded(_)
+            | Event::Faulted(_)
+            | Event::Closed(_)
+            | Event::StreamEnded
+            | Event::SchemaChanged(_) => {}
         }
     }
 

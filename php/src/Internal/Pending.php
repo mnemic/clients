@@ -81,6 +81,10 @@ final class Pending
     /** A SUBSCRIBE whose MqlOk makes `$subscription`. */
     public bool $subscribe = false;
     public ?Subscription $subscription = null;
+    /** A statement's text, kept when the application is told of its answer. */
+    public ?string $text = null;
+    /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
+    public array $annotations = [];
     private ?ServerException $serverError = null;
 
     public function __construct(

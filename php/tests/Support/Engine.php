@@ -39,6 +39,8 @@ use Revolt\EventLoop;
  *     SUBSCRIBE …     an MqlOk naming sub_N of the kind the statement's second word names, session state
  *                     Subscriptions; PLUGIN for a plugin subscription, DEPENDENCY for a dependency one
  *     UNSUBSCRIBE …   MqlOk
+ *     NOTE …          an affected count of 1, NOTEROWS a result of three rows and NOTEFAIL a User/UNIQUE_VIOLATION error,
+ *                     each behind a StatementAnnotations whose kit.note is the statement's text
  *     anything else   an affected count of 1
  *
  * A statement's command is its first word in any case, past comments and the white space MQL skips. Under the select

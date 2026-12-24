@@ -352,6 +352,15 @@ final class EngineConnection
             case 'FROM':
                 $this->rows($id, 3);
                 return null;
+            case 'NOTE':
+                $this->send(Harness::statementAnnotations($id, text: $text) . Harness::mqlOk($id, $this->state(), 1, 1));
+                return null;
+            case 'NOTEFAIL':
+                $this->send(Harness::statementAnnotations($id, text: $text) . Harness::error($id, 'UNIQUE_VIOLATION', ErrorClass::User, $this->state()));
+                return null;
+            case 'NOTEROWS':
+                $this->rows($id, 3, Harness::statementAnnotations($id, text: $text));
+                return null;
             case 'MANY':
                 $this->rows($id, (int) trim(substr(ltrim($text), 4)));
                 return null;
@@ -406,13 +415,14 @@ final class EngineConnection
         $this->close();
     }
 
-    private function rows(int $id, int $count): void
+    /** A result of `$count` rows, with `$behind` between them and its end. */
+    private function rows(int $id, int $count, string $behind = ''): void
     {
         $frames = Harness::resultSchema($id, Harness::INT32_ID_SCHEMA);
         for ($value = 1; $value <= $count; $value++) {
             $frames .= Harness::row($id, Harness::int32Row($value));
         }
-        $this->send($frames . Harness::resultEnd($id, $this->state()));
+        $this->send($frames . $behind . Harness::resultEnd($id, $this->state()));
     }
 
     private function cancel(int $target): void

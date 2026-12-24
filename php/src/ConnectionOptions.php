@@ -13,8 +13,8 @@ use Mnemic\Transport\Waiter;
 
 /**
  * What a connection needs beyond its URL: credentials and a database in place of the URL's, its TLS, the bounds of
- * opening it, its heartbeat and cancellation grace, how much it holds unread, the waiter it waits through, its telemetry
- * and the session parameters its session starts with. The defaults are the conventions' every client starts from.
+ * opening it, its heartbeat and cancellation grace, how much it holds unread, the waiter it waits through, its telemetry,
+ * the session parameters its session starts with and who is told of its statements' answers. The defaults are the conventions' every client starts from.
  */
 final readonly class ConnectionOptions
 {
@@ -32,6 +32,7 @@ final readonly class ConnectionOptions
     public array $sessionParameters;
 
     /**
+     * @param ?\Closure(StatementAnswer): void  $onStatementAnswered
      * @param array<array-key, SessionParameter> $sessionParameters
      */
     public function __construct(
@@ -72,6 +73,12 @@ final readonly class ConnectionOptions
          * each named once whatever its case. One the URL gives too must have the same value and be required.
          */
         array $sessionParameters = [],
+        /**
+         * Told of every statement whose answer the connection read, once each, a transaction's, a batch's and a
+         * subscription's own among them, before the call that sent it returns. It runs while the connection reads, so
+         * it returns at once and never uses the connection, and what it throws is dropped.
+         */
+        public ?\Closure $onStatementAnswered = null,
     ) {
         $this->waiter = $waiter ?? new SelectWaiter();
         $this->sessionParameters = SessionParameter::ordered($sessionParameters);

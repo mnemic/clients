@@ -32,8 +32,10 @@ use Mnemic\Protocol\RequestKind;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\ResultEnd;
+use Mnemic\Protocol\StatementAnnotations;
 use Mnemic\Protocol\SubscriptionEnded;
 use Mnemic\SessionParameter;
+use Mnemic\StatementAnswer;
 use Mnemic\Subscription;
 use Mnemic\Transport\Waiter;
 
@@ -151,6 +153,7 @@ final class Link
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
         $pending->discard = $discard;
         $pending->subscribe = $subscribe;
+        $pending->text = $this->options->onStatementAnswered === null ? null : $mql;
         return $this->track($pending, $read);
     }
 
@@ -628,6 +631,7 @@ final class Link
                 }
                 unset($this->pending[$event->requestId]);
                 $pending->terminal = $event;
+                $this->answered($pending);
                 $this->settled($pending);
                 if ($event instanceof ErrorFrame && $pending->closesOnError !== null) {
                     $error = $event->toException();
@@ -641,6 +645,11 @@ final class Link
                     $subscription = new Subscription($this, $event->subscriptionId, $event->subscriptionKind);
                     $this->subscriptions[$event->subscriptionId] = $subscription;
                     $pending->subscription = $subscription;
+                }
+            } elseif ($event instanceof StatementAnnotations) {
+                $pending = $this->pending[$event->requestId] ?? null;
+                if ($pending !== null) {
+                    $pending->annotations = $event->annotations;
                 }
             } elseif ($event instanceof ConnectRepeated) {
                 // The Connect went again without what its server does not know: its answer is the second one's.
@@ -676,6 +685,19 @@ final class Link
                 $this->end ??= $event->error;
                 $this->shut();
             }
+        }
+    }
+
+    /** Tell the application of a statement's answer, before the caller that awaits it is released. */
+    private function answered(Pending $pending): void
+    {
+        if ($pending->text === null || $this->options->onStatementAnswered === null) {
+            return;
+        }
+        try {
+            ($this->options->onStatementAnswered)(new StatementAnswer($pending->text, !$pending->terminal instanceof ErrorFrame, $pending->annotations));
+        } catch (\Throwable) {
+            // What a handler throws never fails the answer.
         }
     }
 

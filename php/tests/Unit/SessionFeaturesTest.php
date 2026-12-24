@@ -6,8 +6,10 @@ declare(strict_types=1);
 
 namespace Mnemic\Tests\Unit;
 
+use Mnemic\CancelHandle;
 use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
+use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\SessionEndedException;
@@ -20,6 +22,7 @@ use Mnemic\PoolOptions;
 use Mnemic\Protocol\Feature;
 use Mnemic\RetryPolicy;
 use Mnemic\SessionParameter;
+use Mnemic\StatementAnswer;
 use Mnemic\Telemetry\ErrorType;
 use Mnemic\Tests\Support\EngineTestCase;
 use Mnemic\Transaction;
@@ -194,5 +197,74 @@ final class SessionFeaturesTest extends EngineTestCase
         self::assertCount(2, $this->engine->connections);
         self::assertSame(['BEGIN', 'INSERT', 'COMMIT'], \array_slice($this->engine->commands(), -3));
         $pool->close();
+    }
+
+    /**
+     * A handler that writes down each answer it is told of and then fails.
+     *
+     * @param list<string> $seen
+     *
+     * @return \Closure(StatementAnswer): void
+     */
+    private static function recording(array &$seen): \Closure
+    {
+        return static function (StatementAnswer $answer) use (&$seen): never {
+            $values = array_map(static fn(string $name, string|int|bool $value): string => ' ' . $name . '=' . $value, array_keys($answer->annotations), $answer->annotations);
+            $seen[] = $answer->mql . ($answer->succeeded ? ' true' : ' false') . implode('', $values);
+            throw new \RuntimeException('The handler failed.');
+        };
+    }
+
+    public function testStatementAnswersReachTheApplicationWithTheirValuesBeforeTheCallerSeesThemEnd(): void
+    {
+        $seen = [];
+        $last = static function () use (&$seen): ?string {
+            return $seen[\count($seen) - 1] ?? null;
+        };
+        $connection = $this->connect($this->options(onStatementAnswered: self::recording($seen)));
+        foreach ($connection->query('NOTEROWS') as $row) {
+            self::assertCount(1, $row->toArray());
+        }
+        self::assertSame('NOTEROWS true kit.note=NOTEROWS', $last());
+        $connection->execute('INSERT 1');
+        self::assertSame('INSERT 1 true', $last());
+        $connection->execute('NOTE 2');
+        self::assertSame('NOTE 2 true kit.note=NOTE 2', $last());
+        try {
+            $connection->execute('NOTEFAIL');
+            self::fail('The statement succeeded.');
+        } catch (UserException) {
+            self::assertSame('NOTEFAIL false kit.note=NOTEFAIL', $last());
+        }
+        $connection->close();
+    }
+
+    public function testStatementAnswersAreToldOnceForEveryStatementAndNeverForAResetOneNeverSentOrOneNeverAnswered(): void
+    {
+        $seen = [];
+        $connection = $this->connect($this->options(onStatementAnswered: self::recording($seen)));
+        $connection->runTransaction(static fn(Transaction $transaction): object => $transaction->execute('INSERT'));
+        $connection->subscribe('SUBSCRIBE TO [A].[B]')->close();
+        $connection->reset();
+        $handle = new CancelHandle();
+        $handle->cancel();
+        foreach ([static fn(): array => $connection->batch(['UPDATE', 'FAIL']), static fn(): object => $connection->execute('NEVER', cancel: $handle), static fn(): object => $connection->execute('DROP'), static fn(): object => $connection->execute('AFTER')] as $send) {
+            try {
+                $send();
+                self::fail('The statement succeeded.');
+            } catch (MnemicException) {
+            }
+        }
+        self::assertSame([
+            'BEGIN TRANSACTION true',
+            'INSERT true',
+            'COMMIT true',
+            'SUBSCRIBE TO [A].[B] true',
+            'UNSUBSCRIBE @id true',
+            'BEGIN TRANSACTION true',
+            'UPDATE true',
+            'FAIL false',
+            'ROLLBACK true',
+        ], $seen);
     }
 }

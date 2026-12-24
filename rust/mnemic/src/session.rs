@@ -746,7 +746,7 @@ impl Session {
             return;
         };
         if let (Some(watch), Err(error)) = (&slot.watch, &terminal) {
-            watch.settled(id, error, self.unwritten.contains(&id));
+            watch.settled(id, error, self.unwritten.contains(&id), slot.reason.is_some());
         }
         if slot.abandoned {
             self.slots.remove(&id);
@@ -886,14 +886,13 @@ impl Session {
                     if !written && !matches!(failure, Failure::Withdrawn) {
                         self.unwritten.insert(request_id);
                     }
-                    let (reason, awaited) =
-                        self.slots.get(&request_id).map_or((None, false), |s| (s.reason, !s.abandoned));
+                    let reason = self.slots.get(&request_id).and_then(|s| s.reason);
                     let error = self.failure_error(&failure, written, reason);
                     // The notice that ends a session fails a cancelled request as its cancellation: the session never
-                    // ran it to an outcome. A request nobody awaits keeps the end, which its transaction is told.
+                    // ran it to an outcome, whether a caller still awaits it or dropped it, which is how it cancelled.
                     let ended = matches!(failure, Failure::Terminated(_) | Failure::Ended(_));
                     let error = match reason {
-                        Some(reason) if ended && awaited => Error::Cancelled(Cancelled {
+                        Some(reason) if ended => Error::Cancelled(Cancelled {
                             reason,
                             sent: written,
                             server: error.server_error().cloned(),

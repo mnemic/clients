@@ -235,12 +235,12 @@ where
         Ok(value) => match tx.finish().await {
             Ok(()) => Attempt::Done(Ok(value)),
             Err(Finish::RolledBack(failure)) => {
-                let next = after_failure(&failure, false, record.cleanup_failed());
+                let next = after_failure(&failure, false, record.stops());
                 Attempt::Again(E::from(failure), next)
             }
             Err(Finish::Commit(failure)) => {
                 let written = failure.outcome() == Some(RequestOutcome::Unknown);
-                let next = after_failure(&failure, written, record.cleanup_failed());
+                let next = after_failure(&failure, written, record.stops());
                 Attempt::Again(E::from(failure), next)
             }
             Err(Finish::RollbackFailed(error)) => Attempt::Done(Err(E::from(error))),
@@ -251,7 +251,7 @@ where
             }
             match record.deciding(&failure) {
                 Some(deciding) => {
-                    let next = after_failure(&deciding, false, record.cleanup_failed());
+                    let next = after_failure(&deciding, false, record.stops());
                     Attempt::Again(failure, next)
                 }
                 None => Attempt::Done(Err(failure)),

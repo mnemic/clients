@@ -307,15 +307,16 @@ impl ServerError {
 
     /// Whether the error, answering a request its caller cancelled, is that cancellation
     /// (`conventions.md#cancellation`): one of class `Cancellation`, and the retryable answer of a drain or of a
-    /// catalog publication that stopped the statement as its caller cancelled it, which left no outcome of its own
-    /// either. One that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
+    /// catalog publication that stopped the statement as its caller cancelled it, or of the end of a session a server
+    /// plugin ended, which left no outcome of its own either. One that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
     #[must_use]
     pub fn answers_cancellation(&self) -> bool {
         self.in_doubt.is_none()
             && self.code != COMMIT_OUTCOME_UNKNOWN
             && (self.class == ErrorClass::Cancellation
                 || self.code == "STATEMENT_DRAINED"
-                || self.code == "CATALOG_PUBLICATION_RETRY")
+                || self.code == "CATALOG_PUBLICATION_RETRY"
+                || self.code == "SESSION_ENDED")
     }
 }
 

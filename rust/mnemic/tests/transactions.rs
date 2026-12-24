@@ -212,69 +212,52 @@ fn blocking_a_querys_rows_failure_read_after_a_later_statements_decides_by_sendi
     }
 }
 
-/// Two attempts of a query. In the first, the work drops the query's rows before their end and fails of its own; the
-/// query, cancelled, is answered with the conflict it had already met, which decides the attempt in place of the
-/// cancellation and runs it again. The second reads the rows and commits.
+/// One attempt of a query whose rows the work drops before their end, before it fails of its own. The query, cancelled, is
+/// answered with the conflict it had already met, which runs nothing again: its caller stopped it.
 fn dropped_rows_answered_with_a_conflict(peer: &mut Peer) {
     peer.accept_connect();
-    for first in [true, false] {
-        let id = expect(peer, "BEGIN TRANSACTION");
-        peer.begun(id);
-        let query = expect(peer, "FROM [Shop].[Orders]");
-        peer.schema(query);
-        if first {
-            let cancelled = peer.expect(CANCEL);
-            assert_eq!(u32::from_le_bytes(cancelled[..4].try_into().unwrap()), query);
-            peer.error_state(query, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
-            let id = expect(peer, "ROLLBACK");
-            peer.mql_ok(id, None);
-        } else {
-            peer.row(query, &support::order_row(1, "pen", 2));
-            peer.end(query, false);
-            let id = expect(peer, "COMMIT");
-            peer.mql_ok(id, None);
-        }
-    }
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let query = expect(peer, "FROM [Shop].[Orders]");
+    peer.schema(query);
+    let cancelled = peer.expect(CANCEL);
+    assert_eq!(u32::from_le_bytes(cancelled[..4].try_into().unwrap()), query);
+    peer.error_state(query, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
+    let id = expect(peer, "ROLLBACK");
+    peer.mql_ok(id, None);
     peer.drain();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn async_the_error_a_dropped_query_is_answered_with_decides_in_place_of_its_cancellation() {
+async fn async_the_error_a_dropped_query_is_answered_with_runs_nothing_again() {
     let (url, server) = serve(dropped_rows_answered_with_a_conflict);
     let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
     let runs = AtomicUsize::new(0);
-    let rows = conn
-        .transaction(fast(), async |tx| -> mnemic::Result<usize> {
-            let rows = tx.query("FROM [Shop].[Orders]").await?;
-            if runs.fetch_add(1, Ordering::Relaxed) == 0 {
-                drop(rows);
-                return Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")));
-            }
-            Ok(rows.collect().await?.len())
+    let failed = conn
+        .transaction(fast(), async |tx| -> mnemic::Result<()> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            drop(tx.query("FROM [Shop].[Orders]").await?);
+            Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")))
         })
         .await;
-    assert_eq!(runs.load(Ordering::Relaxed), 2, "{rows:?}");
-    assert_eq!(rows.unwrap(), 1);
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "{failed:?}");
+    assert_eq!(failed.unwrap_err().code(), Some("UNIQUE_VIOLATION"));
     conn.close().await.unwrap();
     server.join().unwrap();
 }
 
 #[test]
-fn blocking_the_error_a_dropped_query_is_answered_with_decides_in_place_of_its_cancellation() {
+fn blocking_the_error_a_dropped_query_is_answered_with_runs_nothing_again() {
     let (url, server) = serve(dropped_rows_answered_with_a_conflict);
     let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
     let mut runs = 0;
-    let rows = conn.transaction(fast(), |tx| -> mnemic::Result<usize> {
+    let failed = conn.transaction(fast(), |tx| -> mnemic::Result<()> {
         runs += 1;
-        let rows = tx.query("FROM [Shop].[Orders]")?;
-        if runs == 1 {
-            drop(rows);
-            return Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")));
-        }
-        Ok(rows.collect::<mnemic::Result<Vec<_>>>()?.len())
+        drop(tx.query("FROM [Shop].[Orders]")?);
+        Err(Error::Server(server_error_of(USER, "UNIQUE_VIOLATION")))
     });
-    assert_eq!(runs, 2, "{rows:?}");
-    assert_eq!(rows.unwrap(), 1);
+    assert_eq!(runs, 1, "{failed:?}");
+    assert_eq!(failed.unwrap_err().code(), Some("UNIQUE_VIOLATION"));
     conn.close().unwrap();
     server.join().unwrap();
 }

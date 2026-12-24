@@ -188,10 +188,10 @@ impl Next {
 
 /// Whether the attempt whose deciding failure is `failure` runs again (`conventions.md#retrying-transactions`): an
 /// error of a retryable class runs it again; the end of the connection runs it again on another connection unless it
-/// left a written `COMMIT` without its answer, whose outcome is unknown; `ROLLBACK_CLEANUP_FAILED` from any statement
-/// of the attempt stops it, and so does every other failure, also when the connection ended after it.
-pub(crate) fn after_failure(failure: &Error, commit_written: bool, cleanup_failed: bool) -> Next {
-    if cleanup_failed || failure.code() == Some("ROLLBACK_CLEANUP_FAILED") {
+/// left a written `COMMIT` without its answer, whose outcome is unknown; `stops` it does as its record says
+/// ([`Shared::stops`]), and so does every other failure, also when the connection ended after it.
+pub(crate) fn after_failure(failure: &Error, commit_written: bool, stops: bool) -> Next {
+    if stops || failure.code() == Some("ROLLBACK_CLEANUP_FAILED") {
         return Next::Stop;
     }
     if failure.ended_connection() {
@@ -224,6 +224,9 @@ struct Failed {
     /// Whether the client gave up on the statement before its answer arrived, which the answer replaces when it is an
     /// error.
     abandoned: bool,
+    /// Whether nothing runs the attempt again, whatever class the failure is of: the caller had cancelled the
+    /// statement, by its timeout or by dropping its future or its rows, whatever answered it, or nothing at all.
+    stops: bool,
 }
 
 /// A transaction's record, shared by its statements' futures and rows and by the session, which settles each
@@ -252,18 +255,18 @@ impl Shared {
     /// `unwritten` when the connection's end failed it before it was written. A failure of a statement the server
     /// received decides the attempt, the end of the connection under it, before its answer or while its rows arrive,
     /// included; one the server never received, withdrawn by its timeout or failed by the end before it was written,
-    /// aborted nothing and is a refusal of the client's.
-    pub(crate) fn settled(&self, id: u32, error: &Error, unwritten: bool) {
+    /// aborted nothing and is a refusal of the client's. `cancelled` when its caller had cancelled it.
+    pub(crate) fn settled(&self, id: u32, error: &Error, unwritten: bool, cancelled: bool) {
         match error {
             Error::Cancelled(cancelled) if !cancelled.was_sent() => {}
             _ if unwritten || error.outcome() == Some(RequestOutcome::NotSent) => self.refused(error),
-            _ => self.failed(id, error, false),
+            _ => self.failed(id, error, false, cancelled),
         }
     }
 
     /// Statement `id`, which the server received, failed: it is the first failure when no statement written before it
     /// failed, and an error answered to a statement the client gave up on replaces the record of giving up.
-    fn failed(&self, id: u32, error: &Error, abandoned: bool) {
+    fn failed(&self, id: u32, error: &Error, abandoned: bool, stops: bool) {
         self.with(|record| {
             if error.code() == Some("ROLLBACK_CLEANUP_FAILED") {
                 record.cleanup_failed = true;
@@ -273,7 +276,7 @@ impl Shared {
                 Some(first) => id < first.id || (id == first.id && first.abandoned && !abandoned),
             };
             if first {
-                record.first = Some(Failed { id, error: error.clone(), abandoned });
+                record.first = Some(Failed { id, error: error.clone(), abandoned, stops });
             }
         });
     }
@@ -289,7 +292,7 @@ impl Shared {
                 server: None,
                 session_state: None,
             });
-            self.failed(id, &error, true);
+            self.failed(id, &error, true, true);
         }
     }
 
@@ -318,8 +321,10 @@ impl Shared {
         self.with(|record| record.first.as_ref().map(|f| f.error.clone()))
     }
 
-    pub(crate) fn cleanup_failed(&self) -> bool {
-        self.with(|record| record.cleanup_failed)
+    /// Whether nothing runs the attempt again, whatever class its failure is of: a statement failed with
+    /// `ROLLBACK_CLEANUP_FAILED`, or the caller had cancelled the one that decides.
+    pub(crate) fn stops(&self) -> bool {
+        self.with(|record| record.cleanup_failed || record.first.as_ref().is_some_and(|first| first.stops))
     }
 }
 

@@ -102,6 +102,13 @@ function leftEarly(error: MnemicError): MnemicError {
   return error.errorClass === 'Cancellation' ? error : new MnemicError(error.message, 'Cancellation', error.code, error.sessionState);
 }
 
+/** Notes in a statement's delivery whether its success left the session without a transaction. */
+function noteState(pending: Pending | undefined, state: number): void {
+  if (pending?.delivery !== undefined) {
+    pending.delivery.leftNoTransaction = (state & SessionState.Transaction) === 0;
+  }
+}
+
 /** The answer to a statement, as `onStatementAnswered` receives it. */
 export interface StatementAnswer {
   /** The statement's text. */
@@ -156,6 +163,8 @@ export interface Delivery {
   state: 'refused' | 'ended' | 'sent';
   /** Whether its caller cancelled the statement, by its signal or by leaving its rows early, before its answer ended. */
   cancelled?: boolean;
+  /** Whether the statement succeeded and its answer reported a session that holds no transaction. */
+  leftNoTransaction?: boolean;
 }
 
 /** One request awaiting its answer. */
@@ -1086,6 +1095,7 @@ export class Connection implements AsyncDisposable {
           if (pending === undefined) {
             break;
           }
+          noteState(pending, event.frame.sessionState);
           this.#report(pending, true);
           // The core decides by the cancellation table whether the answer is the cancellation; rows a statement that completed
           // returned are its result.
@@ -1106,6 +1116,7 @@ export class Connection implements AsyncDisposable {
         case 'mqlOk': {
           // An MqlOk is the statement's result, a cancel or not: a write that completed is never reported cancelled.
           const pending = this.#settle(event.requestId);
+          noteState(pending, event.frame.sessionState);
           this.#report(pending, true);
           pending?.operation?.end(null);
           pending?.sink.onOk(event.frame);

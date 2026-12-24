@@ -14,6 +14,7 @@ import {
 import { SessionState } from '../protocol/constants.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf } from './abort.ts';
+import { leadingWord } from './brackets.ts';
 import type { Connection, Delivery } from './connection.ts';
 import { ExecuteSink, ResultStream, type ExecuteResult, type QueryOptions, type QueryResult } from './results.ts';
 import { Statement, statementText } from './statement.ts';
@@ -272,7 +273,7 @@ export class Transaction {
   readonly #signal: AbortSignal | undefined;
   readonly #lease: LeaseGuard | null;
   /** Every statement the work started, in the order it started them, with what became of each on its way to the server. */
-  readonly #started: { readonly settled: Promise<unknown>; readonly delivery: Delivery }[] = [];
+  readonly #started: { readonly settled: Promise<unknown>; readonly delivery: Delivery; readonly text: string | null }[] = [];
   readonly #streams: ResultStream[] = [];
   #open = true;
   /** The transaction's identity, which `JOIN TRANSACTION` names. */
@@ -318,7 +319,7 @@ export class Transaction {
       statement instanceof Statement
         ? this.#connection.queryWith<R>(sent, statement, this.#options(second as QueryOptions | undefined), undefined)
         : this.#connection.queryWith<R>(sent, statement, second, this.#options(third));
-    this.#started.push({ settled: result.summary(), delivery: sent });
+    this.#started.push({ settled: result.summary(), delivery: sent, text: statementText(statement) });
     if (result instanceof ResultStream) {
       this.#streams.push(result as ResultStream);
     }
@@ -335,7 +336,7 @@ export class Transaction {
       statement instanceof Statement
         ? this.#connection.executeWith(sent, statement, this.#options(second as QueryOptions | undefined), undefined)
         : this.#connection.executeWith(sent, statement, second, this.#options(third));
-    this.#started.push({ settled: result, delivery: sent });
+    this.#started.push({ settled: result, delivery: sent, text: statementText(statement) });
     return result;
   }
 
@@ -346,11 +347,14 @@ export class Transaction {
    * `ended` holds the failures of those it refused, or failed unwritten, because the connection had ended, which report that end
    * when the work throws one, and `refused` the failures of those it refused for anything else, which are the work's own; each is
    * nothing when the work catches it. `stopped` tells that nothing follows that first failure: its statement's caller had cancelled
-   * it, whatever answered it, or nothing at all. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
+   * it, whatever answered it, or nothing at all, or it is a `COMMIT` of the work's own, written and never answered, which may have
+   * committed. `endedByWork` tells that the work ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent before any
+   * statement failed: what it did is done, so nothing is committed or run again. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
    */
   async settle(): Promise<{
     readonly failure: unknown;
     readonly stopped: boolean;
+    readonly endedByWork: boolean;
     readonly ended: ReadonlySet<unknown>;
     readonly refused: ReadonlySet<unknown>;
     readonly cleanupFailed: boolean;
@@ -361,19 +365,24 @@ export class Transaction {
     }
     let failure: unknown = null;
     let stopped = false;
+    let endedByWork = false;
     const ended = new Set<unknown>();
     const refused = new Set<unknown>();
     let cleanupFailed = false;
     for (const started of this.#started) {
       try {
         await started.settled;
+        endedByWork ||= failure === null && started.delivery.leftNoTransaction === true;
       } catch (error) {
         // Why the client did not send a statement says what its failure is, never whether the connection had ended by then.
         switch (started.delivery.state) {
           case 'sent':
             if (failure === null) {
               failure = error;
-              stopped = started.delivery.cancelled === true;
+              stopped =
+                started.delivery.cancelled === true ||
+                (leadingWord(started.text ?? '')?.toUpperCase() === 'COMMIT' &&
+                  commitMayHaveCommitted(error, started.delivery, this.#connection, undefined));
             }
             break;
           case 'ended':
@@ -386,7 +395,7 @@ export class Transaction {
         cleanupFailed ||= isCleanupFailure(error);
       }
     }
-    return { failure, stopped, ended, refused, cleanupFailed };
+    return { failure, stopped, endedByWork, ended, refused, cleanupFailed };
   }
 
   /** @internal */
@@ -498,6 +507,12 @@ async function attempt<T>(
     }
     const settled = await transaction.settle();
     transaction.end();
+    if (settled.endedByWork) {
+      if (thrown !== null) {
+        throw new AttemptFailure(thrown.error, 'stop');
+      }
+      return result as T;
+    }
     // A statement the client sent that failed, even one the work caught, fails the attempt, since it made the transaction
     // abort-only, and so does a signal that aborted. What the attempt reports is the work's own error when it threw one.
     const reported =

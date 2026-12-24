@@ -791,6 +791,7 @@ type request struct {
 	abandoned  bool
 	cause      error
 	finished   bool
+	gaveUp     bool
 	written    bool
 	connectOk  *protocol.ConnectOk
 	resetOk    *protocol.ResetOk
@@ -809,6 +810,8 @@ type request struct {
 	// only the goroutine that dispatches the connection's events uses the annotations.
 	mql         string
 	annotations []protocol.Annotation
+	// released is closed once the caller of a request that settled no longer waits for StatementAnswered to return.
+	released chan struct{}
 	// named is the transaction a statement named for its own commit, whose outcome is unknown once the statement was
 	// written and never answered; nil for a statement that named none or whose client did not ask for unknown outcomes.
 	named *UUID
@@ -826,6 +829,7 @@ func newRequest(c *Conn, id uint32, kind protocol.RequestKind) *request {
 	return &request{
 		c: c, id: id, kind: kind,
 		signal: make(chan struct{}, 1), space: make(chan struct{}, 1), finishedCh: make(chan struct{}),
+		released: make(chan struct{}),
 	}
 }
 
@@ -891,21 +895,24 @@ func (r *request) finish(set func()) {
 	if r.grace != nil {
 		r.grace.Stop()
 	}
-	stop, measured, hooks := r.stopCtx, r.measured, r.onFinish
+	measured, hooks := r.measured, r.onFinish
 	r.onFinish = nil
 	var outcome error
 	if measured != nil {
 		_, outcome = r.outcome()
 	}
 	r.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
 	// The operation ends before the caller is released, so its span covers the whole call.
 	if measured != nil {
 		measured(outcome)
 	}
 	r.reportAnswer()
+	r.mu.Lock()
+	stop := r.stopCtx
+	r.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	r.c.untrack(r.id)
 	close(r.finishedCh)
 	notify(r.signal)
@@ -916,7 +923,9 @@ func (r *request) finish(set func()) {
 
 // reportAnswer hands the application a statement's answer, before its caller sees the answer end, and nothing for a
 // request that is no statement or failed without its answer. What the handler panics with is dropped: an observer of the
-// answers never stops one from reaching its caller.
+// answers never stops one from reaching its caller. The handler runs on a goroutine of its own, so one that ends its
+// goroutine ends no reading, and the reading waits for it only while the statement's caller does: a handler that blocks,
+// or uses its own connection, holds nobody past the context the statement was given.
 func (r *request) reportAnswer() {
 	handler := r.c.cfg.StatementAnswered
 	if handler == nil || r.kind != protocol.RequestExecute || (r.ok == nil && r.end == nil && r.serverErr == nil) {
@@ -926,8 +935,16 @@ func (r *request) reportAnswer() {
 	for _, a := range r.annotations {
 		answer.Annotations[a.Name] = a.Value
 	}
-	defer func() { _ = recover() }()
-	handler(answer)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		defer func() { _ = recover() }()
+		handler(answer)
+	}()
+	select {
+	case <-returned:
+	case <-r.released:
+	}
 }
 
 // whenFinished runs hook once the request settled, at once when it already has.
@@ -955,6 +972,10 @@ func (r *request) unbind() {
 func (r *request) cancel(cause error) {
 	r.mu.Lock()
 	if r.finished || r.cancelling {
+		if r.finished && !r.gaveUp {
+			r.gaveUp = true
+			close(r.released)
+		}
 		r.mu.Unlock()
 		return
 	}

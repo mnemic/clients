@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	mnemic "mnemic.io/go"
 	"mnemic.io/go/internal/kit"
@@ -121,5 +123,51 @@ func TestAHandlerThatPanicsFailsNothing(t *testing.T) {
 		if result, err := conn.Exec(t.Context(), "INSERT"); err != nil || result.RowsAffected != 1 {
 			t.Fatalf("%+v %v", result, err)
 		}
+	}
+}
+
+// A handler that blocks, or that waits for its own connection, holds no caller past its context, and one that ends its
+// goroutine, as a test's FailNow does, loses no answer.
+func TestAHandlerOfStatementAnswersHoldsNoCallerPastItsContext(t *testing.T) {
+	for name, handler := range map[string]func(ctx context.Context, c *mnemic.Conn){
+		"blocks":              func(ctx context.Context, _ *mnemic.Conn) { <-ctx.Done() },
+		"uses its connection": func(ctx context.Context, c *mnemic.Conn) { _, _ = c.Exec(ctx, "INSERT B") },
+		"ends its goroutine":  func(context.Context, *mnemic.Conn) { runtime.Goexit() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine := newEngine(t)
+			cfg := engine.config()
+			cfg.CancelGrace = 500 * time.Millisecond
+			held, release := context.WithCancel(context.Background())
+			defer release()
+			var c *mnemic.Conn
+			cfg.StatementAnswered = func(answer mnemic.StatementAnswer) {
+				if answer.MQL == "INSERT A" {
+					handler(held, c)
+				}
+			}
+			c, err := mnemic.ConnectConfig(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			for _, mql := range []string{"INSERT A", "INSERT C"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := c.Exec(ctx, mql)
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("%s: %v, though its answer arrived", mql, err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s waits past its context", mql)
+				}
+			}
+		})
 	}
 }

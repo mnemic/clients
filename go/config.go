@@ -120,8 +120,10 @@ type Config struct {
 	// StatementAnswered receives the answer to each statement the connection sent, once its answer arrived, with the
 	// values the server's plugins set on it (conventions.md#statement-answers): the statements a transaction, a batch and
 	// a subscription send among them, and not one whose connection ended before its answer. It is called before the call
-	// that sent the statement returns, or before its rows end, on the goroutine that reads the connection, so it returns
-	// quickly and runs no statement on the connection. A panic in it is recovered, and the answer goes on to its caller.
+	// that sent the statement returns, or before its rows end, and the connection reads nothing until it returns, so it
+	// returns quickly and runs no statement on the connection. A panic in it is recovered, and the answer goes on to its
+	// caller; one that has not returned when the statement's context ends holds up neither the caller nor the connection
+	// any longer.
 	// Nil reports nothing.
 	StatementAnswered func(StatementAnswer)
 

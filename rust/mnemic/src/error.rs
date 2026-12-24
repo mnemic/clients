@@ -428,10 +428,16 @@ impl Error {
     }
 
     /// Whether the [server error](Self::server_error) is of a class a retried transaction runs again on: `Transient`,
-    /// `Conflict` or `ResourcePressure`, by the class alone, and never one of unknown outcome.
+    /// `Conflict` or `ResourcePressure`, by the class alone, and never one of unknown outcome, nor one that stopped a
+    /// statement its caller cancelled, which is that cancellation.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        self.server_error().is_some_and(ServerError::is_retryable)
+        match self {
+            Self::Cancelled(_) => false,
+            Self::Batch(b) => b.error.is_retryable(),
+            Self::RollbackFailed(r) => r.attempt().is_some_and(Self::is_retryable),
+            _ => self.server_error().is_some_and(ServerError::is_retryable),
+        }
     }
 
     /// What is known of the request, for a failure without its answer; for a batch, of the request it stopped at.

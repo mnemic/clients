@@ -125,6 +125,7 @@ fn what_stops_a_cancelled_statement_without_an_outcome_is_its_cancellation() {
         let Error::Cancelled(cancelled) = &failure else { panic!("{code}: {failure}") };
         assert!(matches!(cancelled.reason(), CancelReason::Timeout(_)), "{code}");
         assert_eq!(failure.code(), Some(code));
+        assert!(!failure.is_retryable(), "{code}");
         conn.close().unwrap();
         server.join().unwrap();
     }

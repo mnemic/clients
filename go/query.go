@@ -231,6 +231,22 @@ func (r *request) sent() bool {
 
 // wasSent is sent for a request that may be nil, one the client refused before handing it to the connection, which
 // reached no session.
+// leftNoTransaction reports whether the request succeeded and its answer reported a session without a transaction.
+func (r *request) leftNoTransaction() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.ok != nil:
+		return r.ok.SessionState&SessionTransaction == 0
+	case r.end != nil:
+		return r.end.SessionState&SessionTransaction == 0
+	}
+	return false
+}
+
 // wasCancelled reports whether the request's caller cancelled it before it settled, by its context or by closing its rows.
 func (r *request) wasCancelled() bool {
 	if r == nil {

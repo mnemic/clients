@@ -57,7 +57,7 @@ const (
 )
 
 // scenarioFiles are the files of scenarios/ this client plays.
-var scenarioFiles = []string{"cancellations.json", "commits.json", "statements.json"}
+var scenarioFiles = []string{"cancellations.json", "commits.json", "own-commits.json", "statements.json"}
 
 func readScenarios(t *testing.T, name string, into any) {
 	t.Helper()

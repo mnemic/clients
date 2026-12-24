@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -120,8 +121,12 @@ type Tx struct {
 	failure   error
 	failureID uint32
 	// final is set once nothing may run the attempt again: the caller had cancelled the statement whose failure is
-	// failure, whatever answered it, or nothing at all.
-	final   bool
+	// failure, whatever answered it, or nothing at all; or that statement is a COMMIT of the work's own, written and
+	// never answered, which may have committed; or a ROLLBACK the work sent failed.
+	final bool
+	// endedID is the first statement that succeeded and left the session without the transaction: the work's own COMMIT
+	// or, when no statement failed before it, its ROLLBACK.
+	endedID uint32
 	cleanup bool
 	ends    []error
 	rows    []*request
@@ -163,9 +168,17 @@ func (tx *Tx) ID() (UUID, bool) {
 // cancelled query failed nothing in the session.
 func (tx *Tx) record(err error, r *request) {
 	if err == nil {
+		if r.leftNoTransaction() {
+			tx.mu.Lock()
+			if tx.endedID == 0 || r.id < tx.endedID {
+				tx.endedID = r.id
+			}
+			tx.mu.Unlock()
+		}
 		return
 	}
-	sent, cancelled := r.wasSent(), r.wasCancelled()
+	sent := r.wasSent()
+	final := r.wasCancelled() || (sent && strings.EqualFold(leadingWord(r.mql), "COMMIT") && mayHaveCommitted(err, sent))
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if cleanupFailed(err) {
@@ -179,7 +192,7 @@ func (tx *Tx) record(err error, r *request) {
 		}
 	case errors.As(err, &canceled) && canceled.Server == nil:
 	case tx.failure == nil || r.id < tx.failureID:
-		tx.failure, tx.failureID, tx.final = err, r.id, cancelled
+		tx.failure, tx.failureID, tx.final = err, r.id, final
 	}
 }
 
@@ -281,6 +294,15 @@ func (tx *Tx) settle() error {
 	return tx.failure
 }
 
+// endedByWork reports whether the work ended the transaction itself, by a COMMIT or a ROLLBACK it sent, through the
+// handle or as a statement (conventions.md#retrying-transactions). A failed statement makes the transaction abort-only,
+// so one that ends it after that rolled it back, and the failure decides.
+func (tx *Tx) endedByWork() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.endedID != 0 && (tx.failure == nil || tx.endedID < tx.failureID)
+}
+
 // stopped reports whether nothing may run the attempt again, whatever class its failure is of (Tx.final).
 func (tx *Tx) stopped() bool {
 	tx.mu.Lock()
@@ -314,8 +336,13 @@ func (tx *Tx) Commit(ctx context.Context) error {
 	if failure := tx.settle(); failure != nil {
 		return withRollback(failure, tx.rollback())
 	}
-	if _, r, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease, true); err != nil {
-		return withRollback(tx.c.commitFailure(err, r, tx.id, tx.hasID), tx.rollback())
+	_, r, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease, true)
+	if err != nil {
+		err = tx.c.commitFailure(err, r, tx.id, tx.hasID)
+	}
+	tx.record(err, r)
+	if err != nil {
+		return withRollback(err, tx.rollback())
 	}
 	return nil
 }
@@ -340,7 +367,14 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		return ErrTxDone
 	}
 	_ = tx.settle()
-	if err := rollbackWith(ctx, tx.c, tx.lease); !errors.Is(err, ErrLeaseReleased) {
+	r, err := rollbackWith(ctx, tx.c, tx.lease)
+	if !errors.Is(err, ErrLeaseReleased) {
+		tx.mu.Lock()
+		tx.final = tx.final || err != nil
+		tx.mu.Unlock()
+		if err == nil && r != nil {
+			tx.record(nil, r)
+		}
 		return err
 	}
 	// The lease was released while the ROLLBACK was on its way, and refused it unsent: the pool's reset rolled back.
@@ -357,7 +391,8 @@ func holdsTransaction(c *Conn) bool {
 func rollback(c *Conn, via *Lease) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*c.cfg.cancelGrace())
 	defer cancel()
-	return rollbackWith(ctx, c, via)
+	_, err := rollbackWith(ctx, c, via)
+	return err
 }
 
 // rollbackWith is rollback within ctx (conventions.md#retrying-transactions). It sends ROLLBACK only while the session
@@ -369,24 +404,24 @@ func rollback(c *Conn, via *Lease) error {
 // closed, since the session may still hold the transaction. Made through the lease via, a ROLLBACK the lease refused
 // once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased and touches
 // the connection no further.
-func rollbackWith(ctx context.Context, c *Conn, via *Lease) error {
+func rollbackWith(ctx context.Context, c *Conn, via *Lease) (*request, error) {
 	if c.ended() || !holdsTransaction(c) {
-		return nil
+		return nil, nil
 	}
 	_, r, err := c.exec(ctx, "ROLLBACK", nil, via, true)
 	switch {
 	case err == nil:
-		return nil
+		return r, nil
 	case errors.Is(err, ErrLeaseReleased):
-		return err
+		return r, err
 	case !r.wasSent():
 		if !endedSession(err) {
 			_ = c.closeWith(&ConnectionError{Message: "the transaction's ROLLBACK could not be sent, so the connection is closed", Err: err})
 		}
-		return nil
+		return nil, nil
 	}
 	_ = c.closeWith(&ConnectionError{Message: "the transaction's ROLLBACK failed, so the connection is closed", Err: err})
-	return err
+	return r, err
 }
 
 // ended reports whether the connection's session ended: the connection faulted, closed, reached the end of its stream
@@ -510,7 +545,7 @@ func mayHaveCommitted(err error, sent bool) bool {
 // the failure's class decides a retry, and so does whether it is the end of the session, which a statement refused
 // because the connection had ended reports when the work returns it. On a lease's connection, the lease's release
 // ends the attempt's transaction (conventions.md#connection-pools): its BEGIN and COMMIT are refused then, and no
-// ROLLBACK is sent.
+// ROLLBACK is sent. Work that ended the transaction itself gets no COMMIT and no ROLLBACK, and never runs again.
 func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, work func(*Tx) error) *attemptFailure {
 	if lease != nil && lease.isReleased() {
 		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), ErrLeaseReleased), committedNothing: true, final: true}
@@ -519,13 +554,21 @@ func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, wo
 	if err != nil {
 		return ended(err, err, endedSession(err), nil, true, false)
 	}
-	failure := runWork(tx, work)
+	worked := runWork(tx, work)
 	statement := tx.settle()
+	failure := worked
 	if failure == nil {
 		failure = statement
 	}
 	if failure == nil && ctx.Err() != nil {
 		failure = &CanceledError{Cause: context.Cause(ctx)}
+	}
+	if tx.endedByWork() {
+		// What the work ended is done: no COMMIT follows, and nothing runs again, whatever failed after it.
+		if failure = worked; failure == nil {
+			return nil
+		}
+		return &attemptFailure{err: failure, final: true}
 	}
 	if failure != nil {
 		decisive, sessionEnded := statement, endedSession(statement)

@@ -2,10 +2,9 @@
 
 /** The repository's `scenarios/`, whose `server.json` says how to read them, played to a client and its pool. */
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import {
   type Client,
@@ -40,13 +39,16 @@ interface Scenario {
   readonly then: { readonly outcome: string; readonly runs?: number; readonly received: readonly (readonly string[])[] };
 }
 
+const FOLDER = new URL('../../../../../scenarios/', import.meta.url);
+
 function read(name: string): unknown {
-  return JSON.parse(readFileSync(fileURLToPath(new URL(`../../../../../scenarios/${name}.json`, import.meta.url)), 'utf8'));
+  return JSON.parse(readFileSync(new URL(name, FOLDER), 'utf8'));
 }
 
-const SCRIPT = read('server') as { readonly frames: Record<string, string>; readonly server: Record<string, Actions> };
-const FILES = ['cancellations', 'commits', 'own-commits', 'statements'];
-const SCENARIOS = FILES.flatMap((name) => (read(name) as { scenarios: Scenario[] }).scenarios);
+const SCRIPT = read('server.json') as { readonly frames: Record<string, string>; readonly server: Record<string, Actions> };
+const SCENARIOS = readdirSync(FOLDER)
+  .filter((name) => name !== 'server.json')
+  .flatMap((name) => (read(name) as { scenarios: Scenario[] }).scenarios);
 const TIMEOUT = 300;
 
 /** Plays one scenario's server on loopback. */

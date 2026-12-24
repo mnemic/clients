@@ -52,8 +52,9 @@ export type BatchStatement = Statement | string | readonly [text: string, parame
 
 /**
  * A batch that stopped: the statement at `index` failed, or was cancelled, and nothing the batch sent committed. `index` is -1
- * when `BEGIN TRANSACTION` failed and the number of statements when `COMMIT` did; `results` holds the answers before it. A `COMMIT` of
- * unknown outcome is no such error: the batch then throws the `MnemicTransactionOutcomeUnknownError`.
+ * when `BEGIN TRANSACTION` failed and the number of statements when `COMMIT` did; `results` holds the answers before it. A `COMMIT` whose
+ * outcome the client cannot know is no such error: the batch then throws a `MnemicTransactionOutcomeUnknownError` or, for one written
+ * and never answered without `reportUnknownCommitOutcomes`, the connection's failure, whose message says that it may have committed.
  */
 export class MnemicBatchError extends Error {
   override readonly name: string = 'MnemicBatchError';
@@ -723,6 +724,22 @@ export async function runBatch(host: BatchHost, statements: readonly BatchStatem
  * Sends a batch's statements on its connection by the recipe. On a lease given back meanwhile it sends nothing more, refusing the
  * statement or the `COMMIT` it would send next and leaving the `ROLLBACK` to the pool's reset.
  */
+/**
+ * The connection's failure under a batch's `COMMIT`, written and never answered, on a connection that does not report unknown commit
+ * outcomes: the same kind of error, whose message says what running the batch again may do.
+ */
+function batchInDoubt(error: unknown): Error {
+  const message =
+    "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and running the batch again " +
+    `may apply it twice: ${error instanceof Error ? error.message : String(error)}`;
+  return error instanceof MnemicProtocolError
+    ? new MnemicProtocolError(message, { cause: error, outcome: 'unknown' })
+    : new MnemicConnectionError(message, error instanceof MnemicConnectionError ? error.reason : 'closed', {
+        cause: error,
+        outcome: 'unknown',
+      });
+}
+
 async function batchOn(
   connection: Connection,
   statements: readonly { mql: string; parameters: Parameters | undefined }[],
@@ -782,19 +799,23 @@ async function batchOn(
     }
     throw new MnemicBatchError(failure.index, results, failure.error);
   }
+  const sent = delivery();
   try {
     refuseReleased(connection, lease, 'COMMIT', false);
   } catch (error) {
     throw new MnemicBatchError(statements.length, results, error);
   }
   try {
-    await control(connection, 'COMMIT', signal, false, delivery(), begin.txId);
+    await control(connection, 'COMMIT', signal, false, sent, begin.txId);
   } catch (answered) {
     const error = commitFailure(answered, begin.txId);
     await rollback(connection, false, lease);
     // A batch's error says that nothing committed, which an unknown outcome does not.
     if (isAbortOf(error, signal) || error instanceof MnemicTransactionOutcomeUnknownError) {
       throw error;
+    }
+    if (commitMayHaveCommitted(error, sent, connection, signal)) {
+      throw batchInDoubt(error);
     }
     throw new MnemicBatchError(statements.length, results, error);
   }

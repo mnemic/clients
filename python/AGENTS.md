@@ -17,7 +17,7 @@ Run them in `python/`. [uv](https://docs.astral.sh/uv/) creates the environment 
 | `uv run mypy` | Strict type checking of `src/` and `tests/` for Python 3.11. |
 | `uv run mypy --python-version 3.14 src tests/py314/*.py` | The Python 3.14 branches and the t-string tests. |
 | `uv run --isolated --python 3.11 -- pytest` | The tests on another interpreter, which `uv python install 3.11` provides. |
-| `uv build` | The universal wheel (`py3-none-any`) and the sdist, into `dist/`. |
+| `uv build --build-constraints build-constraints.txt --require-hashes` | The universal wheel (`py3-none-any`) and the sdist, into `dist/`. uv 0.13.7 builds them with the backend it holds; any other fetches the backend `pyproject.toml` pins, held to the hashes of `build-constraints.txt`, without which uv runs a file nothing checked. |
 
 A local server for the integration tests: a published `Mnemic.Server` started with `MNEMIC_ROOT_PASSWORD` set, once with `MNEMIC_TLS=off` and `MNEMIC_ACCEPT_PLAINTEXT_CREDENTIALS=true` and once with `MNEMIC_TLS=auto`, whose startup log prints its certificate fingerprint on the line that begins `TLS enabled — certificate fingerprint`, the value of `MNEMIC_TEST_TLS_FINGERPRINT`. The URLs carry the root user and no database: `tcp://sa:<password>@127.0.0.1:<port>/`.
 

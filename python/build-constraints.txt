@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# The build backend pyproject.toml requires, with the SHA-256 of each of its files on PyPI. Written by:
+# echo 'uv_build==0.13.7' | uv pip compile - --generate-hashes --no-annotate --no-header --universal --python-version 3.11
+uv_build==0.13.7 \
+    --hash=sha256:2da30c0dfa3cf9bd8d5ced0259c6de82489eb82a20abc02aef5b0be48d1e3c66 \
+    --hash=sha256:4ea9560925c5ba8b80708a90ad7d4f137de75b0010af4cdc6f47c104eb0165a9 \
+    --hash=sha256:546f2079b4f1e67710703bf04d4f63fcd3aeee82048460cbc13d3b95af4931fc \
+    --hash=sha256:5f09030fb19aef77e10bab17622758d17edb38435bfd3018b590e099a2087655 \
+    --hash=sha256:80a3e035a03d0e3e32c95b5cdb48fae7524efd29c0dcbe3b7cdaba522d3b4a0f \
+    --hash=sha256:92b984ef671f76818ae8c70ff85199ac1a640085acd64188a2166bc5f54f7a28 \
+    --hash=sha256:9d650fea2a42e7a8e59aa8ee634f9efaccc2d127e786d8d3437b4425a9ffca5c \
+    --hash=sha256:a78afe08b9d741a624c76ee42b5a8c1eb1abf5873f28f544b0ec53c0ef564264 \
+    --hash=sha256:aa388b7ca36685315b1079d9a72941993cd85dfbe8adf2027006151ee0c5b0ad \
+    --hash=sha256:ad0e7ed72b23fb0f363e125a0a3fd14d34056e03c20ddf07052d211f92e57083 \
+    --hash=sha256:b104217b2e094d2face6453a3f06b009ccbcce9ed93b24942fac7620c291c80d \
+    --hash=sha256:b1d3de8dfd7f805ac8bb20b1e105af2fcf255214e64f42ae11bd7f1e2ce0913c \
+    --hash=sha256:c561c4fa00f64efd348bdbe3a01ade41bc9af99ba57d807cc7b2abdf73571366 \
+    --hash=sha256:d737e74d19a0ade8d88ca81b325e5f37f4031c77e5cbd3e3b16497e36aaf7aaa \
+    --hash=sha256:da4c44a61bcb2131d74125cdfc85bf95de749f4d689b21fbf3ef1c340be0c171 \
+    --hash=sha256:e6f6770708419e6c752b726621c656e3c43b723e77502c2901494909dd143639 \
+    --hash=sha256:ea25f29a09376d610037f0275a318173ff187d55ce9d057e017db1ad215b3b38 \
+    --hash=sha256:ed78bc9352a469a4c3d84ab2f3db20e9c87b088268532b330cc86f381d2363ec \
+    --hash=sha256:ed92890bb9601b62a77dd3d77de019930b52c882ee0511d21e2b225d9c44d080

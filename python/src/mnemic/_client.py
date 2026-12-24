@@ -698,7 +698,7 @@ def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
         if answer.reason is None or not isinstance(error, ServerError) or not answers_cancellation(error):
             return error
         kind = RequestTimeoutError if answer.reason is CancelReason.TIMEOUT else CancellationError
-        if isinstance(error, SessionTerminatedError) or (kind is CancellationError and isinstance(error, kind)):
+        if type(error) is kind:
             return error
         cancelled = kind(
             error.message, error_class=ErrorClass.CANCELLATION, code=error.code, session_state=error.session_state

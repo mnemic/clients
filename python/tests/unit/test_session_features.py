@@ -16,6 +16,7 @@ import mnemic
 from mnemic import (
     SessionEndedError,
     SessionParameter,
+    SessionTerminatedError,
     StatementAnswer,
     TransactionOutcomeUnknownError,
     _telemetry,
@@ -137,6 +138,16 @@ def test_what_stops_a_cancelled_statement_is_its_cancellation(answer: bytes | st
     # Telemetry names the error the server answered, by its own class and code.
     code = answer if isinstance(answer, str) else "SESSION_ENDED"
     assert _telemetry.error_type(requested) == f"Transient/{code}"
+
+
+@pytest.mark.parametrize("reason", [CancelReason.REQUESTED, CancelReason.TIMEOUT])
+def test_the_end_of_the_session_under_a_cancelled_statement_is_its_cancellation(reason: CancelReason) -> None:
+    cancelled = _cancelled(reason, harness.session_terminated())
+    assert type(cancelled) is (RequestTimeoutError if reason is CancelReason.TIMEOUT else CancellationError)
+    assert isinstance(cancelled.__cause__, SessionTerminatedError)
+    # So a transaction function, which runs again after the end of its session, runs nothing again after it.
+    assert not reports_the_end(cancelled)
+    assert _telemetry.error_type(cancelled) == "Cancellation/SESSION_TERMINATED"
 
 
 def test_the_end_a_plugin_asked_for_names_its_reason_and_ends_the_connection() -> None:

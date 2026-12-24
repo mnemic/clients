@@ -1369,6 +1369,15 @@ class AsyncConnection:
         self._dispatch(protocol.receive_eof() if error is None else protocol.connection_lost(error))
 
     def _dispatch(self, events: list[Event]) -> None:
+        """Report the statements that ended, then let their callers see it."""
+        try:
+            answers = self._session.answered(events)
+            if answers:
+                self._session.report(answers)
+        finally:
+            self._route(events)
+
+    def _route(self, events: list[Event]) -> None:
         for _, waiter, pong in self._session.receive(events):
             assert isinstance(waiter, PendingAnswer)
             waiter.events.append(pong)

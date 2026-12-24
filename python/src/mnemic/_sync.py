@@ -640,6 +640,10 @@ class Connection:
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
         self._attempt: Attempt | None = None
         """The attempt of a retried transaction running on the connection."""
+        self._held: list[Event] = []
+        """What was read last and waits for the handler of statement answers, before any caller sees it."""
+        self._reporter: int | None = None
+        """The thread that runs the handler of statement answers, and may not use the connection meanwhile."""
         self._holder: Lease | None = None
         """The lease the connection is leased to, None while it is not; read and written under `_cond`. A request made
         through a lease is handed to the core only while that lease holds the connection (`_admit`), under the lock it
@@ -1091,8 +1095,18 @@ class Connection:
     def _admit(self, via: Lease | None) -> None:
         """Under `_cond`: refuse a request made through a lease that no longer holds the connection; one made through
         none is the connection's own."""
+        self._refuse_reporter()
         if not self._admits(via):
             raise lease_released()
+
+    def _refuse_reporter(self) -> None:
+        """Under `_cond`: refuse a call the handler of statement answers makes on the connection that is telling it,
+        which would wait for frames nobody reads until the handler returns."""
+        if self._reporter == threading.get_ident():
+            raise InterfaceError(
+                "The handler of statement answers cannot use the connection that calls it: note what the answer says, "
+                "return, and use the connection afterwards."
+            )
 
     def _leave_attempt(self, record: Attempt | None = None) -> None:
         """Detach the connection from the attempt of a retried transaction running on it, `record` when given and only
@@ -1423,6 +1437,9 @@ class Connection:
 
     def _cancel(self, answer: PendingAnswer, reason: CancelReason) -> None:
         with self._cond:
+            if self._held:
+                self._dispatch([])
+                self._cond.notify_all()
             cancelled = self._session.cancel(answer, reason)
         if cancelled:
             self._arm_grace(answer)
@@ -1489,6 +1506,7 @@ class Connection:
             with self._cond:
                 if ready():
                     return
+                self._refuse_reporter()
                 if self._reading or self._transport_closed:
                     if self._transport_closed and not self._reading:
                         return
@@ -1534,6 +1552,7 @@ class Connection:
                     return feed.events.popleft()
                 if feed.ended:
                     return None
+                self._refuse_reporter()
                 if self._reading or self._transport_closed:
                     if self._transport_closed and not self._reading:
                         feed.finish(feed.end or ConnectionLostError("The connection is closed."))
@@ -1560,15 +1579,17 @@ class Connection:
             return error
 
     def _dispatch(self, events: list[Event]) -> bool:
-        """Route events to their answers, under the condition; returns whether the transport is to close."""
-        for _, waiter, pong in self._session.receive(events):
+        """Route events to their answers, under the condition; returns whether the transport is to close. Events still
+        held for the handler of statement answers go first, so a caller that stops waiting, or the connection's end,
+        never waits for a handler that does not return."""
+        held, self._held = self._held, []
+        for _, waiter, pong in self._session.receive(held + events):
             assert isinstance(waiter, PendingAnswer)
             waiter.events.append(pong)
         return self._session.closed is not None or self._session.terminated is not None
 
     def _receive(self, got: bytes | BaseException | None) -> None:
         with self._cond:
-            self._reading = False
             protocol = self._session.protocol
             if got is None:
                 events: list[Event] = []
@@ -1579,6 +1600,23 @@ class Connection:
                 events = protocol.receive_data(got)
             else:
                 events = protocol.receive_eof()
+            answers = self._session.answered(events)
+            if answers:
+                # The handler runs without the condition, and with nobody else reading: no caller sees its answer end
+                # before the handler returned, and one that stops waiting takes it at once (`_dispatch`).
+                self._held, events = events, []
+                self._reporter = threading.get_ident()
+        try:
+            if answers:
+                self._session.report(answers)
+        finally:
+            self._deliver(events)
+
+    def _deliver(self, events: list[Event]) -> None:
+        """Route what was read last to its answers, and let another thread read."""
+        with self._cond:
+            self._reading = False
+            self._reporter = None
             close = self._dispatch(events)
             # A result collected unread is abandoned by whichever thread reads next, so its answer is read to its
             # terminal frame within the grace without waiting for the next statement (the conventions page's

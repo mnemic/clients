@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -61,7 +62,10 @@ def _connected(**given: Any) -> Session:
 
 
 def _server(session: Session, *frames: bytes) -> None:
-    session.receive(session.protocol.receive_data(b"".join(frames)))
+    events = session.protocol.receive_data(b"".join(frames))
+    if answers := session.answered(events):
+        session.report(answers)
+    session.receive(events)
 
 
 def _blocking(url: str, **options: Any) -> None:
@@ -114,6 +118,90 @@ def test_every_way_to_connect_sends_the_urls_session_parameters(open_one: Callab
         assert received == [frame(Opcode.CONNECT_WITH_SESSION_PARAMETERS, body)]
         with pytest.raises(ValueError, match=r"kit\.a"):
             open_one(url, session_parameters=[SessionParameter("kit.a", "z")])
+
+
+def test_a_handler_that_uses_its_connection_is_refused_and_the_caller_gets_its_answer(engine: FakeEngine) -> None:
+    refused: list[BaseException] = []
+
+    def handler(answer: StatementAnswer) -> None:
+        for use in (
+            lambda: connection.execute("SELECT 2"),
+            lambda: connection.query("SELECT 2"),
+            lambda: connection.batch(["INSERT C"]),
+            lambda: connection.run_transaction(lambda transaction: None),
+            lambda: connection.subscribe("SUBSCRIBE TO [Orders]"),
+            lambda: connection.ping(timeout=1.0),
+        ):
+            try:
+                use()
+            except mnemic.InterfaceError as error:
+                refused.append(error)
+
+    done: list[object] = []
+    with mnemic.connect(engine.url, on_statement_answered=handler) as connection:
+        caller = threading.Thread(target=lambda: done.append(connection.execute("INSERT A", timeout=1.0)), daemon=True)
+        caller.start()
+        caller.join(10.0)
+        assert len(done) == 1
+        assert connection.execute("INSERT B").affected_count == 0
+    assert len(refused) == 12
+    assert all("handler of statement answers" in str(error) for error in refused)
+
+
+@pytest.mark.parametrize("raised", [AssertionError, GeneratorExit, asyncio.CancelledError])
+def test_whatever_a_handler_raises_every_caller_gets_its_answer(
+    engine: FakeEngine, raised: type[BaseException]
+) -> None:
+    def handler(answer: StatementAnswer) -> None:
+        raise raised
+
+    async def execute() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, on_statement_answered=handler) as connection:
+            both = asyncio.gather(connection.execute("INSERT A"), connection.execute("INSERT B"))
+            assert [outcome.affected_count for outcome in await asyncio.wait_for(both, 10.0)] == [0, 0]
+
+    asyncio.run(execute())
+    with mnemic.connect(engine.url, on_statement_answered=handler) as connection:
+        assert connection.execute("INSERT A").affected_count == 0
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, SystemExit])
+def test_the_programs_end_raised_in_a_handler_reaches_its_thread_and_loses_no_answer(
+    engine: FakeEngine, raised: type[BaseException]
+) -> None:
+    raising = [raised]
+
+    def handler(answer: StatementAnswer) -> None:
+        if raising:
+            raise raising.pop()
+
+    with mnemic.connect(engine.url, on_statement_answered=handler) as connection:
+        with pytest.raises(raised):
+            connection.execute("INSERT A")
+        assert connection.execute("INSERT B").affected_count == 0
+
+
+def test_a_handler_that_blocks_holds_no_other_thread_past_its_timeout(engine: FakeEngine) -> None:
+    release = threading.Event()
+    entered = threading.Event()
+
+    def handler(answer: StatementAnswer) -> None:
+        if answer.mql == "INSERT A":
+            entered.set()
+            release.wait(10.0)
+
+    with mnemic.connect(engine.url, on_statement_answered=handler, cancel_grace=0.5) as connection:
+        blocked = threading.Thread(target=lambda: connection.execute("INSERT A"), daemon=True)
+        blocked.start()
+        assert entered.wait(10.0)
+        started = time.monotonic()
+        with contextlib.suppress(mnemic.MnemicError):
+            connection.execute("INSERT B", timeout=0.3)
+        waited = time.monotonic() - started
+        release.set()
+        blocked.join(10.0)
+        assert not blocked.is_alive()
+    assert waited < 5.0
 
 
 def test_no_representation_shows_a_session_parameters_value() -> None:

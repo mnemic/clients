@@ -8,7 +8,6 @@ condition or a task on a future, and does its own reads and writes.
 
 from __future__ import annotations
 
-import contextlib
 import enum
 import struct
 import threading
@@ -569,6 +568,8 @@ class Session:
 
         A cancelled request whose unread rows pass `cancel_row_bytes` before its terminal frame ends the connection
         here, so every request on it fails with its outcome unknown (the conventions page's cancellation).
+
+        Whoever calls this has reported the events' statement answers first (`answered`, `report`).
         """
         pongs = self._route(events)
         crowded, self._past_row_bound = self._past_row_bound, None
@@ -617,8 +618,6 @@ class Session:
                 waiter = self._ping_waiters.pop(event.echo, None)
                 if waiter is not None:
                     pongs.append((event.echo, waiter, event))
-            elif isinstance(event, StatementAnnotations):
-                self._annotations[event.request_id] = dict(event.annotations)
             elif isinstance(event, ConnectRepeated):
                 # The Connect went again without what its server does not know: its answer is the second one's.
                 repeated = self.answers.pop(event.request_id, None)
@@ -643,7 +642,6 @@ class Session:
             del self.answers[request_id]
             if isinstance(event, RequestFailed) and not event.written:
                 answer.unsent = True
-            self._report(answer, event)
         if not answer.abandoned:
             answer.events.append(event)
             if answer.reason is not None and isinstance(event, RowReceived):
@@ -656,15 +654,39 @@ class Session:
             # Nobody reads an abandoned answer's events, but a transaction settling its statements waits for its end.
             self._notify(answer)
 
-    def _report(self, answer: PendingAnswer, event: Answer) -> None:
-        """Hand the application a statement's answer before its caller sees it end, and nothing for a request that is no
-        statement or whose connection ended before its answer. What the handler raises is dropped."""
-        annotations = self._annotations.pop(answer.request_id, None)
+    def answered(self, events: list[Event]) -> list[StatementAnswer]:
+        """The answers of statements that end within `events`, which the transport reports before `receive` lets their
+        callers see them end: none for a request that is no statement, for one whose connection ended before its answer,
+        and none at all without a handler."""
+        ended: list[StatementAnswer] = []
+        for event in events:
+            if isinstance(event, StatementAnnotations):
+                self._annotations[event.request_id] = dict(event.annotations)
+            elif isinstance(event, TERMINAL):
+                annotations = self._annotations.pop(event.request_id, None)
+                answer = self.answers.get(event.request_id)
+                if (
+                    self._on_statement_answered is not None
+                    and answer is not None
+                    and answer.mql is not None
+                    and not isinstance(event, RequestFailed)
+                ):
+                    ended.append(StatementAnswer(answer.mql, not isinstance(event, ErrorFrame), annotations or {}))
+        return ended
+
+    def report(self, answers: list[StatementAnswer]) -> None:
+        """Hand the application the answers of statements. What the handler raises is dropped, but for a
+        `KeyboardInterrupt` or a `SystemExit`, which end the program: the transport lets every caller see its answer
+        end before it lets one of them go on."""
         handler = self._on_statement_answered
-        if handler is None or answer.mql is None or isinstance(event, RequestFailed):
-            return
-        with contextlib.suppress(Exception):
-            handler(StatementAnswer(answer.mql, not isinstance(event, ErrorFrame), annotations or {}))
+        assert handler is not None
+        for answer in answers:
+            try:
+                handler(answer)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:  # noqa: S112, a cancellation raised here would end the reading for every caller
+                continue
 
     def failure(self) -> MnemicError:
         """The error a request fails with once the connection closed under it, caused by how the connection ended."""

@@ -11,12 +11,14 @@ use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionLostException;
+use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\Row;
+use Mnemic\StatementAnswer;
 use Mnemic\Tests\Support\Engine;
 use Mnemic\Tests\Support\EngineWaiter;
 use Mnemic\Tests\Support\Harness;
@@ -58,6 +60,34 @@ final class RevoltTest extends TestCase
     private function options(float $heartbeatInterval = 0.0): ConnectionOptions
     {
         return new ConnectionOptions(heartbeatInterval: $heartbeatInterval, cancelGrace: 1.0, waiter: $this->waiter);
+    }
+
+    /** A handler that uses the connection that calls it would wait for frames nobody reads until it returns. */
+    public function testAHandlerOfStatementAnswersThatUsesItsConnectionIsRefused(): void
+    {
+        $refused = [];
+        /** @var ?Connection $connection */
+        $connection = null;
+        $handler = static function (StatementAnswer $answer) use (&$refused, &$connection): void {
+            if ($answer->mql !== 'INSERT A') {
+                return;
+            }
+            try {
+                $connection?->execute('INSERT B');
+            } catch (InvalidOperationException $error) {
+                $refused[] = $error->getMessage();
+            }
+        };
+        $options = new ConnectionOptions(heartbeatInterval: 0.0, cancelGrace: 1.0, waiter: $this->waiter, onStatementAnswered: $handler);
+        self::concurrently(function () use ($options, &$connection): void {
+            $connection = Connection::connect($this->engine->url(), $options);
+            $connection->execute('INSERT A');
+            $connection->execute('INSERT C');
+            $connection->close();
+        });
+        self::assertCount(1, $refused);
+        self::assertStringContainsString('handler of statement answers', $refused[0]);
+        self::assertSame(['INSERT A', 'INSERT C'], $this->engine->texts);
     }
 
     /**

@@ -10,6 +10,7 @@ use Mnemic\CancelHandle;
 use Mnemic\ConnectionOptions;
 use Mnemic\Exception\ConnectionClosedException;
 use Mnemic\Exception\ConnectionLostException;
+use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\TimeoutException;
 use Mnemic\Protocol\ChangeNotification;
@@ -73,6 +74,8 @@ final class Link
     /** @var \SplQueue<PingWait> */
     private readonly \SplQueue $pings;
     private bool $pumping = false;
+    /** @var list<?\Fiber<mixed, mixed, mixed, mixed>> the fiber, or none for the program itself, that runs the handler of statement answers */
+    private array $reporting = [];
     private bool $open = true;
     private ?MnemicException $end = null;
     private float $lastSend;
@@ -155,6 +158,7 @@ final class Link
      */
     public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true, bool $own = false, ?Uuid $commits = null): Pending
     {
+        $this->refuseHandler();
         $reports = $this->options->reportUnknownCommitOutcomes;
         if ($reports) {
             $options = ($options ?? new RequestOptions())->reporting(!$own && $this->commitsAlone() ? self::freshTransaction() : null);
@@ -720,16 +724,30 @@ final class Link
         }
     }
 
+    /**
+     * Refuse a request the handler of statement answers makes on the connection that calls it: its answer would wait for
+     * frames nobody reads until the handler returns.
+     */
+    private function refuseHandler(): void
+    {
+        if (\in_array(\Fiber::getCurrent(), $this->reporting, true)) {
+            throw new InvalidOperationException('The handler of statement answers cannot use the connection that calls it: note what the answer says, return, and use the connection afterwards.');
+        }
+    }
+
     /** Tell the application of a statement's answer, before the caller that awaits it is released. */
     private function answered(Pending $pending): void
     {
         if ($pending->text === null || $this->options->onStatementAnswered === null) {
             return;
         }
+        $this->reporting = [\Fiber::getCurrent()];
         try {
             ($this->options->onStatementAnswered)(new StatementAnswer($pending->text, !$pending->terminal instanceof ErrorFrame, $pending->annotations));
         } catch (\Throwable) {
             // What a handler throws never fails the answer.
+        } finally {
+            $this->reporting = [];
         }
     }
 

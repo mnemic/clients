@@ -676,9 +676,10 @@ type BatchStatement struct {
 }
 
 // BatchError is a batch that stopped: the statement at Index failed or was cancelled, and nothing the batch sent
-// committed, unless Index is len(statements) and its COMMIT's outcome is unknown. Index is -1 when BEGIN TRANSACTION
-// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT whose outcome is unknown
-// is no such error where the client names its transaction: Batch then returns a *TxOutcomeUnknownError.
+// committed, unless a statement of it was a COMMIT of its own. Index is -1 when BEGIN TRANSACTION
+// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT whose outcome the client
+// cannot know is no such error: Batch then returns a *TxOutcomeUnknownError or, for one written and never answered without
+// the Config's ReportUnknownCommitOutcomes, the connection's failure, whose message says that the batch may have committed.
 type BatchError struct {
 	Index   int
 	Results []Result
@@ -835,9 +836,23 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		if err = c.commitFailure(err, r, begun.TxID, begun.HasTxID); errors.As(err, new(*TxOutcomeUnknownError)) {
 			return nil, err
 		}
+		if mayHaveCommitted(err, r.wasSent()) {
+			return nil, batchInDoubt(err)
+		}
 		return nil, &BatchError{Index: len(statements), Results: results, Err: err}
 	}
 	return results, nil
+}
+
+// batchInDoubt is the connection's failure under a batch's COMMIT, written and never answered, where the Config does not
+// ask for unknown outcomes: the same kind of error, which says what running the batch again may do.
+func batchInDoubt(err error) error {
+	const text = "the connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and running the batch again may apply it twice"
+	var fault *ProtocolError
+	if errors.As(err, &fault) {
+		return &ProtocolError{Category: fault.Category, Message: text + ": " + fault.Message, Outcome: fault.Outcome, Err: err}
+	}
+	return &ConnectionError{Message: text, Outcome: OutcomeUnknown, Err: err}
 }
 
 // untraced runs a statement without measuring it, as a batch's own statements are, made through the lease via when

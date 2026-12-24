@@ -56,9 +56,6 @@ const (
 	scenarioBound   = 10 * time.Second
 )
 
-// scenarioFiles are the files of scenarios/ this client plays.
-var scenarioFiles = []string{"cancellations.json", "commits.json", "own-commits.json", "statements.json"}
-
 func readScenarios(t *testing.T, name string, into any) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "scenarios", name))
@@ -329,9 +326,13 @@ func (s *scriptedServer) play(t *testing.T) (runs int, err error) {
 func TestScenarios(t *testing.T) {
 	var script scenarioServer
 	readScenarios(t, "server.json", &script)
-	for _, name := range scenarioFiles {
+	files, err := filepath.Glob(filepath.Join("..", "scenarios", "*.json"))
+	if err != nil || len(files) < 2 {
+		t.Fatal(files, err)
+	}
+	for _, name := range files {
 		var file struct{ Scenarios []*scenario }
-		readScenarios(t, name, &file)
+		readScenarios(t, filepath.Base(name), &file)
 		for _, played := range file.Scenarios {
 			t.Run(played.Name, func(t *testing.T) {
 				t.Parallel()

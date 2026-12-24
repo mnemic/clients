@@ -102,6 +102,9 @@ type ServerError struct {
 	OutcomeUnknown bool
 	// TxID is the transaction whose commit is in doubt, when OutcomeUnknown is set.
 	TxID UUID
+	// Cancelled is set on the error a cancelled statement's *mnemic.CanceledError holds: it is what stopped the statement
+	// its caller had cancelled, so nothing runs the work again, whatever its class.
+	Cancelled bool
 }
 
 // Error renders the class, the code and the message.
@@ -117,9 +120,9 @@ func (e *ServerError) Is(target error) bool {
 
 // Retryable reports whether a transaction that failed with the error may run again: when its class is one a retry may
 // cure, and never when the error left a commit in doubt, whatever its class, since running the work again could apply it
-// twice.
+// twice, nor when it answered a statement its caller had cancelled.
 func (e *ServerError) Retryable() bool {
-	return !e.OutcomeUnknown && e.Class.Retryable()
+	return !e.OutcomeUnknown && !e.Cancelled && e.Class.Retryable()
 }
 
 // AnswersCancellation reports whether the error, answering a statement its caller cancelled, is that cancellation

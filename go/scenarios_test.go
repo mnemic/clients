@@ -356,3 +356,30 @@ func TestScenarios(t *testing.T) {
 		}
 	}
 }
+
+// A program's own retry loop asks the server's error whether to run again, and a statement its caller cancelled never
+// says yes, whatever stopped it.
+func TestTheErrorThatStoppedACancelledStatementIsNotRetryable(t *testing.T) {
+	var script scenarioServer
+	readScenarios(t, "server.json", &script)
+	for _, answer := range []string{`"Transient/STATEMENT_DRAINED"`, `"Transient/SESSION_ENDED"`, `"SessionEnded", "(close)"`} {
+		played := &scenario{Connections: []map[string]json.RawMessage{{"(cancel) SLOW": json.RawMessage("[" + answer + "]")}}}
+		played.Run.Execute, played.Run.Timeout = "SLOW", true
+		played.Then.Received = [][]string{{"SLOW"}}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		server := &scriptedServer{script: &script, played: played, listener: listener, ended: make(chan struct{}), answered: map[string]int{}}
+		go server.accept()
+		_, err = server.play(t)
+		var stopped *mnemic.Error
+		if !errors.As(err, new(*mnemic.CanceledError)) || !errors.As(err, &stopped) {
+			t.Fatalf("%s: %v", answer, err)
+		}
+		if stopped.Retryable() || !stopped.Class.Retryable() {
+			t.Errorf("%s: %v says retryable %v of a class that is %v", answer, stopped, stopped.Retryable(), stopped.Class.Retryable())
+		}
+	}
+}

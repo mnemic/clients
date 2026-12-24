@@ -207,14 +207,14 @@ func (r *request) outcome() (Result, error) {
 			return result, answeredUnknown(r.serverErr, r.serverErr.TxID)
 		}
 		if r.cancelling && r.serverErr.AnswersCancellation() {
-			return result, &CanceledError{Cause: r.cause, Server: r.serverErr, SessionState: r.serverErr.SessionState}
+			return result, &CanceledError{Cause: r.cause, Server: stopping(r.serverErr), SessionState: r.serverErr.SessionState}
 		}
 		return result, r.serverErr
 	case errors.Is(r.failure, protocol.ErrWithdrawn):
 		return result, &CanceledError{Cause: r.cause, Outcome: OutcomeNotSent}
 	case r.cancelling && endNotice(r.failure) != nil:
 		// The notice fails only requests the session never started, so the statement stopped without an outcome.
-		return result, &CanceledError{Cause: r.cause, Server: endNotice(r.failure)}
+		return result, &CanceledError{Cause: r.cause, Server: stopping(endNotice(r.failure))}
 	case r.named != nil && r.written && endNotice(r.failure) == nil && (r.schema == nil || r.discard):
 		// Rows already on their way to the caller end in the connection's failure, as in every client.
 		return result, unanswered(*r.named, "the statement", r.failure)
@@ -231,6 +231,16 @@ func (r *request) sent() bool {
 
 // wasSent is sent for a request that may be nil, one the client refused before handing it to the connection, which
 // reached no session.
+// stopping is the server's error as the one that stopped a cancelled statement: a copy no retry follows, nil for nil.
+func stopping(server *Error) *Error {
+	if server == nil {
+		return nil
+	}
+	stopped := *server
+	stopped.Cancelled = true
+	return &stopped
+}
+
 // leftNoTransaction reports whether the request succeeded and its answer reported a session without a transaction.
 func (r *request) leftNoTransaction() bool {
 	if r == nil {
@@ -465,7 +475,7 @@ type CanceledError struct {
 	// Outcome is OutcomeNotSent for a statement withdrawn before it was written, which therefore had no effect.
 	Outcome RequestOutcome
 	// Server is the error the server answered the cancelled statement with, when it did, of class Cancellation or of a
-	// drain that stopped the statement as it was cancelled, or the notice that ended the session.
+	// drain that stopped the statement as it was cancelled, or the notice that ended the session. Its Retryable says no.
 	Server *Error
 	// SessionState is what the session held once the statement settled, when the server answered.
 	SessionState SessionState

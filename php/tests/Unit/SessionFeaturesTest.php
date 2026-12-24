@@ -9,6 +9,7 @@ namespace Mnemic\Tests\Unit;
 use Mnemic\CancelHandle;
 use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
+use Mnemic\ConnectionUrl;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
@@ -35,6 +36,17 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class SessionFeaturesTest extends EngineTestCase
 {
+    public function testNoDumpShowsTheValueOfASessionParameter(): void
+    {
+        $options = $this->options(sessionParameters: [new SessionParameter('kit.p', 'v4lue')]);
+        ob_start();
+        var_dump($options->sessionParameters, ConnectionUrl::parse('tcp://app@h/shop?set.kit.q=v4lue'));
+        $dumped = (string) ob_get_clean() . print_r($options->sessionParameters, true);
+        self::assertStringContainsString('kit.p', $dumped);
+        self::assertStringContainsString('kit.q', $dumped);
+        self::assertStringNotContainsString('v4lue', $dumped);
+    }
+
     public function testSessionParametersComeFromTheUrlAndTheOptionsInTheOrderOfTheirNames(): void
     {
         $options = $this->options(sessionParameters: [

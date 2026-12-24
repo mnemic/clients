@@ -43,6 +43,16 @@ final readonly class SessionParameter
     }
 
     /**
+     * What a dump shows: no value, which may say more than a log should.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return ['name' => $this->name, 'value' => '********', 'optional' => $this->optional];
+    }
+
+    /**
      * Session parameters in the order a connect gives them, their names ascending as names compare without regard to
      * case; refused when they are more than 64 or name one twice.
      *

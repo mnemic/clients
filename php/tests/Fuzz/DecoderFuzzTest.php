@@ -130,10 +130,11 @@ final class DecoderFuzzTest extends TestCase
     {
         $mutator = new Mutator($seed);
         $opcodes = [Opcode::Ok, Opcode::Error, Opcode::ResultEnd, Opcode::MqlOk, Opcode::Pong, Opcode::ChangeNotification,
-            Opcode::SchemaChanged, Opcode::PluginNotification, Opcode::SubscriptionEnded, Opcode::SessionTerminated];
+            Opcode::SchemaChanged, Opcode::PluginNotification, Opcode::SubscriptionEnded, Opcode::SessionTerminated,
+            Opcode::SessionEnded, Opcode::StatementAnnotations];
         $parse = static function (string $body) use ($mutator, $opcodes): mixed {
             $opcode = $mutator->pick($opcodes);
-            return KitFrames::parse($opcode->value, $body, $mutator->pick(['Connect', 'ResetSession']));
+            return KitFrames::parse($opcode->value, $body, $mutator->pick(['Connect', 'ResetSession', KitFrames::ASKED_OUTCOME]));
         };
         self::onlyProtocolFaults($seed, self::randomBytes($mutator, 128), $parse);
         self::onlyProtocolFaults($seed, self::mutations($mutator, self::serverBodies()), $parse);

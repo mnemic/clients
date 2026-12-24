@@ -15,7 +15,7 @@ use Mnemic\SessionState;
  */
 abstract class ServerException extends \RuntimeException implements MnemicException
 {
-    final public function __construct(
+    public function __construct(
         string $message,
         public readonly ErrorClass $errorClass,
         public readonly string $errorCode,

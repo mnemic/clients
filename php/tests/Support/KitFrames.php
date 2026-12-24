@@ -19,8 +19,11 @@ use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\SchemaChanged;
+use Mnemic\Protocol\SessionEnded;
 use Mnemic\Protocol\SessionTerminated;
+use Mnemic\Protocol\StatementAnnotations;
 use Mnemic\Protocol\SubscriptionEnded;
+use Mnemic\SessionParameter;
 use Mnemic\SessionState;
 use Mnemic\Typed;
 use Mnemic\Uuid;
@@ -31,17 +34,20 @@ use Mnemic\Uuid;
  */
 final class KitFrames
 {
+    /** What an entry's `answers` says of an Error answering a request that asked for its commit's outcome. */
+    public const string ASKED_OUTCOME = 'ExecuteMql with flag 0x08';
+
     private function __construct() {}
 
     /**
-     * Parse a server frame's body; an Ok frame by the request it answers, `Connect` or `ResetSession`, which decides
-     * its layout.
+     * Parse a server frame's body; an Ok frame by the request it answers, `Connect` or `ResetSession`, and an Error by
+     * whether that request asked for its commit's outcome, which decide their layouts.
      */
     public static function parse(int $opcode, string $body, string $answers): object
     {
         return match (Opcode::tryFrom($opcode)) {
             Opcode::Ok => $answers === 'Connect' ? ConnectOk::parse($body) : ResetOk::parse($body),
-            Opcode::Error => ErrorFrame::parse($body),
+            Opcode::Error => ErrorFrame::parse($body, $answers === self::ASKED_OUTCOME),
             Opcode::ResultEnd => ResultEnd::parse($body),
             Opcode::MqlOk => MqlOk::parse($body),
             Opcode::Pong => Pong::parse($body),
@@ -50,6 +56,8 @@ final class KitFrames
             Opcode::PluginNotification => PluginNotification::parse($body),
             Opcode::SubscriptionEnded => SubscriptionEnded::parse($body),
             Opcode::SessionTerminated => SessionTerminated::parse($body),
+            Opcode::SessionEnded => SessionEnded::parse($body),
+            Opcode::StatementAnnotations => StatementAnnotations::parse($body),
             default => throw new \RuntimeException('No server frame parser for opcode ' . $opcode),
         };
     }
@@ -66,7 +74,40 @@ final class KitFrames
             readSources: $fields['readSources'] === true,
             pageOffset: $offset === null ? null : Kit::int($offset),
             pageLimit: $limit === null ? null : Kit::int($limit),
+            reportCommitOutcome: (Kit::int($fields['flags'] ?? 0) & 0x08) !== 0,
+            transactionId: isset($fields['txId']) ? Uuid::parse(Kit::string($fields['txId'])) : null,
         );
+    }
+
+    /**
+     * The session parameters a Connect's fields give, in another order than theirs, since the frame orders them by name.
+     *
+     * @param array<string, mixed> $fields
+     *
+     * @return list<SessionParameter>
+     */
+    public static function sessionParameters(array $fields): array
+    {
+        $parameters = [];
+        foreach (Kit::list($fields['parameters'] ?? []) as $parameter) {
+            $parameter = Kit::object($parameter);
+            $parameters[] = new SessionParameter(Kit::string($parameter['name']), Kit::string($parameter['value']), $parameter['flags'] === 1);
+        }
+        return array_reverse($parameters);
+    }
+
+    /**
+     * The values set on an answer, by name, in the kit's form: each its type and its canonical value.
+     *
+     * @return array<string, array{type: string, value: string|bool}>
+     */
+    public static function annotations(StatementAnnotations $frame): array
+    {
+        return array_map(static fn(string|int|bool $value): array => match (true) {
+            \is_string($value) => ['type' => 'STRING', 'value' => $value],
+            \is_int($value) => ['type' => 'INT64', 'value' => (string) $value],
+            default => ['type' => 'BOOL', 'value' => $value],
+        }, $frame->annotations);
     }
 
     /**
@@ -111,6 +152,12 @@ final class KitFrames
             'affectedCount', 'totalCount' => [Kit::int64($expected), $actual],
             'timestamp' => [Kit::int64($expected), $actual instanceof DateTime ? $actual->utcTicks : $actual],
             'txId', 'pluginId' => [$expected, $actual instanceof Uuid ? $actual->toString() : $actual],
+            'annotations' => [
+                Kit::list($expected),
+                $parsed instanceof StatementAnnotations
+                    ? array_map(static fn(string $name, array $value): array => ['name' => $name] + $value, array_keys($parsed->annotations), self::annotations($parsed))
+                    : $actual,
+            ],
             'payload', 'echo' => [Kit::string($expected), \is_string($actual) ? bin2hex($actual) : $actual],
             'sessionState' => [$expected, $actual instanceof SessionState ? $actual->bits : $actual],
             'resultKind', 'errorClass', 'subscriptionKind' => [$expected, $actual instanceof \BackedEnum ? $actual->value : $actual],

@@ -18,6 +18,7 @@ use Mnemic\Protocol\ConnectionState;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\Event\ConnectionClosed;
+use Mnemic\Protocol\Event\ConnectRepeated;
 use Mnemic\Protocol\Event\Event;
 use Mnemic\Protocol\Event\RequestFailed;
 use Mnemic\Protocol\Event\RouteClosed;
@@ -633,6 +634,13 @@ final class Link
                     $subscription = new Subscription($this, $event->subscriptionId, $event->subscriptionKind);
                     $this->subscriptions[$event->subscriptionId] = $subscription;
                     $pending->subscription = $subscription;
+                }
+            } elseif ($event instanceof ConnectRepeated) {
+                // The Connect went again without what its server does not know: its answer is the second one's.
+                $pending = $this->pending[$event->requestId] ?? null;
+                unset($this->pending[$event->requestId]);
+                if ($pending !== null) {
+                    $this->pending[$event->repeatedAs] = $pending;
                 }
             } elseif ($event instanceof RequestFailed) {
                 $pending = $this->pending[$event->requestId] ?? null;

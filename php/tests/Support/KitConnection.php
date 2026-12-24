@@ -15,7 +15,9 @@ use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\ClientProtocol;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
+use Mnemic\Protocol\Event\Answer;
 use Mnemic\Protocol\Event\ConnectionClosed;
+use Mnemic\Protocol\Event\ConnectRepeated;
 use Mnemic\Protocol\Event\Event;
 use Mnemic\Protocol\Event\RequestFailed;
 use Mnemic\Protocol\Event\RowReceived;
@@ -29,7 +31,9 @@ use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\Row;
 use Mnemic\Protocol\Schema\ResultSchema;
 use Mnemic\Protocol\SchemaChanged;
+use Mnemic\Protocol\SessionEnded;
 use Mnemic\Protocol\SessionTerminated;
+use Mnemic\Protocol\StatementAnnotations;
 use Mnemic\Protocol\SubscriptionEnded;
 
 /**
@@ -41,6 +45,10 @@ final class KitConnection
     public readonly ClientProtocol $core;
     /** @var array<int, array{kind: string, cancelled: bool, schema: ?ResultSchema, rows: list<Row>}> */
     private array $requests = [];
+    /** @var array<int, array<string, array{type: string, value: string|bool}>> the values set on an answer, by its request */
+    private array $annotations = [];
+    /** Whether the core sent a refused Connect again, which is the scenario's next `send` step. */
+    private bool $repeated = false;
     public bool $closedHere = false;
     private bool $ended = false;
 
@@ -56,10 +64,22 @@ final class KitConnection
      */
     public function send(array $fields, int $opcode): bool
     {
+        if ($this->repeated) {
+            // The core sent this Connect on its own, in place of a refused one.
+            $this->repeated = false;
+            return true;
+        }
         $core = $this->core;
         switch (Opcode::from($opcode)) {
             case Opcode::Connect:
-                $requestId = $core->connect(Kit::string($fields['dbName']), Kit::string($fields['user']), Kit::string($fields['password']));
+            case Opcode::ConnectWithSessionParameters:
+                $requestId = $core->connect(
+                    Kit::string($fields['dbName']),
+                    Kit::string($fields['user']),
+                    Kit::string($fields['password']),
+                    Kit::int($fields['features'] ?? 0),
+                    KitFrames::sessionParameters($fields),
+                );
                 $this->requests[$requestId] = ['kind' => 'connect', 'cancelled' => false, 'schema' => null, 'rows' => []];
                 break;
             case Opcode::ResetSession:
@@ -102,6 +122,9 @@ final class KitConnection
         $reached = [];
         foreach ($events as $event) {
             $outcome = $this->outcome($event);
+            if ($event instanceof Answer && isset($outcome['sessionState'], $this->annotations[$event->requestId()])) {
+                $outcome['annotations'] = $this->annotations[$event->requestId()];
+            }
             if ($outcome !== null && !$this->closedHere) {
                 $reached[] = $outcome;
             }
@@ -126,6 +149,18 @@ final class KitConnection
         }
         if ($event instanceof RowReceived) {
             $this->requests[$event->requestId]['rows'][] = $event->row;
+            return null;
+        }
+        if ($event instanceof StatementAnnotations) {
+            // The kit orders the values by name, the frame by when each was first set.
+            $values = KitFrames::annotations($event);
+            ksort($values);
+            $this->annotations[$event->requestId] = $values;
+            return null;
+        }
+        if ($event instanceof ConnectRepeated) {
+            $this->requests[$event->repeatedAs] = $this->requests[$event->requestId];
+            $this->repeated = true;
             return null;
         }
         if ($event instanceof ResultEnd) {
@@ -213,6 +248,10 @@ final class KitConnection
         if ($event instanceof SessionTerminated) {
             $this->ended = true;
             return ['terminated' => true, 'errorClass' => $event->errorClass->value, 'code' => $event->code];
+        }
+        if ($event instanceof SessionEnded) {
+            $this->ended = true;
+            return ['terminated' => true, 'errorClass' => $event->errorClass->value, 'code' => $event->code, 'reason' => $event->reason];
         }
         if ($event instanceof ConnectionClosed) {
             $error = $event->error;

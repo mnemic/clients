@@ -99,8 +99,8 @@ public sealed interface Event {
         /**
          * Whether the Error, answering a request its caller cancelled, is that cancellation: one of class
          * {@code Cancellation}, and the retryable answer of a drain or of a catalog publication that stopped the
-         * statement as its caller cancelled it, which left no outcome of its own either. One that leaves a commit in
-         * doubt never is, since a cancellation says that nothing took effect.
+         * statement as its caller cancelled it, or of the end of a session a server plugin ended, which left no outcome
+         * of its own either. One that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
          */
         public boolean answersCancellation() {
             if (code.equals(COMMIT_OUTCOME_UNKNOWN) || txId != null) {
@@ -108,7 +108,8 @@ public sealed interface Event {
             }
             return errorClass == ErrorClass.CANCELLATION
                     || code.equals("STATEMENT_DRAINED")
-                    || code.equals("CATALOG_PUBLICATION_RETRY");
+                    || code.equals("CATALOG_PUBLICATION_RETRY")
+                    || code.equals("SESSION_ENDED");
         }
     }
 

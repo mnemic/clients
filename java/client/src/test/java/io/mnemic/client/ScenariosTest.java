@@ -3,6 +3,7 @@ package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.testing.Json;
@@ -35,7 +36,7 @@ import org.junit.jupiter.api.TestFactory;
 
 /** The repository's {@code scenarios/}, whose {@code server.json} says how to read them, played to a pool. */
 class ScenariosTest {
-    private static final List<String> FILES = List.of("commits", "statements");
+    private static final List<String> FILES = List.of("cancellations", "commits", "statements");
     private static final Path FOLDER = Kit.spec().resolveSibling("scenarios");
     private static final Map<String, Object> SCRIPT = read("server");
     private static final Duration TIMEOUT = Duration.ofMillis(300);
@@ -69,7 +70,9 @@ class ScenariosTest {
                                         map(scenario.get("run")).get("transaction"))
                                 .stream()
                                 .noneMatch(step -> step.containsKey("call")))
-                .map(scenario -> DynamicTest.dynamicTest((String) scenario.get("name"), () -> play(scenario)));
+                .map(scenario -> DynamicTest.dynamicTest(
+                        (String) scenario.get("name"),
+                        () -> assertTimeoutPreemptively(Duration.ofSeconds(20), () -> play(scenario))));
     }
 
     private static void play(Map<String, Object> scenario) throws Exception {

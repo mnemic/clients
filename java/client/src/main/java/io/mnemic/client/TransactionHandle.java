@@ -26,7 +26,7 @@ final class TransactionHandle implements Transaction {
     private static final Statement COMMIT = Statement.of("COMMIT");
     private static final Statement ROLLBACK = Statement.of("ROLLBACK");
 
-    private record Started(int index, Rows rows) {}
+    private record Started(int index, Rows rows, WireConnection.Delivery delivery) {}
 
     private final WireConnection connection;
     private final UUID id;
@@ -40,6 +40,7 @@ final class TransactionHandle implements Transaction {
     private int sequence;
     private int firstIndex = Integer.MAX_VALUE;
     private @Nullable MnemicException first;
+    private boolean stopped;
     private boolean open = true;
     private @Nullable MnemicException rollbackFailure;
     private boolean recoveryRequired;
@@ -145,6 +146,7 @@ final class TransactionHandle implements Transaction {
             if (index < firstIndex) {
                 firstIndex = index;
                 first = failure;
+                stopped = delivery != null && delivery.cancelled();
             }
         } finally {
             lock.unlock();
@@ -173,7 +175,7 @@ final class TransactionHandle implements Transaction {
             Rows rows = connection.query(statement, options, delivery, lease);
             lock.lock();
             try {
-                started.add(new Started(index, rows));
+                started.add(new Started(index, rows, delivery));
             } finally {
                 lock.unlock();
             }
@@ -193,6 +195,19 @@ final class TransactionHandle implements Transaction {
         } catch (MnemicException failure) {
             record(index, failure, delivery);
             throw failure;
+        }
+    }
+
+    /**
+     * Whether nothing follows the first failure of a statement the client sent: the statement's caller had cancelled it,
+     * whatever answered it, or nothing at all (conventions.md, "Retrying transactions").
+     */
+    boolean stopped() {
+        lock.lock();
+        try {
+            return stopped;
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -234,7 +249,7 @@ final class TransactionHandle implements Transaction {
             MnemicException failure = statement.rows().settle();
             if (failure != null) {
                 // The rows' request was written, as its schema arrived: their failure is the statement's.
-                record(statement.index(), failure, null);
+                record(statement.index(), failure, statement.delivery());
             }
         }
         lock.lock();

@@ -327,6 +327,7 @@ final class WireConnection implements Connection {
         final @Nullable UUID commits;
 
         private volatile boolean refusedOnEnd;
+        private volatile boolean cancelled;
 
         Delivery() {
             this(null);
@@ -339,6 +340,11 @@ final class WireConnection implements Connection {
         /** Whether the connection refused or dropped the request unwritten because its session had already ended. */
         boolean refusedOnEnd() {
             return refusedOnEnd;
+        }
+
+        /** Whether its caller had cancelled the request, by its timeout, its handle, an interrupt or closing its rows. */
+        boolean cancelled() {
+            return cancelled;
         }
     }
 
@@ -1470,6 +1476,10 @@ final class WireConnection implements Connection {
 
     private void settle(Pending request, Event.Terminal terminal) {
         request.terminal = terminal;
+        Delivery delivery = request.delivery;
+        if (delivery != null) {
+            delivery.cancelled = request.reason != null;
+        }
         ScheduledFuture<?> timeout = request.timeout;
         if (timeout != null) {
             timeout.cancel(false);

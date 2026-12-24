@@ -230,7 +230,7 @@ final class Transactions {
         if (rollbackFailure != null && !causes(reported, rollbackFailure)) {
             reported.addSuppressed(rollbackFailure);
         }
-        boolean stopped = rollbackFailure != null || transaction.recoveryRequired();
+        boolean stopped = rollbackFailure != null || transaction.recoveryRequired() || transaction.stopped();
         return new Failed(reported, next(decisive, endedSession, true, stopped, policy));
     }
 

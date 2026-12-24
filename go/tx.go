@@ -397,9 +397,14 @@ type attemptFailure struct {
 	final            bool
 }
 
+// retryable reports whether a failure is of a class a retry may cure, and never the caller's cancellation, whatever
+// error of the server's stopped the statement (conventions.md#cancellation).
 func retryable(err error) bool {
-	var server *Error
-	return errors.As(err, &server) && server.Retryable()
+	var (
+		canceled *CanceledError
+		server   *Error
+	)
+	return !errors.As(err, &canceled) && errors.As(err, &server) && server.Retryable()
 }
 
 // cleanupFailed reports a ROLLBACK_CLEANUP_FAILED: the database refuses ordinary statements until it is reopened.
@@ -429,12 +434,17 @@ func ended(failure, decisive error, sessionEnded bool, rollbackErr error, commit
 }
 
 // endedSession reports whether a failure ended the session: the connection failed, faulted or ended, or the server
-// ended the session, whose end rolled its transaction back.
+// ended the session, whose end rolled its transaction back. The caller's cancellation of a statement that the notice of
+// the session's end failed is no such end: it is the cancellation (conventions.md#cancellation).
 func endedSession(err error) bool {
 	var (
+		canceled   *CanceledError
 		connection *ConnectionError
 		fault      *ProtocolError
 	)
+	if errors.As(err, &canceled) {
+		return false
+	}
 	return errors.As(err, &connection) || errors.As(err, &fault) || sessionTerminated(err)
 }
 

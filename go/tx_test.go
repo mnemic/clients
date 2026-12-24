@@ -320,6 +320,27 @@ func TestASessionAPluginEndedRunsTheTransactionAgain(t *testing.T) {
 	}
 }
 
+// TestAStatementItsCallerCanceledRunsNothingAgain cancels a statement of a transaction function by its own context and
+// stops it by a drain, by a catalog publication or by the end of its session: each is the cancellation, which runs nothing again.
+func TestAStatementItsCallerCanceledRunsNothingAgain(t *testing.T) {
+	for _, stop := range []string{"STATEMENT_DRAINED", "CATALOG_PUBLICATION_RETRY", "END", "TERMINATE"} {
+		t.Run(stop, func(t *testing.T) {
+			runs := 0
+			err := newPool(t, newEngine(t), nil).RunTx(t.Context(), fastRetry, func(tx *mnemic.Tx) error {
+				runs++
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+				defer cancel()
+				_, err := tx.Exec(ctx, "HANG "+stop)
+				return err
+			})
+			var canceled *mnemic.CanceledError
+			if !errors.As(err, &canceled) || canceled.Server == nil || runs != 1 {
+				t.Fatalf("%d runs, %v", runs, err)
+			}
+		})
+	}
+}
+
 // TestALostTransactionRunsAgainByTheRefusalItNames runs a transaction again when the statement after its loss is
 // refused with a retryable class, as a session that asks for the refusal reads it, and not for TX_ABORTED.
 func TestALostTransactionRunsAgainByTheRefusalItNames(t *testing.T) {

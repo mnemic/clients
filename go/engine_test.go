@@ -26,7 +26,8 @@ import (
 //	ROLLBACK        MqlOk
 //	CONFLICT        a Conflict error while conflicts remain, otherwise an affected count
 //	FAIL            User/COLLECTION_NOT_FOUND
-//	HANG            no answer until a CancelRequest, then Cancellation/CANCELLED
+//	HANG            no answer until a CancelRequest, then Cancellation/CANCELLED; HANG END ends the session with a
+//	                SessionEnded then, HANG TERMINATE with a SessionTerminated, and HANG and a code answers Transient and it
 //	DROP            the connection's end
 //	ABORT           the connection reset, so the client's read fails rather than ends
 //	FAULT           a Pong no Ping asked for, a frame that faults the client's connection
@@ -351,7 +352,18 @@ func (c *engineConn) answer(r *engineRequest) {
 		<-r.cancel
 		// The answer comes a moment after the cancel, as a statement stops at its next cancellation point.
 		time.Sleep(100 * time.Millisecond)
-		c.write(kit.Error(r.id, c.state(), protocol.ClassCancellation, "CANCELLED", "Statement cancelled."))
+		switch _, stop, _ := strings.Cut(r.mql, " "); stop {
+		case "":
+			c.write(kit.Error(r.id, c.state(), protocol.ClassCancellation, "CANCELLED", "Statement cancelled."))
+		case "END":
+			c.write(kit.SessionEnded("MAINTENANCE"))
+			_ = c.nc.Close()
+		case "TERMINATE":
+			c.write(kit.SessionTerminated())
+			_ = c.nc.Close()
+		default:
+			c.write(kit.Error(r.id, c.state(), protocol.ClassTransient, stop, "Statement stopped."))
+		}
 	case word == "FLOOD":
 		c.write(kit.ResultSchema(r.id, kit.IDSchema), kit.IDRow(r.id, 1))
 		<-r.cancel

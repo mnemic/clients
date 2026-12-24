@@ -52,6 +52,11 @@ dev = [
     "pytest>=9.2",
     "ruff>=0.17",
 ]
+# What the guide's pages install with pip and no other test needs. The guide test holds every pip install to the versions
+# and the hashes uv.lock records.
+guide = [
+    "cryptography>=46",
+]
 
 [tool.uv]
 default-groups = ["dev"]

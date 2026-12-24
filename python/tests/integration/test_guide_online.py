@@ -33,7 +33,8 @@ order:
 - A command of a `shell`, `bash` or `sh` block runs as a reader's terminal would, a line that ends in a backslash
   continued on the next, and a command the test cannot run fails: `python -m venv .venv` makes the project's virtual
   environment from this interpreter, `pip install` installs into it, with the client's local wheel in place of the
-  `mnemic` the registry would give, `python <file>.py` runs that file with the environment's interpreter,
+  `mnemic` the registry would give and any other package at the version and the hashes `uv.lock` holds, whose `guide`
+  group names what the pages alone need, `python <file>.py` runs that file with the environment's interpreter,
   `mnemic-codegen` runs the command the environment installed, `openssl`, which Windows does not ship, fails, since a
   page makes a certificate in a program with what pip installs, `export NAME=value` sets a variable for the programs and
   commands after it, and a line that activates the environment does
@@ -62,6 +63,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
 import itertools
 import os
 import pathlib
@@ -457,6 +459,18 @@ def wheel(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     return built
 
 
+@pytest.fixture(scope="session")
+def constraints(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """The version and the hashes `uv.lock` holds of each package, which every `pip install` of the guide is held to."""
+    uv = shutil.which("uv")
+    assert uv is not None, "The guide test reads uv.lock with uv, which is not on the PATH."
+    out = tmp_path_factory.mktemp("constraints") / "constraints.txt"
+    command = [uv, "export", "--frozen", "--all-groups", "--all-extras", "--no-emit-project", "--output-file", str(out)]
+    result = subprocess.run(command, cwd=_PROJECT, capture_output=True, text=True, timeout=_TIMEOUT, check=False)
+    assert result.returncode == 0, f"uv export failed:\n{result.stdout}\n{result.stderr}"
+    return out
+
+
 def _own_environment() -> dict[str, str]:
     """The test's own environment without a reader's `MNEMIC_URL` and `MNEMIC_TLS_FINGERPRINT`, which a program and the
     generator would read in place of what the test gives them, and without the variables that would point an
@@ -478,15 +492,22 @@ def _quickstart_credentials(quickstart: pathlib.Path) -> tuple[str, str]:
 
 class _Project:
     """The reader's project: its folder, its database, the virtual environment a page made, the wheel that
-    `pip install mnemic` installs, and the variables the guide's `export` lines set."""
+    `pip install mnemic` installs, the constraints every other install is held to, and the variables
+    the guide's `export` lines set."""
 
     def __init__(
-        self, folder: pathlib.Path, servers: _Servers, wheel: pathlib.Path | None, quickstart: tuple[str, str]
+        self,
+        folder: pathlib.Path,
+        servers: _Servers,
+        wheel: pathlib.Path | None,
+        quickstart: tuple[str, str],
+        constraints: pathlib.Path | None = None,
     ) -> None:
         self.folder = folder
         self.database = unique_name("guide")
         self.servers = servers
         self.wheel = wheel
+        self.constraints = constraints
         self.environment: pathlib.Path | None = None
         self.installed = False
         self.runs = 0
@@ -568,20 +589,35 @@ def _check_program(page: str, block: _Block) -> None:
 
 
 def _pip(project: _Project, where: str, arguments: list[str]) -> None:
-    """Installs into the project's environment what a `pip install` line names, the local wheel for `mnemic`."""
+    """Installs into the project's environment what a `pip install` line names: the local wheel for `mnemic`, and any
+    other package at the version and by the hashes `uv.lock` holds, since pip refuses one the lock does not pin."""
     if project.environment is None:
         _fault(f"{where}: pip install runs before the guide made its virtual environment")
     if project.wheel is None:
         _fault(f"{where}: pip install runs in a guide the test gave no wheel")
+    assert project.constraints is not None
     requirements = []
     for argument in arguments:
         requirement = _REQUIREMENT.fullmatch(argument)
         if requirement is not None and requirement["name"] == "mnemic" and not requirement["rest"]:
-            requirements.append(f"{project.wheel}{requirement['extras'] or ''}")
+            digest = hashlib.sha256(project.wheel.read_bytes()).hexdigest()
+            requirements.append(
+                f"mnemic{requirement['extras'] or ''} @ {project.wheel.as_uri()} --hash=sha256:{digest}"
+            )
             project.installed = True
         else:
             requirements.append(argument)
-    result = project.run([project.python(), "-m", "pip", "install", "--disable-pip-version-check", *requirements])
+    named = project.constraints.with_name("requirements.txt")
+    named.write_text("\n".join(requirements) + "\n", encoding="utf-8")
+    install = [
+        "install",
+        "--disable-pip-version-check",
+        "--constraint",
+        str(project.constraints),
+        "--requirement",
+        str(named),
+    ]
+    result = project.run([project.python(), "-m", "pip", *install])
     assert result.returncode == 0, f"{where}: pip install failed:\n{_text(result.stdout + result.stderr)}"
 
 
@@ -1026,12 +1062,12 @@ def test_the_quickstart_sets_the_url_the_guide_reads() -> None:
 
 
 def test_the_guide_runs_as_written(
-    servers: _Servers, created: list[str], tmp_path: pathlib.Path, wheel: pathlib.Path
+    servers: _Servers, created: list[str], tmp_path: pathlib.Path, wheel: pathlib.Path, constraints: pathlib.Path
 ) -> None:
     """The README on a database that does not exist yet, its catalog then the sample database's, and every page after
     it in the list's order on the same database, in the project and the environment the README made; then the whole
     guide a second time, and the closing section of the code generation page last."""
-    project = _Project(tmp_path, servers, wheel, _quickstart_credentials(MANUAL / "quickstart.md"))
+    project = _Project(tmp_path, servers, wheel, _quickstart_credentials(MANUAL / "quickstart.md"), constraints)
     created.append(project.database)
 
     def readme_made_the_sample() -> None:

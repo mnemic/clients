@@ -45,6 +45,23 @@
       "connections": [{"COMMIT": [["Conflict/TX_CONFLICT_FWW, no transaction"], ["done, no transaction"]]}],
       "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}]},
       "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's commit, and the connection ends: nothing is committed again",
+      "connections": [{"COMMIT": ["done, no transaction", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "commit"}, {"pause": true}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's commit, never answered: nothing is committed again",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "commit"}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's rollback: no COMMIT",
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "rollback"}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "ROLLBACK"]]}
     }
   ]
 }

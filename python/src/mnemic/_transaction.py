@@ -11,10 +11,12 @@ from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
 from mnemic._client import PendingAnswer, sent_failure
+from mnemic._lexer import leading_word
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     ConnectionClosedError,
+    ConnectionLostError,
     ErrorClass,
     InterfaceError,
     MnemicError,
@@ -27,7 +29,7 @@ from mnemic.errors import (
     TransportError,
     outcome_unknown,
 )
-from mnemic.protocol.frames import encode_execute_mql
+from mnemic.protocol.frames import MqlOk, ResultEnd, encode_execute_mql
 from mnemic.protocol.framing import MAX_FRAME_LENGTH
 from mnemic.types import SessionState
 
@@ -192,7 +194,18 @@ class Attempt:
     ended (`reports_the_end`), and otherwise as the function's own failure. `follows` says what that failure leads to.
     """
 
-    __slots__ = ("_seen", "cancelled", "cleanup_failed", "inside", "rollback_error", "started", "working")
+    __slots__ = (
+        "_ended_in",
+        "_failed_in",
+        "_seen",
+        "cancelled",
+        "cleanup_failed",
+        "commit_unknown",
+        "inside",
+        "rollback_error",
+        "started",
+        "working",
+    )
 
     def __init__(self) -> None:
         self.working = False
@@ -211,8 +224,30 @@ class Attempt:
         self.cancelled = False
         """Whether that statement's caller had cancelled it, by its timeout, its handle, a cancelled task or a result
         closed early, which runs nothing again, whatever answered the statement, or nothing at all."""
+        self.commit_unknown = False
+        """Whether that statement is a `COMMIT` of the function's own, written and never answered, which may have
+        committed."""
+        self._ended_in: int | None = None
+        """The first request the function sent whose answer is a success on a session that then held no transaction."""
+        self._failed_in: int | None = None
+        """The request of the statement `inside` is the failure of."""
         self.rollback_error: BaseException | None = None
         """The failure of the written `ROLLBACK` that ended the attempt, whose connection was then closed."""
+
+    @property
+    def ended_by_work(self) -> bool:
+        """Whether the function ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent, on its handle or as
+        a statement: a statement of its own succeeded, before any of them failed, and left the session without a
+        transaction. What it did is done, so the client sends no `COMMIT` of its own and runs nothing again. A failed
+        statement makes the transaction abort-only, so a statement that ends one after that rolled it back."""
+        ended = self._ended_in
+        return ended is not None and (self._failed_in is None or ended < self._failed_in)
+
+    def _succeeded(self, answer: PendingAnswer) -> None:
+        """Note a statement of the function that ended without a failure: whether it ended the transaction."""
+        terminal = answer.terminal
+        if isinstance(terminal, (MqlOk, ResultEnd)) and not holds_transaction(terminal.session_state):
+            self._ended_in = min(answer.request_id, self._ended_in or answer.request_id)
 
     def sent(self, answer: PendingAnswer) -> None:
         """The client wrote, or queued to write, a statement, whose answer is the attempt's while the function runs."""
@@ -232,6 +267,7 @@ class Attempt:
         if answer.request_id not in self.started:
             return
         if answer.unsent or (error is None and answer.done and sent_failure(answer) is None):
+            self._succeeded(answer)
             self.started.pop(answer.request_id, None)
         elif isinstance(error, MnemicError) and reached_the_session(error):
             self._seen.setdefault(answer.request_id, error)
@@ -244,12 +280,17 @@ class Attempt:
             if error is None:
                 error = sent_failure(answer)
             if error is None:
+                self._succeeded(answer)
                 continue
             if _cleanup_failed(error):
                 self.cleanup_failed = True
             if self.inside is None:
                 self.inside = error
                 self.cancelled = answer.reason is not None and not answer.collected
+                self.commit_unknown = isinstance(error, (ConnectionLostError, ProtocolError)) and (
+                    leading_word(answer.mql or "") == COMMIT
+                )
+                self._failed_in = answer.request_id
 
     def _final(self, error: BaseException) -> bool:
         """Whether nothing may run the attempt that ended with `error` again: its `ROLLBACK` failed, or it met
@@ -264,11 +305,12 @@ class Attempt:
         ended; the connection's end before the `COMMIT` was written runs it again on another, since a session that ends
         rolls its transaction back; any other failure runs nothing again, also when the connection ended after it. The
         failure of a statement its caller had cancelled is one, whatever answered it, and also when nothing did and the
-        client closed the connection. Nothing runs it again once its `COMMIT` was written and the connection ended
-        before its answer (`commit_unknown`), since that `COMMIT` may have committed, once its written `ROLLBACK`
-        failed, or once it met `ROLLBACK_CLEANUP_FAILED`.
+        client closed the connection. Nothing runs it again once the function ended the transaction itself
+        (`ended_by_work`), once its `COMMIT` was written and the connection ended before its answer (`commit_unknown`),
+        since that `COMMIT` may have committed, once its written `ROLLBACK` failed, or once it met
+        `ROLLBACK_CLEANUP_FAILED`.
         """
-        if commit_unknown or self.cancelled or self._final(error):
+        if self.ended_by_work or commit_unknown or self.commit_unknown or self.cancelled or self._final(error):
             return Rerun.NOTHING
         deciding = self.inside or error
         if policy.retries(deciding):

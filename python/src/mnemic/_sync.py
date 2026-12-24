@@ -1030,6 +1030,11 @@ class Connection:
                 finally:
                     record.working = False
                 self._settle(record)
+                if record.ended_by_work:
+                    # The function ended the transaction itself: no COMMIT follows, and what it returned is the result,
+                    # whatever became of the connection or of its later statements, whose failures it saw.
+                    transaction._open = False
+                    return result
                 if record.inside is not None:
                     # A statement the function sent failed, though it caught the failure or never read it: the
                     # attempt failed, and ends with ROLLBACK as one the function raised in does.

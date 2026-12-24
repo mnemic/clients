@@ -889,6 +889,10 @@ class AsyncConnection:
                 finally:
                     record.working = False
                 await self._settle(record)
+                if record.ended_by_work:
+                    # See `Connection._run_transaction`: the function ended the transaction itself.
+                    transaction._open = False
+                    return result
                 if record.inside is not None:
                     # See `Connection._run_transaction`: a statement that failed fails the attempt, caught or unread.
                     raise record.inside

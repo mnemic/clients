@@ -22,7 +22,7 @@ from mnemic.errors import ConnectionLostError, ProtocolError, RollbackFailedErro
 from mnemic.protocol.frames import Opcode, frame
 
 FOLDER = Path(__file__).parents[3] / "scenarios"
-FILES = ("cancellations", "commits", "statements")
+FILES = ("cancellations", "commits", "own-commits", "statements")
 SERVER = json.loads((FOLDER / "server.json").read_text("utf-8"))
 SCENARIOS = {
     scenario["name"]: scenario
@@ -153,6 +153,8 @@ def play(scenario: dict[str, Any], server: Server) -> tuple[int, BaseException |
             if "pause" in step:
                 assert server.ended.wait(BOUND)
                 time.sleep(0.1)
+            elif "call" in step:
+                getattr(target, step["call"])()
             elif "query" in step:
                 with target.query(step["query"], timeout=timeout) as rows:
                     for _ in rows:
@@ -191,6 +193,8 @@ async def play_async(scenario: dict[str, Any], server: Server) -> tuple[int, Bas
             if "pause" in step:
                 assert await asyncio.to_thread(server.ended.wait, BOUND)
                 await asyncio.sleep(0.1)
+            elif "call" in step:
+                await getattr(target, step["call"])()
             elif "query" in step:
                 async with await target.query(step["query"], timeout=timeout) as rows:
                     async for _ in rows:

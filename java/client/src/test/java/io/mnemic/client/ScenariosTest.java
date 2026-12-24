@@ -36,7 +36,7 @@ import org.junit.jupiter.api.TestFactory;
 
 /** The repository's {@code scenarios/}, whose {@code server.json} says how to read them, played to a pool. */
 class ScenariosTest {
-    private static final List<String> FILES = List.of("cancellations", "commits", "statements");
+    private static final List<String> FILES = List.of("cancellations", "commits", "own-commits", "statements");
     private static final Path FOLDER = Kit.spec().resolveSibling("scenarios");
     private static final Map<String, Object> SCRIPT = read("server");
     private static final Duration TIMEOUT = Duration.ofMillis(300);

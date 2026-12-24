@@ -181,8 +181,13 @@ final class Transactions {
         try {
             result = work.run(transaction);
         } catch (RuntimeException thrown) {
-            throw rolledBack(transaction, thrown, transaction.settle(), policy);
-        } catch (Error fatal) {
+            MnemicException failure = transaction.settle();
+            if (transaction.endedByWork()) {
+                // What the work ended is done, so nothing runs again, whatever failed after it.
+                throw new Failed(thrown, Next.NONE);
+            }
+            throw rolledBack(transaction, thrown, failure, policy);
+        } catch (Throwable fatal) {
             MnemicException failed = transaction.rollbackNow();
             if (failed != null) {
                 fatal.addSuppressed(failed);
@@ -190,6 +195,9 @@ final class Transactions {
             throw fatal;
         }
         MnemicException statementFailure = transaction.settle();
+        if (transaction.endedByWork()) {
+            return result;
+        }
         if (statementFailure != null) {
             throw rolledBack(transaction, null, statementFailure, policy);
         }
@@ -250,7 +258,7 @@ final class Transactions {
      * notice failed: the notice fails only requests the session never started, and a session that ends rolls its
      * transaction back.
      */
-    private static boolean mayHaveCommitted(MnemicException failure) {
+    static boolean mayHaveCommitted(MnemicException failure) {
         return failure instanceof TransactionOutcomeUnknownException
                 || (failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.UNKNOWN);
     }

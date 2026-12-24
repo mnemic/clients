@@ -328,6 +328,7 @@ final class WireConnection implements Connection {
 
         private volatile boolean refusedOnEnd;
         private volatile boolean cancelled;
+        private volatile boolean leftNoTransaction;
 
         Delivery() {
             this(null);
@@ -345,6 +346,11 @@ final class WireConnection implements Connection {
         /** Whether its caller had cancelled the request, by its timeout, its handle, an interrupt or closing its rows. */
         boolean cancelled() {
             return cancelled;
+        }
+
+        /** Whether the request succeeded and its answer reported a session that holds no transaction. */
+        boolean leftNoTransaction() {
+            return leftNoTransaction;
         }
     }
 
@@ -1479,6 +1485,11 @@ final class WireConnection implements Connection {
         Delivery delivery = request.delivery;
         if (delivery != null) {
             delivery.cancelled = request.reason != null;
+            delivery.leftNoTransaction = switch (terminal) {
+                case Event.MqlOk ok -> !ok.sessionState().holdsTransaction();
+                case Event.ResultEnd end -> !end.sessionState().holdsTransaction();
+                default -> false;
+            };
         }
         ScheduledFuture<?> timeout = request.timeout;
         if (timeout != null) {

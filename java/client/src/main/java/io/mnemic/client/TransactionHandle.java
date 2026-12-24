@@ -26,7 +26,7 @@ final class TransactionHandle implements Transaction {
     private static final Statement COMMIT = Statement.of("COMMIT");
     private static final Statement ROLLBACK = Statement.of("ROLLBACK");
 
-    private record Started(int index, Rows rows, WireConnection.Delivery delivery) {}
+    private record Started(int index, String text, Rows rows, WireConnection.Delivery delivery) {}
 
     private final WireConnection connection;
     private final UUID id;
@@ -41,6 +41,9 @@ final class TransactionHandle implements Transaction {
     private int firstIndex = Integer.MAX_VALUE;
     private @Nullable MnemicException first;
     private boolean stopped;
+    /** The first statement that succeeded and left the session without the transaction. */
+    private int endedIndex = Integer.MAX_VALUE;
+
     private boolean open = true;
     private @Nullable MnemicException rollbackFailure;
     private boolean recoveryRequired;
@@ -125,7 +128,7 @@ final class TransactionHandle implements Transaction {
                 || cancelled.serverError().isPresent();
     }
 
-    private void record(int index, MnemicException failure, WireConnection.@Nullable Delivery delivery) {
+    private void record(int index, String text, MnemicException failure, WireConnection.@Nullable Delivery delivery) {
         if (delivery != null && delivery.refusedOnEnd()) {
             lock.lock();
             try {
@@ -146,7 +149,9 @@ final class TransactionHandle implements Transaction {
             if (index < firstIndex) {
                 firstIndex = index;
                 first = failure;
-                stopped = delivery != null && delivery.cancelled();
+                stopped = (delivery != null && delivery.cancelled())
+                        || ("COMMIT".equalsIgnoreCase(MqlLexer.leadingKeyword(text))
+                                && Transactions.mayHaveCommitted(failure));
             }
         } finally {
             lock.unlock();
@@ -175,13 +180,13 @@ final class TransactionHandle implements Transaction {
             Rows rows = connection.query(statement, options, delivery, lease);
             lock.lock();
             try {
-                started.add(new Started(index, rows, delivery));
+                started.add(new Started(index, statement.text(), rows, delivery));
             } finally {
                 lock.unlock();
             }
             return rows;
         } catch (MnemicException failure) {
-            record(index, failure, delivery);
+            record(index, statement.text(), failure, delivery);
             throw failure;
         }
     }
@@ -191,16 +196,46 @@ final class TransactionHandle implements Transaction {
         int index = nextIndex(statement);
         WireConnection.Delivery delivery = new WireConnection.Delivery();
         try {
-            return connection.execute(statement, options, delivery, lease);
+            Outcome outcome = connection.execute(statement, options, delivery, lease);
+            succeeded(index, delivery);
+            return outcome;
         } catch (MnemicException failure) {
-            record(index, failure, delivery);
+            record(index, statement.text(), failure, delivery);
             throw failure;
+        }
+    }
+
+    /** Notes a statement that succeeded: whether it left the session without the transaction. */
+    private void succeeded(int index, WireConnection.Delivery delivery) {
+        if (!delivery.leftNoTransaction()) {
+            return;
+        }
+        lock.lock();
+        try {
+            endedIndex = Math.min(endedIndex, index);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Whether the work ended the transaction itself, by a {@code COMMIT} or a {@code ROLLBACK} it sent as a statement before
+     * any statement failed: what it did is done, so the client commits nothing and runs nothing again. A failed statement
+     * makes the transaction abort-only, so what ends it after that rolled it back, and the failure decides.
+     */
+    boolean endedByWork() {
+        lock.lock();
+        try {
+            return endedIndex < firstIndex;
+        } finally {
+            lock.unlock();
         }
     }
 
     /**
      * Whether nothing follows the first failure of a statement the client sent: the statement's caller had cancelled it,
-     * whatever answered it, or nothing at all (conventions.md, "Retrying transactions").
+     * whatever answered it, or nothing at all, or it is a {@code COMMIT} of the work's own, written and never answered,
+     * which may have committed (conventions.md, "Retrying transactions").
      */
     boolean stopped() {
         lock.lock();
@@ -249,7 +284,9 @@ final class TransactionHandle implements Transaction {
             MnemicException failure = statement.rows().settle();
             if (failure != null) {
                 // The rows' request was written, as its schema arrived: their failure is the statement's.
-                record(statement.index(), failure, statement.delivery());
+                record(statement.index(), statement.text(), failure, statement.delivery());
+            } else {
+                succeeded(statement.index(), statement.delivery());
             }
         }
         lock.lock();

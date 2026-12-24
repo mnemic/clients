@@ -56,9 +56,12 @@
     },
     "config": {
         "sort-packages": true,
+        "preferred-install": "source",
         "allow-plugins": false
     },
     "scripts": {
+        "post-install-cmd": "@php scripts/check-sources.php",
+        "post-update-cmd": "@php scripts/check-sources.php",
         "lint": "php-cs-fixer check --diff",
         "analyse": "phpstan analyse",
         "test": "phpunit",

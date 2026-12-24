@@ -43,6 +43,32 @@ final class PackageTest extends TestCase
         self::assertArrayNotHasKey('version', self::json(\dirname(__DIR__, 2) . '/composer.json'));
     }
 
+    public function testAnInstallThatFellBackToAnArchiveIsRefused(): void
+    {
+        $check = static function (string $source): int {
+            $path = (string) tempnam(sys_get_temp_dir(), 'mnemic');
+            try {
+                file_put_contents($path, json_encode(['packages' => [
+                    ['name' => 'phpstan/phpstan', 'installation-source' => 'dist'],
+                    ['name' => 'psr/log', 'installation-source' => $source],
+                ]], \JSON_THROW_ON_ERROR));
+                $process = proc_open([\PHP_BINARY, self::root() . '/php/scripts/check-sources.php', $path], [2 => ['pipe', 'w']], $pipes);
+                self::assertIsResource($process);
+                self::assertSame($source === 'dist', str_contains((string) stream_get_contents($pipes[2]), 'psr/log'));
+                return proc_close($process);
+            } finally {
+                unlink($path);
+            }
+        };
+        self::assertSame(0, $check('source'));
+        self::assertSame(1, $check('dist'));
+        $composer = self::json(self::root() . '/php/composer.json');
+        self::assertIsArray($composer['config']);
+        self::assertSame('source', $composer['config']['preferred-install'] ?? null);
+        self::assertIsArray($composer['scripts']);
+        self::assertSame(['@php scripts/check-sources.php', '@php scripts/check-sources.php'], [$composer['scripts']['post-install-cmd'] ?? null, $composer['scripts']['post-update-cmd'] ?? null]);
+    }
+
     public function testTheLicenceFilesAreTheRepositorysOwn(): void
     {
         foreach (['LICENSE', 'NOTICE'] as $file) {

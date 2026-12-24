@@ -8,7 +8,7 @@ Run them in `php/`. `composer.lock` holds the commit of every dev tool, resolved
 
 | Command | What it does |
 |---|---|
-| `composer install --prefer-source` | Install the dev tools into `vendor/` from each one's repository at its locked commit, which git checks against its hash. |
+| `composer install` | Install the dev tools into `vendor/` from each one's repository (`preferred-install` in `composer.json`) at its locked commit, which git checks against its hash. Where Composer fell back to an archive, `scripts/check-sources.php` fails the install. |
 | `vendor/bin/phpunit` | Unit, kit and fuzz tests: no server needed. `--testsuite unit`, `kit` or `fuzz` runs one. |
 | `vendor/bin/phpunit --testsuite integration` | The integration suite and the kit against a live server, which `MNEMIC_TEST_URL`, `MNEMIC_TEST_TLS_URL` and `MNEMIC_TEST_TLS_FINGERPRINT` name ([testing against a server](../AGENTS.md#testing-against-a-server)); it fails, never skips, without them. It includes the guide, run as a reader runs it from `../spec/Clients/PHP/` or the folder `MNEMIC_GUIDE_DIR` names, which a missing page fails; it runs the README's Composer commands with `composer.phar` or `composer` on the path, or the one `COMPOSER_BINARY` names. |
 | `vendor/bin/php-cs-fixer check --diff` | PER Coding Style 3.0, every control-flow body on its own line in braces, and `declare(strict_types=1)` in every file. |
@@ -29,7 +29,7 @@ bash ../scripts/composer-archive.sh "$archive" "$version"
 
 ### Renewing the dev tools
 
-`composer update --no-install` on PHP 8.3 renews `composer.lock`; review its diff, and then run `composer install --prefer-source` and the whole suite. Always install from source: GitHub's archives, which Packagist names beside each repository, come without a checksum, while a commit's hash is the hash of what it holds. PHPStan alone has no source on Packagist, so Composer installs its archive, and this compares it with the locked commit before anything runs it, printing and accepting no difference but the files its archive leaves out:
+`composer update --no-install` on PHP 8.3 renews `composer.lock`; review its diff, and then run `composer install` and the whole suite. Always install from source: GitHub's archives, which Packagist names beside each repository, come without a checksum, while a commit's hash is the hash of what it holds. PHPStan alone has no source on Packagist, so Composer installs its archive, and this compares it with the locked commit before anything runs it, printing and accepting no difference but the files its archive leaves out:
 
 ```bash
 commit=$(jq -r '."packages-dev"[] | select(.name == "phpstan/phpstan").dist.reference' composer.lock)
@@ -65,7 +65,7 @@ unset GIT_DIR GIT_WORK_TREE
 | `tests/Fuzz/` | Every decoder, the frame reader, the core, the text readers and the certificate walk fed seeded random and mutated kit bytes. |
 | `tests/Support/` | `Kit` (the loader and the kit's value comparison), `KitFrames`, `KitResults`, `KitSessions` and `KitConnection` (the kit's shapes and the scenario replay), `Harness` (a core with the server frames a test feeds it) and `Mutator` (seeded inputs); `Engine` and `EngineConnection` (a loopback server whose statements are commands), `EngineWaiter` (a waiter that runs it while the client waits), `EngineTestCase`, `Certificates` (a test authority's certificates), `RecordingTelemetry` and `Otel/` (doubles of the OpenTelemetry API that record what they receive); `Models/` (hand-written models) and `Codegen` (the catalogs the generator tests with and their golden trees). |
 | `tests/Golden/`, `tests/OddNames/` | The generator's output, byte for byte, from `../python/tests/data/codegen_catalog.json`, the recorded catalog every client's generator reads, and `../rust/codegen/tests/data/odd_names_catalog.json`, the Rust generator's catalog of odd names; both are read, never changed, here. |
-| `scripts/` | `generate-name-case.php` and `generate-lower-case.php`. |
+| `scripts/` | `generate-name-case.php` and `generate-lower-case.php`, and `check-sources.php`, which refuses a `vendor/` with a package unpacked from an archive, whose content nothing checked. |
 
 ## Conventions
 

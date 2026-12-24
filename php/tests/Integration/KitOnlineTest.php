@@ -181,9 +181,9 @@ final class KitOnlineTest extends IntegrationTestCase
     }
 
     /**
-     * The bytes a send step writes: a Connect rebuilt from its fields with the kit's root password replaced by the
-     * server's and the kit's database by the run's, an ExecuteMql naming the kit's database rebuilt with the run's,
-     * and every other frame, a raw step's included, as it is.
+     * The bytes a send step writes: a Connect, with session parameters or without, rebuilt from its fields with the
+     * kit's root password replaced by the server's and the kit's database by the run's, an ExecuteMql naming the kit's
+     * database rebuilt with the run's, and every other frame, a raw step's included, as it is.
      *
      * @param array<string, mixed> $step
      */
@@ -198,15 +198,15 @@ final class KitOnlineTest extends IntegrationTestCase
         }
         $fields = Kit::object($send['fields']);
         $opcode = Kit::int($send['opcode']);
-        if ($opcode === Opcode::Connect->value) {
-            $dbName = Kit::string($fields['dbName']);
-            $secret = Kit::string($fields['password']);
-            return ClientFrames::frame($opcode, ClientFrames::connect(
-                Kit::int($fields['requestId']),
-                $dbName === $kitDatabase ? $database : $dbName,
-                Kit::string($fields['user']),
-                $secret === $kitRoot ? $password : $secret,
-            ));
+        if ($opcode === Opcode::Connect->value || $opcode === Opcode::ConnectWithSessionParameters->value) {
+            $requestId = Kit::int($fields['requestId']);
+            $dbName = Kit::string($fields['dbName']) === $kitDatabase ? $database : Kit::string($fields['dbName']);
+            $user = Kit::string($fields['user']);
+            $secret = Kit::string($fields['password']) === $kitRoot ? $password : Kit::string($fields['password']);
+            $features = Kit::int($fields['features'] ?? 0);
+            return ClientFrames::frame($opcode, $opcode === Opcode::Connect->value
+                ? ClientFrames::connect($requestId, $dbName, $user, $secret, $features)
+                : ClientFrames::connectWithSessionParameters($requestId, $dbName, $user, $secret, KitFrames::sessionParameters($fields), $features));
         }
         $named = '[' . $kitDatabase . ']';
         if ($opcode === Opcode::ExecuteMql->value && str_contains(Kit::string($fields['mql']), $named)) {

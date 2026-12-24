@@ -231,6 +231,16 @@ func (r *request) sent() bool {
 
 // wasSent is sent for a request that may be nil, one the client refused before handing it to the connection, which
 // reached no session.
+// wasCancelled reports whether the request's caller cancelled it before it settled, by its context or by closing its rows.
+func (r *request) wasCancelled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cancelling
+}
+
 func (r *request) wasSent() bool {
 	if r == nil {
 		return false

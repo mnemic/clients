@@ -119,10 +119,13 @@ type Tx struct {
 	// (conventions.md#retrying-transactions).
 	failure   error
 	failureID uint32
-	cleanup   bool
-	ends      []error
-	rows      []*request
-	ended     bool
+	// final is set once nothing may run the attempt again: the caller had cancelled the statement whose failure is
+	// failure, whatever answered it, or nothing at all.
+	final   bool
+	cleanup bool
+	ends    []error
+	rows    []*request
+	ended   bool
 }
 
 // Begin sends BEGIN TRANSACTION, with the isolation asked for, and returns the transaction once it was answered.
@@ -162,7 +165,7 @@ func (tx *Tx) record(err error, r *request) {
 	if err == nil {
 		return
 	}
-	sent := r.wasSent()
+	sent, cancelled := r.wasSent(), r.wasCancelled()
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if cleanupFailed(err) {
@@ -176,7 +179,7 @@ func (tx *Tx) record(err error, r *request) {
 		}
 	case errors.As(err, &canceled) && canceled.Server == nil:
 	case tx.failure == nil || r.id < tx.failureID:
-		tx.failure, tx.failureID = err, r.id
+		tx.failure, tx.failureID, tx.final = err, r.id, cancelled
 	}
 }
 
@@ -276,6 +279,13 @@ func (tx *Tx) settle() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	return tx.failure
+}
+
+// stopped reports whether nothing may run the attempt again, whatever class its failure is of (Tx.final).
+func (tx *Tx) stopped() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.final
 }
 
 // cleanupFailed reports whether a statement of the transaction failed with ROLLBACK_CLEANUP_FAILED.
@@ -496,7 +506,8 @@ func mayHaveCommitted(err error, sent bool) bool {
 // attempt runs one attempt of a transaction on a connection (conventions.md#retrying-transactions). One failure
 // decides what follows it: the first failure of a statement the transaction sent, one the work caught included,
 // whatever the work returned; without one, the failure that ended the attempt, its BEGIN's, the work's own or its
-// COMMIT's. Its class decides a retry, and so does whether it is the end of the session, which a statement refused
+// COMMIT's. A statement its caller had cancelled runs nothing again, whatever answered it, or nothing at all. Otherwise
+// the failure's class decides a retry, and so does whether it is the end of the session, which a statement refused
 // because the connection had ended reports when the work returns it. On a lease's connection, the lease's release
 // ends the attempt's transaction (conventions.md#connection-pools): its BEGIN and COMMIT are refused then, and no
 // ROLLBACK is sent.
@@ -521,7 +532,9 @@ func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, wo
 		if statement == nil {
 			decisive, sessionEnded = failure, tx.endReported(failure)
 		}
-		return ended(failure, decisive, sessionEnded, tx.rollback(), true, tx.cleanupFailed())
+		attempted := ended(failure, decisive, sessionEnded, tx.rollback(), true, tx.cleanupFailed())
+		attempted.final = attempted.final || tx.stopped()
+		return attempted
 	}
 	if tx.givenBack() {
 		// The work released the lease: the pool's reset rolled the transaction back.

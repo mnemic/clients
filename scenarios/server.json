@@ -42,6 +42,7 @@
     "COMMIT": ["done, no transaction"],
     "ROLLBACK": ["done, no transaction"],
     "WORK": ["done, in the transaction"],
+    "AFTER": ["done, no transaction"],
     "SLOW": [],
     "ROWS": ["schema", "row"]
   }

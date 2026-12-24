@@ -92,14 +92,18 @@ tasks.withType<Test>().configureEach {
     }
     val spec = rootProject.layout.projectDirectory.dir("../spec")
     systemProperty("mnemic.spec", spec.asFile.absolutePath)
-    // The tests read the pinned kit and the shared Unicode tables when they run, so both are inputs: a moved pin or a
-    // regenerated table runs them again rather than taking an earlier result from the cache.
+    // The tests read the pinned kit, the shared Unicode tables and the scenarios every client plays when they run, so all
+    // are inputs: a moved pin, a regenerated table or a changed scenario runs them again rather than taking an earlier
+    // result from the cache.
     inputs.dir(spec.dir("Protocol/Conformance"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
         .withPropertyName("kit")
     inputs.dir(rootProject.layout.projectDirectory.dir("../unicode"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
         .withPropertyName("unicode")
+    inputs.dir(rootProject.layout.projectDirectory.dir("../scenarios"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+        .withPropertyName("scenarios")
     // The stress tests race as often as MNEMIC_STRESS_ITERATIONS says, so a run asking for another count runs them again.
     inputs.property("stressIterations", providers.environmentVariable("MNEMIC_STRESS_ITERATIONS").orElse(""))
     testLogging {

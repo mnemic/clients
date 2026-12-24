@@ -147,7 +147,7 @@ fn rows_fail_before_a_later_statement(peer: &mut Peer) {
             let id = expect(peer, "ROLLBACK");
             peer.mql_ok(id, None);
         } else {
-            peer.end(query, false);
+            peer.end_state(query, IN_TRANSACTION, false);
             peer.mql_ok_state(update, IN_TRANSACTION, Some(1));
             let id = expect(peer, "COMMIT");
             peer.mql_ok(id, None);

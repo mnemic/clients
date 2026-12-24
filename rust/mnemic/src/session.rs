@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::error::{CancelReason, Cancelled, ConnectionError, Error, ProtocolFault, RequestOutcome, Result};
 use crate::notification::Notification;
 use crate::outcome::{AnswerHandler, StatementAnswer};
-use crate::transaction::{Sender, Shared as Watch, fresh_transaction};
+use crate::transaction::{Sender, Shared as Watch, fresh_transaction, holds_transaction};
 
 /// The terminal answer of a request.
 #[derive(Clone, Debug)]
@@ -747,6 +747,14 @@ impl Session {
         };
         if let (Some(watch), Err(error)) = (&slot.watch, &terminal) {
             watch.settled(id, error, self.unwritten.contains(&id), slot.reason.is_some());
+        }
+        if let (
+            Some(watch),
+            Ok(Terminal::Ok(MqlOk { session_state, .. }) | Terminal::End(ResultEnd { session_state, .. })),
+        ) = (&slot.watch, &terminal)
+            && !holds_transaction(*session_state)
+        {
+            watch.left_no_transaction(id);
         }
         if slot.abandoned {
             self.slots.remove(&id);

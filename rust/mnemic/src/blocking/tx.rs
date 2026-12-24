@@ -205,6 +205,10 @@ where
     };
     let worked = work(&tx);
     let record = tx.record.clone();
+    if record.ended_by_work() {
+        // No COMMIT follows what the work ended, and nothing runs again, whatever failed after it.
+        return Attempt::Done(worked);
+    }
     match worked {
         Ok(value) => match tx.finish() {
             Ok(()) => Attempt::Done(Ok(value)),
@@ -291,7 +295,10 @@ impl Transaction<'_> {
     fn send(&self, statement: &Statement) -> Result<(u32, Recording)> {
         let mut recording = self.conn.inner().record(statement.text());
         match self.conn.send_recorded(statement, &mut recording, &Sender::Transaction(Some(self.record.clone()))) {
-            Ok(id) => Ok((id, recording)),
+            Ok(id) => {
+                self.record.sent(id, statement.text());
+                Ok((id, recording))
+            }
             Err(e) => {
                 self.record.refused(&e);
                 Err(e)

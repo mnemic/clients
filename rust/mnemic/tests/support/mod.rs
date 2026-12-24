@@ -210,8 +210,13 @@ impl Peer {
     }
 
     pub fn end(&mut self, id: u32, statement_outcome: bool) {
+        self.end_state(id, 0, statement_outcome);
+    }
+
+    /// A `ResultEnd` that reports the session's `state`, such as the transaction the statement ran in.
+    pub fn end_state(&mut self, id: u32, state: u8, statement_outcome: bool) {
         let mut body = id.to_le_bytes().to_vec();
-        body.push(0);
+        body.push(state);
         body.push(u8::from(statement_outcome));
         body.extend_from_slice(&(-1i64).to_le_bytes());
         self.send(0xA2, &body);

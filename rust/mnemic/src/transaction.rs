@@ -10,7 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid};
+use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid, leading_word};
 
 use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
 
@@ -213,6 +213,10 @@ pub(crate) struct Record {
     first: Option<Failed>,
     ended: Option<Error>,
     cleanup_failed: bool,
+    /// The first statement that succeeded and left the session without the transaction.
+    ended_in: Option<u32>,
+    /// The work's own `COMMIT` statements, by request identifier.
+    commits: Vec<u32>,
 }
 
 /// The failure of a statement the server received, by its request identifier, which a connection gives its requests
@@ -225,7 +229,8 @@ struct Failed {
     /// error.
     abandoned: bool,
     /// Whether nothing runs the attempt again, whatever class the failure is of: the caller had cancelled the
-    /// statement, by its timeout or by dropping its future or its rows, whatever answered it, or nothing at all.
+    /// statement, by its timeout or by dropping its future or its rows, whatever answered it, or nothing at all; or it is
+    /// a `COMMIT` of the work's own, written and never answered, which may have committed.
     stops: bool,
 }
 
@@ -275,6 +280,9 @@ impl Shared {
                 None => true,
                 Some(first) => id < first.id || (id == first.id && first.abandoned && !abandoned),
             };
+            // A COMMIT of the work's own, written and never answered, may have committed.
+            let in_doubt = matches!(error, Error::Connection(_) | Error::Protocol(_)) && record.commits.contains(&id);
+            let stops = stops || in_doubt;
             if first {
                 record.first = Some(Failed { id, error: error.clone(), abandoned, stops });
             }
@@ -321,8 +329,30 @@ impl Shared {
         self.with(|record| record.first.as_ref().map(|f| f.error.clone()))
     }
 
+    /// Notes statement `id`, by its text: whether it is a `COMMIT` of the work's own.
+    pub(crate) fn sent(&self, id: u32, mql: &str) {
+        if leading_word(mql).is_some_and(|word| word.eq_ignore_ascii_case("COMMIT")) {
+            self.with(|record| record.commits.push(id));
+        }
+    }
+
+    /// Statement `id` succeeded, and its answer reported a session that holds no transaction.
+    pub(crate) fn left_no_transaction(&self, id: u32) {
+        self.with(|record| record.ended_in = Some(record.ended_in.map_or(id, |first| first.min(id))));
+    }
+
+    /// Whether the work ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent as a statement before any
+    /// statement failed: what it did is done, so the client commits nothing and runs nothing again. A failed statement
+    /// makes the transaction abort-only, so what ends it after that rolled it back, and the failure decides.
+    pub(crate) fn ended_by_work(&self) -> bool {
+        self.with(|record| {
+            record.ended_in.is_some_and(|ended| record.first.as_ref().is_none_or(|first| ended < first.id))
+        })
+    }
+
     /// Whether nothing runs the attempt again, whatever class its failure is of: a statement failed with
-    /// `ROLLBACK_CLEANUP_FAILED`, or the caller had cancelled the one that decides.
+    /// `ROLLBACK_CLEANUP_FAILED`, the caller had cancelled the one that decides, or that one is a `COMMIT` of the work's
+    /// own whose outcome nobody knows.
     pub(crate) fn stops(&self) -> bool {
         self.with(|record| record.cleanup_failed || record.first.as_ref().is_some_and(|first| first.stops))
     }

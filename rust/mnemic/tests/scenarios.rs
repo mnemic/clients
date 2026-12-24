@@ -14,7 +14,7 @@ use std::time::Duration;
 use mnemic::{Config, Error, PoolConfig, RetryPolicy, Statement, TransactionOptions};
 use mnemic_kit::{Json, from_hex, scenario_file, str_of};
 
-const FILES: &[&str] = &["cancellations.json", "commits.json", "statements.json"];
+const FILES: &[&str] = &["cancellations.json", "commits.json", "own-commits.json", "statements.json"];
 const TIMEOUT: Duration = Duration::from_millis(300);
 const BOUND: Duration = Duration::from_secs(10);
 

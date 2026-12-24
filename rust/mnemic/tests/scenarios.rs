@@ -12,9 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use mnemic::{Config, Error, PoolConfig, RetryPolicy, Statement, TransactionOptions};
-use mnemic_kit::{Json, from_hex, scenario_file, str_of};
+use mnemic_kit::{Json, from_hex, scenario_file, scenario_files, str_of};
 
-const FILES: &[&str] = &["cancellations.json", "commits.json", "own-commits.json", "statements.json"];
 const TIMEOUT: Duration = Duration::from_millis(300);
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -275,8 +274,8 @@ fn the_client_answers_every_scenario_as_every_client_does() {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
     let mut wrong = String::new();
-    for file in FILES {
-        for scenario in scenario_file(file)["scenarios"].as_array().expect("scenarios") {
+    for file in scenario_files() {
+        for scenario in file["scenarios"].as_array().expect("scenarios") {
             let run = &scenario["run"];
             let steps = run["transaction"].as_array().cloned().unwrap_or_default();
             // A handle a transaction function gives has no commit or rollback of its own, and a batch takes no timeout.

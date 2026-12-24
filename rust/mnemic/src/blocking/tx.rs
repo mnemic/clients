@@ -170,6 +170,7 @@ impl Connection {
                 match error.of_commit(begun.transaction_id()) {
                     // A batch's error says that nothing committed, which an unknown outcome does not.
                     unknown @ Error::TransactionOutcomeUnknown(_) => Err(unknown),
+                    error if error.outcome() == Some(RequestOutcome::Unknown) => Err(error.of_batch_commit()),
                     error => Err(stop(BatchStep::Commit, outcomes, error)),
                 }
             }

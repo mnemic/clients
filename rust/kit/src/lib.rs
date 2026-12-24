@@ -39,9 +39,26 @@ pub fn read(name: &str) -> Json {
     parse(&dir().join(name))
 }
 
+fn scenarios() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios")
+}
+
 /// One file of the repository's `scenarios/`, which every client plays, parsed.
 pub fn scenario_file(name: &str) -> Json {
-    parse(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios").join(name))
+    parse(&scenarios().join(name))
+}
+
+/// Every file of the repository's `scenarios/` but `server.json`, parsed: a `scenarios` array each.
+pub fn scenario_files() -> Vec<Json> {
+    let folder = scenarios();
+    let mut paths: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", folder.display()))
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json") && !path.ends_with("server.json"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "{} holds no scenarios", folder.display());
+    paths.iter().map(|path| parse(path)).collect()
 }
 
 fn parse(path: &Path) -> Json {

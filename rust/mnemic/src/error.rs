@@ -231,7 +231,10 @@ pub enum BatchStep {
 }
 
 /// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
-/// batch committed nothing, unless it stopped at a `COMMIT` whose outcome is unknown.
+/// batch committed nothing, unless a statement of it was a `COMMIT` of its own. A `COMMIT` whose outcome the client cannot
+/// know is no such error: the batch then fails with [`Error::TransactionOutcomeUnknown`] or, for one written and never
+/// answered on a connection that does not report unknown commit outcomes, with the connection's failure, whose message
+/// says that the batch may have committed.
 #[derive(Clone, Debug)]
 pub struct BatchError {
     pub(crate) step: BatchStep,
@@ -392,6 +395,28 @@ impl Error {
                 Self::answered(error.with_transaction_in_doubt(transaction))
             }
             (error, _) => error,
+        }
+    }
+
+    /// The connection's failure under a batch's `COMMIT`, written and never answered, on a connection that does not report
+    /// unknown commit outcomes: the same kind of error, whose message says what running the batch again may do.
+    pub(crate) fn of_batch_commit(self) -> Self {
+        let message = |cause: &str| {
+            format!(
+                "the connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and \
+                 running the batch again may apply it twice: {cause}"
+            )
+        };
+        match self {
+            Self::Connection(mut error) => {
+                error.message = message(&error.message);
+                Self::Connection(error)
+            }
+            Self::Protocol(mut error) => {
+                error.fault = ProtocolError::new(error.fault.category(), message(error.fault.message()));
+                Self::Protocol(error)
+            }
+            error => error,
         }
     }
 

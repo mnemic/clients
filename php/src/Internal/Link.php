@@ -32,6 +32,7 @@ use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\SubscriptionEnded;
+use Mnemic\SessionParameter;
 use Mnemic\Subscription;
 use Mnemic\Transport\Waiter;
 
@@ -152,9 +153,12 @@ final class Link
         return $this->track($pending, $read);
     }
 
-    public function connect(string $database, string $user, #[\SensitiveParameter] string $password): Pending
+    /**
+     * @param list<SessionParameter> $sessionParameters
+     */
+    public function connect(string $database, string $user, #[\SensitiveParameter] string $password, array $sessionParameters): Pending
     {
-        return $this->track(new Pending($this->core->connect($database, $user, $password), RequestKind::Connect));
+        return $this->track(new Pending($this->core->connect($database, $user, $password, sessionParameters: $sessionParameters), RequestKind::Connect));
     }
 
     /** Send a ResetSession; unless `$read`, it is written as far as the stream takes it now and nothing is read. */

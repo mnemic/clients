@@ -164,7 +164,15 @@ final class EngineConnection
                 $this->cancel(Binary::u32($body, 0));
                 return;
             case Opcode::Connect->value:
-                $this->queue[] = [Binary::u32($body, 0), 'connect', ''];
+            case Opcode::ConnectWithSessionParameters->value:
+                $asked = self::asked($opcode, $body);
+                $this->engine->asked[] = $asked;
+                $refusal = match (true) {
+                    $this->engine->predatesParameters && $opcode !== Opcode::Connect->value => 'UNKNOWN_OPCODE',
+                    $this->engine->predatesFeatures && $asked['features'] !== 0 => 'MALFORMED_REQUEST',
+                    default => '',
+                };
+                $this->queue[] = [Binary::u32($body, 0), 'connect', $refusal];
                 break;
             case Opcode::ResetSession->value:
                 $this->queue[] = [Binary::u32($body, 0), 'reset', ''];
@@ -197,7 +205,7 @@ final class EngineConnection
                 continue;
             }
             $holding = match ($kind) {
-                'connect' => $this->connect($id),
+                'connect' => $this->connect($id, $text),
                 'reset' => $this->reset($id),
                 default => $this->execute($id, $text),
             };
@@ -209,8 +217,38 @@ final class EngineConnection
         }
     }
 
-    private function connect(int $id): ?string
+    /**
+     * What a Connect's body asks for and gives behind its credentials.
+     *
+     * @return array{features: int, parameters: array<string, array{string, bool}>}
+     */
+    private static function asked(int $opcode, string $body): array
     {
+        $at = 6;
+        for ($text = 0; $text < 3; $text++) {
+            $at += 2 + Binary::u16($body, $at);
+        }
+        $asked = ['features' => $at < \strlen($body) ? Binary::u32($body, $at) : 0, 'parameters' => []];
+        if ($opcode === Opcode::Connect->value) {
+            return $asked;
+        }
+        $count = Binary::u16($body, $at + 4);
+        $at += 6;
+        for ($index = 0; $index < $count; $index++) {
+            $nameLength = Binary::u16($body, $at + 1);
+            $valueLength = Binary::u16($body, $at + 3 + $nameLength);
+            $asked['parameters'][substr($body, $at + 3, $nameLength)] = [substr($body, $at + 5 + $nameLength, $valueLength), $body[$at] === "\x01"];
+            $at += 5 + $nameLength + $valueLength;
+        }
+        return $asked;
+    }
+
+    private function connect(int $id, string $refusal): ?string
+    {
+        if ($refusal !== '') {
+            $this->send(Harness::error($id, $refusal));
+            return null;
+        }
         $this->engine->connects++;
         if ($this->engine->muteConnect) {
             return 'deaf';

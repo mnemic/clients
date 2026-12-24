@@ -13,8 +13,8 @@ use Mnemic\Transport\Waiter;
 
 /**
  * What a connection needs beyond its URL: credentials and a database in place of the URL's, its TLS, the bounds of
- * opening it, its heartbeat and cancellation grace, how much it holds unread, the waiter it waits through and its
- * telemetry. The defaults are the conventions' every client starts from.
+ * opening it, its heartbeat and cancellation grace, how much it holds unread, the waiter it waits through, its telemetry
+ * and the session parameters its session starts with. The defaults are the conventions' every client starts from.
  */
 final readonly class ConnectionOptions
 {
@@ -28,7 +28,12 @@ final readonly class ConnectionOptions
     public const int DEFAULT_SUBSCRIPTION_BUFFER = 1024;
 
     public Waiter $waiter;
+    /** @var list<SessionParameter> the session parameters given, in the order of their names */
+    public array $sessionParameters;
 
+    /**
+     * @param array<array-key, SessionParameter> $sessionParameters
+     */
     public function __construct(
         /** The user name the Connect carries, in place of the URL's. */
         public ?string $user = null,
@@ -62,8 +67,14 @@ final readonly class ConnectionOptions
         ?Waiter $waiter = null,
         /** Where each statement's and batch's measurement goes; none records nothing. */
         public ?Telemetry $telemetry = null,
+        /**
+         * The session parameters each session starts with, joined with those the URL's `set.` parameters give: at most 64,
+         * each named once whatever its case. One the URL gives too must have the same value and be required.
+         */
+        array $sessionParameters = [],
     ) {
         $this->waiter = $waiter ?? new SelectWaiter();
+        $this->sessionParameters = SessionParameter::ordered($sessionParameters);
         foreach (['connect timeout' => $connectTimeout, 'TLS handshake timeout' => $tlsHandshakeTimeout, 'Connect answer timeout' => $connectAnswerTimeout, 'cancellation grace' => $cancelGrace] as $what => $seconds) {
             if (!($seconds > 0) || is_infinite($seconds)) {
                 throw new ValueException(\sprintf('The %s is a number of seconds above zero.', $what));

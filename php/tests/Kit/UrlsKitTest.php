@@ -51,6 +51,10 @@ final class UrlsKitTest extends TestCase
         self::assertSame($entry['serverLevel'], $url->isServerLevel());
         // The client keeps a fingerprint as the kit writes it, its 64 digits in upper case, so equal texts are equal bytes.
         self::assertSame($entry['fingerprint'], $url->fingerprint);
+        self::assertEquals(
+            array_map(static fn(array $given): array => $given + ['optional' => false], array_map(Kit::object(...), Kit::list($entry['sessionParameters'] ?? []))),
+            array_map(get_object_vars(...), $url->sessionParameters),
+        );
     }
 
     /**

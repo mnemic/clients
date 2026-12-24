@@ -10,6 +10,7 @@ use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
+use Mnemic\SessionParameter;
 use Mnemic\Telemetry\Telemetry;
 use PHPUnit\Framework\TestCase;
 
@@ -37,6 +38,8 @@ abstract class EngineTestCase extends TestCase
 
     /**
      * Options for the engine's connections: the engine's waiter, no heartbeat unless asked, and short bounds.
+     *
+     * @param list<SessionParameter> $sessionParameters
      */
     protected function options(
         float $heartbeatInterval = 0.0,
@@ -45,6 +48,7 @@ abstract class EngineTestCase extends TestCase
         int $subscriptionBuffer = ConnectionOptions::DEFAULT_SUBSCRIPTION_BUFFER,
         float $connectAnswerTimeout = 5.0,
         ?Telemetry $telemetry = null,
+        array $sessionParameters = [],
     ): ConnectionOptions {
         return new ConnectionOptions(
             heartbeatInterval: $heartbeatInterval,
@@ -54,6 +58,7 @@ abstract class EngineTestCase extends TestCase
             connectAnswerTimeout: $connectAnswerTimeout,
             waiter: $this->waiter,
             telemetry: $telemetry,
+            sessionParameters: $sessionParameters,
         );
     }
 

@@ -14,8 +14,8 @@ enum UrlRule: string
     /** Another scheme than `tcp` or `tcps`, or no `://` after it. */
     case Scheme = 'scheme';
     /**
-     * A query that is not `fingerprint` parameters alone: a `?` with nothing after it, an empty parameter, or one whose
-     * name, as written, is anything but `fingerprint` in lower case.
+     * A query that holds anything but `fingerprint` and `set.` parameters: a `?` with nothing after it, an empty
+     * parameter, or one whose name, as written, neither is `fingerprint` nor begins with `set.` in lower case.
      */
     case Query = 'query';
     /** A `#`. */
@@ -45,4 +45,9 @@ enum UrlRule: string
     case Duplicate = 'duplicate';
     /** A `tcp` URL, its scheme in any case, with a `fingerprint` parameter, which only TLS checks. */
     case Tls = 'tls';
+    /**
+     * A `set.` parameter without `=`, one whose name, percent-decoded, is not 1 to 127 ASCII letters, digits, `_` and
+     * `.` or whose value is over 4,096 bytes, a name another gives too without regard to case, or more than 64 of them.
+     */
+    case Set = 'set';
 }

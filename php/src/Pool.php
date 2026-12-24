@@ -10,6 +10,7 @@ use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\PoolExhaustedException;
+use Mnemic\Internal\ConnectPlan;
 use Mnemic\Internal\Pending;
 use Mnemic\Internal\PoolWait;
 use Mnemic\Internal\Socket;
@@ -69,6 +70,7 @@ final class Pool
         $this->url = \is_string($url) ? ConnectionUrl::parse($url) : $url;
         $this->options = $options ?? new PoolOptions();
         TlsTrust::resolve($this->url, $this->options->connection->tls);
+        ConnectPlan::resolve($this->url, $this->options->connection);
         $this->leased = new \SplObjectStorage();
         $this->resetting = new \SplObjectStorage();
         $this->subscriptions = new \SplObjectStorage();

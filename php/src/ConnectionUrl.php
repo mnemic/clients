@@ -8,20 +8,23 @@ namespace Mnemic;
 
 use Mnemic\Exception\UrlException;
 use Mnemic\Exception\UrlRule;
+use Mnemic\Exception\ValueException;
 use Mnemic\Internal\CertificateFingerprint;
 use Mnemic\Protocol\Text;
 
 /**
  * Where a connection goes, as whom, and the certificate it trusts: a connection URL read by the connection page's
- * grammar, `scheme://[user[:password]@]host[:port][/[database]][?fingerprint=<fingerprint>]`.
+ * grammar, `scheme://[user[:password]@]host[:port][/[database]]` and a query of
+ * `fingerprint=<fingerprint>` and `set.<name>=<value>` parameters.
  *
  * The scheme is `tcps` for TLS or `tcp` for plain TCP, in any case; the user name, never empty, the password after the
  * user's first `:`, and the one database segment are percent-decoded into strict UTF-8; the host is a name, an IPv4
  * address or an IPv6 address in brackets in any RFC 4291 text form, without a zone; the port is 5150 when the URL
- * names none; and the query, on a `tcps` URL alone, is one `fingerprint` parameter, named in lower case, whose
+ * names none; and the query holds, on a `tcps` URL alone, one `fingerprint` parameter, named in lower case, whose
  * percent-decoded value is the server certificate's fingerprint, 64 hexadecimal digits in either case with an optional
- * `:` between two pairs. Anything else is refused with a `UrlException` naming the rule it breaks, before any
- * connection opens.
+ * `:` between two pairs, and up to 64 parameters `set.<name>=<value>`, each a required session parameter the session
+ * starts with, its name and value percent-decoded. Anything else is refused with a `UrlException` naming the rule it
+ * breaks, before any connection opens.
  */
 final readonly class ConnectionUrl
 {
@@ -32,7 +35,12 @@ final readonly class ConnectionUrl
      * digits in upper case, or null when the URL names none.
      */
     public ?string $fingerprint;
+    /** @var list<SessionParameter> the session parameters the URL's `set.` parameters give, in the order of their names */
+    public array $sessionParameters;
 
+    /**
+     * @param array<array-key, SessionParameter> $sessionParameters
+     */
     public function __construct(
         /** Whether the connection runs inside TLS, `tcps://`. */
         public bool $tls,
@@ -48,6 +56,8 @@ final readonly class ConnectionUrl
         public string $database = '',
         /** The server certificate's fingerprint, in any spelling the grammar reads, on a `tcps://` URL alone. */
         ?string $fingerprint = null,
+        /** The session parameters the session starts with, as its `set.` parameters give them. */
+        array $sessionParameters = [],
     ) {
         if ($host === '' || !Text::isUtf8($host)) {
             throw new UrlException(UrlRule::Host, 'A connection names a host of strict UTF-8 that is not empty.');
@@ -71,11 +81,17 @@ final readonly class ConnectionUrl
             throw new UrlException(UrlRule::Fingerprint, "A connection URL's fingerprint is 64 hexadecimal digits, with an optional : between two pairs.");
         }
         $this->fingerprint = $bytes === null ? null : CertificateFingerprint::canonical($bytes);
+        try {
+            $this->sessionParameters = SessionParameter::ordered($sessionParameters);
+        } catch (ValueException $error) {
+            throw new UrlException(UrlRule::Set, $error->getMessage());
+        }
     }
 
     /**
      * Read a connection URL, refusing, before any connection opens, a URL the grammar does not define: another scheme,
-     * a query that is not one `fingerprint` parameter, a fingerprint named twice, malformed or on a `tcp://` URL, a
+     * a query parameter that is neither `fingerprint` nor `set.<name>`, a fingerprint named twice, malformed or on a
+     * `tcp://` URL, a session parameter without a value, given twice or that no server takes, more than 64 of them, a
      * fragment, a second path segment, a second `@`, an empty user name, a malformed `%`, decoded text that is not
      * strict UTF-8, an empty or malformed host, a bracketed host that is no IPv6 address or names a zone, and an empty or
      * out-of-range port.
@@ -122,25 +138,36 @@ final readonly class ConnectionUrl
         $user = $userText === null ? null : self::decode($userText, 'user name');
         $password = $passwordText === null ? null : self::decode($passwordText, 'password');
         $database = self::decode($path, 'database');
-        return new self($tls, $host, $port, $user, $password, $database, $query === null ? null : self::fingerprintOf($query, $tls));
+        [$fingerprint, $sessionParameters] = $query === null ? [null, []] : self::queryOf($query, $tls);
+        return new self($tls, $host, $port, $user, $password, $database, $fingerprint, $sessionParameters);
     }
 
     /**
-     * The fingerprint a URL's query, its text after the `?`, names: its one `fingerprint` parameter, named in lower case
-     * and on a `tcps` URL, whose value, percent-decoded, is a fingerprint.
+     * What a URL's query, its text after the `?`, names: its one `fingerprint` parameter, named in lower case and on a
+     * `tcps` URL, whose value, percent-decoded, is a fingerprint, and the session parameters its `set.` parameters give.
+     *
+     * @return array{?string, list<SessionParameter>}
      */
-    private static function fingerprintOf(string $query, bool $tls): string
+    private static function queryOf(string $query, bool $tls): array
     {
         $value = null;
+        $sessionParameters = [];
         foreach (explode('&', $query) as $parameter) {
             $equals = strpos($parameter, '=');
+            if (str_starts_with($parameter, 'set.')) {
+                $sessionParameters[] = self::sessionParameter($parameter, $equals);
+                continue;
+            }
             if (($equals === false ? $parameter : substr($parameter, 0, $equals)) !== 'fingerprint') {
-                throw new UrlException(UrlRule::Query, "A connection URL's query is its one fingerprint parameter, named in lower case; percent-encode a ? in credentials as %3F.");
+                throw new UrlException(UrlRule::Query, "A connection URL's query holds only its fingerprint and set.<name> parameters, named in lower case; percent-encode a ? in credentials as %3F.");
             }
             if ($value !== null) {
                 throw new UrlException(UrlRule::Duplicate, 'A connection URL names its fingerprint once.');
             }
             $value = $equals === false ? '' : substr($parameter, $equals + 1);
+        }
+        if ($value === null) {
+            return [null, $sessionParameters];
         }
         if (!$tls) {
             throw new UrlException(UrlRule::Tls, 'A tcp:// URL names no fingerprint, since it has no TLS to check one; use tcps://.');
@@ -149,7 +176,22 @@ final readonly class ConnectionUrl
         if ($bytes === null) {
             throw new UrlException(UrlRule::Fingerprint, "A connection URL's fingerprint is 64 hexadecimal digits, with an optional : between two pairs.");
         }
-        return CertificateFingerprint::canonical($bytes);
+        return [CertificateFingerprint::canonical($bytes), $sessionParameters];
+    }
+
+    /** The session parameter a `set.<name>=<value>` of the query gives, its name and value percent-decoded. */
+    private static function sessionParameter(string $parameter, int|false $equals): SessionParameter
+    {
+        if ($equals === false) {
+            throw new UrlException(UrlRule::Set, "A connection URL's set. parameter gives its session parameter a value after an =.");
+        }
+        $name = self::decode(substr($parameter, 4, $equals - 4), "session parameter's name");
+        $value = self::decode(substr($parameter, $equals + 1), "session parameter's value");
+        try {
+            return new SessionParameter($name, $value);
+        } catch (ValueException $error) {
+            throw new UrlException(UrlRule::Set, $error->getMessage());
+        }
     }
 
     /** `tcps` for TLS, `tcp` for plain TCP. */
@@ -206,6 +248,7 @@ final readonly class ConnectionUrl
             'password' => $this->password === null ? null : '********',
             'database' => $this->database,
             'fingerprint' => $this->fingerprint,
+            'sessionParameters' => $this->sessionParameters,
         ];
     }
 

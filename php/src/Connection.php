@@ -15,6 +15,7 @@ use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\ConnectPlan;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\Link;
 use Mnemic\Internal\Pending;
@@ -61,15 +62,13 @@ final class Connection implements Session
     {
         $url = \is_string($url) ? ConnectionUrl::parse($url) : $url;
         $options ??= new ConnectionOptions();
-        $user = $options->user ?? $url->user;
-        if ($user === null) {
+        $plan = ConnectPlan::resolve($url, $options);
+        if ($plan->user === null) {
             throw new ValueException('The connection names no user: give one in the URL or the options.');
         }
-        $password = $options->password ?? $url->password ?? '';
-        $database = $options->database ?? $url->database;
         $link = new Link(Socket::open($url, $options), $options);
         try {
-            $pending = $link->connect($database, $user, $password);
+            $pending = $link->connect($plan->database, $plan->user, $plan->password, $plan->sessionParameters);
         } catch (\Throwable $error) {
             $link->close();
             throw $error;
@@ -96,7 +95,7 @@ final class Connection implements Session
                 $pending->failure,
             );
         }
-        return new self($link, $url, $database);
+        return new self($link, $url, $plan->database);
     }
 
     public function execute(string|Statement $statement, array $parameters = [], ?RequestOptions $options = null, ?float $timeout = null, ?CancelHandle $cancel = null): Outcome

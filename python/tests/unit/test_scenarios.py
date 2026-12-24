@@ -22,7 +22,7 @@ from mnemic.errors import ConnectionLostError, ProtocolError, RollbackFailedErro
 from mnemic.protocol.frames import Opcode, frame
 
 FOLDER = Path(__file__).parents[3] / "scenarios"
-FILES = ("commits", "statements")
+FILES = ("cancellations", "commits", "statements")
 SERVER = json.loads((FOLDER / "server.json").read_text("utf-8"))
 SCENARIOS = {
     scenario["name"]: scenario

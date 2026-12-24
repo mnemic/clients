@@ -188,6 +188,7 @@ class PendingAnswer:
 
     __slots__ = (
         "abandoned",
+        "collected",
         "commits",
         "deadline",
         "done",
@@ -216,6 +217,8 @@ class PendingAnswer:
         self.terminal: Answer | None = None
         """The terminal event once it arrived, kept also when the answer is abandoned and its events dropped."""
         self.abandoned = False
+        self.collected = False
+        """Whether the result was collected unread, whose request the client cancels, not its caller."""
         self.waiter: object = None
         """Whatever the transport parks a waiting caller on."""
         self.settler: object = None
@@ -542,6 +545,7 @@ class Session:
             request_id = self.abandoned.popleft()
             answer = self.answers.get(request_id)
             if answer is not None and self.abandon(answer):
+                answer.collected = True
                 cancelled.append(answer)
         return cancelled
 

@@ -192,7 +192,7 @@ class Attempt:
     ended (`reports_the_end`), and otherwise as the function's own failure. `follows` says what that failure leads to.
     """
 
-    __slots__ = ("_seen", "cleanup_failed", "inside", "rollback_error", "started", "working")
+    __slots__ = ("_seen", "cancelled", "cleanup_failed", "inside", "rollback_error", "started", "working")
 
     def __init__(self) -> None:
         self.working = False
@@ -208,6 +208,9 @@ class Attempt:
         `ROLLBACK_CLEANUP_FAILED`."""
         self.inside: MnemicError | None = None
         """The first failure of a statement the client sent while the function ran, once `settle` found it."""
+        self.cancelled = False
+        """Whether that statement's caller had cancelled it, by its timeout, its handle, a cancelled task or a result
+        closed early, which runs nothing again, whatever answered the statement, or nothing at all."""
         self.rollback_error: BaseException | None = None
         """The failure of the written `ROLLBACK` that ended the attempt, whose connection was then closed."""
 
@@ -246,6 +249,7 @@ class Attempt:
                 self.cleanup_failed = True
             if self.inside is None:
                 self.inside = error
+                self.cancelled = answer.reason is not None and not answer.collected
 
     def _final(self, error: BaseException) -> bool:
         """Whether nothing may run the attempt that ended with `error` again: its `ROLLBACK` failed, or it met
@@ -256,14 +260,15 @@ class Attempt:
         """What follows the attempt that ended with `error` under `policy`, its attempts left aside, on a connection
         that has `ended` or not, as its deciding failure says.
 
-        An error of a class the policy retries runs it again, on the same connection, or on another once the
-        connection ended; the connection's end before the `COMMIT` was written runs it again on another, since a
-        session that ends rolls its transaction back; any other failure runs nothing again, also when the connection
-        ended after it. Nothing runs it again once its `COMMIT` was written and the connection ended before its answer
-        (`commit_unknown`), since that `COMMIT` may have committed, once its written `ROLLBACK` failed, or once it met
-        `ROLLBACK_CLEANUP_FAILED`.
+        An error of a class the policy retries runs it again, on the same connection, or on another once the connection
+        ended; the connection's end before the `COMMIT` was written runs it again on another, since a session that ends
+        rolls its transaction back; any other failure runs nothing again, also when the connection ended after it. The
+        failure of a statement its caller had cancelled is one, whatever answered it, and also when nothing did and the
+        client closed the connection. Nothing runs it again once its `COMMIT` was written and the connection ended
+        before its answer (`commit_unknown`), since that `COMMIT` may have committed, once its written `ROLLBACK`
+        failed, or once it met `ROLLBACK_CLEANUP_FAILED`.
         """
-        if commit_unknown or self._final(error):
+        if commit_unknown or self.cancelled or self._final(error):
             return Rerun.NOTHING
         deciding = self.inside or error
         if policy.retries(deciding):

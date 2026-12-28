@@ -74,7 +74,7 @@ final class ClientFrames
 
     /**
      * An ExecuteMql body: the identifier, the delivery options, the transaction the statement commits in when they name
-     * one, the statement's text as written, and its parameters.
+     * one, the bounds of a declared read, the statement's text as written, and its parameters.
      *
      * @param array<array-key, mixed> $parameters each name without its `@`, and its value
      */
@@ -90,6 +90,9 @@ final class ClientFrames
         }
         if ($options->transactionId !== null) {
             $body .= $options->transactionId->bytes;
+        }
+        if ($options->maxStalenessMs !== null) {
+            $body .= Binary::packU32($options->maxStalenessMs) . Binary::packI64($options->minPosition);
         }
         return $body . Binary::packI32(\strlen($mql)) . $mql . Parameters::encodeAll($parameters);
     }

@@ -8,6 +8,7 @@ namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\CertificateFingerprint;
+use Mnemic\Internal\HoldsSecret;
 
 /**
  * How a `tcps://` connection trusts its server and proves itself: TLS 1.2 or 1.3 always, and by default the server's
@@ -19,9 +20,16 @@ use Mnemic\Internal\CertificateFingerprint;
  * without one take the URL's, and options whose fingerprint names another key, or that name authorities, are refused
  * beside it before a socket opens. Authorities in a PEM file or a directory replace the system's. A client certificate
  * and its key, PEM files, serve mutual TLS.
+ *
+ * @property-read ?string $passphrase the passphrase of the private key; no dump, export or serialization of the options
+ *                                    shows it
  */
 final readonly class TlsOptions
 {
+    use HoldsSecret;
+
+    private const string SECRET = 'passphrase';
+
     /** The fingerprint's 32 bytes, when one is given. */
     public ?string $fingerprintBytes;
 
@@ -39,12 +47,12 @@ final readonly class TlsOptions
         public ?string $certificate = null,
         /** A PEM file of the client certificate's private key. */
         public ?string $privateKey = null,
-        /** The passphrase of the private key. */
         #[\SensitiveParameter]
-        public ?string $passphrase = null,
+        ?string $passphrase = null,
         /** The name to send and to verify the certificate for, in place of the URL's host. */
         public ?string $serverName = null,
     ) {
+        $this->secret = self::hidden($passphrase);
         $this->fingerprintBytes = $fingerprint === null ? null : self::parseFingerprint($fingerprint);
         if ($fingerprint !== null && ($caFile !== null || $caPath !== null)) {
             throw new ValueException('A fingerprint replaces the authorities, so it is given without a CA file or directory.');

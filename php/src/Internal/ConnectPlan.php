@@ -17,10 +17,16 @@ use Mnemic\SessionParameter;
  * What a connection's Connect carries, decided by its URL and the options given with it, which a connection and a pool
  * ask before a socket opens.
  *
+ * @property-read string $password
+ *
  * @internal
  */
 final readonly class ConnectPlan
 {
+    use HoldsSecret;
+
+    private const string SECRET = 'password';
+
     /**
      * @param list<SessionParameter> $sessionParameters
      */
@@ -28,9 +34,11 @@ final readonly class ConnectPlan
         public string $database,
         public ?string $user,
         #[\SensitiveParameter]
-        public string $password,
+        string $password,
         public array $sessionParameters,
-    ) {}
+    ) {
+        $this->secret = self::hidden($password);
+    }
 
     /**
      * Join a URL's parts with the options', which come before them, and refuse with a `ValueException` session parameters

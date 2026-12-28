@@ -43,7 +43,7 @@ final class ConnectTest extends TestCase
         $harness = self::refused(Feature::READ, [self::optional()], 'UNKNOWN_OPCODE');
         $written = $harness->written();
         self::assertSame([[0x60, 2]], Harness::frames($written));
-        self::assertStringEndsWith('0f000000', bin2hex($written));
+        self::assertStringEndsWith('1f000000', bin2hex($written));
         $harness->server(Harness::connectOk(2));
         self::assertSame(Feature::READ, $harness->core->features());
     }

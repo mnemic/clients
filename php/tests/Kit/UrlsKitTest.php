@@ -8,6 +8,7 @@ namespace Mnemic\Tests\Kit;
 
 use Mnemic\ConnectionUrl;
 use Mnemic\Exception\UrlException;
+use Mnemic\Internal\Group\Staleness;
 use Mnemic\Tests\Support\Kit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -51,6 +52,15 @@ final class UrlsKitTest extends TestCase
         self::assertSame($entry['serverLevel'], $url->isServerLevel());
         // The client keeps a fingerprint as the kit writes it, its 64 digits in upper case, so equal texts are equal bytes.
         self::assertSame($entry['fingerprint'], $url->fingerprint);
+        self::assertSame($entry['fingerprints'] ?? ($entry['fingerprint'] === null ? [] : [$entry['fingerprint']]), $url->fingerprints);
+        self::assertSame(
+            $entry['addresses'] ?? [['host' => $entry['host'], 'port' => $entry['port']]],
+            array_map(get_object_vars(...), $url->addresses),
+        );
+        self::assertSame($entry['reads'] ?? null, $url->reads);
+        self::assertSame($entry['stalenessMs'] ?? null, $url->staleness === null ? null : Staleness::milliseconds($url->staleness));
+        self::assertSame($entry['direct'] ?? null, $url->direct);
+        self::assertSame($entry['group'] ?? null, $url->group?->toString());
         self::assertEquals(
             array_map(static fn(array $given): array => $given + ['optional' => false], array_map(Kit::object(...), Kit::list($entry['sessionParameters'] ?? []))),
             array_map(get_object_vars(...), $url->sessionParameters),

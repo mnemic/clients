@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\HoldsSecret;
 use Mnemic\Telemetry\Telemetry;
 use Mnemic\Transport\SelectWaiter;
 use Mnemic\Transport\Waiter;
@@ -15,9 +16,15 @@ use Mnemic\Transport\Waiter;
  * What a connection needs beyond its URL: credentials and a database in place of the URL's, its TLS, the bounds of
  * opening it, its heartbeat and cancellation grace, how much it holds unread, the waiter it waits through, its telemetry,
  * the session parameters its session starts with and who is told of its statements' answers. The defaults are the conventions' every client starts from.
+ *
+ * @property-read ?string $password the password the Connect carries, in place of the URL's; no dump, export or
+ *                                  serialization of the options shows it
  */
 final readonly class ConnectionOptions
 {
+    use HoldsSecret;
+
+    private const string SECRET = 'password';
     public const float DEFAULT_CONNECT_TIMEOUT = 5.0;
     public const float DEFAULT_TLS_HANDSHAKE_TIMEOUT = 10.0;
     /** The server's own authentication deadline. */
@@ -40,7 +47,7 @@ final readonly class ConnectionOptions
         public ?string $user = null,
         /** The password the Connect carries, in place of the URL's. */
         #[\SensitiveParameter]
-        public ?string $password = null,
+        ?string $password = null,
         /** The database to bind, in place of the URL's; empty or white space alone opens a server-level connection. */
         public ?string $database = null,
         /** How a `tcps://` connection trusts its server; refused on a `tcp://` URL. */
@@ -88,6 +95,7 @@ final readonly class ConnectionOptions
          */
         public bool $reportUnknownCommitOutcomes = false,
     ) {
+        $this->secret = self::hidden($password);
         $this->waiter = $waiter ?? new SelectWaiter();
         $this->sessionParameters = SessionParameter::ordered($sessionParameters);
         foreach (['connect timeout' => $connectTimeout, 'TLS handshake timeout' => $tlsHandshakeTimeout, 'Connect answer timeout' => $connectAnswerTimeout, 'cancellation grace' => $cancelGrace] as $what => $seconds) {
@@ -111,7 +119,7 @@ final readonly class ConnectionOptions
     {
         $info = [];
         foreach (get_object_vars($this) as $name => $value) {
-            if ($name !== 'password') {
+            if ($name !== 'secret') {
                 $info[(string) $name] = $value;
             }
         }

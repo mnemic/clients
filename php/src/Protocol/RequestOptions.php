@@ -11,10 +11,13 @@ use Mnemic\Uuid;
 
 /**
  * How a statement's result is delivered, its total count, its read sources and which page of it, what its failure says of
- * a commit, and which transaction it commits in. None of them changes what the statement computes.
+ * a commit, which transaction it commits in, and whether it only reads. None of them changes what the statement computes.
  */
 final readonly class RequestOptions
 {
+    /** The greatest age of a declared read, an hour. */
+    public const int MAX_STALENESS_MS = 3_600_000;
+
     public function __construct(
         /** The answer's ResultEnd carries the number of rows the statement returns. */
         public bool $includeTotalCount = false,
@@ -36,6 +39,14 @@ final readonly class RequestOptions
          * server of the 1.0 releases refuses it as malformed. It identifies the commit and deduplicates nothing.
          */
         public ?Uuid $transactionId = null,
+        /**
+         * Declares that the statement only reads, from data at most this many milliseconds behind, 0 to 3,600,000, 0 asking
+         * for current data. The server refuses a statement that writes before it runs. Only a server that told of a group
+         * is sure to know it; a pool sets it itself for a read its `reads` lets go elsewhere.
+         */
+        public ?int $maxStalenessMs = null,
+        /** The position the data of a declared read must have reached, 0 or more, or -1 for none; given with `$maxStalenessMs`. */
+        public int $minPosition = -1,
     ) {
         if (($pageOffset === null) !== ($pageLimit === null)) {
             throw new ValueException('A page needs both its offset and its limit.');
@@ -45,6 +56,15 @@ final readonly class RequestOptions
         }
         if ($pageLimit !== null && ($pageLimit < 1 || $pageLimit > 0x7FFFFFFF)) {
             throw new ValueException(\sprintf('A page limit lies from 1 to 2147483647, not %d.', $pageLimit));
+        }
+        if ($maxStalenessMs !== null && ($maxStalenessMs < 0 || $maxStalenessMs > self::MAX_STALENESS_MS)) {
+            throw new ValueException(\sprintf('The age of a declared read lies from 0 to 3600000 ms, not %d.', $maxStalenessMs));
+        }
+        if ($minPosition < -1 || ($minPosition !== -1 && $maxStalenessMs === null)) {
+            throw new ValueException('A position a read must have reached is 0 or more, and belongs to a declared read.');
+        }
+        if ($maxStalenessMs !== null && $transactionId !== null) {
+            throw new ValueException('A declared read commits nothing, so it names no transaction.');
         }
         if ($transactionId?->isNil() === true) {
             throw new ValueException('The transaction a statement names is not the all-zero GUID.');
@@ -59,13 +79,14 @@ final readonly class RequestOptions
      */
     public function reporting(?Uuid $transaction): self
     {
-        return new self($this->includeTotalCount, $this->readSources, $this->pageOffset, $this->pageLimit, true, $this->transactionId ?? $transaction);
+        $named = $this->maxStalenessMs === null ? $this->transactionId ?? $transaction : null;
+        return new self($this->includeTotalCount, $this->readSources, $this->pageOffset, $this->pageLimit, true, $named, $this->maxStalenessMs, $this->minPosition);
     }
 
     /** The `flags` byte of the ExecuteMql that carries these options. */
     public function flags(): int
     {
         return ($this->includeTotalCount ? 0x01 : 0) | ($this->readSources ? 0x02 : 0) | ($this->pageOffset !== null ? 0x04 : 0)
-            | ($this->reportCommitOutcome ? 0x08 : 0) | ($this->transactionId !== null ? 0x10 : 0);
+            | ($this->reportCommitOutcome ? 0x08 : 0) | ($this->transactionId !== null ? 0x10 : 0) | ($this->maxStalenessMs !== null ? 0x20 : 0);
     }
 }

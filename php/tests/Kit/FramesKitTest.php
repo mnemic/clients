@@ -11,6 +11,7 @@ use Mnemic\Internal\Binary;
 use Mnemic\Protocol\ClientFrames;
 use Mnemic\Protocol\Event\ConnectionClosed;
 use Mnemic\Protocol\Event\RequestFailed;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\Opcode;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\Tests\Support\Harness;
@@ -128,7 +129,7 @@ final class FramesKitTest extends TestCase
         $opcode = Opcode::from(Kit::int($entry['opcode']));
         $answers = $entry['answers'] ?? null;
         if ($answers === 'Connect') {
-            $requestId = $harness->connect();
+            $requestId = $harness->connect(features: Feature::READ);
             $harness->written();
         } else {
             $harness->connected();
@@ -150,7 +151,7 @@ final class FramesKitTest extends TestCase
                 // Route the subscription the payload names, of the kind its push needs, so the push reaches routing;
                 // an identifier no MqlOk can carry routes another, and the push is refused on its own.
                 $length = \strlen($body) >= 2 ? Binary::u16($body, 0) : 0;
-                $subscriptionId = $opcode !== Opcode::SessionEnded && $length >= 1 && $length <= 255 ? substr($body, 2, $length) : 's';
+                $subscriptionId = !\in_array($opcode, [Opcode::SessionEnded, Opcode::ServerGroup], true) && $length >= 1 && $length <= 255 ? substr($body, 2, $length) : 's';
                 $subscribe = $harness->execute('SUBSCRIBE TO [Shop].[Orders]');
                 $harness->written();
                 $kind = $opcode === Opcode::PluginNotification ? 3 : 1;

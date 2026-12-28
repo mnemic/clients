@@ -31,6 +31,7 @@ use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\Row;
 use Mnemic\Protocol\Schema\ResultSchema;
 use Mnemic\Protocol\SchemaChanged;
+use Mnemic\Protocol\ServerGroup;
 use Mnemic\Protocol\SessionEnded;
 use Mnemic\Protocol\SessionTerminated;
 use Mnemic\Protocol\StatementAnnotations;
@@ -138,7 +139,8 @@ final class KitConnection
     private function outcome(Event $event): ?array
     {
         if ($event instanceof ConnectOk) {
-            return ['answer' => $event->requestId, 'result' => 'connected', 'schemaLevel' => $event->schemaLevel, 'serverVersion' => $event->serverVersion];
+            return ['answer' => $event->requestId, 'result' => 'connected', 'schemaLevel' => $event->schemaLevel, 'serverVersion' => $event->serverVersion]
+                + ($event->serverGroup === null ? [] : ['serverGroup' => KitFrames::serverGroup($event->serverGroup)]);
         }
         if ($event instanceof ResetOk) {
             return ['answer' => $event->requestId, 'result' => 'reset', 'schemaLevel' => $event->schemaLevel];
@@ -244,6 +246,9 @@ final class KitConnection
         }
         if ($event instanceof SchemaChanged) {
             return ['pushed' => 'SchemaChanged', 'schemaLevel' => $event->schemaLevel];
+        }
+        if ($event instanceof ServerGroup) {
+            return ['pushed' => 'ServerGroup'] + KitFrames::serverGroup($event);
         }
         if ($event instanceof SessionTerminated) {
             $this->ended = true;

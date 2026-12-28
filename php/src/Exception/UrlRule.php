@@ -14,10 +14,21 @@ enum UrlRule: string
     /** Another scheme than `tcp` or `tcps`, or no `://` after it. */
     case Scheme = 'scheme';
     /**
-     * A query that holds anything but `fingerprint` and `set.` parameters: a `?` with nothing after it, an empty
-     * parameter, or one whose name, as written, neither is `fingerprint` nor begins with `set.` in lower case.
+     * A query that holds anything but the parameters a URL has: a `?` with nothing after it, an empty parameter, or one
+     * whose name, as written, is none of `fingerprint`, `reads`, `staleness`, `direct` and `group` and does not begin
+     * with `set.`, each in lower case.
      */
     case Query = 'query';
+    /** More than 64 addresses, or the same one twice: one port, and hosts equal without regard to ASCII case or that are one IPv6 address. */
+    case Address = 'address';
+    /** A `reads` whose value is none of the five. */
+    case Reads = 'reads';
+    /** A `staleness` that is not 1 to 9 ASCII digits and `ms`, `s`, `m` or `h`, or is outside `1ms` to `1h`. */
+    case Staleness = 'staleness';
+    /** A `direct` other than `true` and `false`, or `direct=true` beside several addresses. */
+    case Direct = 'direct';
+    /** A `group` that is no GUID written `8-4-4-4-12`, or one of zeros alone. */
+    case Group = 'group';
     /** A `#`. */
     case Fragment = 'fragment';
     /** More than one path segment, a `/` after the database included. */
@@ -38,10 +49,11 @@ enum UrlRule: string
     case Port = 'port';
     /**
      * A `fingerprint` parameter whose value, percent-decoded, is not 64 hexadecimal digits with an optional `:` between
-     * two pairs, an empty value and a parameter without `=` included.
+     * two pairs, an empty value and a parameter without `=` included, more than one beside a single address, more than
+     * 64, or the same one twice.
      */
     case Fingerprint = 'fingerprint';
-    /** The `fingerprint` parameter named more than once. */
+    /** A parameter other than a `set.` one named more than once. */
     case Duplicate = 'duplicate';
     /** A `tcp` URL, its scheme in any case, with a `fingerprint` parameter, which only TLS checks. */
     case Tls = 'tls';

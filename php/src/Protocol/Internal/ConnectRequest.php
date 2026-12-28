@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Protocol\Internal;
 
 use Mnemic\ErrorClass;
+use Mnemic\Internal\HoldsSecret;
 use Mnemic\Protocol\ClientFrames;
 use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\Opcode;
@@ -16,10 +17,16 @@ use Mnemic\SessionParameter;
  * What a Connect carries, which the core keeps until its answer, since it may go again without something its server does
  * not know.
  *
+ * @property-read string $password
+ *
  * @internal
  */
 final readonly class ConnectRequest
 {
+    use HoldsSecret;
+
+    private const string SECRET = 'password';
+
     /**
      * @param array<array-key, SessionParameter> $sessionParameters
      */
@@ -27,11 +34,13 @@ final readonly class ConnectRequest
         public string $dbName,
         private string $user,
         #[\SensitiveParameter]
-        private string $password,
+        string $password,
         /** The features asked for, a bit each. */
         public int $features,
         private array $sessionParameters,
-    ) {}
+    ) {
+        $this->secret = self::hidden($password);
+    }
 
     /** The request's opcode: any session parameter at all makes it a ConnectWithSessionParameters. */
     public function opcode(): Opcode

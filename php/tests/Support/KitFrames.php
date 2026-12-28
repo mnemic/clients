@@ -11,6 +11,7 @@ use Mnemic\MqlType;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
+use Mnemic\Protocol\GroupServer;
 use Mnemic\Protocol\MqlOk;
 use Mnemic\Protocol\Opcode;
 use Mnemic\Protocol\PluginNotification;
@@ -19,6 +20,7 @@ use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\ResultEnd;
 use Mnemic\Protocol\SchemaChanged;
+use Mnemic\Protocol\ServerGroup;
 use Mnemic\Protocol\SessionEnded;
 use Mnemic\Protocol\SessionTerminated;
 use Mnemic\Protocol\StatementAnnotations;
@@ -46,7 +48,7 @@ final class KitFrames
     public static function parse(int $opcode, string $body, string $answers): object
     {
         return match (Opcode::tryFrom($opcode)) {
-            Opcode::Ok => $answers === 'Connect' ? ConnectOk::parse($body) : ResetOk::parse($body),
+            Opcode::Ok => $answers === 'Connect' ? ConnectOk::parse($body, true) : ResetOk::parse($body),
             Opcode::Error => ErrorFrame::parse($body, $answers === self::ASKED_OUTCOME),
             Opcode::ResultEnd => ResultEnd::parse($body),
             Opcode::MqlOk => MqlOk::parse($body),
@@ -58,6 +60,7 @@ final class KitFrames
             Opcode::SessionTerminated => SessionTerminated::parse($body),
             Opcode::SessionEnded => SessionEnded::parse($body),
             Opcode::StatementAnnotations => StatementAnnotations::parse($body),
+            Opcode::ServerGroup => ServerGroup::parse($body),
             default => throw new \RuntimeException('No server frame parser for opcode ' . $opcode),
         };
     }
@@ -76,6 +79,8 @@ final class KitFrames
             pageLimit: $limit === null ? null : Kit::int($limit),
             reportCommitOutcome: (Kit::int($fields['flags'] ?? 0) & 0x08) !== 0,
             transactionId: isset($fields['txId']) ? Uuid::parse(Kit::string($fields['txId'])) : null,
+            maxStalenessMs: isset($fields['maxStalenessMs']) ? Kit::int($fields['maxStalenessMs']) : null,
+            minPosition: Kit::int64($fields['minPosition'] ?? '-1'),
         );
     }
 
@@ -94,6 +99,33 @@ final class KitFrames
             $parameters[] = new SessionParameter(Kit::string($parameter['name']), Kit::string($parameter['value']), $parameter['flags'] === 1);
         }
         return array_reverse($parameters);
+    }
+
+    /**
+     * A report in the kit's form.
+     *
+     * @return array<string, mixed>
+     */
+    public static function serverGroup(ServerGroup $report): array
+    {
+        return [
+            'groupId' => $report->groupId->toString(),
+            'instance' => bin2hex($report->instance),
+            'number' => (string) $report->number,
+            'epoch' => (string) $report->epoch,
+            'revision' => bin2hex($report->revision),
+            'flags' => $report->flags,
+            'stalenessMs' => $report->stalenessMs,
+            'reason' => $report->reason,
+            'self' => $report->self,
+            'writable' => $report->writable,
+            'servers' => array_map(static fn(GroupServer $server): array => [
+                'id' => $server->id,
+                'host' => $server->host,
+                'port' => $server->port,
+                'fingerprint' => $server->fingerprint === null ? null : bin2hex($server->fingerprint),
+            ], $report->servers),
+        ];
     }
 
     /**
@@ -148,7 +180,11 @@ final class KitFrames
                 [$type?->name, Kit::show($actual)],
             ];
         }
+        if ($parsed instanceof ServerGroup) {
+            return [$expected, self::serverGroup($parsed)[$name] ?? $actual];
+        }
         return match ($name) {
+            'serverGroup' => [$expected, $actual instanceof ServerGroup ? self::serverGroup($actual) : $actual],
             'affectedCount', 'totalCount' => [Kit::int64($expected), $actual],
             'timestamp' => [Kit::int64($expected), $actual instanceof DateTime ? $actual->utcTicks : $actual],
             'txId', 'pluginId' => [$expected, $actual instanceof Uuid ? $actual->toString() : $actual],

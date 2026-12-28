@@ -24,6 +24,7 @@ enum Opcode: int
     case SessionTerminated = 0x75;
     case SubscriptionEnded = 0x76;
     case SessionEnded = 0x77;
+    case ServerGroup = 0x78;
     case Ok = 0x80;
     case Error = 0x81;
     case ResultEnd = 0xA2;

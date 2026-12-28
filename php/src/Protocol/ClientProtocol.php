@@ -41,7 +41,8 @@ use Mnemic\SessionState;
  * succeeded, the answer grammar of each request and the order answers arrive in, the session-state byte and whether
  * any answer since the last Connect or reset reported state, a refused ResetSession, which closes the connection,
  * Pongs matched to the oldest Ping's first 64 bytes, push routing by subscription identifier and the kind its MqlOk
- * named, schema levels that never fall below one read for the bound database, SessionTerminated and SessionEnded, the
+ * named, schema levels that never fall below one read for the bound database, the newest report of the server's group,
+ * SessionTerminated and SessionEnded, the
  * answers a server sends only to a session that asked for them, the Connect that goes again without what its server does
  * not know, and the faults that end a connection.
  */
@@ -75,6 +76,8 @@ final class ClientProtocol
     private ?string $serverVersion = null;
     private int $schemaLevel = 0;
     private int $schemaFloor = 0;
+    /** The newest report of its group the server that serves the session told. */
+    private ?ServerGroup $serverGroup = null;
     private SessionState $sessionState;
     private bool $sessionDirty = false;
     /** @var array<array-key, SubscriptionKind> */
@@ -132,6 +135,15 @@ final class ClientProtocol
     public function schemaLevel(): int
     {
         return $this->schemaLevel;
+    }
+
+    /**
+     * The newest report the server that serves the session told of its group, or null when it told of none: from the
+     * Connect-Ok, and from every ServerGroup after it.
+     */
+    public function serverGroup(): ?ServerGroup
+    {
+        return $this->serverGroup;
     }
 
     /** The session state the last terminal answer reported. */
@@ -591,6 +603,17 @@ final class ClientProtocol
                 $this->schemaLevel = $changed->schemaLevel;
                 $events[] = $changed;
                 return;
+            case Opcode::ServerGroup:
+                $report = ServerGroup::parse($body);
+                if (!$this->asked(Feature::ServerGroup)) {
+                    throw new ProtocolException('A ServerGroup arrived on a session that did not ask for it.');
+                }
+                // A report that is not newer breaks no rule, and says nothing.
+                if ($this->serverGroup === null || $this->serverGroup->instance !== $report->instance || $this->serverGroup->number < $report->number) {
+                    $this->serverGroup = $report;
+                    $events[] = $report;
+                }
+                return;
             case Opcode::SessionTerminated:
                 $this->endSession(SessionTerminated::parse($body), $events);
                 return;
@@ -678,7 +701,8 @@ final class ClientProtocol
         } elseif ($opcode !== Opcode::Ok) {
             throw new ProtocolException(\sprintf('A %s is answered with the opcode 0x%02x.', $request->kind->name, $opcode->value));
         } elseif ($request->kind === RequestKind::Connect) {
-            $this->connected($request, ConnectOk::parse($body), $events);
+            $asked = (($request->connect->features ?? 0) & Feature::ServerGroup->value) !== 0;
+            $this->connected($request, ConnectOk::parse($body, $asked), $events);
         } else {
             $this->reset($request, ResetOk::parse($body), $events);
         }
@@ -781,6 +805,7 @@ final class ClientProtocol
         $this->bound = !Text::isBlank($connect->dbName);
         $this->dbName = $connect->dbName;
         $this->serverVersion = $ok->serverVersion;
+        $this->serverGroup = $ok->serverGroup;
         $this->schemaLevel = $ok->schemaLevel;
         $this->schemaFloor = $again ? max($this->schemaFloor, $ok->schemaLevel) : $ok->schemaLevel;
         $events[] = $ok;

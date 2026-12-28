@@ -20,10 +20,15 @@ final readonly class ConnectOk implements Answer
         public int $schemaLevel,
         public int $protocolVersion,
         public string $serverVersion,
+        /** What the server tells of its group, or null when it tells of none. */
+        public ?ServerGroup $serverGroup = null,
     ) {}
 
-    /** Parse the body; one of another layout, another protocol version or a blank server version is malformed. */
-    public static function parse(string $body): self
+    /**
+     * Parse the body; one of another layout, another protocol version or a blank server version is malformed.
+     * `$withGroup`, whether its Connect asked for `ServerGroup`, decides whether a report may follow the version.
+     */
+    public static function parse(string $body, bool $withGroup = false): self
     {
         $reader = new Reader($body, 'A Connect-Ok');
         $requestId = $reader->u32('the request identifier');
@@ -36,11 +41,12 @@ final readonly class ConnectOk implements Answer
             throw $reader->malformed(\sprintf('it reports protocol version %d; this client speaks only version 1.', $version));
         }
         $serverVersion = $reader->textU16('the server version');
+        $serverGroup = $withGroup && $reader->remaining() > 0 ? ServerGroup::read($reader) : null;
         $reader->finish();
         if (Text::isBlank($serverVersion)) {
             throw $reader->malformed('the server version is empty or white space.');
         }
-        return new self($requestId, $schemaLevel, $version, $serverVersion);
+        return new self($requestId, $schemaLevel, $version, $serverVersion, $serverGroup);
     }
 
     public function requestId(): int

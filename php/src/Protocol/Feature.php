@@ -21,6 +21,11 @@ enum Feature: int
     /** A StatementAnnotations frame before the end of each answer whose values a server plugin set. */
     case StatementAnnotations = 0x08;
 
+    /** What the server knows of the servers that hold the same data, in the Connect-Ok and in ServerGroup frames. */
+    case ServerGroup = 0x10;
+    /** The server the client reached serves the session itself, since the client chose it. The answers stay as they are. */
+    case ServedHere = 0x20;
+
     /** Every feature the client reads. */
-    public const int READ = 0x0F;
+    public const int READ = 0x1F;
 }

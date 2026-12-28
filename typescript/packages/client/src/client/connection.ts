@@ -2,6 +2,7 @@
 // The public connection: the protocol core driven over a transport, with the heartbeat, backpressure and cancellation.
 import { MnemicConnectionError, MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
 import { PROTOCOL_VERSION, SessionState } from '../protocol/constants.ts';
+import type { ServerReport } from '../protocol/server-group.ts';
 import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
 import { foldCase } from '../protocol/fold.ts';
@@ -203,6 +204,8 @@ export interface ConnectionSettings {
   readonly tls: TlsOptions | null;
   /** The options' session parameters and the URL's, in the order a Connect gives them. */
   readonly sessionParameters: readonly SessionParameter[];
+  /** The features its `Connect` asks for (`Feature`). */
+  readonly features: number;
   readonly connectTimeout: number;
   readonly tlsTimeout: number;
   readonly authenticationTimeout: number;
@@ -256,6 +259,7 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     password,
     tls,
     sessionParameters,
+    features: FEATURES_READ,
     connectTimeout,
     tlsTimeout,
     authenticationTimeout,
@@ -343,7 +347,7 @@ export async function openConnection(settings: ConnectionSettings, signal?: Abor
         dbName: target.database,
         user: settings.user,
         password: settings.password,
-        features: FEATURES_READ,
+        features: settings.features,
         parameters: settings.sessionParameters,
       },
       combined,
@@ -397,6 +401,8 @@ export class Connection implements AsyncDisposable {
   /** The transaction or batch the connection runs, which another may not start beside. */
   #scope: object | null = null;
   readonly #readLoop: Promise<void>;
+  /** @internal Told of each report of the server's group that comes after the one its Connect-Ok brought. */
+  onServerReport: ((report: ServerReport) => void) | null = null;
 
   /** @internal Use `connect`. */
   constructor(transport: Transport, settings: ConnectionSettings, telemetry: Telemetry | null = null) {
@@ -455,6 +461,16 @@ export class Connection implements AsyncDisposable {
   /** Why the connection stopped, when the server or the stream stopped it. */
   get failure(): Error | null {
     return this.#failure;
+  }
+
+  /** @internal The newest report the server gave of its group on this connection, `null` when it told of none. */
+  get serverReport(): ServerReport | null {
+    return this.#core.serverReport;
+  }
+
+  /** @internal Settles once the connection has ended, whoever ended it; it never rejects. */
+  get ended(): Promise<void> {
+    return this.#readLoop;
   }
 
   /**
@@ -1220,8 +1236,10 @@ export class Connection implements AsyncDisposable {
           subscription?.end(event.error);
           break;
         }
-        case 'schemaChanged':
         case 'serverGroup':
+          this.onServerReport?.(event.report);
+          break;
+        case 'schemaChanged':
           break;
       }
     }

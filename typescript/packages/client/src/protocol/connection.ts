@@ -224,6 +224,11 @@ export class ProtocolConnection {
     return this.#features;
   }
 
+  /** The newest report the server gave of its group in this session, `null` when it told of none. */
+  get serverReport(): ServerReport | null {
+    return this.#report;
+  }
+
   /** The session-state byte of the last terminal answer, 0 after a successful Connect or ResetSession. */
   get sessionState(): number {
     return this.#sessionState;

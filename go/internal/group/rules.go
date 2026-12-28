@@ -635,7 +635,8 @@ func (r *Rules) off(s *Server) {
 }
 
 func (r *Rules) suspect(s *Server) {
-	s.state = Suspect
+	// Checked at once, also when its new watch was to wait.
+	s.state, s.due, s.step = Suspect, never, 0
 	r.closeWatch(s)
 	r.decide(Decision{Action: Probe, Server: s})
 }

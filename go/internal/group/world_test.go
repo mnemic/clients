@@ -688,6 +688,9 @@ func (w *world) hold() {
 		if (s.state == Down || s.state == Refused) && w.idle[s] != 0 && !r.single() {
 			w.Errorf("%s is %v and has %d idle connections", name(s), s.state, w.idle[s])
 		}
+		if s.state == Suspect && s.check == 0 && r.checkDue(s) > s.begun+w.options.Timers.CheckGap && !r.single() && !r.closed {
+			w.Errorf("%s is Suspect and is checked only at %v", name(s), r.checkDue(s))
+		}
 		if !has(s.ring(), s.at) {
 			w.Errorf("%s is reached at %v, which is none of its addresses %v", name(s), s.at, s.ring())
 		}

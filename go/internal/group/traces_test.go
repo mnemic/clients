@@ -217,9 +217,30 @@ func TestKitTraces(t *testing.T) {
 		played++
 		t.Run(trace.Name, func(t *testing.T) { play(t, trace, timers) })
 	}
-	if played < 109 {
-		t.Errorf("%d traces were played, fewer than the 109 of the kit this client was written to", played)
+	if played < 128 {
+		t.Errorf("%d traces were played, fewer than the 128 of the kit this client was written to", played)
 	}
+}
+
+// TestASuspectServerIsCheckedAtOnce plays what no trace of the kit holds: a server without a place for its watch works
+// on, and when a connection to it ends then, it is checked at once and not when its watch was to be opened again.
+func TestASuspectServerIsCheckedAtOnce(t *testing.T) {
+	var own trace
+	if err := json.Unmarshal([]byte(`{"given": ["a", "b"], "servers": ["a", "b"], "steps": [
+		{"at": 0, "start": true, "then": {"check": ["a", "b"]}},
+		{"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads", "staleReads"]}, "then": {"writable": "a"}},
+		{"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+		{"at": 2000, "failed": {"server": "a", "by": "watchEnded"}, "then": {"check": ["a"]}},
+		{"at": 2003, "failed": {"server": "a", "by": "connectBusy"}, "then": {"states": {"a": "Up"}, "check": []}},
+		{"at": 2503, "wait": true, "then": {"check": ["a"]}},
+		{"at": 2504, "failed": {"server": "a", "by": "connectBusy"}, "then": {"states": {"a": "Up"}, "check": []}},
+		{"at": 3100, "failed": {"server": "a", "by": "ended"}, "then": {"states": {"a": "Suspect"}, "check": ["a"], "probe": ["a"]}},
+		{"at": 3101, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}, "check": []}},
+		{"at": 3601, "wait": true, "then": {"check": ["a"]}}
+	]}`), &own); err != nil {
+		t.Fatal(err)
+	}
+	play(t, &own, DefaultTimers())
 }
 
 func play(t *testing.T, trace *trace, timers Timers) {

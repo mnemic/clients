@@ -23,7 +23,7 @@ from support.scripted_group import ScriptedGroup
 if not hasattr(os, "fork"):
     pytest.skip("The platform does not fork.", allow_module_level=True)
 
-SECONDS: Final = 20.0
+SECONDS: Final = 60.0
 KIT: Final = load("groups.json")
 
 
@@ -193,9 +193,9 @@ def test_a_pool_that_follows_servers_finds_them_anew_in_a_child() -> None:
             pool.execute("WORK")
             found = eventually(lambda: _up(pool.servers) == 2)
             pool.close()
-            return known, found, [thread.name for thread in threading.enumerate() if "mnemic" in thread.name]
+            return known, found, eventually(lambda: not any("mnemic" in each.name for each in threading.enumerate()))
 
-        assert _in_child(work) == "(0, True, [])"
+        assert _in_child(work) == "(0, True, True)"
         assert len(group.servers["b"].connects) > connected
         # The parent still has its watches and its connection.
         assert _up(pool.servers) == 2

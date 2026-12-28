@@ -372,6 +372,25 @@ export class GroupRules {
     this.#settle();
   }
 
+  /**
+   * The server refused what the `Connect` for `call` asks, such as a database it does not have, and neither the user nor the
+   * certificate. That says nothing of its health. The one that takes writes decides, while one that only reads may not have yet what was
+   * made a moment ago.
+   */
+  declined(now: number, route: Route, error: unknown, call: GroupCall): void {
+    this.advance(now);
+    const server = isNow(route.server);
+    if (this.alone || (!route.through && (call.onlyWritable || server === this.#writable))) {
+      this.#end(call, { code: 'opening', error });
+    } else if (!this.#didNotCarry(call, route, server)) {
+      call.declined ??= { error };
+      call.declinedBy.add(server);
+      call.failedOn.add(server);
+      this.#again(call);
+    }
+    this.#settle();
+  }
+
   /** A connection ended in use, or read that its session ended. */
   ended(now: number, of: GroupServer, error: unknown): void {
     this.advance(now);
@@ -1062,6 +1081,8 @@ export class GroupRules {
       this.#end(call, { code: 'opening', error: call.opening?.error ?? null });
     } else if (call.refusedUser !== null) {
       this.#end(call, { code: 'credentials', error: call.refusedUser.error });
+    } else if (call.declined !== null) {
+      this.#end(call, { code: 'opening', error: call.declined.error });
     } else if (this.#servers.some(({ state }) => state === 'Up')) {
       this.#end(call, { code: call.ask.reads === null ? 'NO_WRITABLE_SERVER' : 'NO_READABLE_SERVER' });
     } else {
@@ -1115,7 +1136,7 @@ export class GroupRules {
       return this.#carrying(call).includes(server);
     }
     if (server === this.#writable) {
-      return call.onlyWritable || call.ask.reads !== 'read-only';
+      return call.mayWrite;
     }
     return call.onlyWritable ? server.claims(this.#epoch) && this.#fitting(call).includes(server) : this.#serves(server, call);
   }
@@ -1131,9 +1152,12 @@ export class GroupRules {
     }
     const reads = call.ask.reads;
     const writer = writable === null || reads === 'read-only' ? [] : [writable];
-    const readers = this.#servers.filter((server) => this.#serves(server, call));
+    const readers = this.#servers.filter((server) => this.#serves(server, call) && !call.declinedBy.has(server));
     const fresh = readers.filter((server) => !failed(server));
     const freshWriter = writer.filter((server) => !failed(server));
+    if (reads === 'read-only' && call.declined !== null) {
+      return fresh.length > 0 ? fresh : writable !== null ? [writable] : readers;
+    }
     if (reads === 'prefer-writable') {
       return [freshWriter, fresh, writer, readers].find((servers) => servers.length > 0) ?? [];
     }
@@ -1149,7 +1173,7 @@ export class GroupRules {
 
   /** The servers that may carry a call on to the one that takes writes, which is named and out of this client's reach. */
   #carrying(call: GroupCall): GroupServer[] {
-    const named = this.#writable === null && (call.onlyWritable || call.ask.reads !== 'read-only') ? this.#namedWritable() : null;
+    const named = this.#writable === null && call.mayWrite ? this.#namedWritable() : null;
     if (named === null || (named.state !== 'Down' && named.state !== 'Refused')) {
       return [];
     }

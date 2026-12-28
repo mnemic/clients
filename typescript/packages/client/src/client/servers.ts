@@ -111,18 +111,6 @@ export function refusalOf(error: unknown): Exclude<Refusal, 'group'> | null {
   return cause instanceof Error && 'code' in cause && UNTRUSTED.test(String(cause.code)) ? 'certificate' : null;
 }
 
-/**
- * Whether an opening failed for the server's sake, so that another may do. A pool that is full does not, nor an error of the program,
- * nor a server that refuses what the Connect asks, such as a database it does not have: any other would refuse it too.
- */
-function saysSomethingOfTheServer(error: unknown): boolean {
-  return (
-    error instanceof MnemicConnectionError ||
-    (error instanceof MnemicError &&
-      (error.errorClass === 'Transient' || error.errorClass === 'ResourcePressure' || refusalOf(error) !== null))
-  );
-}
-
 /** A server's own connection, or the check that opens it. */
 interface Watch {
   server: GroupServer;
@@ -205,10 +193,16 @@ export class Servers {
           if (moved.signal.aborted) {
             continue;
           }
-          if (!saysSomethingOfTheServer(error)) {
+          const route: Route = { ...answer, check: null };
+          if (error instanceof MnemicError && refusalOf(error) === null) {
+            this.rules.declined(performance.now(), route, error, call);
+            this.carryOut();
+          } else if (error instanceof MnemicConnectionError || error instanceof MnemicError) {
+            this.#failed(route, error, call);
+          } else {
+            // A pool that is full, or an error of the program, which another server would not mend.
             throw error;
           }
-          this.#failed({ ...answer, check: null }, error, call);
           continue;
         }
         caller.moved = null;

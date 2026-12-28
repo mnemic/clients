@@ -7,6 +7,7 @@ import { MnemicNoServerError, Servers, type Given, type ServersHost } from '../.
 import { MnemicConnectionError, MnemicError } from '../../src/index.ts';
 import type { CallAsk } from '../../src/groups/group-server.ts';
 import type { GroupOptions } from '../../src/groups/rules.ts';
+import { GROUP_TIMERS } from '../../src/groups/timers.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import { GroupNetwork } from '../support/group-network.ts';
 import { sessionEnded } from '../support/server-frames.ts';
@@ -151,6 +152,43 @@ describe('the servers of a pool', () => {
     expect(error).toMatchObject({ code: 'DATABASE_NOT_FOUND' });
     expect(told).not.toContain('probe a');
     expect(servers.view()[0]).toMatchObject({ id: 'a', state: 'Up', takesWrites: true });
+    await servers.close();
+  });
+
+  it('take a read a reader refuses, without a word about the user, to the next one and last to the one that takes writes', async () => {
+    const network = new GroupNetwork('a', 'b', 'c');
+    network.machine('b').mood = 'without kit';
+    const { servers, find, told } = world(network, ['a', 'b', 'c']);
+    await find();
+    await settle();
+    for (let i = 0; i < 20; i++) {
+      expect(await find(READ)).toBe('c');
+      expect(await find({ ...READ, reads: 'nearest' })).not.toBe('b');
+    }
+    network.machine('c').mood = 'without kit';
+    expect(await find(READ)).toBe('a');
+    expect(told.filter((what) => what.startsWith('probe'))).toEqual([]);
+    expect(servers.view().map(({ state }) => state)).toEqual(['Up', 'Up', 'Up']);
+    await servers.close();
+  });
+
+  it('fail such a read with the first refusal when none takes writes in time', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.machine('b').mood = 'without kit';
+    const { servers, find } = world(network, ['a', 'b'], { timers: { ...GROUP_TIMERS, selectMs: 1_000 } });
+    await find();
+    network.writer = 'nobody';
+    network.epoch++;
+    network.machine('a').push();
+    network.machine('b').push();
+    network.machine('a').mood = 'without kit';
+    await settle();
+    const before = network.opened.length;
+    const failed = find(READ).catch((reason: unknown) => reason);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await failed).toMatchObject({ code: 'DATABASE_NOT_FOUND' });
+    // Each was asked once, though both stay up.
+    expect(network.opened.length - before).toBe(2);
     await servers.close();
   });
 

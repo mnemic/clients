@@ -128,6 +128,9 @@ export class GroupCall {
   startedAgain = false;
   /** The refusal of its user by a server that only reads, after which only the one that takes writes will do. */
   refusedUser: { readonly error: unknown } | null = null;
+  /** The servers that only read and refused what its `Connect` asks, each asked once, and what the first of them said. */
+  readonly declinedBy = new Set<GroupServer>();
+  declined: { readonly error: unknown } | null = null;
   /** What its last opening failed with. */
   opening: { readonly error: unknown } | null = null;
 
@@ -147,6 +150,11 @@ export class GroupCall {
   /** Whether it may go to the server that takes writes alone: it declares no read, or a server that only reads refused its user. */
   get onlyWritable(): boolean {
     return this.ask.reads === null || this.refusedUser !== null;
+  }
+
+  /** Whether it may go to the server that takes writes at all. */
+  get mayWrite(): boolean {
+    return this.onlyWritable || this.declined !== null || this.ask.reads !== 'read-only';
   }
 }
 

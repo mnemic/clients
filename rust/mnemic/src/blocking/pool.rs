@@ -18,14 +18,14 @@ use super::{Connection, Rows, Subscription};
 use crate::address::{Reads, ServerAddress};
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::groups::hub::{Hub, Leased, Signal, Stop, Transport, Want, Wire, closed};
+use crate::groups::hub::{Hub, Leased, Signal, Stop, Transport, Want, Wire, closed, stats_source};
 use crate::groups::work::{Begun, Done, Follow, Job, Runner, Settling, Tries, Verdict};
 use crate::known::{KnownServer, TransactionOutcome};
 use crate::outcome::Outcome;
 use crate::pool_state::PoolConfig;
 use crate::session::Witness;
 use crate::statement::{Statement, check_batch};
-use crate::telemetry::{PoolInfo, PoolStats, PoolStatsSource, Recording};
+use crate::telemetry::{PoolInfo, PoolStats, Recording};
 use crate::transaction::{Attempt, Isolation, Next, Sender, TransactionOptions};
 
 /// The result of a future of the blocking transport, which blocks where another would wait.
@@ -191,11 +191,16 @@ impl Runner for Threads {
 #[derive(Clone)]
 pub struct Pool {
     hub: Arc<Hub<Threads>>,
+    /// Shared by the clones alone, so that the metrics end with the last of them.
+    _handles: Arc<()>,
 }
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pool").field("name", &self.hub.config.name()).field("stats", &self.stats()).finish()
+        f.debug_struct("Pool")
+            .field("name", &self.hub.config.name())
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
     }
 }
 
@@ -216,13 +221,10 @@ impl Pool {
             server_port: config.config.port,
         };
         let telemetry = config.config.telemetry.clone();
-        let hub = Hub::new(config, transport, |weak| {
-            let weak = weak.clone();
-            let source: PoolStatsSource = Arc::new(move || weak.upgrade().map(|hub| hub.stats()));
-            telemetry.map(|t| t.pool(&info, source))
-        });
+        let handles = Arc::new(());
+        let hub = Hub::new(config, transport, |weak| telemetry.map(|t| t.pool(&info, stats_source(weak, &handles))));
         hub.start_keeper();
-        Ok(Self { hub })
+        Ok(Self { hub, _handles: handles })
     }
 
     /// The pool's connections now, those to every server together.

@@ -26,7 +26,7 @@ use crate::error::{CancelReason, Cancelled, Error, PoolExhausted, Result};
 use crate::known::{KnownServer, NoServer};
 use crate::pool_state::{Acquire, Grant, PoolConfig, PoolState};
 use crate::session::{CarryOut, Ending, Notice, Witness};
-use crate::telemetry::{PoolRecord, PoolStats};
+use crate::telemetry::{PoolRecord, PoolStats, PoolStatsSource};
 
 /// Wakes one waiter, now or as soon as it waits.
 pub(crate) trait Signal: Default + Send + Sync + 'static {
@@ -412,6 +412,16 @@ pub(crate) struct Hub<T: Transport> {
     /// Has the keeper panic once.
     #[cfg(test)]
     pub(crate) trips: AtomicBool,
+}
+
+/// What a pool's metrics read, for as long as one of `handles` or a connection is left. The keeper may hold the hub for a
+/// moment longer than they do.
+pub(crate) fn stats_source<T: Transport>(hub: &Weak<Hub<T>>, handles: &Arc<()>) -> PoolStatsSource {
+    let (hub, handles) = (hub.clone(), Arc::downgrade(handles));
+    Arc::new(move || {
+        let stats = hub.upgrade()?.stats();
+        (handles.strong_count() > 0 || stats.idle + stats.used + stats.opening > 0).then_some(stats)
+    })
 }
 
 impl<T: Transport> Drop for Hub<T> {
@@ -1676,5 +1686,22 @@ impl<T: Transport> Drop for Leased<T> {
             let leased = Self { hub: Arc::clone(&self.hub), seat: Some(seat) };
             self.hub.transport.give_back(leased.release());
         }
+    }
+}
+
+#[cfg(all(test, feature = "blocking"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pools_metrics_end_with_its_last_handle_whatever_the_keeper_holds() {
+        let pool = crate::blocking::Pool::new("tcp://app:secret@localhost:1/shop").unwrap();
+        let keeper = pool.hub().me.upgrade().unwrap();
+        let handles = Arc::new(());
+        let source = stats_source(&keeper.me, &handles);
+        pool.close();
+        assert!(source().is_some(), "a closed pool that is held is not gone");
+        drop(handles);
+        assert_eq!(source(), None);
     }
 }

@@ -56,6 +56,18 @@ pub trait PoolRecord: Send + Sync {
     fn lease_used(&self, held: Duration);
     /// A lease gave up waiting for a connection.
     fn lease_timed_out(&self);
+    /// A call waited this long until a server fitted it, without opening the connection, or until it failed as none was
+    /// `found`; `read` says that it was a declared read. A pool with one server in no group has none to choose, and tells
+    /// nothing.
+    fn server_waited(&self, waited: Duration, read: bool, found: bool) {
+        let _ = (waited, read, found);
+    }
+    /// A call went on at another server than its attempt before.
+    fn server_moved(&self) {}
+    /// Another server took over the writes.
+    fn writable_changed(&self) {}
+    /// A call failed without anybody knowing whether its transaction committed.
+    fn outcome_unknown(&self) {}
 }
 
 /// Reads a pool's connections, `None` once the pool is gone.

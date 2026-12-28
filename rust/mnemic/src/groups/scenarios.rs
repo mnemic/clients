@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use mnemic_kit::{Json, from_hex, int_of, str_of};
 
 use super::Timers;
+use super::hub::OpeningOver;
 use crate::Uuid;
 use crate::address::Reads;
 use crate::config::Config;
@@ -43,6 +44,8 @@ struct Server {
     /// The server a new connection to this address reaches, where that is another.
     leads: Mutex<Option<String>>,
     listeners: Mutex<Listeners>,
+    /// How many connections without a database it let in.
+    watches: AtomicUsize,
     received: Mutex<Vec<Received>>,
     arrivals: Mutex<HashMap<String, usize>>,
     sessions: AtomicUsize,
@@ -50,6 +53,8 @@ struct Server {
     /// The highest number of connections that were signing in at once.
     signing_in: AtomicUsize,
     most_signing_in: AtomicUsize,
+    /// Whether it reads and answers nothing any more.
+    silent: AtomicBool,
 }
 
 /// The servers of one scenario.
@@ -67,6 +72,8 @@ pub(super) struct Play {
     wrong: Mutex<Vec<String>>,
 }
 
+/// In place of a refusal, a `Connect` nobody answers.
+pub(super) const NO_ANSWER: &str = "(no answer)";
 /// A `ResetSession` among the statements of a connection.
 const RESET: &str = "(reset)";
 
@@ -151,12 +158,14 @@ impl Play {
                 tells: Mutex::new((fields.get("tells").filter(|t| !t.is_null()).cloned(), 0)),
                 leads: Mutex::new(fields.get("leadsTo").map(|to| str_of(to).to_owned())),
                 listeners: Mutex::default(),
+                watches: AtomicUsize::new(0),
                 received: Mutex::default(),
                 arrivals: Mutex::default(),
                 sessions: AtomicUsize::new(0),
                 open: AtomicUsize::new(0),
                 signing_in: AtomicUsize::new(0),
                 most_signing_in: AtomicUsize::new(0),
+                silent: AtomicBool::new(fields.get("silent").and_then(Json::as_bool).unwrap_or_default()),
             })
         });
         let servers: Vec<_> = servers.collect();
@@ -224,6 +233,20 @@ impl Play {
     /// How many connections with a database asked to sign in.
     pub(super) fn sessions(&self, letter: &str) -> usize {
         self.server(letter).sessions.load(Ordering::SeqCst)
+    }
+
+    /// How many connections without a database the server let in.
+    pub(super) fn watches(&self, letter: &str) -> usize {
+        self.server(letter).watches.load(Ordering::SeqCst)
+    }
+
+    /// Ends every connection a server let in, as one that stops does.
+    pub(super) fn end_connections(&self, letter: &str) {
+        for connection in std::mem::take(&mut *lock(&self.server(letter).listeners)) {
+            let mut connection = lock(&connection);
+            let _ = connection.write_all(&self.frame("SessionTerminated", 0));
+            let _ = connection.shutdown(Shutdown::Both);
+        }
     }
 
     /// The first words of the statements a server received.
@@ -349,7 +372,6 @@ impl Play {
                 }
             })
         };
-        let silent = server.fields.get("silent").and_then(Json::as_bool).unwrap_or_default();
         loop {
             let mut length = [0; 4];
             if reader.read_exact(&mut length).is_err() {
@@ -359,7 +381,7 @@ impl Play {
             if reader.read_exact(&mut body).is_err() {
                 break;
             }
-            if silent {
+            if server.silent.load(Ordering::SeqCst) {
                 continue;
             }
             if !matches!(body[0], 0x60 | 0x63 | 0xA0) {
@@ -433,6 +455,9 @@ impl Play {
                 None => refuses.clone(),
             })
         };
+        if refusal.as_ref().and_then(Json::as_str) == Some(NO_ANSWER) {
+            return;
+        }
         if let Some(name) = refusal.filter(|refusal| !refusal.is_null()) {
             session.write(&self.frame(str_of(&name), id));
             return;
@@ -452,6 +477,9 @@ impl Play {
         }
         session.write(&answer);
         listeners.push(Arc::clone(&session.out));
+        if database.is_empty() {
+            server.watches.fetch_add(1, Ordering::SeqCst);
+        }
         server.signing_in.fetch_sub(1, Ordering::SeqCst);
         if ends.is_some() {
             let _ = lock(&session.out).shutdown(Shutdown::Both);
@@ -497,6 +525,9 @@ impl Play {
             session.in_transaction.store(false, Ordering::SeqCst);
         }
         for entry in self.script(server, word).unwrap_or_default() {
+            if server.silent.load(Ordering::SeqCst) {
+                return;
+            }
             let written = match &entry {
                 Json::String(name) => match name.as_str() {
                     "(close)" => {
@@ -506,6 +537,10 @@ impl Play {
                     "(deaf)" => {
                         session.deaf.store(true, Ordering::SeqCst);
                         true
+                    }
+                    "(silent)" => {
+                        server.silent.store(true, Ordering::SeqCst);
+                        return;
                     }
                     name if name.contains("STATEMENT_DRAINED") && session.features.load(Ordering::SeqCst) & 1 == 0 => {
                         true
@@ -561,13 +596,19 @@ impl Play {
                 .or_else(|| text.strip_suffix('s').map(|n| n.parse::<u64>().unwrap() * 1000))
         };
         let least = server.fields.get("leastAgeMs").and_then(Json::as_u64).unwrap_or(1);
-        let settle = self.kit["times"]["settleMs"].as_u64().unwrap();
+        let settle = self.time("settleMs");
         *id == "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13"
             && age.trim() == "OPTION(AGE"
             && ms(given).is_some_and(|age| age >= least)
             && wait.is_none_or(|(word, waited)| {
                 word.trim() == ", WAIT" && ms(waited).is_some_and(|wait| wait <= settle.min(5000))
             })
+    }
+
+    /// A time of the scenario's client in milliseconds, the kit's unless the scenario has its own.
+    fn time(&self, name: &str) -> u64 {
+        let own = self.scenario.get("times").and_then(|times| times.get(name));
+        own.unwrap_or(&self.kit["times"][name]).as_u64().unwrap()
     }
 
     /// The configuration of the scenario's pool.
@@ -581,8 +622,8 @@ impl Play {
         for server in &self.servers {
             url = url.replace(&format!("{{{}}}", server.letter), &format!("127.0.0.1:{}", server.port));
         }
-        let ms = |name: &str| Duration::from_millis(self.kit["times"][name].as_u64().unwrap());
-        let whole = |name: &str| self.kit["times"][name].as_u64().unwrap();
+        let ms = |name: &str| Duration::from_millis(self.time(name));
+        let whole = |name: &str| self.time(name);
         let own_writes = self.scenario.get("ownWrites").and_then(Json::as_bool).unwrap_or(true);
         let config = Config::parse(&url)
             .unwrap()
@@ -600,6 +641,7 @@ impl Play {
             },
             liveness: ms("heartbeatMs"),
             silence: ms("pongMs"),
+            short_silence: ms("shortPongMs"),
             check: ms("checkMs"),
             sign_in: ms("signInMs"),
         };
@@ -658,7 +700,11 @@ pub(super) trait Client: Sized + Sync {
     }
     /// The same, which its caller cancels after a while.
     fn query_until(&self, statement: Statement, pause: Duration, cancel: Option<Duration>) -> Given;
-    fn transaction(&self, statements: &[String]) -> Given;
+    /// Runs the statements in a transaction function, which its caller cancels after a while.
+    fn transaction(&self, statements: &[String], cancel: Option<Duration>) -> Given {
+        self.transaction_with(TransactionOptions::default(), statements, cancel)
+    }
+    fn transaction_with(&self, options: TransactionOptions, statements: &[String], cancel: Option<Duration>) -> Given;
     /// A transaction function whose statements succeed and which then fails with this error.
     fn transaction_failing(&self, statements: &[&str], error: &(dyn Fn() -> Error + Sync)) -> Given;
     fn batch(&self, statements: &[&str]) -> Result<()>;
@@ -678,6 +724,8 @@ pub(super) trait Client: Sized + Sync {
     /// Has the pool's timers panic once.
     fn trip(&self);
     fn is_tripped(&self) -> bool;
+    /// Has `then` run once when the next opening for a call is over.
+    fn when_opening_is_over(&self, then: OpeningOver);
     /// Everything the pool shows of itself.
     fn shown(&self) -> String;
     /// Has this many calls run at once and says how each ended.
@@ -758,16 +806,21 @@ impl Client for Async {
         Given { error: None, rows, runs: 0 }
     }
 
-    fn transaction(&self, statements: &[String]) -> Given {
+    fn transaction_with(&self, options: TransactionOptions, statements: &[String], cancel: Option<Duration>) -> Given {
         let runs = Cell::new(0);
-        let ran =
-            self.0.block_on(self.1.transaction(TransactionOptions::default(), async |tx: &crate::Transaction<'_>| {
-                runs.set(runs.get() + 1);
-                for statement in statements {
-                    tx.execute(statement.as_str()).await?;
-                }
-                Ok::<_, Error>(runs.get())
-            }));
+        let run = self.1.transaction(options, async |tx: &crate::Transaction<'_>| {
+            runs.set(runs.get() + 1);
+            for statement in statements {
+                tx.execute(statement.as_str()).await?;
+            }
+            Ok::<_, Error>(runs.get())
+        });
+        let ran = self.0.block_on(async {
+            match cancel {
+                Some(after) => tokio::time::timeout(after, run).await.unwrap_or_else(|_| Err(cancelled())),
+                None => run.await,
+            }
+        });
         let runs = runs.get();
         if let Ok(value) = &ran {
             assert_eq!(*value, runs, "the value of another run");
@@ -836,6 +889,10 @@ impl Client for Async {
 
     fn is_tripped(&self) -> bool {
         self.1.hub().trips.load(Ordering::SeqCst)
+    }
+
+    fn when_opening_is_over(&self, then: OpeningOver) {
+        *lock(&self.1.hub().opening_over) = Some(then);
     }
 
     fn shown(&self) -> String {
@@ -929,9 +986,10 @@ impl Client for Blocking {
         given
     }
 
-    fn transaction(&self, statements: &[String]) -> Given {
+    fn transaction_with(&self, options: TransactionOptions, statements: &[String], cancel: Option<Duration>) -> Given {
         let mut runs = 0;
-        let ran = self.0.transaction(TransactionOptions::default(), |tx| {
+        let options = cancel.map_or(options, |after| options.with_timeout(after));
+        let ran = self.0.transaction(options, |tx| {
             runs += 1;
             for statement in statements {
                 tx.execute(statement.as_str())?;
@@ -995,6 +1053,10 @@ impl Client for Blocking {
 
     fn is_tripped(&self) -> bool {
         self.0.hub().trips.load(Ordering::SeqCst)
+    }
+
+    fn when_opening_is_over(&self, then: OpeningOver) {
+        *lock(&self.0.hub().opening_over) = Some(then);
     }
 
     fn shown(&self) -> String {
@@ -1119,7 +1181,7 @@ impl<C: Client> Steps<'_, C> {
                 None => client.query_until(statement, ms("pauseMs").unwrap_or_default(), ms("cancelAfterMs")),
             }
         } else if let Some(statements) = step.get("transaction") {
-            client.transaction(&texts(statements))
+            client.transaction(&texts(statements), ms("cancelAfterMs"))
         } else if let Some(statements) = step.get("lease") {
             client.on_a_lease(texts(statements).into_iter().map(Statement::new).collect());
             return (None, None);
@@ -1210,9 +1272,12 @@ impl<C: Client> Steps<'_, C> {
             }
             check("the server that takes writes", self.client.writable().into(), want);
         }
-        let within = step.get("withinMs").and_then(Json::as_u64).map(Duration::from_millis);
-        if let Some(within) = within.filter(|within| took > *within) {
+        let bound = |name: &str| step.get(name).and_then(Json::as_u64).map(Duration::from_millis);
+        if let Some(within) = bound("withinMs").filter(|within| took > *within) {
             lock(&self.wrong).push(format!("step {at}: it took {took:?} and not {within:?}"));
+        }
+        if let Some(least) = bound("atLeastMs").filter(|least| took < *least) {
+            lock(&self.wrong).push(format!("step {at}: it took {took:?} and not at least {least:?}"));
         }
     }
 }
@@ -1237,13 +1302,20 @@ fn play<C: Client>(kit: &Arc<Json>, scenario: &Json) -> Result<(), String> {
         }
         all
     };
-    for (letters, want) in scenario["then"]["received"].as_object().unwrap() {
+    let then = |name: &str| scenario["then"].get(name).and_then(Json::as_object).into_iter().flatten();
+    for (letters, want) in then("received") {
         let got = Json::from(received(letters).into_iter().map(|(word, _)| word).collect::<Vec<_>>());
         if got != *want {
             wrong.push(format!("{letters} received {got} and not {want}"));
         }
     }
-    for (letters, want) in scenario["then"].get("declared").and_then(Json::as_object).into_iter().flatten() {
+    for (letters, most) in then("atMost") {
+        let got = received(letters).len();
+        if got as u64 > most.as_u64().unwrap() {
+            wrong.push(format!("{letters} received {got} statements and not at most {most}"));
+        }
+    }
+    for (letters, want) in then("declared") {
         let got: Vec<_> = received(letters).into_iter().map(|(_, read)| read).collect();
         let bounds = |read: &Json| {
             let position = |read: &Json| read["minPosition"].as_i64().unwrap_or(-1);
@@ -1312,11 +1384,11 @@ fn play_all<C: Client>() {
     let kit = Arc::new(mnemic_kit::read("groups.json"));
     let only = std::env::var("SCENARIO").ok();
     let mut scenarios: Vec<Json> = kit["scenarios"].as_array().unwrap().clone();
-    assert_eq!(scenarios.len(), 64, "the scenarios of the kit");
+    assert_eq!(scenarios.len(), 82, "the scenarios of the kit");
     // A function that is given a connection without a transaction: this client offers none.
     scenarios.retain(|scenario| scenario["run"].as_array().unwrap().iter().all(|step| step.get("function").is_none()));
     let count = scenarios.len();
-    assert_eq!(count, 62, "every other scenario is for this client");
+    assert_eq!(count, 80, "every other scenario is for this client");
     let apart = std::env::var_os(APART).is_some();
     // The first scenario of a process that runs in an emulator pays for the translation of the code, which no time of the
     // kit allows for.

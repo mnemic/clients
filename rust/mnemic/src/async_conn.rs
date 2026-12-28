@@ -4,7 +4,6 @@
 //! the order it produced it and runs the timers, so the reader never waits for a write. Nothing in it blocks a
 //! thread.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
@@ -26,14 +25,12 @@ use crate::decode::Row;
 use crate::error::{ConnectionError, Error, RequestOutcome, Result};
 use crate::notification::Notification;
 use crate::outcome::Outcome;
+use crate::pool_state::Hold;
 use crate::session::{CarryOut, Session, Started, Terminal, Witness};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, Telemetry, leading_keyword};
 use crate::tls;
 use crate::transaction::Sender;
-
-/// What an answer or a subscription keeps alive until it ends, such as the pool lease it runs on.
-pub(crate) type Hold = Box<dyn Any + Send + Sync>;
 
 /// The socket under a connection. The system holds little of what was written and has not left from the first write on after
 /// `counts` was set: the connection counts its server's silence by then.
@@ -733,6 +730,7 @@ impl Connection {
             schema,
             outcome,
             count: 0,
+            handed_out: false,
             recording,
             hold,
         };
@@ -935,6 +933,8 @@ pub struct Rows {
     outcome: Option<Outcome>,
     count: u64,
     done: bool,
+    /// Whether the pool's call that made them returned them.
+    handed_out: bool,
     /// The first row, read before the rows were handed over.
     first: Option<Row>,
     recording: Recording,
@@ -982,6 +982,12 @@ impl Rows {
         Ok(())
     }
 
+    /// These rows, which their pool's call returns.
+    pub(crate) fn handed_out(mut self) -> Self {
+        self.handed_out = true;
+        self
+    }
+
     /// Reads every row left into the outcome.
     pub(crate) async fn into_outcome(mut self) -> Result<Outcome> {
         let mut read = Vec::new();
@@ -997,6 +1003,9 @@ impl Rows {
     fn finish(&mut self, error: Option<&Error>) {
         self.done = true;
         self.recording.end(error);
+        if let (true, Some(hold), Some(error)) = (self.handed_out, &self.hold, error) {
+            hold.failed(error);
+        }
         self.hold = None;
     }
 }

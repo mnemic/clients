@@ -49,9 +49,11 @@ pub(crate) enum End {
 /// What follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// It is sent again, or runs again.
+    /// It runs again after a conflict or for a lack of resources, a few times.
     Again,
-    /// The same, and the attempt does not count.
+    /// It is sent again, or runs again, since its server changed or went away, for as long as a change may take.
+    Changed,
+    /// The same, and nothing of the attempt was written.
     Uncounted,
     /// It is sent once more, to the server that takes writes, whose answer is final.
     OnWritable,
@@ -70,32 +72,34 @@ pub(crate) fn after(work: Work, end: End, rows: bool) -> Next {
     match (work, end) {
         (Work::Pinned, _) => Next::Fail,
         (Work::Transaction { .. }, End::NotWritten) => Next::Uncounted,
-        (Work::Transaction { .. }, End::NotRun) => Next::Again,
+        (Work::Transaction { .. }, End::NotRun) => Next::Changed,
         (_, End::NotWritten) => again_unless_rows(Next::Uncounted),
-        (_, End::NotRun) | (Work::DeclaredRead, End::Lost) => again_unless_rows(Next::Again),
+        (_, End::NotRun) | (Work::DeclaredRead, End::Lost) => again_unless_rows(Next::Changed),
         (Work::Statement, End::Lost) => Next::Unknown,
         (Work::Statement, End::Answered { class, told, .. }) => match told {
             Told::InDoubt => Next::Unknown,
-            Told::Nothing if class == Some(ErrorClass::Transient) => again_unless_rows(Next::Again),
+            Told::Nothing if class == Some(ErrorClass::Transient) => again_unless_rows(Next::Changed),
             Told::Nothing | Told::Unsaid => Next::Fail,
         },
         (Work::DeclaredRead, End::Answered { refused_user: true, .. }) => again_unless_rows(Next::OnWritable),
         (Work::DeclaredRead, End::Answered { class, told, .. }) => match class {
-            Some(ErrorClass::Transient) if told != Told::InDoubt => again_unless_rows(Next::Again),
+            Some(ErrorClass::Transient) if told != Told::InDoubt => again_unless_rows(Next::Changed),
             _ => Next::Fail,
         },
         (Work::Transaction { commit_written }, End::Lost) => {
             if commit_written {
                 Next::Settle
             } else {
-                Next::Again
+                Next::Changed
             }
         }
         (Work::Transaction { commit_written }, End::Answered { class, told, .. }) => {
             if told == Told::InDoubt || (told == Told::Unsaid && commit_written) {
                 Next::Settle
-            } else if keeps_its_server(class) || class == Some(ErrorClass::Transient) {
+            } else if keeps_its_server(class) {
                 Next::Again
+            } else if class == Some(ErrorClass::Transient) {
+                Next::Changed
             } else {
                 Next::Fail
             }
@@ -126,8 +130,8 @@ pub(crate) enum Asked<'a> {
 pub(crate) enum Settled {
     /// It returns the value its work returned.
     Return,
-    /// It runs its work again.
-    Again,
+    /// It runs its work again, as after a change of the server.
+    Changed,
     /// It asks again after a pause.
     Ask,
     /// It fails with an unknown outcome.
@@ -138,7 +142,7 @@ pub(crate) enum Settled {
 pub(crate) fn settled(asked: Asked<'_>) -> Settled {
     match asked {
         Asked::Word("committed") => Settled::Return,
-        Asked::Word("not-committed") => Settled::Again,
+        Asked::Word("not-committed") => Settled::Changed,
         Asked::Word("running") | Asked::Lost | Asked::Refused(Some(ErrorClass::Transient)) => Settled::Ask,
         Asked::Word(_) | Asked::Refused(_) | Asked::NotAnswered => Settled::Unknown,
     }

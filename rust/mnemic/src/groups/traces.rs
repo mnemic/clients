@@ -13,8 +13,10 @@ use mnemic_protocol::{ErrorClass, ListedServer, Position, ServerFlags, ServerRep
 use super::choosing::Answer;
 use super::sent_again::{Asked, End, Next, Settled, Told, Work, after, keeps_its_server, settled};
 use super::servers::Server;
-use super::{Ask, CallKey, Decision, Failure, Link, Options, Refusal, Rules, ServerKey, State, Time, Timers, Way};
+use super::{Ask, Attempts, CallKey, Decision, Failure, Left, Link, Options, Refusal, Rules};
+use super::{ServerKey, State, Timers, Way};
 use crate::address::{Reads, ServerAddress};
+use crate::transaction::RetryPolicy;
 
 const PORT: u16 = 5150;
 
@@ -76,7 +78,8 @@ struct Player<'a> {
     /// What was decided at this step.
     decisions: Vec<Decision>,
     asks: HashMap<CallKey, Ask>,
-    times: HashMap<CallKey, Time>,
+    /// What each call that has its connection, or whose attempt ended, left for the next attempt.
+    left: HashMap<CallKey, Left>,
     answers: HashMap<CallKey, Answer>,
 }
 
@@ -101,7 +104,7 @@ impl<'a> Player<'a> {
             checks: HashMap::new(),
             decisions: Vec::new(),
             asks: HashMap::new(),
-            times: HashMap::new(),
+            left: HashMap::new(),
             answers: HashMap::new(),
         };
         player.note_names();
@@ -127,7 +130,6 @@ impl<'a> Player<'a> {
             }
             self.decisions.push(decision);
         }
-        self.times.extend(self.rules.calls.iter().map(|call| (call.key, call.time())));
         self.note_names();
     }
 
@@ -231,21 +233,40 @@ impl<'a> Player<'a> {
             .get("draw")
             .and_then(Json::as_array)
             .map_or((0.0, 0.0), |draw| (draw[0].as_f64().expect("a draw"), draw[1].as_f64().expect("a draw")));
-        let before = fields.get("goesOnFrom").map(|call| self.times[&call.as_u64().expect("a call")]);
+        let before = fields.get("goesOnFrom").map(|call| &self.left[&call.as_u64().expect("a call")]);
+        let named = failed_on.iter().filter_map(|server| self.server(str_of(server)));
         Ask {
             reads: fields.get("reads").map_or(Reads::Writable, |reads| str_of(reads).parse().expect("reads")),
             staleness: fields.get("stalenessMs").map(|ms| u32::try_from(int_of(ms)).expect("a staleness")),
             database: fields.get("database").map_or("shop", str_of).to_owned(),
             after: fields.get("after").map(|after| str_of(after).parse::<Position>().expect("a position")),
-            failed_on: failed_on.iter().filter_map(|server| self.server(str_of(server))).collect(),
+            failed_on: before.map_or_else(|| named.collect(), |before| before.failed_on.clone()),
             draw,
-            writable_decides: false,
-            time: before,
+            writable_decides: before.is_some_and(|before| before.writable_decides),
+            attempts: before.map_or_else(Attempts::default, |before| before.attempts),
         }
     }
 
-    /// Plays one step's event, and returns the length of its pause, if it was one.
-    fn play(&mut self, now: u64, step: &Json) -> Option<f64> {
+    /// The attempt of a call ended on its server. Returns the whole milliseconds of the pause that follows.
+    fn ended(&mut self, now: u64, fields: &Json) -> Option<u64> {
+        let call = fields["call"].as_u64().expect("a call");
+        let (next, unit) = (next_of(str_of(&fields["next"])), fields["unit"].as_f64().expect("a unit"));
+        let attempts = fields.get("attempts").map_or(5, |n| u32::try_from(int_of(n)).expect("a number"));
+        let Some(Answer::Server { server, .. }) = self.answers.get(&call) else {
+            panic!("the call {call} has no server");
+        };
+        let left = self.left.get_mut(&call).expect("a call that has its connection");
+        // A conflict says nothing about the server that answered it.
+        if next != Next::Again && !left.failed_on.contains(server) {
+            left.failed_on.push(*server);
+        }
+        let conflicts = RetryPolicy::default().with_max_attempts(attempts);
+        let pause = self.rules.ended(now, &mut left.attempts, next, unit, conflicts);
+        pause.map(|pause| u64::try_from(pause.as_millis()).expect("a pause"))
+    }
+
+    /// Plays one step's event, and returns the length of the pause that follows, if it was the end of an attempt.
+    fn play(&mut self, now: u64, step: &Json) -> Option<u64> {
         let part = self.trace.get("random").and_then(Json::as_f64).unwrap_or(1.0);
         let field = |name: &str| step.get(name);
         let ms = |v: &Json| u64::try_from(int_of(v)).expect("a time");
@@ -283,12 +304,11 @@ impl<'a> Player<'a> {
             self.rules.choose(now, call, ask);
         } else if let Some(fields) = field("left") {
             let call = ms(&fields["call"]);
-            self.rules.leave(now, call);
-        } else if let Some(fields) = field("pause") {
-            self.rules.act(now);
-            let attempt = u32::try_from(int_of(&fields["attempt"])).expect("an attempt");
-            let unit = fields.get("unit").and_then(Json::as_f64).unwrap_or(0.0);
-            return Some(self.rules.pause(&self.ask(fields), attempt, unit));
+            if let Some(left) = self.rules.leave(now, call) {
+                self.left.insert(call, left);
+            }
+        } else if let Some(fields) = field("ended") {
+            return self.ended(now, fields);
         } else if let Some(fields) = field("position") {
             let database = str_of(&fields["database"]);
             if fields.get("lost").is_some() {
@@ -348,7 +368,7 @@ impl<'a> Player<'a> {
     }
 
     /// What the step decided and what the rules hold after it, in the members `then` has.
-    fn seen(&mut self, then: &Json, pause: Option<f64>) -> Json {
+    fn seen(&mut self, then: &Json, pause: Option<u64>) -> Json {
         self.collect();
         let decisions = std::mem::take(&mut self.decisions);
         let view = self.rules.view();
@@ -384,6 +404,9 @@ impl<'a> Player<'a> {
                 }),
                 "ping" => named(&|d| if let Decision::Ping { server, .. } = d { Some(name(*server)) } else { None }),
                 "probe" => named(&|d| if let Decision::Probe { server } = d { Some(name(*server)) } else { None }),
+                "probeShort" => {
+                    named(&|d| if let Decision::ProbeShort { server, .. } = d { Some(name(*server)) } else { None })
+                }
                 "close" => named(&|d| if let Decision::Close { server } = d { Some(name(*server)) } else { None }),
                 "closeThrough" => {
                     named(&|d| if let Decision::CloseThrough { server } = d { Some(name(*server)) } else { None })
@@ -445,6 +468,7 @@ fn shown(answer: &Answer, name: &dyn Fn(ServerKey) -> String) -> Json {
                 Refusal::Server(Failure::ConnectRefused) => "connectRefused",
                 Refusal::Server(Failure::ConnectBusy) => "connectBusy",
                 Refusal::Server(_) => "opening",
+                Refusal::LastAttempt => "last",
                 Refusal::PositionOfAnother => "after",
                 Refusal::Closed => "closed",
             }}),
@@ -543,7 +567,21 @@ fn every_trace_is_followed() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
-    assert_eq!(count, 129, "the traces of a client that has watches");
+    assert_eq!(count, 147, "the traces of a client that has watches");
+}
+
+/// What follows by the kit's word for it.
+fn next_of(word: &str) -> Next {
+    match word {
+        "again" => Next::Again,
+        "changed" => Next::Changed,
+        "uncounted" => Next::Uncounted,
+        "onWritable" => Next::OnWritable,
+        "settle" => Next::Settle,
+        "unknown" => Next::Unknown,
+        "fail" => Next::Fail,
+        other => panic!("next {other}"),
+    }
 }
 
 /// The values a member of a row stands for: its list, its one value, or every one when it is left out.
@@ -622,16 +660,7 @@ fn every_combination_of_what_is_sent_again_is_the_tables() {
                 let of = |row: &&Json| value.iter().all(|(member, value)| row_has(row, member, value));
                 let found: Vec<&Json> = rows.iter().filter(of).collect();
                 assert_eq!(found.len(), 1, "{value:?} is in {} rows", found.len());
-                let want = match str_of(&found[0]["next"]) {
-                    "again" => Next::Again,
-                    "uncounted" => Next::Uncounted,
-                    "onWritable" => Next::OnWritable,
-                    "settle" => Next::Settle,
-                    "unknown" => Next::Unknown,
-                    "fail" => Next::Fail,
-                    other => panic!("next {other}"),
-                };
-                assert_eq!(after(work, end, handed), want, "{value:?}");
+                assert_eq!(after(work, end, handed), next_of(str_of(&found[0]["next"])), "{value:?}");
                 tested.insert(rows.iter().position(|row| std::ptr::eq(row, found[0])));
             }
         }
@@ -650,7 +679,7 @@ fn a_lost_commit_is_settled_as_the_table_says() {
     for row in kit["settled"].as_array().expect("settled") {
         let want = match str_of(&row["next"]) {
             "return" => Settled::Return,
-            "again" => Settled::Again,
+            "changed" => Settled::Changed,
             "ask" => Settled::Ask,
             "unknown" => Settled::Unknown,
             other => panic!("next {other}"),

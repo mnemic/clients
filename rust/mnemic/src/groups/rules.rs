@@ -70,6 +70,8 @@ pub(crate) enum Decision {
     Ping { server: ServerKey, watch: u64 },
     /// Sends a Ping on every connection to the server that awaits an answer.
     Probe { server: ServerKey },
+    /// Sends a Ping on every such connection and on its watch, with the short time for a sign of life.
+    ProbeShort { server: ServerKey, watch: Option<u64> },
     /// Closes the server's idle connections. Leased ones close when they come back.
     Close { server: ServerKey },
     /// Closes the connections the server was to carry on to the one that takes writes.
@@ -95,6 +97,8 @@ pub(crate) struct Rules {
     pub(super) next_server: u32,
     /// The server a write goes to.
     pub(super) writable: Option<ServerKey>,
+    /// The last server a write went to, and in which epoch, until another took over from it.
+    pub(super) took_writes: Option<(ServerKey, i64)>,
     pub(super) highest_epoch: i64,
     pub(super) list: Vec<ListedServer>,
     pub(super) revision: Option<[u8; 16]>,
@@ -133,6 +137,7 @@ impl Rules {
             next_server: u32::try_from(servers.len()).unwrap_or(u32::MAX),
             servers,
             writable: None,
+            took_writes: None,
             highest_epoch: 0,
             list: Vec::new(),
             revision: None,
@@ -395,7 +400,7 @@ impl Rules {
     /// The call asks for a server. Its answer is the last [`Decision::Answer`] that names it.
     pub(crate) fn choose(&mut self, now: u64, key: CallKey, ask: Ask) {
         self.act(now);
-        let call = Call::new(key, ask, self.now + self.options.timers.select);
+        let call = Call::new(key, ask, self.now, self.now + self.options.timers.select);
         let deadline = call.deadline;
         self.calls.push(call);
         if self.closed {
@@ -589,7 +594,8 @@ impl Rules {
         let believed = self.writable.filter(|key| self.servers.iter().filter(claims).any(|s| s.key == *key));
         let first = || self.servers.iter().filter(claims).min_by_key(|s| s.claim_order).map(|s| s.key);
         self.writable = believed.or_else(first);
-        if self.writable.is_some() {
+        if let Some(writable) = self.writable {
+            self.took_writes = Some((writable, self.highest_epoch));
             for server in self.servers.iter_mut().filter(|s| s.carries) {
                 server.carries = false;
                 self.decisions.push(Decision::CloseThrough { server: server.key });

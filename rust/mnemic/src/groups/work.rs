@@ -20,10 +20,8 @@ use crate::known::TransactionOutcome;
 use crate::outcome::Outcome;
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, batch_name, batch_text, leading_keyword};
-use crate::transaction::{Backoff, Isolation, RetryPolicy};
+use crate::transaction::{Backoff, FailedRun, Isolation, RetryPolicy};
 
-/// How often a statement or a batch is sent at most.
-const ATTEMPTS: u32 = 5;
 /// The oldest transaction a server is asked about.
 const OLDEST: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a server waits for a transaction that runs still before it answers.
@@ -58,8 +56,12 @@ pub(crate) trait Runner: Transport {
         follows: bool,
         recording: Recording,
     ) -> impl Future<Output = Result<Done<Self>>> + Send;
-    /// Asks what became of a transaction.
-    fn ask(conn: &Self::Conn, statement: &Statement) -> impl Future<Output = Result<Outcome>> + Send;
+    /// Asks what became of a transaction; `None` when the whole answer did not come by `until`.
+    fn ask(
+        conn: &Self::Conn,
+        statement: &Statement,
+        until: Instant,
+    ) -> impl Future<Output = Option<Result<Outcome>>> + Send;
 }
 
 impl<'a> Job<'a> {
@@ -113,6 +115,8 @@ fn end_of(error: &Error, only_reads: bool) -> Option<End> {
             refused_user: only_reads && matches!(server.code(), "AUTHENTICATION_FAILED" | "INSUFFICIENT_PRIVILEGE"),
         },
         Error::Connection(_) | Error::Protocol(_) => lost(error.outcome()),
+        // The session may hold the transaction still.
+        Error::Batch(batch) if batch.rollback().is_some() => return None,
         // Until its COMMIT is written, nothing of a batch takes effect.
         Error::Batch(batch) => match end_of(batch.error(), only_reads)? {
             End::NotWritten if batch.step() == BatchStep::Begin => End::NotWritten,
@@ -146,6 +150,9 @@ impl Begun {
     }
 }
 
+/// What a server answered about a transaction: its word, the position and its reason.
+type Word = (String, Option<i64>, Option<String>);
+
 /// The question about a transaction, its age rounded up; without one when it is unknown or past a day.
 fn question(transaction: Uuid, age: Option<Duration>, wait: Option<Duration>) -> Statement {
     let mut options = Vec::new();
@@ -159,17 +166,6 @@ fn question(transaction: Uuid, age: Option<Duration>, wait: Option<Duration>) ->
     Statement::new(format!("SHOW TRANSACTION OUTCOME '{transaction}'{options}"))
 }
 
-/// What a transaction function does after an attempt that failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Follow {
-    /// It runs again, after a pause.
-    Again,
-    /// It asks what became of the transaction.
-    Settle,
-    /// It fails with the error that ended the attempt.
-    Fail,
-}
-
 /// What came of asking about a transaction function's `COMMIT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -178,112 +174,53 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
-/// The attempts in a row of which nothing was written, since their connections had ended before. The first is followed by the
-/// next at once. Then the pauses begin and grow, though the attempts do not count, for a server may end each session as it
-/// begins.
-pub(crate) struct Unwritten {
-    policy: RetryPolicy,
-    backoff: Backoff,
-    row: u32,
-}
-
-impl Unwritten {
-    pub(crate) fn new(policy: RetryPolicy) -> Self {
-        Self { policy, backoff: Backoff::new(policy), row: 0 }
-    }
-
-    /// Notes an attempt that ended, and returns which pause follows, 0 for none; `None` when something was written, whose
-    /// attempts have pauses of their own.
-    pub(crate) fn ended(&mut self, unwritten: bool) -> Option<u32> {
-        if !unwritten {
-            self.row = 0;
-            return None;
-        }
-        if self.row == 0 {
-            self.backoff = Backoff::new(self.policy);
-        }
-        self.row += 1;
-        Some(self.row - 1)
-    }
-}
-
-/// The attempts of one transaction function.
-pub(crate) struct Tries {
+/// The attempts of one transaction function of a pool.
+pub(crate) struct Tries<E> {
     pub(crate) want: Want,
     policy: RetryPolicy,
-    backoff: Backoff,
-    /// The attempts that count, the one that runs included.
-    pub(crate) attempt: u32,
-    unwritten: Unwritten,
-    /// Which pause follows an attempt of which nothing was written.
-    uncounted: Option<u32>,
+    /// What the last attempt failed with, as its caller is to see it.
+    last: Option<E>,
 }
 
-impl Tries {
+impl<E: From<Error>> Tries<E> {
     pub(crate) fn new(policy: RetryPolicy) -> Self {
-        let (backoff, unwritten) = (Backoff::new(policy), Unwritten::new(policy));
-        Self { want: Want::writes(), policy, backoff, attempt: 1, unwritten, uncounted: None }
+        Self { want: Want::writes(), policy, last: None }
     }
 
-    /// What follows the attempt that `error` decided, on this server; `commit_written` says that its `COMMIT` was written,
-    /// and `stops` that nothing runs it again whatever failed.
-    pub(crate) fn follow<T: Runner>(
+    /// What the function fails with, whose next attempt got no connection.
+    pub(crate) fn unleased(&mut self, error: Error) -> E {
+        self.last.take().filter(|_| self.want.ends_as_the_last).unwrap_or_else(|| E::from(error))
+    }
+
+    /// Waits before the next attempt after one that `next` follows, which ran on this server. Fails with what ended it when
+    /// there is no other.
+    pub(crate) async fn again<T: Runner>(
         &mut self,
-        leased: &Leased<T>,
-        error: &Error,
-        commit_written: bool,
-        stops: bool,
-    ) -> Follow {
-        let Some(end) = end_of(error, false) else {
-            return Follow::Fail;
+        hub: &Hub<T>,
+        server: Option<ServerKey>,
+        next: Next,
+        deciding: &Error,
+        error: E,
+    ) -> std::result::Result<(), E> {
+        let Some(pause) = hub.ended(&mut self.want, server, next, self.policy, deciding) else {
+            return Err(error);
         };
-        match sent_again::after(Work::Transaction { commit_written }, end, false) {
-            Next::Settle => Follow::Settle,
-            _ if stops || error.code() == Some("ROLLBACK_CLEANUP_FAILED") => Follow::Fail,
-            next @ (Next::Again | Next::Uncounted) => {
-                self.failed_on(leased, end);
-                self.again(next == Next::Again)
-            }
-            Next::OnWritable | Next::Unknown | Next::Fail => Follow::Fail,
-        }
-    }
-
-    fn failed_on<T: Runner>(&mut self, leased: &Leased<T>, end: End) {
-        failed_on(&mut self.want, leased, end);
-    }
-
-    /// Whether another attempt is left, which `counts` or not.
-    pub(crate) fn again(&mut self, counts: bool) -> Follow {
-        self.uncounted = self.unwritten.ended(!counts);
-        if counts {
-            // One of which nothing was written shares its time with those before it.
-            (self.want.time, self.want.sent) = (None, true);
-            if self.attempt >= self.policy.max_attempts() {
-                return Follow::Fail;
-            }
-            self.attempt += 1;
-        }
-        Follow::Again
-    }
-
-    /// Waits before the next attempt. The first pause is left out when another server that fits is known.
-    pub(crate) async fn pause<T: Runner>(&mut self, hub: &Hub<T>) {
-        let (first, pause) = match self.uncounted {
-            Some(0) => return,
-            Some(nth) => (nth == 1, self.unwritten.backoff.next_delay()),
-            None => (self.attempt == 2, self.backoff.next_delay()),
-        };
-        if !first || !hub.pause(&self.want, 1).is_zero() {
-            hub.rest(pause, &self.want).await;
-        }
+        self.last = Some(error);
+        hub.rest(pause, &self.want).await;
+        Ok(())
     }
 }
 
-/// Has the server of an attempt that ended go last, unless its error says nothing about the server.
-fn failed_on<T: Runner>(want: &mut Want, leased: &Leased<T>, end: End) {
-    let keeps = matches!(end, End::Answered { class, .. } if sent_again::keeps_its_server(class));
-    if let Some(server) = leased.server().filter(|server| !keeps && !want.failed_on.contains(server)) {
-        want.failed_on.push(server);
+/// What follows a transaction function's attempt that failed, in a pool that follows a group.
+pub(crate) fn next_run<T, E>(failed: &FailedRun<T, E>) -> Next {
+    let error = &failed.deciding;
+    let Some(end) = end_of(error, false) else {
+        return Next::Fail;
+    };
+    match sent_again::after(Work::Transaction { commit_written: failed.wrote_commit() }, end, false) {
+        Next::Settle => Next::Settle,
+        _ if failed.stops || error.code() == Some("ROLLBACK_CLEANUP_FAILED") => Next::Fail,
+        next => next,
     }
 }
 
@@ -393,11 +330,23 @@ impl<T: Runner> Hub<T> {
         leased
     }
 
+    /// Tells the pool's record of a call that failed.
+    pub(crate) fn measured<R, E: 'static>(&self, result: std::result::Result<R, E>) -> std::result::Result<R, E> {
+        if let Err(error) = &result {
+            self.failed(error);
+        }
+        result
+    }
+
     /// Runs a job, and again where the table says, on another server where one fits.
     pub(crate) async fn run(self: &Arc<Self>, job: Job<'_>, checked: Result<()>) -> Result<Done<T>> {
-        let (mut attempt, mut unwritten) = (1, Unwritten::new(RetryPolicy::default()));
-        let mut recording = self.record_job(&job);
-        let mut want = match checked.and_then(|()| self.want(&job)) {
+        let result = self.run_until_it_ends(&job, checked).await;
+        self.measured(result)
+    }
+
+    async fn run_until_it_ends(self: &Arc<Self>, job: &Job<'_>, checked: Result<()>) -> Result<Done<T>> {
+        let mut recording = self.record_job(job);
+        let mut want = match checked.and_then(|()| self.want(job)) {
             Ok(want) => want,
             Err(refused) => {
                 recording.end(Some(&refused));
@@ -431,32 +380,13 @@ impl<T: Runner> Hub<T> {
             let Some(end) = end.filter(|end| *end == End::NotWritten || !job.commits_itself()) else {
                 return Err(error);
             };
+            // Only a transaction function runs again after a conflict, so no statement waits for a pause.
             let next = sent_again::after(work, end, false);
-            match next {
-                Next::Again | Next::Uncounted | Next::OnWritable => {}
-                Next::Settle | Next::Unknown | Next::Fail => return Err(error),
-            }
-            let keeps = matches!(end, End::Answered { class, .. } if sent_again::keeps_its_server(class));
-            if let Some(server) = place.filter(|server| !keeps && !want.failed_on.contains(server)) {
-                want.failed_on.push(server);
-            }
-            want.writable_decides |= next == Next::OnWritable;
-            let pause = match unwritten.ended(next == Next::Uncounted).unwrap_or(attempt) {
-                0 => Duration::ZERO,
-                nth => self.pause(&want, nth),
-            };
-            if next != Next::Uncounted {
-                if attempt >= ATTEMPTS {
-                    return Err(error);
-                }
-                (want.time, want.sent) = (None, true);
-                attempt += 1;
-            }
-            if next != Next::OnWritable {
-                self.rest(pause, &want).await;
+            if self.ended(&mut want, place, next, RetryPolicy::default(), &error).is_none() {
+                return Err(error);
             }
             // A pool that closed meanwhile says so itself.
-            recording = self.record_job(&job);
+            recording = self.record_job(job);
         }
     }
 
@@ -479,10 +409,9 @@ impl<T: Runner> Hub<T> {
             return Verdict::Unknown;
         };
         let mut want = Want::writes();
-        want.sent = true;
+        (want.sent, want.attempts) = (true, self.until(deadline));
+        want.until = Some((deadline, self.config.settle_timeout));
         loop {
-            want.time = Some(self.time_until(deadline));
-            want.until = Some((deadline, self.config.settle_timeout));
             let Ok(leased) = self.lease(&mut want).await else {
                 return Verdict::Unknown;
             };
@@ -491,10 +420,11 @@ impl<T: Runner> Hub<T> {
             if age >= OLDEST {
                 return Verdict::Unknown;
             }
-            let left = deadline.saturating_duration_since(sent_at);
-            let asked = question(transaction, Some(age), Some(left)).with_timeout(left.max(Duration::from_millis(1)));
+            let asked = question(transaction, Some(age), Some(deadline.saturating_duration_since(sent_at)));
             let server = leased.server();
-            let answered = self.put(leased, &asked).await;
+            let Some(answered) = self.put(leased, &asked, deadline).await else {
+                return Verdict::Unknown;
+            };
             let (word, position) = match &answered {
                 Ok(Some((word, position, _))) => (Asked::Word(word), *position),
                 Ok(None) => (Asked::NotAnswered, None),
@@ -510,7 +440,7 @@ impl<T: Runner> Hub<T> {
                     self.settled(position, sent_at);
                     return Verdict::Committed;
                 }
-                Settled::Again => {
+                Settled::Changed => {
                     settling.armed = false;
                     return Verdict::NotCommitted;
                 }
@@ -528,30 +458,30 @@ impl<T: Runner> Hub<T> {
         }
     }
 
-    /// Puts the question to a server; `None` when it does not answer such questions. The answer is its word, the position
-    /// and its reason.
-    #[allow(clippy::type_complexity)]
-    async fn put(
-        &self,
-        leased: Leased<T>,
-        question: &Statement,
-    ) -> Result<Option<(String, Option<i64>, Option<String>)>> {
+    /// Puts the question to a server, and returns `None` when the settling time ends before the answer. The answer is the
+    /// server's word, the position and its reason, and `None` when it does not answer such questions.
+    async fn put(&self, leased: Leased<T>, question: &Statement, deadline: Instant) -> Option<Result<Option<Word>>> {
         let answers = |report: &mnemic_protocol::ServerReport| report.flags.contains(ServerFlags::ANSWERS_OUTCOMES);
         if leased.conn().report().is_some_and(|report| !answers(&report)) {
             leased.release().await;
-            return Ok(None);
+            return Some(Ok(None));
         }
         let asks = self.asks(&leased);
-        let answered = T::ask(leased.conn(), question).await;
+        let answered = T::ask(leased.conn(), question, deadline).await;
         drop(asks);
+        if answered.is_none() {
+            // Nobody waits for the answer any more, and giving the connection back would.
+            leased.conn().abort("the time to learn what became of a transaction is over");
+        }
         leased.release().await;
-        let outcome = answered?;
-        let Some(row) = outcome.rows().first() else {
-            return Err(Error::connection("the answer about a transaction has no row", RequestOutcome::Unknown));
-        };
-        let position = row.get::<Option<i64>>("Position").ok().flatten();
-        let reason = row.get::<Option<String>>("Reason").ok().flatten();
-        Ok(Some((row.get("Outcome")?, position, reason)))
+        Some(answered?.and_then(|outcome| {
+            let Some(row) = outcome.rows().first() else {
+                return Err(Error::connection("the answer about a transaction has no row", RequestOutcome::Unknown));
+            };
+            let position = row.get::<Option<i64>>("Position").ok().flatten();
+            let reason = row.get::<Option<String>>("Reason").ok().flatten();
+            Ok(Some((row.get("Outcome")?, position, reason)))
+        }))
     }
 
     /// The error of a call that could not learn what became of a transaction, `error` being what it failed with last.
@@ -571,41 +501,45 @@ impl<T: Runner> Hub<T> {
         let mut want = Want::writes();
         let mut backoff = Backoff::new(RetryPolicy::default());
         // A pool that was closed before the call says so itself; one that closes meanwhile leaves the outcome unknown.
-        let (open, mut asked_before) = (!self.is_closed(), false);
+        let open = !self.is_closed();
+        let mut last = None;
         let (word, position, reason) = loop {
             let mut recording = self.record_statement("SHOW TRANSACTION OUTCOME");
             let leased = match self.lease_for(&mut want, &mut recording, Ok(())).await {
                 Ok(leased) => leased,
-                Err(error) if asked_before || (open && self.is_closed()) => {
+                Err(error) if last.is_some() || (open && self.is_closed()) => {
                     return Err(self.unsettled(error, Some(transaction)));
                 }
                 Err(error) => return Err(error),
             };
-            asked_before = true;
             let server = leased.server();
             let age = age.and_then(|age| age.checked_add(asked_at.age())).filter(|age| *age < OLDEST);
-            let answered = self.put(leased, &question(transaction, age, None)).await;
-            recording.end(answered.as_ref().err());
+            let answered = self.put(leased, &question(transaction, age, None), deadline).await;
+            recording.end(answered.as_ref().and_then(|answered| answered.as_ref().err()));
+            let late = || Error::connection("no answer about the transaction came in time", RequestOutcome::Unknown);
             let error = match answered {
-                Ok(Some(answer)) => break answer,
-                Ok(None) => return Ok(TransactionOutcome::Unknown(None)),
-                Err(error) => error,
+                None => return Err(self.unsettled(last.unwrap_or_else(late), Some(transaction))),
+                Some(Ok(Some(answer))) => break answer,
+                Some(Ok(None)) => return Ok(TransactionOutcome::Unknown(None)),
+                Some(Err(error)) => error,
             };
             let asked = match end_of(&error, false) {
                 Some(End::Answered { class, .. }) => Asked::Refused(class),
                 Some(_) => Asked::Lost,
                 None => return Err(error),
             };
-            if sent_again::settled(asked) != Settled::Ask {
+            let over = Instant::now() >= deadline;
+            if !over && sent_again::settled(asked) != Settled::Ask {
                 return Err(error);
             }
             let pause = backoff.next_delay();
-            if Instant::now() + pause >= deadline {
+            if over || Instant::now() + pause >= deadline {
                 return Err(self.unsettled(error, Some(transaction)));
             }
+            last = Some(error);
             asked_last(&mut want, server);
             self.rest(pause, &want).await;
-            want.time = Some(self.time_until(deadline));
+            want.attempts = self.until(deadline);
         };
         let database = &self.config.config.database;
         Ok(match word.as_str() {
@@ -622,20 +556,6 @@ impl<T: Runner> Hub<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The first attempt of which nothing was written is followed by the next at once, and from the second in a row on the
-    /// pauses grow, in a transaction function too. An attempt that was written starts anew.
-    #[test]
-    fn attempts_of_which_nothing_was_written_pause_from_the_second_on() {
-        let policy = RetryPolicy::default();
-        let mut row = Unwritten::new(policy);
-        assert_eq!(row.ended(false), None, "an attempt that was written");
-        assert_eq!(row.ended(true), Some(0), "the first in a row");
-        assert_eq!(row.ended(true), Some(1), "the second");
-        assert_eq!(row.ended(true), Some(2), "the third");
-        assert_eq!(row.ended(false), None, "one that was written");
-        assert_eq!(row.ended(true), Some(0), "the first of another row");
-    }
 
     /// The first clock may stand still while the machine sleeps, and the second may be set back, so the age is the longer
     /// of the two, and rounded up.

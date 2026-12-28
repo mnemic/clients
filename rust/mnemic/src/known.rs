@@ -8,6 +8,7 @@ use std::time::Duration;
 use mnemic_protocol::{ErrorClass, Position};
 
 use crate::address::ServerAddress;
+use crate::error::Error;
 use crate::groups::{Failure, Refusal, ServerState as Known, ServerView};
 
 /// What a pool knows of whether a server answers (`server-groups.md#states`).
@@ -185,6 +186,8 @@ pub struct NoServer {
     pub(crate) servers: Vec<KnownServer>,
     /// Whether an attempt before sent something.
     pub(crate) sent: bool,
+    /// What ended the attempt before, the source of the error.
+    pub(crate) last: Option<Error>,
 }
 
 impl NoServer {
@@ -194,7 +197,7 @@ impl NoServer {
             Refusal::NoReadableServer => NoServerKind::NoReadableServer,
             Refusal::NoServerAnswered => NoServerKind::NoServerAnswered,
             Refusal::ServersNotOneGroup => NoServerKind::ServersNotOneGroup,
-            Refusal::Server(_) | Refusal::PositionOfAnother | Refusal::Closed => return None,
+            Refusal::Server(_) | Refusal::PositionOfAnother | Refusal::LastAttempt | Refusal::Closed => return None,
         })
     }
 

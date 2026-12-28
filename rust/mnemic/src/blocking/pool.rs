@@ -19,7 +19,8 @@ use crate::address::{Reads, ServerAddress};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::groups::hub::{Hub, Leased, Signal, Stop, Transport, Want, Wire, closed, stats_source};
-use crate::groups::work::{Begun, Done, Follow, Job, Runner, Settling, Tries, Verdict};
+use crate::groups::sent_again;
+use crate::groups::work::{Begun, Done, Job, Runner, Settling, Tries, Verdict, next_run};
 use crate::known::{KnownServer, TransactionOutcome};
 use crate::outcome::Outcome;
 use crate::pool_state::PoolConfig;
@@ -100,8 +101,8 @@ impl Wire for Connection {
         self.close().ok();
     }
 
-    fn probe(&self, awaiting: bool) {
-        self.inner().ask_whether_there(awaiting);
+    fn probe(&self, awaiting: bool, within: Option<Duration>) {
+        self.inner().ask_whether_there(awaiting, within);
     }
 
     async fn answers(&self, within: Duration) -> bool {
@@ -163,7 +164,7 @@ impl Runner for Threads {
                 if follows {
                     rows.read_first()?;
                 }
-                Ok(Done::Rows(rows))
+                Ok(Done::Rows(rows.handed_out()))
             }
             Job::Subscribe(statement) => {
                 conn.subscribe_recorded(statement, recording, Some(Box::new(leased))).map(Done::Subscription)
@@ -176,8 +177,8 @@ impl Runner for Threads {
         }
     }
 
-    async fn ask(conn: &Connection, statement: &Statement) -> Result<Outcome> {
-        conn.execute_recorded(statement, conn.inner().record(statement.text()), &Sender::Question)
+    async fn ask(conn: &Connection, statement: &Statement, until: Instant) -> Option<Result<Outcome>> {
+        conn.execute_until(statement, conn.inner().record(statement.text()), &Sender::Question, until)
     }
 }
 
@@ -322,17 +323,31 @@ impl Pool {
     /// class while the connection serves, and on a new lease when the connection ended before the `COMMIT` was
     /// written, a `SessionTerminated` that failed a statement or the `COMMIT` included, or after a retryable error.
     ///
-    /// With a server group it chooses the server that takes writes anew for each attempt. When the answer to the `COMMIT`
+    /// With a server group it chooses the server that takes writes anew for each attempt, and only those that ended in a
+    /// `Conflict` or a `ResourcePressure` count among the attempts. When the server changed or went away, `work` runs again
+    /// as soon as another takes writes, for up to [`Config::with_select_timeout`](crate::Config::with_select_timeout), and
+    /// then the call fails with what ended its last attempt, or with an [`Error::NoServer`] that has it as its source. With
+    /// one attempt allowed, `work` runs once whatever ended it. When the answer to the `COMMIT`
     /// is lost, it asks what became of the transaction for up to [`PoolConfig::with_settle_timeout`], returns what `work`
     /// returned when it committed and runs `work` again when it did not. A pool closed meanwhile
     /// leaves its outcome unknown.
-    pub fn transaction<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    pub fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
         F: FnMut(&Transaction<'_>) -> Result<T, E>,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
-        let hub = &self.hub;
+        let result = self.transact(options, work);
+        self.hub.measured(result)
+    }
+
+    fn transact<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    where
+        F: FnMut(&Transaction<'_>) -> Result<T, E>,
+        E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    {
+        let (hub, until) = (&self.hub, options.until());
         let mut tries = Tries::new(options.retry());
+        tries.want.until = until;
         let mut kept: Option<Leased<Threads>> = None;
         loop {
             let at = Begun::now();
@@ -342,53 +357,49 @@ impl Pool {
                 // The attempt's operation is its BEGIN TRANSACTION from before the lease, so one the pool leases no
                 // connection is an operation with the pool's failure (`conventions.md#telemetry`).
                 let mut begin = hub.record_statement(options.isolation().begin());
-                (now(hub.lease_for(&mut tries.want, &mut begin, Ok(())))?, Some(begin))
+                match now(hub.lease_for(&mut tries.want, &mut begin, Ok(()))) {
+                    Ok(leased) => (leased, Some(begin)),
+                    Err(error) => return Err(tries.unleased(error)),
+                }
             };
-            let follows = hub.follows();
-            let attempted = attempt(leased.conn(), options.isolation(), &mut work, begin, follows);
-            let failed = match attempted {
+            let (server, follows) = (leased.server(), hub.follows());
+            let attempted = attempt(leased.conn(), options.isolation(), &mut work, begin, (follows, until));
+            let mut failed = match attempted {
                 Attempt::Done(result) => {
                     now(leased.release());
                     return result;
                 }
                 Attempt::Failed(failed) => *failed,
             };
-            if !follows {
-                // A retryable error runs the function again on the same connection while it serves, and on a new lease once
-                // it ended; the end of the connection runs it again on a new lease.
-                let next = failed.next();
-                if next.here(leased.conn().is_open() && leased.conn().is_reusable()) {
-                    kept = Some(leased);
-                } else {
-                    now(leased.release());
-                }
-                if next == Next::Stop || tries.again(true) == Follow::Fail {
-                    return Err(failed.error);
-                }
-                now(tries.pause(hub));
-                continue;
+            // With one server alone every attempt counts. A retryable error runs the function again on the same connection
+            // while it serves, and on a new lease once it ended, as the end of the connection does.
+            let alone = failed.next();
+            let mut next = match alone {
+                _ if follows => next_run(&failed),
+                Next::Stop => sent_again::Next::Fail,
+                Next::Retry | Next::RetryElsewhere => sent_again::Next::Again,
+            };
+            let settling = Settling::new(hub, next == sent_again::Next::Settle);
+            if !follows && alone.here(leased.conn().is_open() && leased.conn().is_reusable()) {
+                kept = Some(leased);
+            } else {
+                now(leased.release());
             }
-            let wrote_commit = failed.wrote_commit();
-            let mut follow = tries.follow(&leased, &failed.deciding, wrote_commit, failed.stops);
-            let settling = Settling::new(hub, follow == Follow::Settle);
-            now(leased.release());
-            if follow == Follow::Settle {
-                let Some((value, transaction)) = failed.commit else {
+            if next == sent_again::Next::Settle {
+                let Some((value, transaction)) = failed.commit.take() else {
                     return Err(failed.error);
                 };
                 match now(hub.settle(settling, transaction, at)) {
                     Verdict::Committed => return Ok(value),
                     Verdict::Unknown => return Err(E::from(hub.unsettled(failed.deciding, transaction))),
-                    Verdict::NotCommitted => follow = tries.again(true),
-                }
-                if follow == Follow::Fail {
-                    return Err(E::from(failed.deciding.not_committed()));
+                    Verdict::NotCommitted => {
+                        failed.deciding = failed.deciding.not_committed();
+                        failed.error = E::from(failed.deciding.clone());
+                        next = sent_again::Next::Changed;
+                    }
                 }
             }
-            if follow == Follow::Fail {
-                return Err(failed.error);
-            }
-            now(tries.pause(hub));
+            now(tries.again(hub, server, next, &failed.deciding, failed.error))?;
         }
     }
 

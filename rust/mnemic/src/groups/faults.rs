@@ -8,14 +8,16 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use mnemic_kit::{Json, json};
+use mnemic_kit::{Json, json, str_of};
 
-use super::scenarios::{Async, Blocking, Client, Play, lock, outcome};
+use super::scenarios::{Async, Blocking, Client, NO_ANSWER, Play, lock, outcome};
 use crate::address::Reads;
 use crate::error::Error;
 use crate::known::TransactionOutcome;
 use crate::pool_state::PoolConfig;
 use crate::statement::Statement;
+use crate::telemetry::{Operation, OperationRecord, PoolInfo, PoolRecord, PoolStatsSource, Telemetry};
+use crate::transaction::{RetryPolicy, TransactionOptions};
 use crate::{ErrorClass, ServerError, Uuid};
 
 const MIB: usize = 1024 * 1024;
@@ -82,11 +84,25 @@ in_both! {
     a_server_that_takes_no_byte_is_found_out
     a_pause_ends_with_the_pool
     a_function_whose_pool_closes_says_so
+    an_opening_the_pool_ends_is_no_failure
+    a_question_ends_with_its_time
+    a_batch_that_may_still_be_open_is_not_sent_again
+    a_call_that_finds_no_server_names_what_ended_its_attempt
+    a_transaction_function_ends_with_its_time
+    a_function_that_may_run_once_never_runs_again
+    a_pool_tells_what_its_calls_meet
 }
 
 pub(super) fn started(scenario: &Json) -> Arc<Play> {
-    Play::new(Arc::new(mnemic_kit::read("groups.json")), scenario.clone())
+    let mut kit = mnemic_kit::read("groups.json");
+    // The byte after the request's id says that the session holds a transaction.
+    let frame = str_of(&kit["frames"]["Transient/BUSY, nothing in doubt"]).to_owned();
+    kit["frames"][BUSY_INSIDE] = format!("{}01{}", &frame[..18], &frame[20..]).into();
+    Play::new(Arc::new(kit), scenario.clone())
 }
+
+/// A refusal of a statement whose transaction is still there.
+const BUSY_INSIDE: &str = "Transient/BUSY, in the transaction";
 
 pub(super) fn writes() -> Json {
     json!({"epoch": 7, "flags": ["writes", "reads", "staleReads", "outcomes"]})
@@ -110,21 +126,27 @@ pub(super) fn until(what: &str, holds: impl Fn() -> bool) {
 }
 
 /// A function that fails with an error of another server runs again as its class says, since that failure ends the attempt
-/// (`conventions.md#retrying-transactions`): each run is rolled back before the next, and none commits.
+/// (`conventions.md#retrying-transactions`): each run is rolled back before the next, and none commits. Five attempts are
+/// for a conflict, and a change has its time.
 fn a_failure_from_elsewhere_saves_nothing_twice<C: Client>() {
     let elsewhere = [
-        (ErrorClass::Transient, "BUSY", 5),
-        (ErrorClass::Conflict, "WRITE_CONFLICT", 5),
-        (ErrorClass::User, "INVALID_STATEMENT", 1),
+        (ErrorClass::Transient, "BUSY", None),
+        (ErrorClass::Conflict, "WRITE_CONFLICT", Some(5)),
+        (ErrorClass::User, "INVALID_STATEMENT", Some(1)),
     ];
     for (class, code, runs) in elsewhere {
         let play = started(&json!({"url": "tcp://app:secret@{a}/shop", "servers": {"a": {"tells": writes()}}}));
         let client = C::open(play.config());
+        let began = Instant::now();
         let given = client
             .transaction_failing(&["WORK"], &|| Error::Server(ServerError::new(class, code, "another server's", None)));
-        assert_eq!((given.runs, outcome(given.error.as_ref())), (runs, format!("{}/{code}", class.as_str())));
+        assert_eq!(outcome(given.error.as_ref()), format!("{}/{code}", class.as_str()));
+        match runs {
+            Some(runs) => assert_eq!(given.runs, runs, "{code}"),
+            None => assert!(began.elapsed() >= Duration::from_secs(2) && given.runs > 1, "{} runs", given.runs),
+        }
         client.close();
-        assert_eq!(play.statements(), ["BEGIN", "WORK", "ROLLBACK"].repeat(runs), "{code}");
+        assert_eq!(play.statements(), ["BEGIN", "WORK", "ROLLBACK"].repeat(given.runs), "{code}");
     }
 }
 
@@ -248,7 +270,7 @@ fn a_commit_asked_about_when_the_pool_closes_stays_unknown<C: Client>() {
         }));
         let client = C::open(play.config());
         let (given, took) = std::thread::scope(|scope| {
-            let call = scope.spawn(|| client.transaction(&["WORK".to_owned()]));
+            let call = scope.spawn(|| client.transaction(&["WORK".to_owned()], None));
             until("the question arrives", || play.received("a").iter().any(|word| word == "SHOW"));
             let began = Instant::now();
             client.start_close();
@@ -623,9 +645,9 @@ fn a_write_behind_a_commit_of_the_functions_own_is_never_forgotten<C: Client>() 
         }
     }));
     let client = C::open(play.config());
-    client.transaction(&["COMMIT".into()]);
+    client.transaction(&["COMMIT".into()], None);
     assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
-    client.transaction(&["COMMIT".into(), "WORK".into()]);
+    client.transaction(&["COMMIT".into(), "WORK".into()], None);
     assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
     client.close();
     assert_eq!(play.declared("b"), [Some((5000, 7)), Some((0, -1))]);
@@ -749,11 +771,259 @@ fn a_function_whose_pool_closes_says_so<C: Client>() {
     }));
     let client = C::open(play.config());
     std::thread::scope(|scope| {
-        let call = scope.spawn(|| client.transaction(&["WORK".into()]));
+        let call = scope.spawn(|| client.transaction(&["WORK".into()], None));
         until("the function runs", || play.received("a").iter().any(|word| word == "WORK"));
         client.start_close();
         let given = call.join().unwrap();
         assert_eq!((given.runs, outcome(given.error.as_ref()).as_str()), (1, "refused: the pool is closed"));
     });
+    client.close();
+}
+
+/// The pool ends the opening of a call as its server becomes `Suspect`, and the server is `Up` again before the call goes on
+/// (`server-groups.md#events`). Whatever came of the opening, the call takes no notice of it: it opens another connection to
+/// the same server, and nobody is held to have failed.
+fn an_opening_the_pool_ends_is_no_failure<C: Client>() {
+    for first in [Some(NO_ANSWER), Some("User/AUTHENTICATION_FAILED"), Some("Transient/BUSY"), None] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "servers": {"a": {"tells": writes(), "refuses": {"session": [null, first, null]}}}
+        }));
+        let client = C::open(play.config());
+        // The client watches the server from then on, and the next call needs a connection of its own.
+        let held = client.hold();
+        until("the first watch", || play.watches("a") == 1 && client.writable().is_some());
+        let ends = Arc::clone(&play);
+        client.when_opening_is_over(Box::new(move |all_up| {
+            if first != Some(NO_ANSWER) {
+                ends.end_connections("a");
+            }
+            until("the server is up again", || ends.watches("a") > 1 && all_up());
+        }));
+        let given = std::thread::scope(|scope| {
+            let call = scope.spawn(|| client.execute(Statement::new("WORK"), None));
+            if first == Some(NO_ANSWER) {
+                until("the call opens a connection", || play.sessions("a") == 2);
+                play.end_connections("a");
+            }
+            call.join().unwrap()
+        });
+        assert_eq!(outcome(given.error.as_ref()), "success", "{first:?}: {:?}", given.error);
+        assert_eq!((play.sessions("a"), play.received("a")), (3, vec!["WORK".to_owned()]), "{first:?}");
+        client.give_back(held);
+        client.close();
+        assert!(play.is_quiet(), "{first:?}: a connection is open after the pool closed");
+    }
+}
+
+/// The settling time alone bounds the questions about a `COMMIT`, also while an answer is on its way or when that answer is
+/// an error (`server-groups.md#a-lost-commit`).
+fn a_question_ends_with_its_time<C: Client>() {
+    let asked: Uuid = "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13".parse().unwrap();
+    for answer in [json!([]), json!(["Transient/BUSY, nothing in doubt"]), json!([{"waitMs": 10000}, "running"])] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "asksItself": true,
+            "servers": {"a": {"tells": writes(), "answers": {"COMMIT": ["(close)"], "SHOW": answer}}}
+        }));
+        let client = C::open(play.config());
+        let (settle, late) = (Duration::from_secs(3), Duration::from_secs(8));
+        let began = Instant::now();
+        let given = client.transaction(&["WORK".to_owned()], None);
+        let took = began.elapsed();
+        assert!(names(given.error.as_ref().unwrap(), Some(asked), false), "{answer}: {:?}", given.error);
+        assert_eq!(given.runs, 1);
+        assert!(took + Duration::from_secs(1) > settle, "{answer}: it gave up after {took:?}");
+        let began = Instant::now();
+        let error = client.outcome_of(asked, None).expect_err("nobody answered");
+        let again = began.elapsed();
+        assert!(names(&error, Some(asked), false), "{answer}: {error:?}");
+        assert!(again + Duration::from_secs(1) > settle, "{answer}: it gave up after {again:?}");
+        if answer.to_string().contains("10000") {
+            assert!(took < late && again < late, "it waited for the answer: {took:?}, {again:?}");
+        }
+        client.close();
+    }
+}
+
+/// When its `ROLLBACK` is answered with an error, the session may hold the transaction still, so nothing runs again.
+fn a_batch_that_may_still_be_open_is_not_sent_again<C: Client>() {
+    let refused = json!(["User/INVALID_STATEMENT, nothing in doubt"]);
+    for (rollback, times) in [(json!(["(close)"]), 2), (refused, 1)] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "servers": {"a": {
+                "tells": writes(),
+                "answers": {"WORK": [[BUSY_INSIDE], ["done"]], "ROLLBACK": rollback}
+            }}
+        }));
+        let client = C::open(play.config());
+        let ran = client.batch(&["WORK"]);
+        client.close();
+        assert_eq!(play.received("a").iter().filter(|word| *word == "WORK").count(), times, "{rollback}");
+        if times == 2 {
+            assert!(ran.is_ok(), "{ran:?}");
+            continue;
+        }
+        let Err(Error::Batch(batch)) = ran else {
+            panic!("the batch stopped at its statement: {ran:?}");
+        };
+        assert_eq!(batch.error().code(), Some("BUSY"));
+        assert_eq!(batch.rollback().and_then(Error::code), Some("INVALID_STATEMENT"));
+    }
+}
+
+/// The failure of the last attempt can be reached from the error that says that no server fits.
+fn a_call_that_finds_no_server_names_what_ended_its_attempt<C: Client>() {
+    let refuses = json!([{"push": {"epoch": 8, "flags": ["reads"]}}, "Transient/BUSY, nothing in doubt"]);
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "servers": {"a": {"tells": writes(), "answers": {"WORK": refuses}}}
+    }));
+    let client = C::open(play.config());
+    let error = client.execute(Statement::new("WORK"), None).error.expect("no server takes writes");
+    let cause = std::error::Error::source(&error).and_then(|cause| cause.downcast_ref::<Error>());
+    assert_eq!((outcome(Some(&error)).as_str(), outcome(cause).as_str()), ("NO_WRITABLE_SERVER", "Transient/BUSY"));
+    client.close();
+}
+
+/// A limit on the whole call ends a statement of the function and the wait for the next attempt, and never a `COMMIT`.
+fn a_transaction_function_ends_with_its_time<C: Client>() {
+    let cases = [
+        // As a statement is that is given up after a time of its own and never answered.
+        (json!({"WORK": []}), "connection"),
+        (json!({"WORK": ["Transient/BUSY, nothing in doubt"]}), "cancelled"),
+        (json!({"COMMIT": [{"waitMs": 700}, "done, no transaction"]}), "success"),
+    ];
+    for (answers, want) in cases {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop", "servers": {"a": {"tells": writes(), "answers": answers}}
+        }));
+        let client = C::open(play.config());
+        let options = TransactionOptions::default().with_timeout(Duration::from_millis(400));
+        let began = Instant::now();
+        let given = client.transaction_with(options, &["WORK".to_owned()], None);
+        let took = began.elapsed();
+        assert_eq!(outcome(given.error.as_ref()), want, "{answers}");
+        assert!(given.runs >= 1 && took > Duration::from_millis(350), "{answers}: {} runs in {took:?}", given.runs);
+        client.close();
+    }
+}
+
+/// With a number of attempts of 1, a function that ran never runs again, whatever ended it.
+fn a_function_that_may_run_once_never_runs_again<C: Client>() {
+    for code in ["Transient/BUSY", "Conflict/WRITE_CONFLICT"] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "servers": {"a": {"tells": writes(), "answers": {"WORK": [format!("{code}, nothing in doubt")]}}}
+        }));
+        let client = C::open(play.config());
+        let options = TransactionOptions::default().with_retry(RetryPolicy::default().with_max_attempts(1));
+        let given = client.transaction_with(options, &["WORK".to_owned()], None);
+        assert_eq!((given.runs, outcome(given.error.as_ref()).as_str()), (1, code));
+        client.close();
+    }
+}
+
+/// What a pool told of its calls and its servers.
+#[derive(Clone, Default)]
+struct Told(Arc<Mutex<Vec<String>>>);
+
+impl Told {
+    fn push(&self, what: &str) {
+        lock(&self.0).push(what.to_owned());
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.0))
+    }
+}
+
+impl Telemetry for Told {
+    fn operation(&self, _: &Operation<'_>) -> Box<dyn OperationRecord> {
+        Box::new(self.clone())
+    }
+
+    fn pool(&self, _: &PoolInfo, _: PoolStatsSource) -> Box<dyn PoolRecord> {
+        Box::new(self.clone())
+    }
+}
+
+impl OperationRecord for Told {
+    fn end(self: Box<Self>, _: Option<&Error>) {}
+}
+
+impl PoolRecord for Told {
+    fn connection_created(&self, _: Duration) {}
+    fn lease_waited(&self, _: Duration) {}
+    fn lease_used(&self, _: Duration) {}
+    fn lease_timed_out(&self) {}
+    fn server_waited(&self, waited: Duration, read: bool, found: bool) {
+        assert!(found || waited >= Duration::from_secs(2), "none was found after {waited:?}");
+        self.push(&format!("{} {}", if read { "read" } else { "write" }, if found { "found" } else { "found none" }));
+    }
+    fn server_moved(&self) {
+        self.push("moved");
+    }
+    fn writable_changed(&self) {
+        self.push("another takes writes");
+    }
+    fn outcome_unknown(&self) {
+        self.push("unknown");
+    }
+}
+
+/// The measures `mnemic.client.*` (`conventions.md#telemetry`): the wait of each attempt for a server, the moves to another,
+/// the takeovers, and the calls of unknown outcome, those among them whose rows broke off after the first was handed out.
+fn a_pool_tells_what_its_calls_meet<C: Client>() {
+    let takeover = json!([
+        {"change": {"b": {"epoch": 8, "flags": ["writes", "reads", "staleReads"]}}},
+        {"push": {"epoch": 8, "flags": ["reads", "staleReads"], "writable": "b"}},
+        "Transient/BUSY, nothing in doubt"
+    ]);
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a},{b}/shop",
+        "servers": {
+            "a": {"tells": writes(), "answers": {"WORK": takeover}},
+            "b": {"tells": only_reads(), "answers": {
+                "WORK": [["done"], ["(close)"]],
+                "MORE": ["schema", "row", {"waitMs": 50}, "(close)"],
+                "LAST": ["schema", "row", {"waitMs": 50}, "(close)"]
+            }}
+        }
+    }));
+    let told = Told::default();
+    let mut config = play.config();
+    config.config = config.config.with_telemetry(told.clone());
+    let client = C::open(config);
+    let run = |text: &str| outcome(client.execute(Statement::new(text), None).error.as_ref());
+    assert_eq!(run("WORK"), "success");
+    let mut first = told.take();
+    first.sort();
+    assert_eq!(first, ["another takes writes", "moved", "write found", "write found"]);
+    assert_eq!(run("WORK"), "unknown");
+    assert_eq!(told.take(), ["write found", "unknown"]);
+    let read = client.query(stale("ROWS"), Duration::ZERO);
+    assert_eq!((outcome(read.error.as_ref()).as_str(), told.take()), ("success", vec!["read found".to_owned()]));
+    for text in ["MORE", "LAST"] {
+        let given = client.query(Statement::new(text), Duration::ZERO);
+        assert_eq!((outcome(given.error.as_ref()).as_str(), given.rows), ("unknown", 1), "{text}");
+        assert_eq!(told.take(), ["write found", "unknown"], "{text}");
+    }
+    play.change(&json!({"b": {"epoch": 8, "flags": ["reads"]}}));
+    until("the client knows of no server that takes writes", || client.writable().is_none());
+    assert_eq!(run("WORK"), "NO_WRITABLE_SERVER");
+    assert_eq!(told.take(), ["write found none"]);
+    client.close();
+    // With one server in no group there is none to choose.
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "servers": {"a": {"answers": {"WORK": ["done"]}}}
+    }));
+    let mut config = play.config();
+    config.config = config.config.with_telemetry(told.clone());
+    let client = C::open(config);
+    assert_eq!(outcome(client.execute(Statement::new("WORK"), None).error.as_ref()), "success");
+    assert_eq!(told.take(), Vec::<String>::new());
     client.close();
 }

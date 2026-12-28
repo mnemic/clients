@@ -26,6 +26,14 @@ What a call holds is held by a guard: its place in the rules, its ticket in a fu
 
 A connection whose reading or writing task ends before the connection does, by a panic or because its runtime was shut down, counts as lost, so no call waits for an answer that cannot come.
 
+### What ended an attempt says how its call goes on
+
+`sent_again.rs` turns each failure into one of three words: *again* after a conflict, *changed* when the server changed or went away, and *uncounted* when nothing was written. The rules keep a count and a time for each (`Attempts` in `choosing.rs`), so that five attempts bound conflicts and 15 s bound a change, and the traces play both. `work.rs` knows neither number.
+
+- **An opening the pool ends itself is no failure.** A server that turns `Suspect` has the openings to it ended, and what comes of one afterwards, an error or a connection, counts neither for its call nor for the server. An error that arrived in that moment would otherwise fail a call whose server was `Up` again before the call went on.
+- **A `ROLLBACK` lost with its connection is a fact of the connection, and one answered with an error is a fact of the server.** Only the second stops a transaction function. A batch keeps it beside its own failure, since it reports one `BatchError`, and is not sent again then.
+- **A row that is handed out ends the question of whose failure it is.** `query` returns at the first row, so what breaks off later is the application's to see. The rows hold their lease through a small trait, by which the pool still hears of an outcome nobody knows.
+
 ### Silence is measured in steps, from the moment the Ping leaves
 
 A connection of a group that owes an answer for 10 s asks with a Ping whether its server is there, and is given up when nothing arrives for 5 s after it. Three things that are no silence of the server do not count:
@@ -39,13 +47,15 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 - **`query` follows the reads in force, `execute` only its own statement's.** `execute` is what a program writes with, so a pool's `Config::with_reads` never turns it into a declared read. `Statement::with_reads` does.
 - **`acquire_read` takes the `Reads`.** A pool whose queries go to the server that takes writes can so lease one that only reads.
 - **A batch that holds a `COMMIT` of its own** is sent again only when nothing of it was written. "It failed before its `COMMIT` was written" is true of such a batch while its first part is saved.
-- **Rows that arrived before a connection ended** are handed out before the failure, on a single server too.
+- **Rows that arrived before a connection ended** are handed out before the failure, on a single server too. When the statement is a write of unknown outcome, that failure says so, however the rows are read.
 - **No function is given a connection without a transaction.** The rules say when a client that offers one runs it again. In this client, statements that commit one by one run on the pool, on a lease or as a batch, and a function that is to run again takes `transaction`. The kit's two scenarios of such a function are therefore not played.
+- **A caller that waits in the blocking API has a time to give.** It cannot drop a future, so `TransactionOptions::with_timeout` bounds the attempts, the pauses and the waits of `transaction` together, in both APIs. A statement that runs when the time ends is cancelled as by a timeout of its own. A `COMMIT` is never cut short, since nobody would know then what became of it, and a lost one is settled in its own time.
+- **The wait for a server is measured only where there is one to choose**, so a pool with one server in no group reports what it did before.
 - **A `COMMIT` whose outcome is being asked about when the pool closes** ends at once and fails as one of unknown outcome, whose text says that the pool was closed. "The pool is closed" alone would hide a transaction that may have committed. So does a call of `transaction_outcome` that had begun.
 
 ### Errors
 
-`Error::NoServer` holds why no server was found and what was known of each, and `Error::TransactionOutcomeUnknown` the transaction. No text of an error or of `Debug` shows a password, and a refused URL is quoted nowhere, since a password that was not percent-encoded reads as a host, a port or a parameter.
+`Error::NoServer` holds why no server was found, what was known of each and, as its `source()`, what ended the call's last attempt, and `Error::TransactionOutcomeUnknown` the transaction. No text of an error or of `Debug` shows a password, and a refused URL is quoted nowhere, since a password that was not percent-encoded reads as a host, a port or a parameter.
 
 ## Consequences
 
@@ -61,13 +71,14 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 - **The blocking API on a runtime of its own.** It would bring tokio to programs that chose the blocking API to be without it.
 - **An actor**: one task that owns the state and is sent messages. A dropped future would have to send its last message without waiting, and the blocking API would need a thread switch for each lease. A mutex held for microseconds needs neither.
 - **A task for each watch.** Its Pings are the session's own question whether its server is there, so an open watch needs no task.
+- **More attempts, or longer pauses, to outlast a takeover.** A number says nothing about time: five attempts are over in 0.3 s, and enough of them to wait 15 s would go on as long under conflicts.
 - **Subscribing again after a takeover.** What changed in between is not known, and only the application can read it.
 
 ## Implementation
 
 - `mnemic/src/groups/scenarios.rs` plays the kit's scenarios in both APIs against scripted servers, `traces.rs` its traces, and `world.rs` random worlds. The scenario of a process that stands still runs in a process of its own, which is stopped and goes on, on Unix.
 - `groups/drops.rs` drops a call at every place it waits, both when it begins to wait and when it was woken and has not run. After each drop the pool is at rest, the next call gets its place, no server saw a statement inside a transaction left open, and a declared read shows a write that may have happened.
-- `groups/faults.rs` holds what no trace and no scenario shows, such as an address that leads to another server, a long statement on a slow line, and a panic in the keeper.
+- `groups/faults.rs` holds what no trace and no scenario shows, such as an address that leads to another server, a long statement on a slow line, a panic in the keeper, an opening the pool ends while its answer arrives, and what the pool tells its telemetry.
 
 ## References
 

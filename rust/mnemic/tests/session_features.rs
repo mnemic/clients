@@ -400,11 +400,16 @@ fn a_cancelled_statement_never_answered_is_of_unknown_outcome() {
 }
 
 #[test]
-fn a_statement_the_sessions_end_failed_is_never_of_unknown_outcome_nor_are_rows_on_their_way_to_the_caller() {
+fn a_statement_the_sessions_end_failed_is_never_of_unknown_outcome() {
     let (url, server, _) = drops_the_first(|peer, _| peer.end_session());
     let failure = Connection::connect_with(&asking(&url)).unwrap().execute("INSERT").unwrap_err();
     assert!(matches!(failure, Error::SessionEnded(_)), "{failure}");
     server.join().unwrap();
+}
+
+/// A statement whose rows broke off may have written, however they are read (`conventions.md#unknown-commit-outcomes`).
+#[test]
+fn rows_that_break_off_are_of_unknown_outcome_however_they_are_read() {
     for collected in [false, true] {
         let (url, server, _) = drops_the_first(Peer::schema);
         let conn = Connection::connect_with(&asking(&url)).unwrap();
@@ -413,7 +418,7 @@ fn a_statement_the_sessions_end_failed_is_never_of_unknown_outcome_nor_are_rows_
         } else {
             conn.query("FROM [A].[B]").and_then(Iterator::collect::<mnemic::Result<Vec<_>>>).unwrap_err()
         };
-        assert_eq!(matches!(failure, Error::TransactionOutcomeUnknown(_)), collected, "{failure}");
+        assert!(matches!(failure, Error::TransactionOutcomeUnknown(_)), "{failure}");
         server.join().unwrap();
     }
 }

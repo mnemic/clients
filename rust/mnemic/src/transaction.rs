@@ -5,14 +5,16 @@
 //! where (`conventions.md#retrying-transactions`), and the record a transaction keeps of the failures that decide it.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid, leading_word};
 
 use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
+use crate::statement::Statement;
 
 /// The attempts a transaction function makes by default, its first run included.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
@@ -46,7 +48,10 @@ impl Isolation {
 }
 
 /// How a transaction function runs again: at most `max_attempts` runs, the first included, each after a random wait
-/// below a ceiling that starts at `initial_delay` and doubles after each attempt up to `max_delay`.
+/// below a ceiling that starts at `initial_delay` and doubles after each attempt up to `max_delay`. On a pool that follows
+/// a server group it is for the attempts that ended in a `Conflict` or a `ResourcePressure` alone: another server that takes
+/// over the writes has a time and no number (`server-groups.md#how-often-it-is-sent-again`). A `max_attempts` of 1 keeps the
+/// work from running again there too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     max_attempts: u32,
@@ -99,13 +104,20 @@ impl RetryPolicy {
     pub fn max_delay(&self) -> Duration {
         self.max_delay
     }
+
+    /// The wait after the `nth` failed attempt, from 1: `unit` of its ceiling, a number drawn from 0 up to 1.
+    pub(crate) fn pause(&self, nth: u32, unit: f64) -> Duration {
+        let doubled = 1_u32 << nth.saturating_sub(1).min(20);
+        self.initial_delay.saturating_mul(doubled).min(self.max_delay).mul_f64(unit)
+    }
 }
 
-/// How a transaction function runs: its transactions' isolation and its retry policy.
+/// How a transaction function runs: its transactions' isolation, its retry policy and how long it may take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransactionOptions {
     isolation: Isolation,
     retry: RetryPolicy,
+    timeout: Option<Duration>,
 }
 
 impl TransactionOptions {
@@ -123,10 +135,32 @@ impl TransactionOptions {
         self
     }
 
+    /// How long the whole call may take, with all its attempts, the waits between them and the wait for a server; no
+    /// limit by default. When the time is over, no attempt begins any more and the call fails with [`Error::Cancelled`]. A
+    /// statement that runs then ends as by [a timeout of its own](Statement::with_timeout), whose failure the call gives. A
+    /// `COMMIT` is never cut short, and asking what became of one takes as long as
+    /// [`PoolConfig::with_settle_timeout`](crate::PoolConfig::with_settle_timeout) says.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// The isolation.
     #[must_use]
     pub fn isolation(&self) -> Isolation {
         self.isolation
+    }
+
+    /// How long the whole call may take, `None` without a limit.
+    #[must_use]
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// When a call that begins now is over, and the time it was given.
+    pub(crate) fn until(&self) -> Option<(Instant, Duration)> {
+        self.timeout.and_then(|given| Some((Instant::now().checked_add(given)?, given)))
     }
 
     /// The retry policy.
@@ -184,6 +218,69 @@ impl Next {
     pub(crate) fn here(self, open: bool) -> bool {
         self == Self::Retry && open
     }
+}
+
+/// The statement of a transaction function's run with no more time than the call has left.
+pub(crate) fn within(statement: &Statement, until: Option<(Instant, Duration)>) -> Cow<'_, Statement> {
+    let left = until.map(|(until, _)| until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+    match left.filter(|left| statement.timeout().is_none_or(|own| own > *left)) {
+        Some(left) => Cow::Owned(statement.clone().with_timeout(left)),
+        None => Cow::Borrowed(statement),
+    }
+}
+
+/// The error of a call whose time is over, `None` while it is not.
+pub(crate) fn out_of_time(until: Option<(Instant, Duration)>, sent: bool) -> Option<Error> {
+    let (until, given) = until?;
+    (until <= Instant::now()).then(|| {
+        let reason = CancelReason::Timeout(given);
+        Error::Cancelled(Cancelled { reason, sent, server: None, session_state: None })
+    })
+}
+
+/// How the end of a transaction failed.
+pub(crate) struct Finish {
+    /// The failure of the `COMMIT`, or of the statement after which the client sent none.
+    pub(crate) failure: Error,
+    /// Whether it is the `COMMIT`'s.
+    pub(crate) committing: bool,
+    /// The failure of the `ROLLBACK` after it.
+    pub(crate) rollback: Option<Error>,
+}
+
+impl Finish {
+    /// Whether the session may still hold the transaction, so that nothing runs again.
+    pub(crate) fn may_hold_it(&self) -> bool {
+        self.rollback.as_ref().is_some_and(|rollback| !is_lost(rollback))
+    }
+
+    /// The error that tells of all of it.
+    pub(crate) fn into_error(self) -> Error {
+        match self.rollback {
+            None => self.failure,
+            Some(rollback) => {
+                Error::RollbackFailed(Box::new(RollbackFailed { failure: Arc::new(self.failure), rollback }))
+            }
+        }
+    }
+}
+
+/// Whether a `ROLLBACK` that failed was lost with its connection, whose end rolls the transaction back whether the
+/// `ROLLBACK` ran or not, rather than answered with an error (`conventions.md#retrying-transactions`).
+pub(crate) fn is_lost(rollback: &Error) -> bool {
+    rollback.ended_connection()
+}
+
+/// Whether a call that failed with this left the outcome of a transaction unknown.
+pub(crate) fn is_unknown<E: 'static>(failure: &E) -> bool {
+    let unknown = |error: &Error| match error {
+        Error::TransactionOutcomeUnknown(_) => true,
+        Error::RollbackFailed(failed) => {
+            matches!(failed.failure.downcast_ref::<Error>(), Some(Error::TransactionOutcomeUnknown(_)))
+        }
+        _ => false,
+    };
+    matches!(Reading::of(failure), Reading::Client(error) if unknown(&error))
 }
 
 /// Whether a run of a transaction function ended the call or failed.

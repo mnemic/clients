@@ -524,7 +524,7 @@ impl Statement {
 
 /// A batch refused at its statement `at`, before anything was sent.
 fn refused_at(at: usize, error: Error) -> Error {
-    Error::Batch(Box::new(BatchError { step: BatchStep::Statement(at), outcomes: Vec::new(), error }))
+    Error::Batch(Box::new(BatchError { step: BatchStep::Statement(at), outcomes: Vec::new(), error, rollback: None }))
 }
 
 /// The requests of a batch's statements, the batch refused at the first that carries a refusal.

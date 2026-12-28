@@ -7,8 +7,8 @@
 //! with decides in place of its cancellation, and without one by the class of the work's own failure, never after a
 //! written and unanswered
 //! `COMMIT`, rolls back on the work's failure only while the session holds the transaction, reports a retryable error
-//! after which the session ended, since a connection has no other to run it on, and stops when a written `ROLLBACK`
-//! fails, a `COMMIT` that never ran included; a handle commits only after every statement succeeded and rolls back when
+//! after which the session ended, since a connection has no other to run it on, and stops when a `ROLLBACK` is
+//! answered with an error, a `COMMIT` that never ran included, but not when one is lost with its connection; a handle commits only after every statement succeeded and rolls back when
 //! dropped, while a statement dropped before it was written keeps nothing from committing; a batch follows the recipe,
 //! stops at its first failure and sends nothing when empty.
 
@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use mnemic::{BatchStep, Config, Error, ErrorClass, RequestOutcome, RetryPolicy, ServerError, TransactionOptions};
-use support::{CANCEL, EXECUTE, Peer, serve};
+use mnemic::TransactionOptions;
+use mnemic::{BatchStep, Config, Error, ErrorClass, PoolConfig, RequestOutcome, RetryPolicy, ServerError};
+use support::{CANCEL, EXECUTE, Peer, serve, serve_each};
 
 const CONFLICT: u8 = 2;
 const RESOURCE_PRESSURE: u8 = 5;
@@ -629,6 +630,134 @@ fn blocking_a_retryable_error_the_session_ended_after_is_reported_without_a_roll
         assert_eq!(failure.code(), Some("TX_CONFLICT_FWW"), "caught {caught}: {failure:?}");
         assert_eq!(runs, 1);
         conn.close().unwrap();
+        server.join().unwrap();
+    }
+}
+
+/// How the connection of a `ROLLBACK` ends before its answer: the end of the stream, or a notice.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    Stream,
+    Terminated,
+    Ended,
+}
+
+impl Lost {
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Stream => None,
+            Self::Terminated => Some("SESSION_TERMINATED"),
+            Self::Ended => Some("SESSION_ENDED"),
+        }
+    }
+}
+
+/// The first attempt meets a conflict, and the connection ends before its `ROLLBACK` is answered.
+fn conflict_then_lost_rollback(peer: &mut Peer, lost: Lost) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let id = expect(peer, "UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+    peer.error_state(id, IN_TRANSACTION, CONFLICT, "TX_CONFLICT_FWW");
+    expect(peer, "ROLLBACK");
+    match lost {
+        Lost::Stream => return,
+        Lost::Terminated => peer.terminate(),
+        Lost::Ended => peer.end_session(),
+    }
+    peer.drain();
+}
+
+/// An attempt that commits.
+fn update_then_commit(peer: &mut Peer) {
+    peer.accept_connect();
+    let id = expect(peer, "BEGIN TRANSACTION");
+    peer.begun(id);
+    let id = expect(peer, "UPDATE [Shop].[Orders] SET ([Qty]: 2)");
+    peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+    let id = expect(peer, "COMMIT");
+    peer.mql_ok(id, None);
+    // The pool takes its connection back.
+    peer.accept_reset();
+    peer.drain();
+}
+
+/// The end of a connection rolls its transaction back whether the `ROLLBACK` ran or not, so a pool's function runs again on
+/// another connection to its only server, and a connection's own function fails with what ended its attempt
+/// (`conventions.md#retrying-transactions`). A transaction begun by hand reports the `ROLLBACK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_rollback_lost_with_its_connection_is_no_failed_one() {
+    for lost in [Lost::Stream, Lost::Terminated, Lost::Ended] {
+        let (url, server) = serve_each(2, move |nth, peer| match nth {
+            0 => conflict_then_lost_rollback(peer, lost),
+            _ => update_then_commit(peer),
+        });
+        let pool = mnemic::Pool::with_config(PoolConfig::new(config(&url))).unwrap();
+        let runs = AtomicUsize::new(0);
+        let ran = pool.transaction(fast(), async |tx| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await.map(drop)
+        });
+        ran.await.unwrap_or_else(|e| panic!("{lost:?}: {e}"));
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "{lost:?}");
+        pool.close().await;
+        server.join().unwrap();
+
+        let (url, server) = serve(move |peer| conflict_then_lost_rollback(peer, lost));
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let ran =
+            conn.transaction(fast(), async |tx| tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await.map(drop));
+        let failure = ran.await.unwrap_err();
+        assert!(matches!(&failure, Error::Server(e) if e.code() == "TX_CONFLICT_FWW"), "{lost:?}: {failure:?}");
+        server.join().unwrap();
+
+        let (url, server) = serve(move |peer| conflict_then_lost_rollback(peer, lost));
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").await.unwrap_err();
+        let failure = tx.commit().await.unwrap_err();
+        assert!(
+            matches!(&failure, Error::RollbackFailed(both) if both.rollback().code() == lost.code()),
+            "{failure:?}"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_a_rollback_lost_with_its_connection_is_no_failed_one() {
+    for lost in [Lost::Stream, Lost::Terminated, Lost::Ended] {
+        let (url, server) = serve_each(2, move |nth, peer| match nth {
+            0 => conflict_then_lost_rollback(peer, lost),
+            _ => update_then_commit(peer),
+        });
+        let pool = mnemic::blocking::Pool::with_config(PoolConfig::new(config(&url))).unwrap();
+        let mut runs = 0;
+        let ran = pool.transaction(fast(), |tx| {
+            runs += 1;
+            tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").map(drop)
+        });
+        ran.unwrap_or_else(|e| panic!("{lost:?}: {e}"));
+        assert_eq!(runs, 2, "{lost:?}");
+        pool.close();
+        server.join().unwrap();
+
+        let (url, server) = serve(move |peer| conflict_then_lost_rollback(peer, lost));
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let ran = conn.transaction(fast(), |tx| tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").map(drop));
+        let failure = ran.unwrap_err();
+        assert!(matches!(&failure, Error::Server(e) if e.code() == "TX_CONFLICT_FWW"), "{lost:?}: {failure:?}");
+        server.join().unwrap();
+
+        let (url, server) = serve(move |peer| conflict_then_lost_rollback(peer, lost));
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let tx = conn.begin().unwrap();
+        tx.execute("UPDATE [Shop].[Orders] SET ([Qty]: 2)").unwrap_err();
+        let failure = tx.commit().unwrap_err();
+        assert!(
+            matches!(&failure, Error::RollbackFailed(both) if both.rollback().code() == lost.code()),
+            "{failure:?}"
+        );
         server.join().unwrap();
     }
 }

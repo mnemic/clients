@@ -32,7 +32,7 @@ mod traces;
 #[cfg(test)]
 mod world;
 
-pub(crate) use choosing::{Answer, Ask, CallKey, Left, Refusal, Time};
+pub(crate) use choosing::{Answer, Ask, Attempts, CallKey, Left, Refusal};
 pub(crate) use rules::{Decision, Options, Rules, Timers};
 #[cfg(test)]
 pub(crate) use servers::State;

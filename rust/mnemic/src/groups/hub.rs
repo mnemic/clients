@@ -19,14 +19,17 @@ use std::time::{Duration, Instant};
 
 use mnemic_protocol::{DeclaredRead, ErrorClass, Features, Position, ServerReport, Uuid};
 
-use super::{Answer, Ask, CallKey, Decision, Failure, Link, Options, Refusal, Rules, ServerKey, Time, Way};
+use super::sent_again::Next;
+use super::{Answer, Ask, Attempts, CallKey, Decision, Failure, Left, Link, Options, Refusal, Rules};
+use super::{ServerKey, Way};
 use crate::address::{Reads, ServerAddress, staleness_ms};
 use crate::config::{CertificateFingerprint, Config, Opening};
 use crate::error::{CancelReason, Cancelled, Error, PoolExhausted, Result};
 use crate::known::{KnownServer, NoServer};
-use crate::pool_state::{Acquire, Grant, PoolConfig, PoolState};
+use crate::pool_state::{Acquire, Grant, Holder, PoolConfig, PoolState};
 use crate::session::{CarryOut, Ending, Notice, Witness};
 use crate::telemetry::{PoolRecord, PoolStats, PoolStatsSource};
+use crate::transaction::{RetryPolicy, is_unknown};
 
 /// Wakes one waiter, now or as soon as it waits.
 pub(crate) trait Signal: Default + Send + Sync + 'static {
@@ -47,7 +50,8 @@ pub(crate) trait Wire: Clone + Send + Sync + 'static {
     /// Closes it and waits until its end is on its way.
     fn finish(&self) -> impl Future<Output = ()> + Send;
     /// Asks with a Ping whether the server is there, without waiting; `awaiting`, only while a request awaits its answer.
-    fn probe(&self, awaiting: bool);
+    /// `within` is how long nothing may arrive then, in place of the connection's own time, also after a Ping under way.
+    fn probe(&self, awaiting: bool, within: Option<Duration>);
     /// Whether a Pong came in time.
     fn answers(&self, within: Duration) -> impl Future<Output = bool> + Send;
     /// Whether every answer given up on ended in time.
@@ -125,6 +129,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a test does when an opening is over; it is given a way to ask whether every server is up.
+#[cfg(test)]
+pub(crate) type OpeningOver = Box<dyn FnOnce(&dyn Fn() -> bool) + Send>;
+
 /// Numbers that need no secrecy, xorshift64*.
 pub(crate) struct Draws(u64);
 
@@ -197,10 +205,13 @@ struct After<T: Transport> {
     wake: Vec<Arc<T::Signal>>,
     stop: Vec<Arc<Stop>>,
     close: Vec<(T::Conn, &'static str)>,
-    /// Connections to ask whether their server is there, and whether only while a request awaits its answer.
-    probe: Vec<(T::Conn, bool)>,
+    /// Connections to ask whether their server is there, whether only while a request awaits its answer, and whether with
+    /// the short time.
+    probe: Vec<(T::Conn, bool, bool)>,
     checks: Vec<Check>,
     keep: bool,
+    /// How often another server took over the writes.
+    takeovers: u32,
 }
 
 impl<T: Transport> Default for After<T> {
@@ -212,6 +223,7 @@ impl<T: Transport> Default for After<T> {
             probe: Vec::new(),
             checks: Vec::new(),
             keep: false,
+            takeovers: 0,
         }
     }
 }
@@ -224,6 +236,7 @@ impl<T: Transport> After<T> {
             && self.probe.is_empty()
             && self.checks.is_empty()
             && !self.keep
+            && self.takeovers == 0
     }
 }
 
@@ -255,6 +268,8 @@ struct HubState<T: Transport> {
     /// Whether the keeper runs, and until when it sleeps.
     keeper: bool,
     sleeps_until: Option<u64>,
+    /// The last server that took writes, as far as it was measured.
+    took_writes: Option<ServerKey>,
 }
 
 impl<T: Transport> HubState<T> {
@@ -289,14 +304,15 @@ impl<T: Transport> HubState<T> {
                 Decision::Unwatch { watch } => self.end_watch(watch),
                 Decision::Ping { watch, .. } => {
                     if let Some(Watch::Open(conn)) = self.watches.get(&watch) {
-                        self.after.probe.push((conn.clone(), false));
+                        self.after.probe.push((conn.clone(), false, false));
                     }
                 }
-                Decision::Probe { server } => {
-                    let pools = [(server, false), (server, true)];
-                    for pool in pools.iter().filter_map(|place| self.pools.get(place)) {
-                        self.after.probe.extend(pool.out.values().map(|conn| (conn.clone(), true)));
+                Decision::Probe { server } => self.probe(server, false),
+                Decision::ProbeShort { server, watch } => {
+                    if let Some(Watch::Open(conn)) = watch.and_then(|watch| self.watches.get(&watch)) {
+                        self.after.probe.push((conn.clone(), false, true));
                     }
+                    self.probe(server, true);
                 }
                 Decision::Close { server } => self.retire((server, false)),
                 Decision::CloseThrough { server } => self.retire((server, true)),
@@ -319,6 +335,11 @@ impl<T: Transport> HubState<T> {
                 Decision::Changed => self.changed = true,
             }
         }
+        if let Some(writable) = self.rules.writable
+            && self.took_writes.replace(writable).is_some_and(|before| before != writable)
+        {
+            self.after.takeovers += 1;
+        }
         // One server alone takes as many openings as the pool has places, as ever.
         let most = if self.rules.alone() { usize::MAX } else { 2 };
         for pool in self.pools.values_mut() {
@@ -331,6 +352,20 @@ impl<T: Transport> HubState<T> {
                 self.sleeps_until = Some(due);
                 self.after.wake.push(Arc::clone(tick));
             }
+        }
+    }
+
+    /// Whether the client ended this opening of the call since its server stopped fitting. The call's server may be the same
+    /// again, and still nothing that came of the opening counts, for the call or for the server.
+    fn has_ended(&self, call: CallKey, stop: &Arc<Stop>) -> bool {
+        let opening = self.calls.get(&call).and_then(|call| call.opening.as_ref());
+        opening.is_none_or(|opening| !Arc::ptr_eq(opening, stop))
+    }
+
+    /// Has every connection of the server that awaits an answer ask whether it is there.
+    fn probe(&mut self, server: ServerKey, short: bool) {
+        for pool in [(server, false), (server, true)].iter().filter_map(|place| self.pools.get(place)) {
+            self.after.probe.extend(pool.out.values().map(|conn| (conn.clone(), true, short)));
         }
     }
 
@@ -412,6 +447,9 @@ pub(crate) struct Hub<T: Transport> {
     /// Has the keeper panic once.
     #[cfg(test)]
     pub(crate) trips: AtomicBool,
+    /// Runs once when the next opening for a call is over, before the hub takes in what came of it.
+    #[cfg(test)]
+    pub(crate) opening_over: Mutex<Option<OpeningOver>>,
 }
 
 /// What a pool's metrics read, for as long as one of `handles` or a connection is left. The keeper may hold the hub for a
@@ -446,7 +484,11 @@ pub(crate) struct Want {
     pub(crate) after: Option<Position>,
     pub(crate) failed_on: Vec<ServerKey>,
     pub(crate) writable_decides: bool,
-    pub(crate) time: Option<Time>,
+    pub(crate) attempts: Attempts,
+    /// What ended the last attempt, and the server it ran on.
+    pub(crate) last: Option<(Error, Option<ServerKey>)>,
+    /// Whether the call was refused with what ended its last attempt.
+    pub(crate) ends_as_the_last: bool,
     /// When the caller waits no more, and the time it gave.
     pub(crate) until: Option<(Instant, Duration)>,
     /// The caller's time that counts as `until` once the pool follows a group: one server alone counts a statement's time
@@ -465,11 +507,17 @@ impl Want {
             after: None,
             failed_on: Vec::new(),
             writable_decides: false,
-            time: None,
+            attempts: Attempts::default(),
+            last: None,
+            ends_as_the_last: false,
             until: None,
             in_a_group: None,
             sent: false,
         }
+    }
+
+    fn goes_on_from(&mut self, left: Left) {
+        (self.attempts, self.failed_on, self.writable_decides) = (left.attempts, left.failed_on, left.writable_decides);
     }
 
     fn timed_out(&self) -> Option<Error> {
@@ -586,6 +634,8 @@ struct Asking<'a, T: Transport> {
     seen: Vec<(Failure, Error)>,
     /// When its time to choose a server is over, in the rules' time.
     deadline: Option<u64>,
+    /// The server it was given last, and how long after the call began, where there was one to choose.
+    chosen: Option<(Place, Duration)>,
     /// A connection opened for it that it wants no more, given back once no lock is held.
     unwanted: Option<Leased<T>>,
 }
@@ -715,11 +765,14 @@ impl<T: Transport> Hub<T> {
                 telling: false,
                 keeper: false,
                 sleeps_until: None,
+                took_writes: None,
             }),
             tick: Arc::new(T::Signal::default()),
             me: me.clone(),
             #[cfg(test)]
             trips: AtomicBool::new(false),
+            #[cfg(test)]
+            opening_over: Mutex::default(),
             config,
         })
     }
@@ -767,8 +820,11 @@ impl<T: Transport> Hub<T> {
             for (conn, reason) in after.close {
                 conn.abort(reason);
             }
-            for (conn, awaiting) in after.probe {
-                conn.probe(awaiting);
+            for (conn, awaiting, short) in after.probe {
+                conn.probe(awaiting, short.then_some(self.config.timers.short_silence));
+            }
+            if let Some(record) = &self.record {
+                (0..after.takeovers).for_each(|_| record.writable_changed());
             }
             for check in after.checks {
                 self.check(check);
@@ -994,6 +1050,13 @@ impl<T: Transport> Hub<T> {
         self.known(&self.lock())
     }
 
+    /// A call failed with this, which counts when nobody knows whether its work took effect.
+    pub(crate) fn failed<E: 'static>(&self, error: &E) {
+        if let Some(record) = self.record.as_ref().filter(|_| is_unknown(error)) {
+            record.outcome_unknown();
+        }
+    }
+
     /// The highest position of the pool's database that any answer told.
     pub(crate) fn position(&self) -> Option<Position> {
         self.lock().rules.position(&self.config.config.database)
@@ -1052,7 +1115,7 @@ impl<T: Transport> Hub<T> {
             failed_on: want.failed_on.clone(),
             draw: (state.draws.unit(), state.draws.unit()),
             writable_decides: want.writable_decides,
-            time: want.time,
+            attempts: want.attempts,
         }
     }
 
@@ -1064,12 +1127,32 @@ impl<T: Transport> Hub<T> {
         state.rules.bounds(&ask)
     }
 
-    /// How long work waits before it is sent again after its `attempt`th attempt, from 1.
-    pub(crate) fn pause(&self, want: &Want, attempt: u32) -> Duration {
-        let mut state = self.lock();
-        let ask = self.ask(&mut state, want);
-        let unit = state.draws.unit();
-        Duration::from_secs_f64(state.rules.pause(&ask, attempt, unit).max(0.0) / 1000.0)
+    /// The attempt of work that `error` ended on this server is followed by `next`. Returns how long to wait before it is
+    /// sent again, which `conflicts` says for an attempt that ended in one, and `None` when nothing is sent again.
+    pub(crate) fn ended(
+        &self,
+        want: &mut Want,
+        server: Option<ServerKey>,
+        next: Next,
+        conflicts: RetryPolicy,
+        error: &Error,
+    ) -> Option<Duration> {
+        let pause = {
+            let mut state = self.lock();
+            let unit = state.draws.unit();
+            let pause = state.rules.ended(self.now(), &mut want.attempts, next, unit, conflicts);
+            state.carry(&self.tick);
+            pause
+        };
+        self.after();
+        // An error that is the work's own says nothing about the server, which then does not go last.
+        if let Some(server) = server.filter(|server| next != Next::Again && !want.failed_on.contains(server)) {
+            want.failed_on.push(server);
+        }
+        want.writable_decides |= next == Next::OnWritable;
+        want.sent |= next != Next::Uncounted;
+        want.last = Some((error.clone(), server));
+        pause.map(|pause| if next == Next::Again { pause } else { Duration::ZERO })
     }
 
     /// Waits for `pause`, or until the caller's time is over or the pool is closed.
@@ -1102,9 +1185,9 @@ impl<T: Transport> Hub<T> {
         Some(Asks(self, number))
     }
 
-    /// The time a settlement has, as the time of each of its choices.
-    pub(crate) fn time_until(&self, deadline: Instant) -> Time {
-        Time::until(self.at(deadline))
+    /// Has every choice of a settlement end with its time.
+    pub(crate) fn until(&self, deadline: Instant) -> Attempts {
+        Attempts::until(self.at(deadline))
     }
 
     /// The group the pool works with, once a server told of it.
@@ -1116,7 +1199,7 @@ impl<T: Transport> Hub<T> {
         self.lock().closed
     }
 
-    fn leave(&self, state: &mut HubState<T>, key: CallKey) -> Option<super::Left> {
+    fn leave(&self, state: &mut HubState<T>, key: CallKey) -> Option<Left> {
         state.unqueue(key);
         let call = state.calls.remove(&key)?;
         state.after.stop.extend(call.opening);
@@ -1140,12 +1223,19 @@ impl<T: Transport> Hub<T> {
         let started = Instant::now();
         let give_up = started.checked_add(self.config.acquire_timeout);
         let mut seen = Vec::new();
+        let read = want.reads != Reads::Writable;
         loop {
             let mut asking = self.choose(want, std::mem::take(&mut seen));
             let taken = loop {
                 match self.step(&mut asking, started, give_up) {
                     Step::Take(leased) => break leased,
-                    Step::Fail(error) => return Err(error),
+                    Step::Fail(error) => {
+                        drop(asking);
+                        if let (Error::NoServer(none), Some(record)) = (&error, &self.record) {
+                            record.server_waited(none.waited, read, false);
+                        }
+                        return Err(error);
+                    }
                     Step::Wait(until) => asking.signal.wait(until).await,
                     Step::Open(link, config, stop) => {
                         if let Some(leased) = self.open(&mut asking, link, *config, stop).await {
@@ -1155,10 +1245,17 @@ impl<T: Transport> Hub<T> {
                 }
             };
             seen = std::mem::take(&mut asking.seen);
+            let chosen = asking.chosen.map(|(_, after)| after);
             drop(asking);
             if let Some(leased) = taken.probed().await {
                 if let Some(record) = &self.record {
                     record.lease_waited(started.elapsed());
+                    if let Some(waited) = chosen {
+                        record.server_waited(waited, read, true);
+                    }
+                    if want.last.as_ref().is_some_and(|(_, before)| before.is_some() && *before != leased.server()) {
+                        record.server_moved();
+                    }
                 }
                 return Ok(leased);
             }
@@ -1179,7 +1276,7 @@ impl<T: Transport> Hub<T> {
         state.rules.choose(now, key, ask);
         state.carry(&self.tick);
         drop(state);
-        let asking = Asking { hub: self, key, signal, want, seen, deadline: None, unwanted: None };
+        let asking = Asking { hub: self, key, signal, want, seen, deadline: None, chosen: None, unwanted: None };
         self.after();
         asking
     }
@@ -1236,6 +1333,10 @@ impl<T: Transport> Hub<T> {
             Answer::Refused(refusal) => return Step::Fail(self.refused(state, asking, refusal, started)),
         };
         let place = (server, through);
+        // With one server in no group there is none to choose, and so no wait to tell of.
+        if !state.rules.alone() && asking.chosen.is_none_or(|(chosen, _)| chosen != place) {
+            asking.chosen = Some((place, started.elapsed()));
+        }
         if queued.is_some_and(|(at, _)| at != place) {
             state.unqueue(key);
         }
@@ -1273,11 +1374,9 @@ impl<T: Transport> Hub<T> {
             }
             Some(Grant::Closed) => Step::Fail(closed()),
             Some(Grant::Connection(held)) => {
+                // A call whose connection turns out to be over chooses again within the same time.
                 if let Some(left) = self.leave(state, key) {
-                    // A call whose connection turns out to be over chooses again within the same time.
-                    asking.want.time = Some(left.time);
-                    asking.want.writable_decides = left.writable_decides;
-                    asking.want.failed_on = left.failed_on;
+                    asking.want.goes_on_from(left);
                 }
                 Step::Take(self.seat(state, held, place, address, true))
             }
@@ -1347,20 +1446,30 @@ impl<T: Transport> Hub<T> {
         let caller = asking.want.until.map(|(until, _)| until);
         let over = asking.deadline.and_then(|at| self.moment(at));
         let until = [caller, over].into_iter().flatten().min();
-        let opened = T::connect(config, Arc::clone(&witness) as Arc<dyn Witness>, stop, until).await;
+        let opened = T::connect(config, Arc::clone(&witness) as Arc<dyn Witness>, Arc::clone(&stop), until).await;
         counted.armed = false;
+        #[cfg(test)]
+        if let Some(then) = lock(&self.opening_over).take() {
+            then(&|| self.servers().iter().all(|server| server.state() == crate::known::ServerState::Up));
+        }
         let leased = match opened {
             Some(Ok(conn)) => {
                 if let Some(record) = &self.record {
                     record.connection_created(started.elapsed());
                 }
-                let leased = self.opened(asking, link, &witness, conn);
+                let leased = self.opened(asking, link, &witness, conn, &stop);
                 drop(asking.unwanted.take());
                 leased
             }
             Some(Err(error)) => {
                 let failure = failure_of(&error, false);
                 let mut state = self.lock();
+                if state.has_ended(asking.key, &stop) {
+                    self.not_opened(&mut state, place);
+                    drop(state);
+                    self.after();
+                    return None;
+                }
                 state.refused_by(link.server, failure, &error);
                 asking.seen.push((failure, error));
                 self.not_opened(&mut state, place);
@@ -1384,12 +1493,19 @@ impl<T: Transport> Hub<T> {
         mut link: Link,
         witness: &Arc<Line<T>>,
         conn: T::Conn,
+        stop: &Arc<Stop>,
     ) -> Option<Leased<T>> {
         let place = (link.server, link.way == Way::Through);
         let report = conn.report();
         let mut kept = lock(&witness.state);
         let mut state = self.lock();
         let state = &mut *state;
+        if state.has_ended(asking.key, stop) {
+            *kept = LineState::Over;
+            state.after.close.push((conn, "the client ended the opening"));
+            self.not_opened(state, place);
+            return None;
+        }
         let owner = state.rules.reported(self.now(), &link, report.as_ref()).filter(|_| !state.closed);
         state.carry(&self.tick);
         let Some(owner) = owner else {
@@ -1434,9 +1550,7 @@ impl<T: Transport> Hub<T> {
             return None;
         }
         if let Some(left) = self.leave(state, asking.key) {
-            asking.want.time = Some(left.time);
-            asking.want.writable_decides = left.writable_decides;
-            asking.want.failed_on = left.failed_on;
+            asking.want.goes_on_from(left);
         }
         Some(leased)
     }
@@ -1457,14 +1571,22 @@ impl<T: Transport> Hub<T> {
     }
 
     /// The error of a call the rules refused.
-    fn refused(&self, state: &HubState<T>, asking: &Asking<'_, T>, refusal: Refusal, started: Instant) -> Error {
+    fn refused(&self, state: &HubState<T>, asking: &mut Asking<'_, T>, refusal: Refusal, started: Instant) -> Error {
+        let last = asking.want.last.as_ref().map(|(error, _)| error.clone());
         if let Some(kind) = NoServer::kind_of(refusal) {
             return Error::NoServer(Box::new(NoServer {
                 kind,
                 waited: started.elapsed(),
                 servers: self.known(state),
                 sent: asking.want.sent,
+                last,
             }));
+        }
+        // The time of a row may be over before its last call opened anything.
+        let nothing_since = refusal == Refusal::Server(Failure::Opening) && asking.seen.is_empty();
+        if let Some(last) = last.filter(|_| refusal == Refusal::LastAttempt || nothing_since) {
+            asking.want.ends_as_the_last = true;
+            return last;
         }
         let failure = match refusal {
             Refusal::Server(failure) => failure,
@@ -1671,6 +1793,12 @@ impl<T: Transport> Leased<T> {
         if fit && let Some(seat) = self.seat.take() {
             hub.give_back(seat);
         }
+    }
+}
+
+impl<T: Transport> Holder for Leased<T> {
+    fn failed(&self, error: &Error) {
+        self.hub.failed(error);
     }
 }
 

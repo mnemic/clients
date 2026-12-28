@@ -6,15 +6,20 @@
 //!
 //! `MNEMIC_GROUP_WORLDS` sets how many worlds run, 400 steps each, and `MNEMIC_GROUP_SEED` the seed of the first.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mnemic_protocol::{ListedServer, ServerFlags, ServerReport};
 
 use super::choosing::Answer;
+use super::sent_again::Next;
 use super::traces::group;
-use super::{Ask, CallKey, Decision, Failure, Left, Link, Options, Rules, ServerKey, ServerState, State, Timers, Way};
+use super::{
+    Ask, Attempts, CallKey, Decision, Failure, Left, Link, Options, Rules, ServerKey, ServerState, State, Timers, Way,
+};
 use crate::address::{Reads, ServerAddress};
+use crate::transaction::RetryPolicy;
 
 const STEPS: usize = 400;
 
@@ -88,6 +93,8 @@ struct World {
     pool: Vec<Conn>,
     calls: BTreeMap<CallKey, (Answer, u64)>,
     left: Option<Left>,
+    /// The servers asked for a sign of life within the short time, with the epoch of the takeover.
+    asked_shortly: HashSet<(ServerKey, i64)>,
     last_call: CallKey,
     began: HashMap<ServerKey, u64>,
     checks_begun: usize,
@@ -155,6 +162,7 @@ impl World {
             pool: Vec::new(),
             calls: BTreeMap::new(),
             left: None,
+            asked_shortly: HashSet::new(),
             last_call: 0,
             began: HashMap::new(),
             checks_begun: 0,
@@ -228,6 +236,12 @@ impl World {
                     }
                 }
                 Decision::Changed => self.changes += 1,
+                Decision::ProbeShort { server, watch } => {
+                    assert_ne!(self.rules.writable, Some(server), "the server that took over is asked");
+                    assert!(self.asked_shortly.insert((server, self.rules.highest_epoch)), "a server is asked twice");
+                    let of = watch.and_then(|watch| self.watches.get(&watch)).map(|conn| conn.link.server);
+                    assert!(of.is_none_or(|of| of == server), "the watch of another server is asked");
+                }
                 // Its connections still hold reports nobody read.
                 Decision::Forget { .. }
                 | Decision::Close { .. }
@@ -364,9 +378,21 @@ impl World {
             database: "shop".to_owned(),
             failed_on,
             draw: (self.random.unit(), self.random.unit()),
-            time: left.map(|left| left.time),
+            attempts: left.map(|left| self.after_an_attempt(left.attempts)).unwrap_or_default(),
             ..Ask::default()
         }
+    }
+
+    /// The attempt that had its connection ended somehow, and the call goes on, or anew when nothing is sent again.
+    fn after_an_attempt(&mut self, mut attempts: Attempts) -> Attempts {
+        let next = [Next::Again, Next::Changed, Next::Changed, Next::Uncounted, Next::OnWritable][self.random.below(5)];
+        let unit = self.random.unit();
+        if let Some(pause) = self.rules.ended(self.now, &mut attempts, next, unit, RetryPolicy::default()) {
+            assert!(pause <= Duration::from_secs(1), "a pause of {pause:?}");
+            return attempts;
+        }
+        assert!(matches!(next, Next::Again | Next::Changed), "{next:?} is sent again without an end");
+        Attempts::default()
     }
 
     fn choose(&mut self) {

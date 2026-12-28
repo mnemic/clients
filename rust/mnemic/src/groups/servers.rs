@@ -455,6 +455,7 @@ impl Rules {
         if news || checked {
             self.accept(key, news);
         }
+        self.ask_the_one_before(key);
         let owner = self.at(key)?;
         let server = &mut self.servers[owner];
         for entry in &mut server.addresses {
@@ -559,6 +560,33 @@ impl Rules {
         {
             self.servers[named].step = 0;
             self.check_soon(named);
+        }
+    }
+
+    /// The server that the newest report of the highest epoch names as taking writes.
+    pub(super) fn named(&self) -> Option<usize> {
+        let of_highest =
+            self.servers.iter().filter(|s| s.report.as_ref().is_some_and(|r| r.epoch == self.highest_epoch));
+        let newest = of_highest.max_by_key(|s| s.report_order)?.report.as_ref()?;
+        self.with_id(&newest.writable_server()?.id)
+    }
+
+    /// When `teller` names another server as taking writes, in a higher epoch than the one that took them before did, asks
+    /// that one whether it still answers. It may have frozen or been cut off, and what is under way there would otherwise
+    /// wait for the next Ping of its watch. One that said so itself has just answered.
+    fn ask_the_one_before(&mut self, teller: ServerKey) {
+        let Some((before, epoch)) = self.took_writes else {
+            return;
+        };
+        if self.highest_epoch <= epoch || self.named().is_none_or(|named| self.servers[named].key == before) {
+            return;
+        }
+        self.took_writes = None;
+        // The next list may name it no more, and its connections are there still.
+        let known = self.at(before).map(|i| (self.servers[i].state, self.servers[i].watch));
+        let (state, watch) = known.unwrap_or((ServerState::Up, None));
+        if teller != before && matches!(state, ServerState::Up | ServerState::Suspect) {
+            self.decisions.push(Decision::ProbeShort { server: before, watch });
         }
     }
 
@@ -752,6 +780,10 @@ impl Rules {
     fn forget(&mut self, i: usize) {
         self.let_go(i);
         let server = self.servers.remove(i);
+        if !matches!(server.state, ServerState::Up | ServerState::Suspect) {
+            // It did not answer before the next one took over, so nobody asks it then.
+            self.took_writes = self.took_writes.filter(|(key, _)| *key != server.key);
+        }
         self.decisions.push(Decision::Forget { server: server.key });
     }
 }

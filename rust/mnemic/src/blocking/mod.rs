@@ -8,7 +8,6 @@
 //! reads. TLS runs on a `rustls::ClientConnection` the reader and the writers share under a lock held only to encrypt
 //! or decrypt, never across a socket call, so one thread can read while another writes.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -26,6 +25,7 @@ use crate::error::{ConnectionError, Error, RequestOutcome, Result};
 use crate::groups::hub::Stop;
 use crate::notification::Notification;
 use crate::outcome::Outcome;
+use crate::pool_state::Hold;
 use crate::session::{CarryOut, Session, Started, Terminal, Witness};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, Telemetry, leading_keyword};
@@ -37,9 +37,6 @@ mod tx;
 
 pub use pool::{Lease, Pool};
 pub use tx::{Transaction, TransactionRows};
-
-/// What an answer or a subscription keeps alive until it ends, such as the pool lease it runs on.
-pub(crate) type Hold = Box<dyn Any + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -226,15 +223,10 @@ impl Inner {
 
     /// Has the session ask with a Ping whether its server is there, without waiting for a thread that writes: that one, or
     /// the reader, sends it.
-    fn ask_whether_there(&self, awaiting: bool) {
+    fn ask_whether_there(&self, awaiting: bool, within: Option<Duration>) {
         let after = {
             let mut session = self.lock();
-            let now = Instant::now();
-            if awaiting {
-                session.probe_awaiting(now);
-            } else {
-                session.probe(now);
-            }
+            session.probe(awaiting, within, Instant::now());
             self.tell(session).1
         };
         self.changed.notify_all();
@@ -790,6 +782,7 @@ impl Connection {
             schema,
             outcome,
             count: 0,
+            handed_out: false,
             recording,
             hold,
         };
@@ -820,6 +813,29 @@ impl Connection {
     ) -> Result<Outcome> {
         let id = self.send_recorded(statement, &mut recording, sender)?;
         self.rows_of(id, recording, None)?.into_outcome()
+    }
+
+    /// [`execute_recorded`](Self::execute_recorded), or `None` when the whole answer did not come by `until`.
+    pub(crate) fn execute_until(
+        &self,
+        statement: &Statement,
+        mut recording: Recording,
+        sender: &Sender,
+        until: Instant,
+    ) -> Option<Result<Outcome>> {
+        let id = match self.send_recorded(statement, &mut recording, sender) {
+            Ok(id) => id,
+            Err(refused) => return Some(Err(refused)),
+        };
+        if self
+            .inner()
+            .wait(Some(until), |s| if s.has_answered(id) { Poll::Ready(()) } else { Poll::Pending })
+            .is_none()
+        {
+            self.inner().with(|s, now| s.abandon(id, now));
+            return None;
+        }
+        Some(self.rows_of(id, recording, None).and_then(Rows::into_outcome))
     }
 
     /// Runs a statement of the client's own, such as `COMMIT` inside a batch, which no operation records.
@@ -1007,6 +1023,8 @@ pub struct Rows {
     outcome: Option<Outcome>,
     count: u64,
     done: bool,
+    /// Whether the pool's call that made them returned them.
+    handed_out: bool,
     /// The first row, read before the rows were handed over.
     first: Option<Row>,
     recording: Recording,
@@ -1039,6 +1057,12 @@ impl Rows {
         Ok(())
     }
 
+    /// These rows, which their pool's call returns.
+    pub(crate) fn handed_out(mut self) -> Self {
+        self.handed_out = true;
+        self
+    }
+
     /// Reads every row left into the outcome.
     pub(crate) fn into_outcome(mut self) -> Result<Outcome> {
         let read = self.by_ref().collect::<Result<Vec<_>>>()?;
@@ -1051,6 +1075,9 @@ impl Rows {
     fn finish(&mut self, error: Option<&Error>) {
         self.done = true;
         self.recording.end(error);
+        if let (true, Some(hold), Some(error)) = (self.handed_out, &self.hold, error) {
+            hold.failed(error);
+        }
         self.hold = None;
     }
 }
@@ -1299,7 +1326,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let never: Lookup = |host, _| panic!("{host} is an address, which needs no lookup");
-        let deadline = Instant::now() + BOUND;
+        // The connection is waited for, however busy the machine is.
+        let deadline = Instant::now() + Duration::from_secs(30);
         assert!(
             dial_with(&config("127.0.0.1", port), deadline, never, TcpStream::connect_timeout, &Stop::default())
                 .is_ok()

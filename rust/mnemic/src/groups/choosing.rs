@@ -2,11 +2,15 @@
 
 //! Which server a call is given, and how long it waits for one (`server-groups.md#choosing-a-server`).
 
+use std::time::Duration;
+
 use mnemic_protocol::{Position, ServerFlags};
 
 use super::rules::{Decision, Rules};
+use super::sent_again::Next;
 use super::servers::{Failure, Server, ServerKey, ServerState, State, part_of};
 use crate::address::{Reads, ServerAddress};
+use crate::transaction::RetryPolicy;
 
 /// Names a call, by a number whoever holds the rules gives it.
 pub(crate) type CallKey = u64;
@@ -28,8 +32,8 @@ pub(crate) struct Ask {
     pub(crate) draw: (f64, f64),
     /// Whether only the server that takes writes is left to ask, since one that only reads refused the user.
     pub(crate) writable_decides: bool,
-    /// The time of the attempt before, of which nothing was written, which it shares.
-    pub(crate) time: Option<Time>,
+    /// What the attempts before came to, which it goes on from.
+    pub(crate) attempts: Attempts,
 }
 
 impl Ask {
@@ -50,23 +54,39 @@ impl Ask {
 
 /// The time a call has to choose a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Time {
-    pub(crate) deadline: u64,
+struct Time {
+    deadline: u64,
     /// Whether it started again, which it does once.
     moved: bool,
 }
 
-impl Time {
-    /// The time that ends at `deadline`, whatever happens to the servers meanwhile.
+/// What the attempts of a call's work came to that ended before the next (`server-groups.md#how-often-it-is-sent-again`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Attempts {
+    /// How many ended in a conflict or for a lack of resources, the only ones whose number is bounded.
+    counted: u32,
+    /// How many in a row ended since their server had changed or gone away.
+    changed: u32,
+    /// How many in a row, the last among them, wrote nothing.
+    unwritten: u32,
+    /// The time to choose a server that such a row shares; `None` when the next attempt has one of its own.
+    time: Option<Time>,
+    /// Until when none of the servers the work failed on is asked.
+    paused_until: Option<u64>,
+}
+
+impl Attempts {
+    /// Those of work whose every choice ends at `deadline`, whatever happens to the servers meanwhile.
     pub(crate) fn until(deadline: u64) -> Self {
-        Self { deadline, moved: true }
+        Self { time: Some(Time { deadline, moved: true }), ..Self::default() }
     }
 }
 
 /// What a call that has its connection, or gave up, leaves for its next attempt.
 #[derive(Clone, Debug)]
 pub(crate) struct Left {
-    pub(crate) time: Time,
+    /// With the time of this one, which the next shares unless [`Rules::ended`] says otherwise.
+    pub(crate) attempts: Attempts,
     /// The servers it failed on, those a connection could not be opened to among them.
     pub(crate) failed_on: Vec<ServerKey>,
     pub(crate) writable_decides: bool,
@@ -87,6 +107,8 @@ pub(crate) enum Refusal {
     Server(Failure),
     /// The position is one of another group or database.
     PositionOfAnother,
+    /// A server fits, and the call failed on it and waits out a pause: it fails with what ended its last attempt.
+    LastAttempt,
     /// The pool is closed.
     Closed,
 }
@@ -99,6 +121,7 @@ impl Refusal {
             Self::NoWritableServer
                 | Self::NoReadableServer
                 | Self::NoServerAnswered
+                | Self::LastAttempt
                 | Self::Server(Failure::Opening | Failure::ConnectBusy)
         )
     }
@@ -137,9 +160,9 @@ pub(super) struct Call {
     refused_with: Option<Failure>,
     /// The servers that refused its `Connect` for good.
     refused_by: Vec<ServerKey>,
-    /// The servers that refused its `Connect` for now, and when it may ask each again.
+    /// The servers its work failed on or that refused its `Connect` for now, and when it may ask each again.
     paused_on: Vec<(ServerKey, u64)>,
-    /// The step of its last such pause, 0 before the first.
+    /// The step of its last pause for a `Connect` refused for now, 0 before the first.
     pause_step: u64,
     /// The servers that could not carry it on.
     not_carried_by: Vec<ServerKey>,
@@ -155,8 +178,11 @@ struct Given {
 }
 
 impl Call {
-    pub(super) fn new(key: CallKey, ask: Ask, deadline: u64) -> Self {
-        let Time { deadline, moved } = ask.time.unwrap_or(Time { deadline, moved: false });
+    /// A call that asks at `now`, whose time ends at `deadline` unless it shares that of an attempt before.
+    pub(super) fn new(key: CallKey, ask: Ask, now: u64, deadline: u64) -> Self {
+        let Time { deadline, moved } = ask.attempts.time.unwrap_or(Time { deadline, moved: false });
+        let paused = ask.attempts.paused_until.filter(|until| *until > now);
+        let paused_on = paused.map(|until| ask.failed_on.iter().map(|server| (*server, until)).collect());
         Self {
             key,
             ask,
@@ -166,21 +192,22 @@ impl Call {
             waits: false,
             refused_with: None,
             refused_by: Vec::new(),
-            paused_on: Vec::new(),
+            paused_on: paused_on.unwrap_or_default(),
             pause_step: 0,
             not_carried_by: Vec::new(),
         }
     }
 
-    pub(super) fn time(&self) -> Time {
-        Time { deadline: self.deadline, moved: self.moved }
-    }
-
     pub(super) fn left(self) -> Left {
-        Left { time: self.time(), failed_on: self.ask.failed_on, writable_decides: self.ask.writable_decides }
+        let time = Some(Time { deadline: self.deadline, moved: self.moved });
+        Left {
+            attempts: Attempts { time, ..self.ask.attempts },
+            failed_on: self.ask.failed_on,
+            writable_decides: self.ask.writable_decides,
+        }
     }
 
-    /// When it may ask the first of the servers again that refused it for now.
+    /// When it may ask the first of the servers again that it leaves alone for now.
     pub(super) fn pause_ends(&self) -> Option<u64> {
         self.paused_on.iter().map(|(_, until)| *until).min()
     }
@@ -248,7 +275,7 @@ impl Rules {
         } else if self.servers.iter().all(|server| server.state == ServerState::Refused) {
             self.refuse(key, self.servers_own_refusal().unwrap_or(Refusal::ServersNotOneGroup));
             return true;
-        } else if let Some(server) = self.pick(&call.ask, Some(call)) {
+        } else if let Some(server) = self.pick(call) {
             (Some(server), false)
         } else {
             (self.carrier(call), true)
@@ -274,21 +301,21 @@ impl Rules {
         true
     }
 
-    /// The server work that asks for this goes to now, as `call` when there is one; a server it already failed on only when
-    /// no other fits.
-    fn pick(&self, ask: &Ask, call: Option<&Call>) -> Option<&Server> {
+    /// The server the call goes to now; one it already failed on only when no other fits.
+    fn pick(&self, call: &Call) -> Option<&Server> {
+        let ask = &call.ask;
         let goes_on = !ask.failed_on.is_empty();
         for again in [false, true] {
             let in_turn = |server: &&Server| ask.failed_on.contains(&server.key) == again;
             let mut takes_writes: Vec<&Server> = Vec::new();
             if ask.wants_writable() {
-                let claims = |s: &&Server| s.claims(self.highest_epoch) && !call.is_some_and(|c| c.is_paused_on(s.key));
+                let claims = |s: &&Server| s.claims(self.highest_epoch) && !call.is_paused_on(s.key);
                 takes_writes.extend(self.servers.iter().filter(claims).filter(in_turn));
             }
             let writable = takes_writes.into_iter().min_by_key(|s| (self.writable != Some(s.key), s.claim_order));
             let mut readers: Vec<&Server> = Vec::new();
             if ask.wants_readers() {
-                readers.extend(self.servers.iter().filter(|s| self.serves(s, ask, call)).filter(in_turn));
+                readers.extend(self.servers.iter().filter(|s| self.serves(s, call)).filter(in_turn));
             }
             // One that failed on a server takes the one that takes writes next, wherever it would rather go.
             match ask.reads {
@@ -326,20 +353,21 @@ impl Rules {
         Some(if near[second].in_use < near[first].in_use { near[second] } else { near[first] })
     }
 
-    /// Whether the server only reads, and can answer this declared read, which it did not refuse as `call`.
-    fn serves(&self, server: &Server, ask: &Ask, call: Option<&Call>) -> bool {
+    /// Whether the server only reads, and can answer this declared read of the call, which it did not refuse.
+    fn serves(&self, server: &Server, call: &Call) -> bool {
         let Some(report) = server.report.as_ref().filter(|_| server.state == ServerState::Up) else {
             return false;
         };
         let listed = self.at(server.key).is_some_and(|i| self.is_listed(i));
         if report.flags.contains(ServerFlags::TAKES_WRITES)
-            || call.is_some_and(|call| call.refused_by.contains(&server.key) || call.is_paused_on(server.key))
+            || call.refused_by.contains(&server.key)
+            || call.is_paused_on(server.key)
             || !listed
             || report.epoch != self.highest_epoch
         {
             return false;
         }
-        let Some(staleness) = ask.staleness else {
+        let Some(staleness) = call.ask.staleness else {
             return report.flags.contains(ServerFlags::SERVES_CURRENT_READS);
         };
         report.flags.contains(ServerFlags::SERVES_STALE_READS)
@@ -354,8 +382,7 @@ impl Rules {
         let failed_on = |key: ServerKey| call.ask.failed_on.contains(&key);
         let takes_writes = self.writable == Some(server.key)
             || (server.claims(self.highest_epoch) && self.writable.is_some_and(failed_on));
-        (call.ask.wants_writable() && takes_writes)
-            || (call.ask.wants_readers() && self.serves(server, &call.ask, Some(call)))
+        (call.ask.wants_writable() && takes_writes) || (call.ask.wants_readers() && self.serves(server, call))
     }
 
     /// A server that may carry the call on to the one that takes writes, which is named and cannot be reached.
@@ -366,17 +393,11 @@ impl Rules {
 
     /// Whether the server may carry calls on: the one that takes writes is named, and only others can be reached.
     fn carries_on(&self, server: &Server) -> bool {
-        let of_highest = |s: &Server| s.report.as_ref().is_some_and(|report| report.epoch == self.highest_epoch);
-        let newest = self.servers.iter().filter(|s| of_highest(s)).max_by_key(|s| s.report_order);
-        let named = newest
-            .and_then(|s| s.report.as_ref())
-            .and_then(|report| report.writable_server())
-            .and_then(|named| self.with_id(&named.id));
         self.writable.is_none()
             && server.state == ServerState::Up
-            && of_highest(server)
+            && server.report.as_ref().is_some_and(|report| report.epoch == self.highest_epoch)
             && self.at(server.key).is_some_and(|i| self.is_listed(i))
-            && named.is_some_and(|i| matches!(self.servers[i].state, ServerState::Down | ServerState::Refused))
+            && self.named().is_some_and(|i| matches!(self.servers[i].state, ServerState::Down | ServerState::Refused))
     }
 
     /// Whether the call reads after a position that is of another group or database, as far as is known.
@@ -471,7 +492,7 @@ impl Rules {
         call.failed_on(server);
         call.refused_by.push(server);
         call.refused_with.get_or_insert(Failure::ConnectRefused);
-        let left = self.call(key).is_some_and(|c| self.servers.iter().any(|other| self.serves(other, &c.ask, Some(c))));
+        let left = self.call(key).is_some_and(|c| self.servers.iter().any(|other| self.serves(other, c)));
         if !left && let Some(call) = self.call_mut(key) {
             call.ask.writable_decides = true;
         }
@@ -509,14 +530,18 @@ impl Rules {
     }
 
     /// Why the call, whose time is over, has no connection.
-    pub(super) fn why_none(&self, key: CallKey) -> Refusal {
+    pub(super) fn why_none(&mut self, key: CallKey) -> Refusal {
+        // With its time, the pause is over too.
+        let paused = self.call_mut(key).is_some_and(|call| !std::mem::take(&mut call.paused_on).is_empty());
         let Some(call) = self.call(key) else {
             return Refusal::Closed;
         };
         if call.given.is_some() {
             Refusal::Server(Failure::Opening)
-        } else if !call.paused_on.is_empty() {
+        } else if paused && call.pause_step > 0 {
             Refusal::Server(Failure::ConnectBusy)
+        } else if paused && self.pick(call).is_some() {
+            Refusal::LastAttempt
         } else if let Some(refused) = call.refused_with {
             Refusal::Server(refused)
         } else if self.servers.iter().any(|server| server.state == ServerState::Up) {
@@ -536,14 +561,60 @@ impl Rules {
             .map(|(failure, _)| Refusal::Server(failure))
     }
 
-    /// How many milliseconds work waits before it is sent again after its `attempt`th attempt, counted from 1, when its
-    /// next one asks for `ask`. `unit` is a number drawn from 0 up to 1.
-    pub(crate) fn pause(&self, ask: &Ask, attempt: u32, unit: f64) -> f64 {
-        let known = if self.alone() { None } else { self.pick(ask, None) };
-        if attempt == 1 && known.is_some_and(|server| !ask.failed_on.contains(&server.key)) {
-            return 0.0;
+    /// An attempt that had its connection ended, and `next` follows. Returns the pause after it, `unit` of its step, a
+    /// number drawn from 0 up to 1, and `None` when nothing is sent again: after as many conflicts as `conflicts` allows, or
+    /// once the time is over that attempts in a row have whose server changed or went away.
+    ///
+    /// The pause after [`Next::Again`] holds for every server, so the caller waits it out. Any other holds for the servers
+    /// the work failed on alone, and the caller chooses at once: the moment another fits is not to be slept through.
+    pub(crate) fn ended(
+        &mut self,
+        now: u64,
+        attempts: &mut Attempts,
+        next: Next,
+        unit: f64,
+        conflicts: RetryPolicy,
+    ) -> Option<Duration> {
+        self.act(now);
+        let (now, timers) = (self.now, self.options.timers);
+        let growing = RetryPolicy::default()
+            .with_initial_delay(Duration::from_millis(timers.pause_first.into()))
+            .with_max_delay(Duration::from_millis(timers.pause_most.into()));
+        let over = |pause: Duration| Some(now + u64::try_from(pause.as_millis()).unwrap_or(u64::MAX / 4));
+        match next {
+            // A function that may run once never runs again, whatever ended it.
+            Next::Again | Next::Changed if conflicts.max_attempts() == 1 => None,
+            Next::Again => {
+                *attempts = Attempts { counted: attempts.counted + 1, ..Attempts::default() };
+                (attempts.counted < conflicts.max_attempts()).then(|| conflicts.pause(attempts.counted, unit))
+            }
+            Next::Changed => {
+                let shared = attempts.time.filter(|_| attempts.changed > 0);
+                let deadline = shared.map_or(now + timers.select, |time| time.deadline);
+                if deadline <= now {
+                    return None;
+                }
+                let changed = attempts.changed + 1;
+                let pause = growing.pause(changed, unit);
+                let counted = attempts.counted;
+                *attempts = Attempts { counted, changed, paused_until: over(pause), ..Attempts::until(deadline) };
+                Some(pause)
+            }
+            Next::Uncounted => {
+                // The connection may only have been idle for too long. A server that ends each session as it begins is
+                // not to be stormed.
+                let pause =
+                    if attempts.unwritten == 0 { Duration::ZERO } else { growing.pause(attempts.unwritten, unit) };
+                attempts.unwritten += 1;
+                attempts.paused_until = over(pause);
+                Some(pause)
+            }
+            Next::OnWritable => {
+                (attempts.unwritten, attempts.paused_until) = (0, None);
+                attempts.time = attempts.time.filter(|_| attempts.changed > 0);
+                Some(Duration::ZERO)
+            }
+            Next::Settle | Next::Unknown | Next::Fail => None,
         }
-        let step = self.options.timers.pause_first.saturating_mul(1 << attempt.saturating_sub(1).min(20));
-        f64::from(step.min(self.options.timers.pause_most)) * unit
     }
 }

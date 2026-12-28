@@ -241,6 +241,8 @@ pub struct BatchError {
     pub(crate) step: BatchStep,
     pub(crate) outcomes: Vec<Outcome>,
     pub(crate) error: Error,
+    /// The error the server answered the `ROLLBACK` with.
+    pub(crate) rollback: Option<Error>,
 }
 
 impl BatchError {
@@ -260,6 +262,14 @@ impl BatchError {
     #[must_use]
     pub fn error(&self) -> &Error {
         &self.error
+    }
+
+    /// The error the server answered the `ROLLBACK` after it with, `None` when it rolled back or the connection ended,
+    /// which rolls back too. The session may have held the transaction still, so its connection was closed and the batch
+    /// was not sent again.
+    #[must_use]
+    pub fn rollback(&self) -> Option<&Error> {
+        self.rollback.as_ref()
     }
 }
 
@@ -612,7 +622,8 @@ impl std::error::Error for Error {
             Self::Protocol(p) => Some(&p.fault),
             Self::Connection(c) => c.source.as_deref().map(|s| s as &(dyn std::error::Error + 'static)),
             Self::Cancelled(c) => c.server.as_ref().map(|s| s as &(dyn std::error::Error + 'static)),
-            Self::Refused(_) | Self::PoolExhausted(_) | Self::NoServer(_) => None,
+            Self::NoServer(none) => none.last.as_ref().map(|last| last as _),
+            Self::Refused(_) | Self::PoolExhausted(_) => None,
             Self::Batch(b) => Some(&b.error),
             Self::RollbackFailed(r) => Some(&*r.failure),
         }

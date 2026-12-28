@@ -168,6 +168,23 @@ fn a_transaction_function_that_asks_about_its_commit() {
     at_every_wait(&group(&answers), ("COMMIT", 1), transaction);
 }
 
+/// The server refuses the first run, and the `ROLLBACK` after it is lost with its connection. The time the caller gave holds
+/// for every wait of it, which the timer beside each of them must not outlive.
+#[test]
+fn a_transaction_function_with_a_time_that_runs_again() {
+    let answers = json!({
+        "WORK": [["Transient/BUSY, nothing in doubt"], [{"waitMs": 2}, "done"]],
+        "ROLLBACK": ["(close)"]
+    });
+    at_every_wait(&group(&answers), ("COMMIT", 1), |pool| {
+        Box::pin(async move {
+            let options = TransactionOptions::default().with_timeout(Duration::from_secs(20));
+            let work = async |tx: &Transaction<'_>| tx.execute("WORK").await.map(drop);
+            pool.transaction(options, work).await.unwrap();
+        })
+    });
+}
+
 /// The answer to the `COMMIT` says itself that its outcome is in doubt, on a connection that goes on.
 #[test]
 fn a_transaction_function_whose_commit_is_answered_in_doubt() {

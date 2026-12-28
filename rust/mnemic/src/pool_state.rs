@@ -69,16 +69,26 @@ impl std::fmt::Debug for ServersChanged {
 }
 
 /// The timers of working with several servers that are no part of the public API: those of the rules, how long a
-/// connection awaits an answer before it asks whether its server is there, how long nothing may arrive then, and how long a
-/// check has until its `Connect` is written and then for the answer.
+/// connection awaits an answer before it asks whether its server is there, how long nothing may arrive then, and how short
+/// that time is once another server took over, and how long a check has until its `Connect` is written and then for the
+/// answer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GroupTimers {
     pub(crate) rules: Timers,
     pub(crate) liveness: Duration,
     pub(crate) silence: Duration,
+    pub(crate) short_silence: Duration,
     pub(crate) check: Duration,
     pub(crate) sign_in: Duration,
 }
+
+/// What the rows or the subscription of a pool's call hold until they end: the lease of their connection.
+pub(crate) trait Holder: Send + Sync {
+    /// The rows ended with this error after the call had handed them to its caller.
+    fn failed(&self, error: &Error);
+}
+
+pub(crate) type Hold = Box<dyn Holder>;
 
 impl Default for GroupTimers {
     fn default() -> Self {
@@ -86,6 +96,7 @@ impl Default for GroupTimers {
             rules: Timers::default(),
             liveness: Duration::from_secs(10),
             silence: Duration::from_secs(5),
+            short_silence: Duration::from_secs(2),
             check: Duration::from_secs(5),
             sign_in: Duration::from_secs(30),
         }

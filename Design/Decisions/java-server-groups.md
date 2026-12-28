@@ -79,7 +79,7 @@ A server's certificate is checked for the host of the address it is reached at. 
 - `ServerConnections`: the rules at work, with the pools, the watches, the timer, the callback and closing. `SingleConnection`: `Mnemic.connect`.
 - `internal.groups`: `GroupRules` with `GroupServer`, `GroupCall`, `Failure`, `GroupTimers`, `Position` and `SentAgain`.
 - `WireConnection` tells its listener of reports, its end and positions. `Silence` counts how long a server sent nothing. `ServerReport` reads what a server tells of its group.
-- `GroupRulesKitTest` and `GroupScenariosTest`: the kit's traces and scenarios. `GroupWorldTest`: the random worlds. `SeveralServersTest`: a full pool, leases, batches, interrupts, telemetry, passwords and closing. `SeveralServersLossTest`: lost writes, slow sending, an address that leads elsewhere, and calls that wait while the pool closes. `SilenceTest`: when a server counts as silent.
+- `GroupRulesKitTest` and `GroupScenariosTest`: the kit's traces and scenarios. The two scenarios with a `function` are left out, since this client gives an application no function without a transaction that a pool would run again. The client's sockets get a small send buffer there (`SmallSendBuffers`), because the loopback takes up to 4 MB at once and hides from the client that a server reads slowly. `GroupWorldTest`: the random worlds. `SeveralServersTest`: a full pool, leases, batches, interrupts, telemetry, passwords and closing. `SeveralServersLossTest`: lost writes, slow sending, an address that leads elsewhere, and calls that wait while the pool closes. `SilenceTest`: when a server counts as silent.
 
 ## References
 

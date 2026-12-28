@@ -17,8 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.internal.groups.GroupTimers;
-import io.mnemic.client.internal.protocol.Event;
-import io.mnemic.client.testing.FakeServer;
 import io.mnemic.client.testing.Relay;
 import io.mnemic.client.testing.ScriptedServer;
 import java.time.Duration;
@@ -237,7 +235,7 @@ class SeveralServersLossTest {
                         ? "[{'waitMs': 300}, 'position 7, current', 'done, no transaction']"
                         : how.endsWith("without a position") ? "['done, no transaction']" : "['(close)']";
         String answers = "{'KNOWN': ['position 7, current', 'done'], 'LOST': ['(close)'], 'SILENT': [],"
-                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'UNKNOWN': ['COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
+                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'UNKNOWN': ['Cancellation/COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
                 + " 'SLOW': [{'waitMs': 300}, 'position 7, current', 'done'], 'CUT': ['schema', 'row', '(close)'],"
                 + " 'SHOW': ['schema of an outcome', 'unknown', 'end of rows'], 'COMMIT': " + commit
                 + ", 'LONG': ['schema', 'row', {'waitMs': 2000}, 'end of rows']}";
@@ -248,9 +246,6 @@ class SeveralServersLossTest {
         RequestOptions writes = RequestOptions.builder().reads(Reads.WRITABLE).build();
         try (ScriptedServer.Scenario servers = alone(answers);
                 ConnectionPool pool = pool(servers, URL, options)) {
-            servers.frames.put(
-                    "COMMIT_OUTCOME_UNKNOWN",
-                    FakeServer.error(0, ErrorClass.CANCELLATION, Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN));
             pool.execute("KNOWN");
             pool.query("ROWS").toList();
             assertEquals("7", String.valueOf(lastRead(servers).get("minPosition")));

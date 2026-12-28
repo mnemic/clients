@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +21,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,8 +45,8 @@ public final class ScriptedServer implements AutoCloseable {
         private final Set<Object> across;
         private final Map<String, Integer> arrivals = new ConcurrentHashMap<>();
 
-        /** Frames by name that the file does not have. */
-        public final Map<String, byte[]> frames = new ConcurrentHashMap<>();
+        /** The addresses that lead to a server, by their letters. */
+        private final Map<String, Relay> relays = new LinkedHashMap<>();
 
         /** When the last {@code BEGIN} was read. */
         private volatile long began = System.nanoTime();
@@ -56,9 +58,28 @@ public final class ScriptedServer implements AutoCloseable {
                     ? Set.copyOf((List<?>) scenario.get("countsAnswersAcross"))
                     : Set.of();
             Map<String, Object> scripts = Kit.object(scenario, "servers");
+            Map<String, String> leads = new LinkedHashMap<>();
             for (String letter : scripts.keySet()) {
-                servers.put(letter, new ScriptedServer(this, letter, Kit.object(scripts, letter)));
+                Map<String, Object> script = Kit.object(scripts, letter);
+                if (script.containsKey("leadsTo")) {
+                    leads.put(letter, Kit.string(script, "leadsTo"));
+                } else {
+                    servers.put(letter, new ScriptedServer(this, letter, script));
+                }
             }
+            for (Map.Entry<String, String> each : leads.entrySet()) {
+                relays.put(each.getKey(), new Relay(server(each.getValue()).port()));
+            }
+        }
+
+        private ScriptedServer server(String letter) {
+            return Objects.requireNonNull(servers.get(letter), letter);
+        }
+
+        /** Lets addresses lead to other servers from now on; the connections they have stay as they are. */
+        public void lead(Map<String, Object> to) {
+            to.forEach((letter, server) -> Objects.requireNonNull(relays.get(letter), letter).target =
+                    server((String) server).port());
         }
 
         /** The URL with the servers' addresses in the place of their letters. */
@@ -66,6 +87,11 @@ public final class ScriptedServer implements AutoCloseable {
             String url = template;
             for (ScriptedServer server : servers.values()) {
                 url = url.replace("{" + server.letter + "}", "127.0.0.1:" + server.port());
+            }
+            for (Map.Entry<String, Relay> relay : relays.entrySet()) {
+                url = url.replace(
+                        "{" + relay.getKey() + "}",
+                        "127.0.0.1:" + relay.getValue().port());
             }
             return url;
         }
@@ -78,13 +104,13 @@ public final class ScriptedServer implements AutoCloseable {
         }
 
         private byte[] frame(String name) {
-            byte[] own = frames.get(name);
-            return own != null ? own : Kit.hex(Kit.string(Kit.object(file, "frames"), name));
+            return Kit.hex(Kit.string(Kit.object(file, "frames"), name));
         }
 
         @Override
         public void close() {
             servers.values().forEach(ScriptedServer::close);
+            relays.values().forEach(Relay::close);
         }
     }
 
@@ -93,6 +119,7 @@ public final class ScriptedServer implements AutoCloseable {
     private final Map<String, Object> script;
     private final ServerSocket listener;
     private final boolean dead;
+    private final int bytesPerSecond;
     private final ReentrantLock lock = new ReentrantLock();
     private final List<Session> sessions = new CopyOnWriteArrayList<>();
     private final long instance = System.nanoTime();
@@ -112,7 +139,13 @@ public final class ScriptedServer implements AutoCloseable {
         this.script = script;
         this.tells = (Map<String, Object>) script.get("tells");
         this.dead = Boolean.TRUE.equals(script.get("dead"));
-        this.listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        this.bytesPerSecond =
+                script.containsKey("readsBytesPerSecond") ? Kit.integer(script, "readsBytesPerSecond") : 0;
+        this.listener = new ServerSocket();
+        if (bytesPerSecond > 0) {
+            listener.setReceiveBufferSize(64 * 1024);
+        }
+        listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 50);
         if (dead) {
             listener.close();
         } else {
@@ -245,6 +278,7 @@ public final class ScriptedServer implements AutoCloseable {
     private boolean asksWell(String text) {
         Matcher asked = QUESTION.matcher(text);
         if (!asked.matches()) {
+            // The Java client gives a WAIT with each question, so needsNoWait changes nothing here.
             return false;
         }
         long age = Long.parseLong(asked.group(2)) * (asked.group(3).equals("s") ? 1_000 : 1);
@@ -280,7 +314,9 @@ public final class ScriptedServer implements AutoCloseable {
 
         void serve() {
             try (socket) {
-                InputStream in = socket.getInputStream();
+                InputStream in = bytesPerSecond > 0
+                        ? new Relay.Slow(socket.getInputStream(), () -> bytesPerSecond)
+                        : socket.getInputStream();
                 while (true) {
                     byte[] header = in.readNBytes(4);
                     if (header.length < 4) {

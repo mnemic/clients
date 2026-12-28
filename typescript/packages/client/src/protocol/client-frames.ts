@@ -117,7 +117,20 @@ export interface ExecuteMqlFields extends ExecuteOptions {
   readonly requestId: number;
   readonly mql: string;
   readonly parameters?: Parameters | readonly (readonly [string, ParameterValue])[];
+  /** Declares that the statement only reads, which a server refuses for one that writes, and how old its data may be. */
+  readonly read?: DeclaredRead;
 }
+
+/** What a declared read asks of its data (server-groups.md#declared-reads). */
+export interface DeclaredRead {
+  /** How many milliseconds the data may be behind, 0 for current data. */
+  readonly maxStalenessMs: number;
+  /** The position the data must have reached, or -1 for none. */
+  readonly minPosition: bigint;
+}
+
+/** The most milliseconds the data of a declared read may be behind, an hour. */
+export const MAX_STALENESS_MS = 3_600_000;
 
 function parameterEntries(parameters: ExecuteMqlFields['parameters']): readonly (readonly [string, ParameterValue])[] {
   if (parameters === undefined) {
@@ -133,6 +146,7 @@ function parameterEntries(parameters: ExecuteMqlFields['parameters']): readonly 
 }
 
 const MAX_INT32 = 2_147_483_647;
+const MAX_INT64 = 9_223_372_036_854_775_807n;
 const GUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 /** The bytes of the transaction a statement names, refusing what names none. */
@@ -174,6 +188,19 @@ export function buildExecuteMql(fields: ExecuteMqlFields): ClientFrame {
   if (transaction !== null) {
     flags |= ExecuteFlag.Transaction;
   }
+  const read = fields.read;
+  if (read !== undefined) {
+    if (transaction !== null) {
+      throw new TypeError('A declared read commits nothing, so it names no transaction.');
+    }
+    if (!Number.isInteger(read.maxStalenessMs) || read.maxStalenessMs < 0 || read.maxStalenessMs > MAX_STALENESS_MS) {
+      throw new RangeError(`The staleness ${read.maxStalenessMs} is not an integer from 0 to ${MAX_STALENESS_MS}.`);
+    }
+    if (read.minPosition < -1n || read.minPosition > MAX_INT64) {
+      throw new RangeError(`The position ${read.minPosition} is neither -1 nor a signed 64-bit integer of 0 or more.`);
+    }
+    flags |= ExecuteFlag.Read;
+  }
   const mql = encodeStrictUtf8(fields.mql, 'The statement');
   const entries = parameterEntries(fields.parameters);
   if (entries.length > 0xffff) {
@@ -187,6 +214,9 @@ export function buildExecuteMql(fields: ExecuteMqlFields): ClientFrame {
   }
   if (transaction !== null) {
     writer.bytes(transaction);
+  }
+  if (read !== undefined) {
+    writer.u32(read.maxStalenessMs).i64(read.minPosition);
   }
   writer.i32(mql.length).bytes(mql).u16(entries.length);
   const names = new Set<string>();

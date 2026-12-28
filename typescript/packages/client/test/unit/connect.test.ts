@@ -41,7 +41,7 @@ describe('a Connect a server refuses for what it does not know', () => {
     const session = refused({ ...SHOP, parameters: [OPTIONAL] }, 'UNKNOWN_OPCODE');
     const [again] = session.writtenFrames();
     expect(again?.opcode).toBe(Opcode.Connect);
-    expect(toHex(again!.payload.subarray(-4))).toBe('0f000000');
+    expect(toHex(again!.payload.subarray(-4))).toBe('1f000000');
     session.serverSends(Opcode.Ok, connectOk(2));
     expect(session.connection.features).toBe(FEATURES_READ);
   });

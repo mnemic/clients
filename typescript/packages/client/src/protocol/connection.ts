@@ -63,6 +63,8 @@ import {
   type SubscriptionKind,
 } from './server-frames.ts';
 
+import { parseServerGroup, type ServerReport } from './server-group.ts';
+
 export type { SubscriptionKind } from './server-frames.ts';
 
 /** The kinds of request, which share one identifier space. */
@@ -104,6 +106,8 @@ export type ProtocolEvent =
   | { readonly type: 'pluginNotification'; readonly frame: PluginNotificationFrame }
   | { readonly type: 'subscriptionEnded'; readonly frame: SubscriptionEndedFrame; readonly error: MnemicError }
   | { readonly type: 'schemaChanged'; readonly schemaLevel: number }
+  /** The server's report of its group, newer than the one read before it on this connection, a Connect-Ok's included. */
+  | { readonly type: 'serverGroup'; readonly report: ServerReport }
   | { readonly type: 'sessionTerminated'; readonly frame: SessionTerminatedFrame; readonly error: MnemicError }
   | { readonly type: 'sessionEnded'; readonly frame: SessionEndedFrame; readonly error: MnemicSessionEndedError }
   | { readonly type: 'fault'; readonly error: MnemicProtocolError }
@@ -178,6 +182,7 @@ export class ProtocolConnection {
   #schemaLevel = 0;
   #serverVersion: string | null = null;
   #features = 0;
+  #report: ServerReport | null = null;
   #sessionState = 0;
   #holdsState = false;
   #reusable = true;
@@ -544,6 +549,9 @@ export class ProtocolConnection {
       case Opcode.SchemaChanged:
         this.#handleSchemaChanged(parseSchemaChanged(frame.payload).schemaLevel);
         return;
+      case Opcode.ServerGroup:
+        this.#handleServerGroup(frame.payload);
+        return;
       case Opcode.SessionTerminated:
         this.#handleTerminated(parseSessionTerminated(frame.payload));
         return;
@@ -614,7 +622,7 @@ export class ProtocolConnection {
         malformed(`A ${name} answers the ${request.kind} request ${id}, which takes only Ok or Error.`, 'grammar');
       }
       if (request.kind === 'connect') {
-        this.#onConnectOk(request, parseConnectOk(frame.payload));
+        this.#onConnectOk(request, parseConnectOk(frame.payload, ((request.connect?.features ?? 0) & Feature.ServerGroup) !== 0));
       } else {
         this.#onResetOk(request, parseResetOk(frame.payload));
       }
@@ -638,6 +646,8 @@ export class ProtocolConnection {
     this.#features = request.connect?.features ?? 0;
     this.#schemaLevel = ok.schemaLevel;
     this.#serverVersion = ok.serverVersion;
+    // The reports of a new session are those of the server that serves it, compared with none of the session before.
+    this.#report = ok.serverGroup;
     // A rebinding Connect replaces the whole session: no push of the old session's subscriptions follows its Connect-Ok.
     this.#routes.clear();
     this.#holdsState = false;
@@ -777,6 +787,18 @@ export class ProtocolConnection {
     }
     this.#schemaLevel = level;
     this.#events.push({ type: 'schemaChanged', schemaLevel: level });
+  }
+
+  #handleServerGroup(payload: Uint8Array): void {
+    if (!this.#asked(Feature.ServerGroup)) {
+      malformed('A ServerGroup arrived on a session that did not ask for it.');
+    }
+    const report = parseServerGroup(payload);
+    if (this.#report?.instance === report.instance && report.number <= this.#report.number) {
+      return;
+    }
+    this.#report = report;
+    this.#events.push({ type: 'serverGroup', report });
   }
 
   #handleTerminated(frame: SessionTerminatedFrame): void {

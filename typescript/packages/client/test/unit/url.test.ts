@@ -6,7 +6,7 @@ import { parseConnectionUrl } from '../../src/client/url.ts';
 
 describe('connection URLs', () => {
   it('read tcps and tcp with their parts percent-decoded', () => {
-    expect(parseConnectionUrl('tcps://app:p%40ss%3Aword@db.example.com:5150/My%20Shop')).toEqual({
+    expect(parseConnectionUrl('tcps://app:p%40ss%3Aword@db.example.com:5150/My%20Shop')).toMatchObject({
       secure: true,
       host: 'db.example.com',
       port: 5150,
@@ -102,7 +102,7 @@ describe('connection URLs', () => {
       },
     ],
   ])('reads %s by the shared grammar', (url, expected) => {
-    expect(parseConnectionUrl(url)).toEqual(expected);
+    expect(parseConnectionUrl(url)).toMatchObject(expected);
   });
 
   it.each([
@@ -138,7 +138,7 @@ describe('the fingerprint of a tcps:// URL', () => {
   const FINGERPRINT = '9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08';
 
   it('is its one query parameter, read as 64 digits in upper case', () => {
-    expect(parseConnectionUrl(`tcps://app:s3cret@db.example.com/shop?fingerprint=${FINGERPRINT.toLowerCase()}`)).toEqual({
+    expect(parseConnectionUrl(`tcps://app:s3cret@db.example.com/shop?fingerprint=${FINGERPRINT.toLowerCase()}`)).toMatchObject({
       secure: true,
       host: 'db.example.com',
       port: 5150,

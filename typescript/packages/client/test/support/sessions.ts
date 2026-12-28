@@ -13,7 +13,7 @@ import type { DateTime } from '../../src/values/date-time.ts';
 import type { Decimal } from '../../src/values/decimal.ts';
 import type { TimeOnly } from '../../src/values/time-only.ts';
 import { PinnedReference, type MqlObject, type MqlValue } from '../../src/values/value.ts';
-import { annotationFields, keyFields } from './frames.ts';
+import { annotationFields, keyFields, reportFields } from './frames.ts';
 import { ScenarioHarness } from './harness.ts';
 import { fromHex, parameterFromCanonical, readKit, toHex } from './kit.ts';
 
@@ -161,6 +161,7 @@ export class OutcomeRecorder {
           result: 'connected',
           schemaLevel: event.frame.schemaLevel,
           serverVersion: event.frame.serverVersion,
+          ...(event.frame.serverGroup === null ? {} : { serverGroup: reportFields(event.frame.serverGroup) }),
         };
       case 'reset':
         return { answer: event.requestId, result: 'reset', schemaLevel: event.frame.schemaLevel };
@@ -267,6 +268,8 @@ export class OutcomeRecorder {
           errorClass: ERROR_CLASSES.indexOf(event.frame.errorClass),
           code: event.frame.code,
         };
+      case 'serverGroup':
+        return { pushed: 'ServerGroup', ...reportFields(event.report) };
       case 'schemaChanged':
         return { pushed: 'SchemaChanged', schemaLevel: event.schemaLevel };
       case 'sessionTerminated':
@@ -342,6 +345,9 @@ function issue(harness: ScenarioHarness, frame: StepFrame, repeated: boolean): b
         readSources: f['readSources'] as boolean,
         reportCommitOutcome: ((f['flags'] as number) & ExecuteFlag.CommitOutcome) !== 0,
         ...(typeof f['txId'] === 'string' ? { txId: f['txId'] } : {}),
+        ...(f['maxStalenessMs'] === undefined
+          ? {}
+          : { read: { maxStalenessMs: f['maxStalenessMs'] as number, minPosition: BigInt(f['minPosition'] as string) } }),
         ...(page === undefined ? {} : { page }),
       });
       return true;

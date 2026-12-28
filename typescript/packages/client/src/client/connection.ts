@@ -1221,6 +1221,7 @@ export class Connection implements AsyncDisposable {
           break;
         }
         case 'schemaChanged':
+        case 'serverGroup':
           break;
       }
     }

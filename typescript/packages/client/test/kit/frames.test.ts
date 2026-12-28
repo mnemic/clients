@@ -67,6 +67,9 @@ function buildClientFrame(vector: FrameVector): ClientFrame {
         readSources: f['readSources'] as boolean,
         reportCommitOutcome: ((f['flags'] as number) & ExecuteFlag.CommitOutcome) !== 0,
         ...(typeof f['txId'] === 'string' ? { txId: f['txId'] } : {}),
+        ...(f['maxStalenessMs'] === undefined
+          ? {}
+          : { read: { maxStalenessMs: f['maxStalenessMs'] as number, minPosition: BigInt(f['minPosition'] as string) } }),
         ...(page === undefined ? {} : { page }),
       });
       expect(framePayload(built)[4]).toBe(f['flags']);

@@ -18,11 +18,15 @@ export const Feature = {
   LostTransactionRefusal: 0x04,
   /** A StatementAnnotations frame before the end of each answer whose values a server plugin set. */
   StatementAnnotations: 0x08,
+  /** The report of the server's group in its Connect-Ok, and a ServerGroup frame whenever that changes. */
+  ServerGroup: 0x10,
+  /** The server the client reached serves the session itself and carries it on to no other. */
+  ServedHere: 0x20,
 } as const;
 
 /** Every feature the client reads, which each of its connections asks for. */
 export const FEATURES_READ: number =
-  Feature.StatementDrained | Feature.SessionEnded | Feature.LostTransactionRefusal | Feature.StatementAnnotations;
+  Feature.StatementDrained | Feature.SessionEnded | Feature.LostTransactionRefusal | Feature.StatementAnnotations | Feature.ServerGroup;
 
 /** The most session parameters a Connect gives. */
 export const MAX_SESSION_PARAMETERS = 64;

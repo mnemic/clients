@@ -5,6 +5,7 @@ import { ERROR_CLASSES, type ErrorClass } from '../errors.ts';
 import { ByteReader, malformed } from './bytes.ts';
 import { isDefinedSessionState, MAX_TICKS, PROTOCOL_VERSION, Tag } from './constants.ts';
 import { isBlank } from './fold.ts';
+import { readServerReport, type ServerReport } from './server-group.ts';
 import { guidFromBytes, isZeroGuid } from './guid.ts';
 import { readTaggedValue, type TaggedValue } from './parameters.ts';
 import { decodeResultSchema, type ResultSchema } from './schema.ts';
@@ -79,6 +80,8 @@ export interface ConnectOkFrame {
   readonly schemaLevel: number;
   readonly protocolVersion: number;
   readonly serverVersion: string;
+  /** What the server told of its server group, `null` when it told of none. */
+  readonly serverGroup: ServerReport | null;
 }
 
 function schemaLevel(reader: ByteReader, what: string): number {
@@ -89,7 +92,8 @@ function schemaLevel(reader: ByteReader, what: string): number {
   return level;
 }
 
-export function parseConnectOk(payload: Uint8Array): ConnectOkFrame {
+/** Connect-Ok, whose `Connect` asked for the report of the server's group unless `asked` is `false`. */
+export function parseConnectOk(payload: Uint8Array, asked = true): ConnectOkFrame {
   const what = 'Connect-Ok';
   const reader = new ByteReader(payload, what);
   const requestId = reader.u32('requestId');
@@ -102,8 +106,10 @@ export function parseConnectOk(payload: Uint8Array): ConnectOkFrame {
   if (isBlank(serverVersion)) {
     malformed(`${what}: the server version is blank.`);
   }
+  // A report ends the body of a session that asked for one, on a server that has one; every other body ends here.
+  const serverGroup = asked && reader.remaining > 0 ? readServerReport(reader, what) : null;
   reader.end();
-  return { requestId, schemaLevel: level, protocolVersion, serverVersion };
+  return { requestId, schemaLevel: level, protocolVersion, serverVersion, serverGroup };
 }
 
 /** Reset-Ok: the answer to a successful `ResetSession`. */

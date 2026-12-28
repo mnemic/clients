@@ -33,6 +33,7 @@ export const Opcode = {
   SessionTerminated: 0x75,
   SubscriptionEnded: 0x76,
   SessionEnded: 0x77,
+  ServerGroup: 0x78,
   Ok: 0x80,
   Error: 0x81,
   ResultEnd: 0xa2,
@@ -49,6 +50,7 @@ export const ExecuteFlag = {
   Page: 0x04,
   CommitOutcome: 0x08,
   Transaction: 0x10,
+  Read: 0x20,
 } as const;
 
 /** The parameter tags, which also type the keys of change notifications. */

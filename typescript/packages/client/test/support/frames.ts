@@ -20,8 +20,10 @@ import {
   parseSubscriptionEnded,
   subscriptionKindByte,
   type Annotation,
+  type ConnectOkFrame,
   type DocumentKey,
 } from '../../src/protocol/server-frames.ts';
+import { parseServerGroup, ReportFlag, type GroupMember, type ServerReport } from '../../src/protocol/server-group.ts';
 import { ANSWERS_OUTCOME, toHex } from './kit.ts';
 
 /** A StatementAnnotations' values in the kit's form: each its name, its type and its value, an INT64 as decimal digits. */
@@ -50,7 +52,9 @@ export function keyFields(key: DocumentKey | null): unknown {
 export function serverFrameFields(opcode: number, payload: Uint8Array, answers?: string): Record<string, unknown> {
   switch (opcode) {
     case Opcode.Ok:
-      return payload.length === 8 ? { ...parseResetOk(payload) } : { ...parseConnectOk(payload) };
+      return payload.length === 8 ? { ...parseResetOk(payload) } : connectOkFields(parseConnectOk(payload));
+    case Opcode.ServerGroup:
+      return reportFields(parseServerGroup(payload));
     case Opcode.MqlOk: {
       const ok = parseMqlOk(payload);
       return {
@@ -132,4 +136,32 @@ export function serverFrameFields(opcode: number, payload: Uint8Array, answers?:
     default:
       throw new Error(`No parser for the server opcode ${opcode}.`);
   }
+}
+
+/** A Connect-Ok's fields as the kit lays them out, `serverGroup` among them only when the frame carried a report. */
+function connectOkFields({ serverGroup, ...frame }: ConnectOkFrame): Record<string, unknown> {
+  return serverGroup === null ? { ...frame } : { ...frame, serverGroup: reportFields(serverGroup) };
+}
+
+/** A report's fields as the kit lays them out: the bytes of its flags and indexes, and its numbers in decimal digits. */
+export function reportFields(report: ServerReport): Record<string, unknown> {
+  const flags =
+    (report.takesWrites ? ReportFlag.TakesWrites : 0) |
+    (report.servesCurrentReads ? ReportFlag.CurrentReads : 0) |
+    (report.servesStaleReads ? ReportFlag.StaleReads : 0) |
+    (report.answersOutcomes ? ReportFlag.Outcomes : 0);
+  const index = (member: GroupMember | null): number => (member === null ? 255 : report.servers.indexOf(member));
+  return {
+    groupId: report.groupId,
+    instance: report.instance,
+    number: report.number.toString(),
+    epoch: report.epoch.toString(),
+    revision: report.revision,
+    flags,
+    stalenessMs: report.stalenessMs ?? 4_294_967_295,
+    reason: report.reason,
+    self: index(report.self),
+    writable: index(report.writable),
+    servers: report.servers.map(({ fingerprint, ...member }) => ({ ...member, fingerprint: fingerprint?.toLowerCase() ?? null })),
+  };
 }

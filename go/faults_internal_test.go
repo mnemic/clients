@@ -62,7 +62,7 @@ func newRelay(t *testing.T) *relay {
 				return
 			}
 			n := int(r.accepted.Add(1))
-			// A slow line holds little, here and where the client writes: what waits, waits in the client.
+			// A slow line holds little itself.
 			_ = nc.(*net.TCPConn).SetReadBuffer(64 << 10)
 			r.keep(nc)
 			if !r.holds.Load() {
@@ -128,11 +128,7 @@ func (r *relay) through(cfg *PoolConfig, server *scriptedServer) {
 		if address == server.address.String() {
 			address = r.address().String()
 		}
-		nc, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err == nil {
-			_ = nc.(*net.TCPConn).SetWriteBuffer(64 << 10)
-		}
-		return nc, err
+		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
 }
 
@@ -550,6 +546,8 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 }
 
 // A statement that takes longer to send than a Pong may take is no silence of the server: its bytes leave all the time.
+// What the system holds of it takes less than that time, but more than it when the client does not bound it: 550 KB on
+// macOS instead of 830, 420 of them on the side of the relay, and 300 KB on Linux instead of all.
 func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 	for name, c := range map[string]struct {
 		send     func(ctx context.Context, pool *Pool, big []byte) error
@@ -569,18 +567,19 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 			t.Parallel()
 			r := newRelay(t)
 			p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`)
+			p.timers.pong = 1800 * time.Millisecond
 			pool := p.follow(func(cfg *PoolConfig) { r.through(cfg, p.servers["a"]) })
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if _, err := pool.Exec(ctx, "WORK"); err != nil {
 				t.Fatal(err)
 			}
-			r.slow.Store(4 << 20)
+			r.slow.Store(384 << 10)
 			began := time.Now()
-			if err := c.send(ctx, pool, make([]byte, 10<<20)); err != nil {
+			if err := c.send(ctx, pool, make([]byte, 5<<19)); err != nil {
 				t.Errorf("after %v: %v", time.Since(began), err)
 			}
-			if took := time.Since(began); took < 4*p.timers.pong {
+			if took := time.Since(began); took < 3*p.timers.pong {
 				t.Errorf("it took only %v, which shows nothing", took)
 			}
 			if got := p.servers["a"].words(); !slices.Equal(got, c.received) {

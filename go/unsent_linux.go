@@ -7,21 +7,13 @@ import (
 	"syscall"
 )
 
-const (
-	// tcpNotSentLowAt is TCP_NOTSENT_LOWAT, which package syscall does not name.
-	tcpNotSentLowAt = 25
-	// mostUnsent is how many bytes the system holds that it has not sent yet, few enough to leave within the time for a
-	// Pong on a slow line too.
-	mostUnsent = 128 << 10
-)
+// tcpNotSentLowAt is TCP_NOTSENT_LOWAT of linux/tcp.h, which package syscall names for some processors only.
+const tcpNotSentLowAt = 25
 
-// boundUnsent has the system take no more bytes than it sends soon. It would take megabytes at once, and a slow line's
-// connection would look silent while they leave. Bytes on their way do not count, so nothing is sent more slowly.
+// boundUnsent has the system hold at most mostUnsent bytes of a connection that it has not sent. Bytes on their way do
+// not count, so nothing is sent more slowly.
 func boundUnsent(nc net.Conn) {
-	if over, wraps := nc.(interface{ NetConn() net.Conn }); wraps {
-		nc = over.NetConn()
-	}
-	socket, is := nc.(syscall.Conn)
+	socket, is := socketOf(nc).(syscall.Conn)
 	if !is {
 		return
 	}

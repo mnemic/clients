@@ -737,6 +737,19 @@ func (s *silence) over(now, reading, left int64) bool {
 	return s.counted > silenceSteps*s.step-s.step/2
 }
 
+// mostUnsent is how many bytes of a connection the system may hold where its silence is counted, few enough to leave
+// within the time for a Pong on a slow line too. It would take megabytes at once, and the connection of a slow line would
+// look silent while they leave.
+const mostUnsent = 128 << 10
+
+// socketOf is the connection itself, or the one TLS runs over.
+func socketOf(nc net.Conn) net.Conn {
+	if over, wraps := nc.(interface{ NetConn() net.Conn }); wraps {
+		return over.NetConn()
+	}
+	return nc
+}
+
 // lookAfter has the connection send a Ping every interval, and when prove says so, while a request on it awaits its
 // answer, and closes it when the server is silent for within.
 func (c *Conn) lookAfter(interval, within time.Duration) {

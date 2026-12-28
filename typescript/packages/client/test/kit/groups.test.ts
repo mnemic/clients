@@ -13,10 +13,8 @@ import {
 import { createClientWith } from '../../src/client/pool.ts';
 import { GROUP_TIMERS, type GroupTimers } from '../../src/groups/timers.ts';
 import { openNodeTransport } from '../../src/transport/node.ts';
-import type { TransportFactory } from '../../src/transport/transport.ts';
 import { readKit } from '../support/kit.ts';
 import { ScriptedGroup, type GroupKit, type Scenario, type ScriptedServer, type Tells } from '../support/scripted-group.ts';
-import { ThinLine } from '../support/thin-line.ts';
 
 type Changes = Readonly<Record<string, Tells>>;
 
@@ -83,18 +81,6 @@ function standStill(ms: number): void {
   while (performance.now() < end) {
     // Nothing else of this process runs.
   }
-}
-
-/**
- * Connections whose bytes leave no faster than the server at the other end reads. The system would hold megabytes of them on the
- * loopback, and Node.js cannot give a server's socket the small receive buffer that the kit counts on.
- */
-function atThePaceOf(group: ScriptedGroup): TransportFactory {
-  return async (target) => {
-    const transport = await openNodeTransport(target);
-    const perSecond = [...group.servers.values()].find(({ port }) => port === target.port)?.readsBytesPerSecond ?? null;
-    return perSecond === null ? transport : new ThinLine(transport, perSecond / 1_000);
-  };
 }
 
 /** A client that plays a scenario, and the transaction whose outcome its last step left unknown. */
@@ -243,7 +229,7 @@ describe('the kit of groups.json', () => {
         group.addressed(scenario.url),
         { ownWrites: scenario.ownWrites ?? true },
         {
-          transport: atThePaceOf(group),
+          transport: openNodeTransport,
           loadTelemetry: null,
           timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) },
           watches,

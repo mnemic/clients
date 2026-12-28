@@ -155,6 +155,13 @@ type Timer = ReturnType<typeof setTimeout>;
 /** In how many steps the silence of a server is counted. */
 const SILENCE_STEPS = 10;
 
+/**
+ * The most bytes the system may hold that count as left, Linux's own bound for what a socket sends, and how many of them leave in a
+ * millisecond at least, 256 KiB in a second. No runtime tells either.
+ */
+const MOST_HELD = 4 << 20;
+const LEAST_PER_MS = (256 << 10) / 1_000;
+
 /** Lets a timer not keep the process alive, where the runtime can. */
 export function unref<T>(timer: T): T {
   (timer as { unref?: () => void }).unref?.();
@@ -440,8 +447,11 @@ export class Connection implements AsyncDisposable {
   #heartbeat: Timer | null = null;
   #pingCounter = 0n;
   #lastReceived = performance.now();
-  /** How many bytes the transport was given to send. */
+  /** How many bytes the transport was given to send, and how many of them the server has read for sure. */
   #given = 0;
+  #readByServer = 0;
+  /** Up to where the server has read once it answers each `Ping`. */
+  readonly #pingEnds: number[] = [];
   #resume: (() => void) | null = null;
   #failure: Error | null = null;
   #closing: Promise<void> | null = null;
@@ -799,21 +809,24 @@ export class Connection implements AsyncDisposable {
     };
     this.#sendPing({ started: performance.now(), resolve: answered, reject: answered });
     this.#stopWaiting = this.onSilence(withinMs, () => {
-      this.#abandon(new MnemicConnectionError(`The server answered no Ping within ${withinMs} ms.`, 'timeout'));
+      this.#abandon(new MnemicConnectionError('The server answered no Ping in time.', 'timeout'));
     });
   }
 
   /**
    * @internal Calls `silent` once nothing has arrived for `withinMs` after a `Ping` just sent, unless the function it returns is called
    * first. Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
-   * since that waits behind the statement being sent; what leaves behind it says nothing of the server. Time in which a slow reader
-   * keeps the connection from reading does not count. It counts in steps, each one step however long it took: a process that stood
-   * still finds its timers due before it has read what arrived meanwhile.
+   * since that waits behind the statement being sent; what leaves behind it says nothing of the server. What has left may lie in the
+   * system for longer, megabytes of it, so the time is longer by what those need that the server is not known to have read. Time in
+   * which a slow reader keeps the connection from reading does not count. It counts in steps, each one step however long it took: a
+   * process that stood still finds its timers due before it has read what arrived meanwhile.
    */
   onSilence(withinMs: number, silent: () => void): () => void {
     let quiet = 0;
     let heard = this.#lastReceived;
     const pinged = this.#given;
+    const stepMs = withinMs / SILENCE_STEPS;
+    const steps = SILENCE_STEPS + Math.floor(Math.min(pinged - this.#readByServer, MOST_HELD) / LEAST_PER_MS / stepMs);
     let left = this.#transport.sent ?? pinged;
     const step = (): void => {
       const sent = this.#transport.sent ?? pinged;
@@ -821,13 +834,13 @@ export class Connection implements AsyncDisposable {
       quiet = this.#resume === null && this.#lastReceived === heard && !moves ? quiet + 1 : 0;
       heard = this.#lastReceived;
       left = sent;
-      if (quiet < SILENCE_STEPS) {
-        timer = unref(setTimeout(step, withinMs / SILENCE_STEPS));
+      if (quiet < steps) {
+        timer = unref(setTimeout(step, stepMs));
       } else {
         silent();
       }
     };
-    let timer = unref(setTimeout(step, withinMs / SILENCE_STEPS));
+    let timer = unref(setTimeout(step, stepMs));
     return () => {
       clearTimeout(timer);
     };
@@ -1109,6 +1122,7 @@ export class Connection implements AsyncDisposable {
     this.#core.ping(payload);
     this.#pings.push(waiter);
     this.#flush();
+    this.#pingEnds.push(this.#given);
   }
 
   #flush(): void {
@@ -1357,6 +1371,7 @@ export class Connection implements AsyncDisposable {
         }
         case 'pong': {
           const waiter = this.#pings.shift();
+          this.#readByServer = Math.max(this.#readByServer, this.#pingEnds.shift() ?? 0);
           waiter?.resolve(performance.now() - waiter.started);
           break;
         }
@@ -1477,6 +1492,10 @@ export class Connection implements AsyncDisposable {
       return undefined;
     }
     this.#requests.delete(requestId);
+    if (this.#requests.size === 0) {
+      // Every request was answered, so nothing of any lies on the way.
+      this.#readByServer = this.#given;
+    }
     if (pending.onAbort !== null && pending.signal !== undefined) {
       pending.signal.removeEventListener('abort', pending.onAbort);
     }

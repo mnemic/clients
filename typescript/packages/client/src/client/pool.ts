@@ -26,6 +26,7 @@ import {
   askOutcome,
   askUntilSettled,
   Attempts,
+  closedInDoubt,
   DAY_MS,
   followTransaction,
   inDoubt,
@@ -617,7 +618,8 @@ export class Client implements AsyncDisposable {
    * tell a transaction it never saw from one it forgot, and answers `unknown`, and by an age that is too short it may answer
    * `not-committed` for one that committed. The client adds the time the question waits for a server. On the servers of a group it asks
    * again when the answer is lost, and when none has come within `settleTimeoutMs` it throws a `MnemicTransactionOutcomeUnknownError` of
-   * this transaction. A server that belongs to no group refuses with `FEATURE_NOT_SUPPORTED`.
+   * this transaction, as it does when the client closes meanwhile. A server that belongs to no group refuses with
+   * `FEATURE_NOT_SUPPORTED`.
    */
   async transactionOutcome(txId: string, ageMs?: number, options?: { readonly signal?: AbortSignal }): Promise<TransactionOutcome> {
     if (typeof (txId as unknown) !== 'string' || !GUID.test(txId)) {
@@ -627,6 +629,7 @@ export class Client implements AsyncDisposable {
       throw new RangeError('The age of a transaction is more than 0 and at most 86,400,000 milliseconds.');
     }
     const signal = options?.signal;
+    this.#closed.signal.throwIfAborted();
     const since = new Since();
     let sentBefore = false;
     let failure: unknown = null;
@@ -661,7 +664,9 @@ export class Client implements AsyncDisposable {
     });
     if (outcome === null) {
       signal?.throwIfAborted();
-      this.#closed.signal.throwIfAborted();
+      if (this.#closed.signal.aborted) {
+        throw closedInDoubt(txId, this.#closed.signal);
+      }
       throw inDoubt(failure ?? new MnemicConnectionError('No answer came within the settling time.', 'timeout'), txId);
     }
     return outcome;

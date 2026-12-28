@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Work on the servers of a group (server-groups.md#what-is-sent-again): the attempts of one call and where each goes, and what a
 // transaction function does when the answer to its COMMIT is lost or in doubt.
-import { MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
+import { COMMIT_OUTCOME_UNKNOWN, MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
 import type { CallAsk, GroupCall, GroupServer } from '../groups/group-server.ts';
 import type { GroupRules } from '../groups/rules.ts';
 import {
@@ -15,7 +15,7 @@ import {
 } from '../groups/sent-again.ts';
 import type { GroupTimers } from '../groups/timers.ts';
 import type { DeclaredRead } from '../protocol/client-frames.ts';
-import { pause } from './abort.ts';
+import { abortReason, pause } from './abort.ts';
 import type { Connection, Delivery } from './connection.ts';
 import { endingOf } from './ending.ts';
 import { MnemicNoServerError, type FindOptions } from './servers.ts';
@@ -187,6 +187,14 @@ export function inDoubt(error: unknown, txId: string): MnemicTransactionOutcomeU
     : unansweredCommit(txId, error instanceof Error ? error : new Error(String(error)));
 }
 
+/** The same for one that was being asked about when the client closed. */
+export function closedInDoubt(txId: string, closed: AbortSignal): MnemicTransactionOutcomeUnknownError {
+  const message = 'The client was closed before a server told what became of the transaction, so it may have committed.';
+  return new MnemicTransactionOutcomeUnknownError(message, 'Cancellation', COMMIT_OUTCOME_UNKNOWN, null, txId, {
+    cause: abortReason(closed),
+  });
+}
+
 const WRITE = { reads: null, stalenessMs: null, after: null } as const;
 
 /**
@@ -325,7 +333,7 @@ export async function followTransaction<T>(
             return commit.value as T;
           case 'unknown':
             host.rules.positionLost(performance.now(), host.database);
-            throw inDoubt(error, txId);
+            throw host.closed.aborted ? closedInDoubt(txId, host.closed) : inDoubt(error, txId);
           case 'again':
             // It did not commit, so what ended the attempt is all there is to tell.
             error = error instanceof MnemicTransactionOutcomeUnknownError ? (error.cause ?? error) : error;

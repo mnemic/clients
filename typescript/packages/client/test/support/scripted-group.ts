@@ -104,8 +104,6 @@ class Session {
 export class ScriptedServer {
   readonly name: string;
   readonly received: ReceivedStatement[] = [];
-  /** The most it reads from each connection in a second, `null` for no bound. */
-  readonly readsBytesPerSecond: number | null;
   /** What each Connect asked for, and for which database. */
   readonly connects: { readonly features: number; readonly database: string }[] = [];
   readonly sessions = new Set<Session>();
@@ -124,7 +122,6 @@ export class ScriptedServer {
     this.#kit = kit;
     this.#group = group;
     this.#tells = script.tells ?? null;
-    this.readsBytesPerSecond = script.readsBytesPerSecond ?? null;
     this.#listener = net.createServer({ noDelay: true }, (socket) => {
       this.accept(socket);
     });
@@ -201,10 +198,10 @@ export class ScriptedServer {
     socket.on('close', () => {
       this.sessions.delete(session);
     });
-    const perSecond = this.readsBytesPerSecond;
+    const perSecond = this.#script.readsBytesPerSecond;
     socket.on('data', (chunk: Buffer) => {
-      if (perSecond !== null) {
-        // What it leaves unread fills the buffers on the way, and then the client's bytes wait.
+      if (perSecond !== undefined) {
+        // Node.js cannot give its socket the small receive buffer the kit counts on, so the system holds megabytes of the client's bytes.
         socket.pause();
         setTimeout(
           () => {

@@ -714,7 +714,11 @@ describe('a transaction of a client that follows a group', () => {
     const running = failed(client.transaction(() => Promise.resolve(1)));
     await until(() => sent(network, 'SHOW').length === 1, 'the question');
     await client.close();
-    expect(await running).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    const error = await running;
+    expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    expect((error as MnemicTransactionOutcomeUnknownError).txId).toMatch(GUID);
+    expect((error as Error).message).toContain('closed');
+    expect((error as Error).cause).toMatchObject({ reason: 'pool-closed' });
     expect(network.open).toEqual([]);
   });
 });
@@ -768,7 +772,7 @@ describe('the outcome of a transaction', () => {
     }
   });
 
-  it('fails with what the caller, the end of the client or a refusal says, and not as unknown', async () => {
+  it('fails with what the caller or a refusal says, and as unknown when the client closes', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network, undefined, {}, { settleMs: 60_000, pauseFirstMs: 60_000, pauseMostMs: 60_000 });
     script(network, { SHOW: { kind: 'error', errorClass: 'User', code: 'FEATURE_NOT_SUPPORTED', outcome: 0 } });
@@ -783,7 +787,9 @@ describe('the outcome of a transaction', () => {
     const closed = failed(client.transactionOutcome(groupId(9), 1_500));
     await until(() => sent(network, 'SHOW').length === 3, 'the question');
     await client.close();
-    expect(await closed).toMatchObject({ reason: 'pool-closed' });
+    expect(await closed).toMatchObject({ code: 'COMMIT_OUTCOME_UNKNOWN', txId: groupId(9), cause: { reason: 'pool-closed' } });
+    // One asked of a client that is closed already was never on its way.
+    expect(await failed(client.transactionOutcome(groupId(9), 1_500))).toMatchObject({ reason: 'pool-closed' });
   });
 
   it('is asked of the server that takes writes next, however long none does', async () => {
@@ -1602,6 +1608,53 @@ describe('a client that follows a group', () => {
       await vi.advanceTimersByTimeAsync(17_000);
       expect(await stuck).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
       expect(sent(network, 'INSERT')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a long statement the system holds the time to leave, and only the first Pong after it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] });
+    try {
+      const network = new GroupNetwork('a', 'b');
+      const transport: TransportFactory = async (target) => new ThinLine(await network.transport(target), 300, true);
+      const client = createClientWith(`tcp://sa:${PASSWORD}@a.test/kit`, {}, { transport, loadTelemetry: null, timers: GROUP_TIMERS });
+      clients.push(client);
+      const opening = client.acquire();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const lease = await opening;
+      // It has the line before it for 20 s, while the Ping behind it goes out after 10 s and all of it seems to have left at once.
+      const text = 'x'.repeat(6_000_000);
+      const running = lease.execute('INSERT @text', { text });
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(sent(network, 'INSERT')).toEqual([]);
+      await vi.advanceTimersByTimeAsync(4_000);
+      await running;
+      const shorter = lease.execute('INSERT @text', { text: 'x'.repeat(2_000_000) });
+      await vi.advanceTimersByTimeAsync(9_000);
+      await shorter;
+      // What was answered lies no more before a Ping, so a server that dies now is found out in the time for a Pong alone.
+      network.machine('a').deaf = true;
+      script(network, { SELECT: { kind: 'hold' } });
+      const silent = failed(lease.execute('SELECT 1'));
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(lease.closed).toBe(true);
+      await silent;
+      await lease.release();
+      // One that dies with a long statement before it is found out too, once that had its time, 16 s more, after a Ping of the
+      // connection's own or as soon as the watch misses its Pong.
+      const again = client.acquire();
+      network.machine('a').deaf = false;
+      await vi.advanceTimersByTimeAsync(3_000);
+      const last = await again;
+      network.machine('a').deaf = true;
+      const lost = failed(last.execute('SELECT @text', { text: 'x'.repeat(8_500_000) }));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(last.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(last.closed).toBe(true);
+      await lost;
+      await last.release();
     } finally {
       vi.useRealTimers();
     }

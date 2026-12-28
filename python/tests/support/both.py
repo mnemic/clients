@@ -12,8 +12,10 @@ import time
 from collections.abc import Callable, Coroutine, Iterator
 from types import TracebackType
 from typing import Any, Final, Self
+from unittest import mock
 
 import mnemic
+from mnemic import _telemetry
 
 KINDS: Final = ("blocking", "asyncio")
 
@@ -122,6 +124,18 @@ def client_threads() -> list[str]:
 @contextlib.contextmanager
 def pool_of(kind: str, **options: Any) -> Iterator[Any]:
     """A pool of a kind, closed at the end of the block, after which no thread and no task of it is left."""
+    with _one_server_in_the_metrics():
+        yield from _pool_of(kind, **options)
+
+
+def _one_server_in_the_metrics() -> contextlib.AbstractContextManager[Any]:
+    """The scripted servers count as one in the metrics. Each has a port of its own, and OpenTelemetry keeps at most
+    2,000 sets of attributes of a metric, of which the hundreds of groups left none for the tests that read them."""
+    real, server = _telemetry._server_attributes, {"server.address": "scripted", "server.port": 1}
+    return mock.patch.object(_telemetry, "_server_attributes", lambda address: real(address) | server)
+
+
+def _pool_of(kind: str, **options: Any) -> Iterator[Any]:
     if kind == "blocking":
         with mnemic.ConnectionPool(**options) as pool:
             yield pool

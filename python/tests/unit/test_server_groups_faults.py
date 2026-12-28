@@ -287,10 +287,15 @@ def test_nothing_replaces_the_end_of_the_pool() -> None:
 
 @both
 @pytest.mark.parametrize("transaction", [False, True])
-def test_a_server_that_ends_each_session_is_not_stormed(kind: str, transaction: bool) -> None:
+def test_a_server_that_ends_each_session_is_not_stormed(
+    kind: str, transaction: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(group_servers, "TIMERS", replace(timers_of(KIT["times"]), pause_first_ms=200))
+
     def call(pool: Any) -> None:
         if transaction:
-            pool.run_transaction(lambda transaction: transaction.execute("WORK"))
+            retry = mnemic.RetryPolicy(initial_delay=0.2)
+            pool.run_transaction(lambda transaction: transaction.execute("WORK"), retry=retry)
         else:
             pool.execute("WORK")
 
@@ -299,11 +304,12 @@ def test_a_server_that_ends_each_session_is_not_stormed(kind: str, transaction: 
         _servers(hangsUp=True) as group,
         pool_of(kind, url=_url(group.servers["a"].port), select_timeout=1) as pool,
     ):
-        # Each pause at its full length: at most 64 sessions were seen so, and from 150 without any pause.
+        # Each pause at its full length: at most 41 sessions were seen so, and without any pause from 102 of
+        # asyncio transactions, the calls a storm shows best with.
         getattr(pool, "_target", pool)._servers.fleet.rules._random = lambda: 1.0
         for each in [threads.submit(call, pool) for _ in range(4)]:
             assert isinstance(each.exception(10), mnemic.MnemicError)
-        assert group.servers["a"].sessions < 100
+        assert group.servers["a"].sessions < 70
 
 
 def test_the_pauses_after_attempts_of_which_nothing_was_written() -> None:

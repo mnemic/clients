@@ -18,10 +18,12 @@ from typing import Any
 import pytest
 
 import mnemic
+from mnemic import _sockets
 from mnemic._groups import servers as group_servers
 from mnemic._groups.repeats import Work
 from mnemic._groups.servers import Failed
 from mnemic.errors import ErrorClass, server_error
+from mnemic.protocol.group import GroupFlags
 from support.both import KINDS, eventually, pool_of
 from support.group_traces import timers_of
 from support.kit import load
@@ -208,18 +210,63 @@ def test_whatever_a_call_waits_for_it_ends_when_the_pool_closes(
         ) as pool,
     ):
         waiting = [threads.submit(call, pool) for _ in range(calls)]
-        # Each has made its first attempt, or waits for one.
-        word = "SHOW" if "question" in what else "WORK" if "attempt" in what else ""
-        assert eventually(lambda: not word or _words(group, "a").count(word) >= calls)
+        # Each waits for its next attempt, or for its first.
+        servers = getattr(pool, "_target", pool)._servers
+        assert eventually(lambda: "next" not in what or len(servers._pauses) == calls), waiting
         time.sleep(0.2)
         began = time.monotonic()
         pool.close(5)
-        unknown = mnemic.TransactionOutcomeUnknownError if "COMMIT" in what else mnemic.InterfaceError
+        asks = "COMMIT" in what or "question" in what
+        unknown = mnemic.TransactionOutcomeUnknownError if asks else mnemic.InterfaceError
         for each in waiting:
             failure = each.exception(3)
             assert isinstance(failure, unknown), failure
             assert "closed" in str(failure)
         assert time.monotonic() - began < 2
+
+
+ASKING: dict[str, list[Any]] = {
+    "the answer": [],
+    "the next question": ["(close)"],
+    "a server": [{"change": {"a": {"epoch": 7, "flags": ["reads"]}}}, "(close)"],
+}
+
+
+@both
+@pytest.mark.parametrize("application", [False, True])
+@pytest.mark.parametrize("what", ASKING)
+def test_a_pool_that_closes_ends_a_question_and_leaves_the_outcome_unknown(
+    kind: str, what: str, application: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever the call that asks waits for, it ends at once, although `close` would wait for the connection it uses.
+    That the pool is closed is no answer: the transaction may have committed."""
+    longest = replace(timers_of(KIT["times"]), pause_first_ms=60_000, pause_most_ms=60_000)
+    monkeypatch.setattr(group_servers, "TIMERS", longest)
+
+    def call(pool: Any) -> None:
+        if application:
+            pool.transaction_outcome(TRANSACTION, 3)
+        else:
+            pool.run_transaction(lambda transaction: transaction.execute("WORK"))
+
+    with (
+        ThreadPoolExecutor() as threads,
+        _servers({"COMMIT": ["(close)"], "SHOW": ASKING[what]}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=60, settle_timeout=3) as pool,
+    ):
+        waiting = threads.submit(call, pool)
+        assert eventually(lambda: "SHOW" in _words(group, "a"))
+        time.sleep(0.2)
+        began = time.monotonic()
+        pool.close(5)
+        failure = waiting.exception(5)
+        assert time.monotonic() - began < 2
+        assert isinstance(failure, mnemic.TransactionOutcomeUnknownError), failure
+        assert failure.tx_id == TRANSACTION
+        assert "closed" in str(failure)
+        assert isinstance(failure.__cause__, mnemic.InterfaceError)
+        with pytest.raises(mnemic.InterfaceError, match="closed"):
+            pool.transaction_outcome(TRANSACTION, 3)
 
 
 def test_nothing_replaces_the_end_of_the_pool() -> None:
@@ -328,6 +375,50 @@ def test_a_call_in_a_full_pool_fails_at_once_when_the_addresses_lead_to_two_grou
             assert not raised.value.retryable
             # The holder of the one connection goes on.
             lease.execute("WORK")
+
+
+@both
+def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: str) -> None:
+    """The server takes no writes for a moment, which ends the opening of a call, and takes them again before the call
+    noticed. The call then has the same server as before, and opens anew."""
+    states: list[mnemic.ServerState] = []
+
+    def seen(known: tuple[mnemic.ServerInfo, ...]) -> None:
+        states.extend(server.state for server in known)
+
+    with (
+        ThreadPoolExecutor() as threads,
+        _servers() as group,
+        Relay(group.servers["a"].port) as relay,
+        pool_of(kind, url=_url(relay.port), on_servers_changed=seen) as pool,
+    ):
+        lease = pool.acquire()
+        servers = getattr(pool, "_target", pool)._servers
+        assert eventually(lambda: len(servers.fleet.watches) == 2)
+        relay.holds, accepted = True, relay.accepted
+        call = threads.submit(pool.execute, "WORK")
+        assert eventually(lambda: relay.accepted == accepted + 1)
+        relay.holds = False
+        states.clear()
+
+        def move() -> None:
+            report = group.servers["a"]._tells
+            assert report is not None
+            with servers._fleet() as fleet:
+                (held,) = fleet.used.values()
+                watch, now = fleet.watches[held.place.server.now], time.monotonic() * 1000
+                without = report.flags & ~GroupFlags.TAKES_WRITES
+                fleet.watch_told(watch, replace(report, number=report.number + 1, flags=without), now)
+                fleet.watch_told(watch, replace(report, number=report.number + 2), now)
+
+        if kind == "blocking":
+            move()
+        else:
+            pool._run(move)
+        call.result(5)
+        assert relay.accepted == accepted + 2
+        assert set(states) <= {mnemic.ServerState.UP}
+        lease.release()
 
 
 @both
@@ -614,6 +705,34 @@ def test_a_statement_that_takes_long_to_send_is_not_cut_off(kind: str, direct: s
         pool.execute("WORK", {"Big": bytes(12 << 20)})
         assert time.monotonic() - began > 1
         assert _words(group, "a") == ["WORK", "WORK"]
+
+
+@both
+def test_a_long_statement_keeps_its_connection_where_the_system_says_nothing_of_its_bytes(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS and Windows take megabytes at once and do not tell what of them left, and the event loop on Windows shows
+    nothing of a write until it is gone. The statement here leaves for two seconds, four times as long as a Pong may
+    take."""
+    monkeypatch.setattr(_sockets, "_unconfirmed", lambda sock: 0)
+    monkeypatch.setattr(_sockets, "TELLS", False, raising=False)
+    handed: list[int] = []
+    with (
+        ThreadPoolExecutor() as threads,
+        _servers(readsBytesPerSecond=1 << 21) as group,
+        pool_of(kind, url=_url(group.servers["a"].port)) as pool,
+    ):
+        pool.execute("WORK")
+        sending = threads.submit(pool.execute, "WORK", {"Big": bytes(1 << 22)})
+        while not sending.done():
+            time.sleep(0.01)
+            if kind == "asyncio":
+                used = list(pool._target._servers.fleet.used.values())
+                handed += [held.connection._wire.get_write_buffer_size() for held in used]
+        sending.result()
+        assert _words(group, "a") == ["WORK", "WORK"]
+        assert group.servers["a"].sessions == 1
+        assert max(handed, default=0) <= 1 << 18
 
 
 @both

@@ -59,7 +59,7 @@ from mnemic._options import (
     address_of,
 )
 from mnemic._secret import Secret
-from mnemic._sockets import unconfirmed
+from mnemic._sockets import show_sending, unconfirmed
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
 from mnemic._sync import DEFAULT_RETRY
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
@@ -124,6 +124,8 @@ _HIGH_WATER: Final = 4096
 """Buffered events of one answer at which reading pauses, while nothing else awaits an answer."""
 _LOW_WATER: Final = 1024
 """Buffered events at which a paused connection reads on."""
+_PIECE: Final = 1 << 16
+"""How much of a long write a transport is given at once, where it shows nothing of a write until it is gone."""
 _CLOSE_GRACE: Final = 2.0
 
 
@@ -610,6 +612,8 @@ class AsyncConnection:
         self._transport_closed = False
         self._paused_for: PendingAnswer | Feed | None = None
         self._write_ready: asyncio.Future[None] | None = None
+        self._held_back: bytearray | None = None
+        """What the transport is yet to be given, where it is given a long write in pieces."""
         self._last_send = time.monotonic()
         self._interval = heartbeat_interval
         self._heartbeat: asyncio.Task[None] | None = None
@@ -1570,7 +1574,11 @@ class AsyncConnection:
     def _flush(self) -> None:
         data = self._session.protocol.data_to_send()
         if data and not self._transport_closed:
-            self._transport.write(data)
+            if self._held_back is None:
+                self._transport.write(data)
+            else:
+                self._held_back += data
+                self._hand_over()
             self._written += len(data)
             self._last_send = time.monotonic()
 
@@ -1578,8 +1586,28 @@ class AsyncConnection:
         if self._write_ready is None:
             self._write_ready = self._loop.create_future()
 
+    def _show_sending(self) -> None:
+        """Let what leaves for the server be seen, now that its silence is counted. Where the system tells nothing of
+        it, neither does its event loop, which shows a write as waiting until all of it is gone: so it gets pieces."""
+        if self._held_back is None and show_sending(self._wire.get_extra_info("socket")):
+            self._held_back = bytearray()
+            self._transport.set_write_buffer_limits(high=_PIECE)
+
+    def _hand_over(self) -> bool:
+        """Give the transport what was held back, as long as it takes more. Returns whether it still does."""
+        held = self._held_back
+        while held and self._write_ready is None and not self._transport_closed:
+            piece = bytes(held[:_PIECE])
+            del held[:_PIECE]
+            self._transport.write(piece)
+        return self._write_ready is None
+
     def _resume_writing(self) -> None:
         ready, self._write_ready = self._write_ready, None
+        if not self._hand_over() and ready is not None:
+            # It paused again, so who waited for the first pause to end waits on.
+            self._write_ready = ready
+            return
         if ready is not None and not ready.done():
             ready.set_result(None)
 
@@ -1605,7 +1633,7 @@ class AsyncConnection:
     @property
     def _waiting_to_leave(self) -> int:
         """Bytes written that the socket did not take yet."""
-        waiting = self._wire.get_write_buffer_size()
+        waiting = self._wire.get_write_buffer_size() + len(self._held_back or b"")
         return waiting if self._transport is self._wire else waiting + self._transport.get_write_buffer_size()
 
     @property

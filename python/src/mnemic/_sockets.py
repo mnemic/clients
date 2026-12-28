@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import socket
 import struct
 import sys
 from typing import Any, Final
 
-__all__ = ["unconfirmed"]
+__all__ = ["show_sending", "unconfirmed"]
+
+TELLS: bool = sys.platform == "linux"
+"""Whether the system tells how many bytes a peer has not confirmed."""
+_MOST_UNSENT: Final = 1 << 17
 
 if sys.platform == "linux":
     import fcntl
@@ -15,12 +21,6 @@ if sys.platform == "linux":
 
     def _unconfirmed(sock: Any) -> int:
         return int(struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, bytes(4)))[0])
-
-elif sys.platform == "darwin":
-    _SO_NWRITE: Final = 0x1024
-
-    def _unconfirmed(sock: Any) -> int:
-        return int(sock.getsockopt(0xFFFF, _SO_NWRITE))
 
 else:
 
@@ -35,3 +35,14 @@ def unconfirmed(sock: Any) -> int:
         return _unconfirmed(sock)
     except (AttributeError, OSError, TypeError, ValueError):
         return 0
+
+
+def show_sending(sock: Any) -> bool:
+    """Have the system hold few of the bytes written to a connection whose silence is counted, where it does not tell of
+    them: that it takes more then shows that earlier ones left. Returns whether that was needed. On a line with a long
+    way the connection carries no more than those few in each round trip."""
+    if TELLS:
+        return False
+    with contextlib.suppress(AttributeError, OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _MOST_UNSENT)
+    return True

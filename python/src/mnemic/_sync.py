@@ -65,7 +65,7 @@ from mnemic._options import (
     address_of,
 )
 from mnemic._secret import Secret
-from mnemic._sockets import unconfirmed
+from mnemic._sockets import show_sending, unconfirmed
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
 from mnemic._tls import TlsOptions, build_context, verify_peer
@@ -216,6 +216,10 @@ class _SocketTransport:
     def confirmed(self) -> bool:
         return not unconfirmed(self._sock)
 
+    def show_sending(self) -> None:
+        """Let what leaves for the server be seen, now that its silence is counted."""
+        show_sending(self._sock)
+
     def close(self) -> None:
         _close_socket(self._sock)
 
@@ -323,6 +327,10 @@ class _TlsTransport:
 
     def confirmed(self) -> bool:
         return not unconfirmed(self._sock)
+
+    def show_sending(self) -> None:
+        """Let what leaves for the server be seen, now that its silence is counted."""
+        show_sending(self._sock)
 
     def close(self) -> None:
         _close_socket(self._sock)

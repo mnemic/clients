@@ -95,6 +95,9 @@ def _exhausted(options: ConnectOptions, max_size: int) -> Callable[[Place[Any], 
     return error
 
 
+POOL_WAS_CLOSED: Final = "the pool was closed before anybody said what became of it"
+
+
 def what_told(told: Told) -> tuple[AfterAsking, str]:
     """What a transaction function does after the client asked what became of its `COMMIT`, and why nobody can tell when
     nobody can."""

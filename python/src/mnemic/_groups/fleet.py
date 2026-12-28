@@ -89,6 +89,7 @@ class Held(Generic[C]):
 
     __slots__ = (
         "alive_at",
+        "asks",
         "connection",
         "failed",
         "leased_at",
@@ -124,6 +125,8 @@ class Held(Generic[C]):
         """Whether it is closed once it is given back."""
         self.failed = False
         """Whether the rules were told of its end."""
+        self.asks = False
+        """Whether it carries a question about a transaction, which ends with the pool."""
 
 
 class Place(Generic[C]):
@@ -156,6 +159,7 @@ class Ticket(Generic[C]):
         "abort",
         "began",
         "call",
+        "ended",
         "full_until",
         "gave_up",
         "held",
@@ -188,18 +192,27 @@ class Ticket(Generic[C]):
         self.route: Route | None = None
         self.abort: Callable[[], None] | None = None
         """Ends the opening, whose server the call gave up."""
+        self.ended = False
+        """Whether that was done, whatever server the call has by now."""
         self.held: Held[C] | None = None
         """The connection it was given."""
 
     def give_up(self) -> None:
         """The caller waits no longer: end the opening that runs, and have the call look."""
         self.gave_up = True
-        if self.abort is not None:
-            self.abort()
+        self.end_opening()
+
+    def end_opening(self) -> None:
+        """End the opening that runs. It may have come to its end just now, with a connection that is of no more use."""
+        abort, self.abort = self.abort, None
+        if abort is not None:
+            self.ended = True
+            abort()
 
     def moved(self) -> bool:
-        """Whether the call no longer wants the connection it opens."""
-        if self.gave_up:
+        """Whether the call no longer wants the connection it opens. One whose opening was ended for a move may have
+        the same server again before it notices."""
+        if self.gave_up or self.ended:
             return True
         given, route = self.call.answer, self.route
         if route is None:
@@ -477,6 +490,7 @@ class Fleet(Generic[C]):
         held.place.used += 1
         held.alive_at = now
         held.probed_at = None
+        held.asks = False
         self.used[id(held.connection)] = held
         self.rules.in_use(held.place.server, held.place.used)
 
@@ -497,10 +511,11 @@ class Fleet(Generic[C]):
     def opened(self, ticket: Ticket[C], connection: C, now: float) -> C | None:
         """The connection a call opened is ready. Returns it when the call takes it; otherwise it is in the pool of the
         server that answered, or closed, and the call goes on."""
+        ended = ticket.ended
         route = self._not_opening(ticket)
         server = self.rules.report(now, route, connection._group_report)
         self._carry_out()
-        if server is None:
+        if server is None or ended:
             self.work.append(Close(connection))
             return None
         held = Held(connection, self._place(server.now), route.through)
@@ -520,6 +535,7 @@ class Fleet(Generic[C]):
         assert place is not None
         assert route is not None
         ticket.place = ticket.route = ticket.abort = None
+        ticket.ended = False
         place.opening -= 1
         place.wake()
         return route
@@ -794,8 +810,18 @@ class Fleet(Generic[C]):
                 place.idle = keep
                 place.wake()
 
+    def asks(self, connection: C) -> bool:
+        """A connection in use is about to carry a question about a transaction. Returns whether the pool is still
+        open."""
+        held = self.used.get(id(connection))
+        if self.closed or held is None:
+            return False
+        held.asks = True
+        return True
+
     def close(self, now: float) -> None:
-        """Close every idle connection and watch, and end every call that waits."""
+        """Close every idle connection and watch, and end every call that waits, a question about a transaction too:
+        nobody waits for its answer."""
         if self.closed:
             return
         self.rules.close(now)
@@ -805,12 +831,14 @@ class Fleet(Generic[C]):
         for place in self._places.values():
             self._close_idle(place)
         for ticket in list(self._tickets.values()):
-            if ticket.abort is not None:
-                ticket.abort()
+            ticket.end_opening()
             ticket.wake()
         for watch in self.watches.values():
             self.work.append(Close(watch.connection))
         self.watches.clear()
+        for held in self.used.values():
+            if held.asks:
+                self.work.append(Close(held.connection))
 
     def idle(self) -> Iterator[C]:
         for place in self._places.values():
@@ -826,8 +854,8 @@ class Fleet(Generic[C]):
                 case Answered(call=call):
                     ticket = self._tickets.get(call)
                     if ticket is not None:
-                        if ticket.abort is not None and ticket.moved():
-                            ticket.abort()
+                        if ticket.moved():
+                            ticket.end_opening()
                         ticket.wake()
                 case Check():
                     self.work.append(decision)

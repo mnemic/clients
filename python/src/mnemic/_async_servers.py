@@ -21,14 +21,14 @@ from collections.abc import Callable, Iterator
 
 from mnemic._async import AsyncConnection
 from mnemic._client import PROBE_UNANSWERED, CancelHandle, PendingAnswer, cancelled_before_sending, nothing
-from mnemic._groups.again import Began, Question, Repeats, TransactionOutcome, outcome_of
-from mnemic._groups.fleet import Close, Fleet, Judge, Ping, Ticket, Watch
+from mnemic._groups.again import Began, Question, Repeats, TransactionOutcome, in_doubt, outcome_of
+from mnemic._groups.fleet import Close, Fleet, Judge, Ping, Ticket, Watch, pool_closed
 from mnemic._groups.repeats import AfterAsking
 from mnemic._groups.rules import Check, Route
 from mnemic._groups.servers import Ask
 from mnemic._groups.view import ServerInfo
 from mnemic._options import ConnectOptions, PoolOptions
-from mnemic._servers import ENDS_WITHIN, ServersBase, Told, clock, what_told
+from mnemic._servers import ENDS_WITHIN, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
 from mnemic._telemetry import PoolInstrumentation
 from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
 from mnemic.protocol.group import ServerGroup
@@ -253,6 +253,8 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     fleet.used[id(got)].leased_at = now
                 follows = self.follows_group
                 got._session.reports_unknown(follows or self.options.report_unknown_commit_outcomes, follows)
+                if follows:
+                    got._show_sending()
                 if self._metrics is not None:
                     self._metrics.waited(now - started)
                 return got
@@ -394,7 +396,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as stopped:
             raise self.stopped(tx_id, database) from stopped
         except InterfaceError as closed:
-            raise self.in_doubt(tx_id, database, "the pool was closed", cause) from closed
+            raise self.in_doubt(tx_id, database, POOL_WAS_CLOSED, cause) from closed
         raise self.in_doubt(tx_id, database, why, cause)
 
     async def _ask(self, question: Question, database: str, until: float) -> Told:
@@ -408,6 +410,8 @@ class AsyncServers(ServersBase[AsyncConnection]):
         question.reached = True
         try:
             assert repeats.server is not None
+            if not self.fleet.asks(connection):
+                return pool_closed()
             left = max(until - time.monotonic(), 0.001)
             text = question.text(left * 1000) if self.fleet.rules.answers_outcomes(repeats.server) else None
             if text is None:
@@ -425,14 +429,20 @@ class AsyncServers(ServersBase[AsyncConnection]):
         until = time.monotonic() + self.options.group.timers.settle_ms / 1000
         question = Question(tx_id, Began(), given_ms=age_ms)
         attempt = 1
-        while True:
-            told = await self._ask(question, database, until)
-            pause = self._asks_again(question, told, attempt, until)
-            if pause is not None:
-                await self.sleep(pause)
-                attempt += 1
-            if pause is None or time.monotonic() >= until:
-                return self._outcome(question, told, database)
+        opened = not self.fleet.closed
+        try:
+            while True:
+                told = await self._ask(question, database, until)
+                pause = self._asks_again(question, told, attempt, until)
+                if pause is not None:
+                    await self.sleep(pause)
+                    attempt += 1
+                if pause is None or time.monotonic() >= until:
+                    return self._outcome(question, told, database)
+        except InterfaceError as closed:
+            if not (opened and self.fleet.closed):
+                raise
+            raise in_doubt(tx_id, POOL_WAS_CLOSED, None) from closed
 
     # Eviction and the end
 

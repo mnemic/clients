@@ -360,7 +360,7 @@ impl Pool {
                 };
                 match hub.settle(settling, transaction, at).await {
                     Verdict::Committed => return Ok(value),
-                    Verdict::Unknown => return Err(E::from(failed.deciding.unsettled(transaction))),
+                    Verdict::Unknown => return Err(E::from(hub.unsettled(failed.deciding, transaction))),
                     Verdict::NotCommitted => follow = tries.again(true),
                 }
                 if follow == Follow::Fail {
@@ -451,7 +451,7 @@ impl std::fmt::Debug for Lease {
 }
 
 impl Lease {
-    fn conn(&self) -> &Connection {
+    pub(crate) fn conn(&self) -> &Connection {
         self.leased.conn()
     }
 

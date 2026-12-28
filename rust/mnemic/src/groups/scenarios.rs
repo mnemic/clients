@@ -491,6 +491,10 @@ impl Play {
         if word == "BEGIN" && session.in_transaction.swap(true, Ordering::SeqCst) {
             self.complain("a transaction began inside another".into());
         }
+        if ends {
+            // Before the answer, which the client's next statement may follow at once.
+            session.in_transaction.store(false, Ordering::SeqCst);
+        }
         for entry in self.script(server, word).unwrap_or_default() {
             let written = match &entry {
                 Json::String(name) => match name.as_str() {
@@ -538,9 +542,6 @@ impl Play {
             if !written {
                 break;
             }
-        }
-        if ends {
-            session.in_transaction.store(false, Ordering::SeqCst);
         }
     }
 
@@ -665,6 +666,8 @@ pub(super) trait Client: Sized + Sync {
     fn on_a_lease(&self, statements: Vec<Statement>);
     fn hold(&self) -> Self::Lease;
     fn give_back(&self, lease: Self::Lease);
+    /// Whether the system holds little of what the lease's connection wrote and it has not sent.
+    fn has_little_unsent(&self, lease: &Self::Lease) -> bool;
     /// Runs a statement on a lease, beside others.
     fn runs_on(&self, lease: &Self::Lease, text: &str) -> Given;
     /// Reads so many rows of a query and drops the rest.
@@ -844,6 +847,10 @@ impl Client for Async {
         Given { error: self.0.block_on(lease.execute(text)).err(), rows: 0, runs: 0 }
     }
 
+    fn has_little_unsent(&self, lease: &crate::Lease) -> bool {
+        lease.conn().has_little_unsent()
+    }
+
     fn give_back(&self, lease: crate::Lease) {
         self.0.block_on(lease.release());
     }
@@ -1005,6 +1012,10 @@ impl Client for Blocking {
             reading.next().unwrap().unwrap();
         }
         Given { error: None, rows, runs: 0 }
+    }
+
+    fn has_little_unsent(&self, lease: &crate::blocking::Lease) -> bool {
+        lease.conn().has_little_unsent()
     }
 
     fn give_back(&self, lease: crate::blocking::Lease) {
@@ -1271,6 +1282,26 @@ fn play_apart<C: Client>(_: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs `play` and says by how much, at worst, the machine woke a thread too late meanwhile. The kit's times are a few
+/// milliseconds, so a scenario says nothing about the client when the machine does not keep them.
+fn with_lateness<T>(play: impl FnOnce() -> T) -> (T, Duration) {
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let (nap, mut worst) = (Duration::from_millis(1), Duration::ZERO);
+            while !over.load(Ordering::SeqCst) {
+                let began = Instant::now();
+                std::thread::sleep(nap);
+                worst = worst.max(began.elapsed().saturating_sub(nap));
+            }
+            worst
+        });
+        let played = play();
+        over.store(true, Ordering::SeqCst);
+        (played, watch.join().unwrap())
+    })
+}
+
 /// Set in a process that plays one scenario alone.
 const APART: &str = "MNEMIC_SCENARIO_APART";
 
@@ -1298,22 +1329,34 @@ fn play_all<C: Client>() {
                     if only.as_ref().is_some_and(|only| !name.contains(only.as_str())) {
                         continue;
                     }
-                    let (done, played) = mpsc::channel();
-                    let (kit, scenario) = (Arc::clone(&kit), scenario.clone());
                     let stands_still = scenario.to_string().contains("standStillMs") && !apart;
-                    std::thread::spawn(move || {
-                        done.send(if stands_still {
-                            play_apart::<C>(str_of(&scenario["name"]))
-                        } else {
-                            play::<C>(&kit, &scenario)
+                    let once = || {
+                        let (done, played) = mpsc::channel();
+                        let (kit, scenario) = (Arc::clone(&kit), scenario.clone());
+                        std::thread::spawn(move || {
+                            done.send(if stands_still {
+                                play_apart::<C>(str_of(&scenario["name"]))
+                            } else {
+                                play::<C>(&kit, &scenario)
+                            })
+                        });
+                        played.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| {
+                            Err(match e {
+                                mpsc::RecvTimeoutError::Timeout => "it hangs".into(),
+                                mpsc::RecvTimeoutError::Disconnected => "it panicked".into(),
+                            })
                         })
-                    });
-                    let played = played.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| {
-                        Err(match e {
-                            mpsc::RecvTimeoutError::Timeout => "it hangs".into(),
-                            mpsc::RecvTimeoutError::Disconnected => "it panicked".into(),
-                        })
-                    });
+                    };
+                    let (mut played, mut late) = with_lateness(once);
+                    for _ in 0..4 {
+                        if played.as_ref().err().is_none_or(|wrong| wrong == "it hangs")
+                            || late < Duration::from_millis(3)
+                        {
+                            break;
+                        }
+                        eprintln!("{name}, {}: the machine was {late:?} late, played again: {played:?}", C::NAME);
+                        (played, late) = with_lateness(once);
+                    }
                     if let Err(wrong) = played {
                         lock(&failed).push(format!("{name}: {wrong}"));
                     }

@@ -398,6 +398,25 @@ impl Error {
         }
     }
 
+    /// The same where the pool was closed before a server said what became of the transaction.
+    pub(crate) fn unsettled_at_close(self, transaction: Option<Uuid>) -> Self {
+        let Some(transaction_id) = transaction else {
+            return self;
+        };
+        let message =
+            "the pool was closed before a server said what became of the transaction, which may have committed";
+        let error = ServerError::new(ErrorClass::Cancellation, COMMIT_OUTCOME_UNKNOWN, message, None)
+            .with_transaction_in_doubt(transaction_id);
+        Self::TransactionOutcomeUnknown(Box::new(TransactionOutcomeUnknown {
+            transaction_id,
+            error,
+            cause: Some(match self {
+                Self::TransactionOutcomeUnknown(unknown) => unknown.cause.unwrap_or(Self::Server(unknown.error)),
+                error => error,
+            }),
+        }))
+    }
+
     /// The error that ended the attempt of a transaction which turned out not to have committed: no longer one of unknown
     /// outcome.
     pub(crate) fn not_committed(self) -> Self {

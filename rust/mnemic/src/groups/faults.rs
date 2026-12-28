@@ -62,6 +62,7 @@ in_both! {
     a_question_whose_answer_is_lost_is_put_again
     a_question_that_finds_no_server_any_more_names_its_transaction
     a_commit_asked_about_when_the_pool_closes_stays_unknown
+    only_a_connection_whose_silence_counts_has_little_unsent
     a_streamed_write_whose_answer_is_lost_has_an_unknown_outcome
     a_batch_is_sent_again_until_its_commit_is_written
     a_batch_that_commits_itself_is_not_sent_again
@@ -193,53 +194,86 @@ fn a_write_through_a_direct_pool_is_never_forgotten<C: Client>() {
     }
 }
 
-/// The question was put, nobody answered, and then no server is left to ask: the application learns that the outcome of its
-/// transaction is unknown. A pool that closes meanwhile says so.
+/// Whether the error names the transaction, and that the pool is closed where it was.
+fn names(error: &Error, transaction: Option<Uuid>, closed: bool) -> bool {
+    let Error::TransactionOutcomeUnknown(unknown) = error else {
+        return false;
+    };
+    transaction.is_none_or(|id| unknown.transaction_id() == id)
+        && error.to_string().contains("pool was closed") == closed
+}
+
+/// No server is left to ask, or the pool closes, before the question was put or while its answer is awaited: the application
+/// learns that the outcome of its transaction is unknown, at once when the pool closes.
 fn a_question_that_finds_no_server_any_more_names_its_transaction<C: Client>() {
     let asked: Uuid = "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13".parse().unwrap();
-    for closes in [false, true] {
+    for (signs_in, answer, closes) in [
+        (1, json!(["(close)"]), false),
+        (1, json!(["(close)"]), true),
+        (1, json!([{"waitMs": 1500}, "running"]), true),
+        (0, json!([]), true),
+    ] {
         let play = started(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "asksItself": true,
-            "signsIn": 1,
-            "servers": {"a": {"tells": writes(), "answers": {"SHOW": ["(close)"]}}}
+            "signsIn": signs_in,
+            "servers": {"a": {"tells": writes(), "answers": {"SHOW": answer}}}
         }));
         let client = C::open(play.config());
-        let error = std::thread::scope(|scope| {
+        let (error, took) = std::thread::scope(|scope| {
             let answer = scope.spawn(|| client.outcome_of(asked, None).expect_err("nobody answered"));
-            until("the question arrives", || !play.received("a").is_empty());
+            until("the call begins to ask", || {
+                play.sessions("a") > 0 && (signs_in == 0 || !play.received("a").is_empty())
+            });
+            let began = Instant::now();
             if closes {
                 client.start_close();
             }
-            answer.join().unwrap()
+            (answer.join().unwrap(), began.elapsed())
         });
+        assert!(names(&error, Some(asked), closes), "{signs_in} {closes}: {error:?}");
+        assert!(!closes || took < Duration::from_millis(1000), "{signs_in}: the call ended after {took:?}");
         client.close();
-        match &error {
-            Error::TransactionOutcomeUnknown(unknown) if !closes => assert_eq!(unknown.transaction_id(), asked),
-            Error::Refused(refusal) if closes => assert!(refusal.message.contains("closed"), "{refusal:?}"),
-            other => panic!("closes: {closes}, {other:?}"),
-        }
+        // A pool that was closed before has nobody to ask, and the call asked nothing.
     }
 }
 
-/// The application has to learn which transaction may have committed, which "the pool is closed" would not tell.
+/// The application has to learn which transaction may have committed, which "the pool is closed" alone would not tell.
 fn a_commit_asked_about_when_the_pool_closes_stays_unknown<C: Client>() {
-    let play = started(&json!({
-        "url": "tcp://app:secret@{a}/shop",
-        "servers": {"a": {
-            "tells": writes(),
-            "answers": {"COMMIT": ["(close)"], "SHOW": ["schema of an outcome", "running", "end of rows"]}
-        }}
-    }));
-    let client = C::open(play.config());
-    let given = std::thread::scope(|scope| {
-        let call = scope.spawn(|| client.transaction(&["WORK".to_owned()]));
-        until("the question arrives", || play.received("a").iter().any(|word| word == "SHOW"));
-        client.start_close();
-        call.join().unwrap()
-    });
-    client.close();
-    assert_eq!((outcome(given.error.as_ref()).as_str(), given.runs), ("unknown", 1));
+    let unanswered = json!([{"waitMs": 1500}, "running"]);
+    for answer in [json!(["schema of an outcome", "running", "end of rows"]), unanswered] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "servers": {"a": {"tells": writes(), "answers": {"COMMIT": ["(close)"], "SHOW": answer}}}
+        }));
+        let client = C::open(play.config());
+        let (given, took) = std::thread::scope(|scope| {
+            let call = scope.spawn(|| client.transaction(&["WORK".to_owned()]));
+            until("the question arrives", || play.received("a").iter().any(|word| word == "SHOW"));
+            let began = Instant::now();
+            client.start_close();
+            (call.join().unwrap(), began.elapsed())
+        });
+        client.close();
+        let error = given.error.expect("nobody knows what became of it");
+        assert!(names(&error, None, true) && given.runs == 1, "{} runs: {error:?}", given.runs);
+        assert!(took < Duration::from_millis(1000), "the call ended after {took:?}");
+    }
+}
+
+/// Bounding what the system holds slows a long way down, so only a connection pays for it whose silence is counted.
+fn only_a_connection_whose_silence_counts_has_little_unsent<C: Client>() {
+    for (tells, query, bounded) in [(writes(), "", true), (Json::Null, "", false), (writes(), "?direct=true", false)] {
+        let play = started(&json!({
+            "url": format!("tcp://app:secret@{{a}}/shop{query}"), "servers": {"a": {"tells": tells}}
+        }));
+        let client = C::open(play.config());
+        let lease = client.hold();
+        assert!(client.runs_on(&lease, "WORK").error.is_none());
+        assert_eq!(client.has_little_unsent(&lease), bounded, "{tells} {query}");
+        client.give_back(lease);
+        client.close();
+    }
 }
 
 /// A question changes nothing: it is put again, names the transaction asked about when it stays without an answer, and

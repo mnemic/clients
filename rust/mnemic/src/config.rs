@@ -1109,18 +1109,26 @@ impl Config {
     }
 }
 
-/// Turns Nagle's algorithm off, as requests and answers are many small writes, and TCP keepalive on. Where the silence of
-/// the server is measured, the system takes only as many bytes as leave soon, where it can be told so: it would take
-/// megabytes of a long statement otherwise, and the time for a Pong would pass while they wait for a slow line.
-pub(crate) fn tune(socket: &socket2::SockRef<'_>, opening: &Opening) {
+/// Turns Nagle's algorithm off, as requests and answers are many small writes, and TCP keepalive on.
+pub(crate) fn tune(socket: &socket2::SockRef<'_>) {
     let _ = socket.set_tcp_nodelay(true);
     let _ = socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)));
+}
+
+/// Has the system take only as many bytes as leave soon. It would take megabytes of a long statement otherwise, and the time
+/// for a Pong would pass while they wait for a slow line. A connection asks for it once it counts its server's silence.
+pub(crate) fn hold_little_unsent(socket: &socket2::SockRef<'_>) {
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    if opening.liveness.is_some() {
-        let _ = socket.set_tcp_notsent_lowat(128 * 1024);
-    }
+    let _ = socket.set_tcp_notsent_lowat(128 * 1024);
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    let _ = opening;
+    bound_send_buffer(socket);
+}
+
+/// The bound of the other systems. macOS has `TCP_NOTSENT_LOWAT` too, but a write there does not heed it. The send buffer also
+/// holds what is on its way, so no more than its size leaves in a round trip.
+#[cfg(any(test, not(any(target_os = "android", target_os = "linux"))))]
+fn bound_send_buffer(socket: &socket2::SockRef<'_>) {
+    let _ = socket.set_send_buffer_size(128 * 1024);
 }
 
 impl FromStr for Config {
@@ -1128,5 +1136,43 @@ impl FromStr for Config {
 
     fn from_str(url: &str) -> Result<Self> {
         Self::parse(url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways to bound it, the one of this system and the one of those that have only the send buffer.
+    #[test]
+    fn the_system_takes_little_that_has_not_left() {
+        use std::io::{ErrorKind, Write};
+        let taken = |bound: &dyn Fn(&socket2::SockRef<'_>)| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket2::SockRef::from(&listener).set_recv_buffer_size(64 * 1024).unwrap();
+            let mut socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            // Its server accepts and reads nothing.
+            let _accepted = listener.accept().unwrap();
+            bound(&socket2::SockRef::from(&socket));
+            socket.set_nonblocking(true).unwrap();
+            let (piece, mut taken) = (vec![0; 64 * 1024], 0);
+            let mut full = 0;
+            while full < 20 {
+                match socket.write(&piece) {
+                    Ok(n) => (taken, full) = (taken + n, 0),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        full += 1;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            taken
+        };
+        for (way, taken) in
+            [("this system's", taken(&hold_little_unsent)), ("the send buffer", taken(&bound_send_buffer))]
+        {
+            assert!(taken < 1024 * 1024, "{way}: {taken} bytes");
+        }
     }
 }

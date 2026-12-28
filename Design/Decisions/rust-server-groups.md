@@ -32,7 +32,7 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 
 - **The way of the Ping.** It waits behind the statement being written. Until it left, bytes that leave are a sign of life. The async API writes in pieces of 64 KiB, so that a long statement shows them.
 - **A pause of the process.** The 5 s are counted in ten steps, and a step counts for no more than its length however late it is, so a process that stood still reads what arrived meanwhile before it decides.
-- **Bytes the system took and has not sent.** A socket takes megabytes at once. On Linux and Android such a connection has the system take 128 KiB at most (`TCP_NOTSENT_LOWAT`), through `socket2`, which the client already depends on, with its feature `all` and from version 0.6.5.
+- **Bytes the system took and has not sent.** A socket takes megabytes at once. From the moment a connection counts its server's silence, it has the system take 128 KiB. On Linux and Android these are bytes not yet sent (`TCP_NOTSENT_LOWAT`), through `socket2`, which the client already depends on, with its feature `all` and from version 0.6.5. On macOS, Windows and the others they are the send buffer (`SO_SNDBUF`). A connection to a server without a group, or one with `direct`, is left to the system.
 
 ### What the shared text leaves open
 
@@ -41,7 +41,7 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 - **A batch that holds a `COMMIT` of its own** is sent again only when nothing of it was written. "It failed before its `COMMIT` was written" is true of such a batch while its first part is saved.
 - **Rows that arrived before a connection ended** are handed out before the failure, on a single server too.
 - **No function is given a connection without a transaction.** The rules say when a client that offers one runs it again. In this client, statements that commit one by one run on the pool, on a lease or as a batch, and a function that is to run again takes `transaction`. The kit's two scenarios of such a function are therefore not played.
-- **A `COMMIT` whose outcome is being asked about when the pool closes** fails as one of unknown outcome and not as a call on a closed pool, since the application has to learn which transaction it was.
+- **A `COMMIT` whose outcome is being asked about when the pool closes** ends at once and fails as one of unknown outcome, whose text says that the pool was closed. "The pool is closed" alone would hide a transaction that may have committed. So does a call of `transaction_outcome` that had begun.
 
 ### Errors
 
@@ -51,7 +51,7 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 
 - An application moves from one server to a group by its URL alone, in either API.
 - A pool for a group holds one more connection to each server, its watch. The blocking API has a reading thread for it, as for every connection.
-- On macOS and Windows a statement of many megabytes over a slow line may be cut off, since the system holds more of it unsent than the line carries within the 5 s. Neither has a call for the limit that `socket2` offers without `unsafe`.
+- On macOS and Windows a connection to a server group sends at most 128 KiB for each round trip, about 1.3 MB/s over a line of 100 ms, since the send buffer also holds what is on its way. macOS has `TCP_NOTSENT_LOWAT` too, but a write there does not heed it, as the Go client measured.
 - A write whose future is dropped has no error to say that its outcome is unknown. `Statement::with_timeout` ends a statement with one.
 - Each opening, wait and timer exists once, so a fault mended there is mended in both APIs. The price is the generic `Transport`, which a reader has to know first.
 

@@ -12,6 +12,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use mnemic_protocol::{ExecuteMql, ResultSchema, ServerReport, SessionState, SubscriptionKind};
 
 use crate::address::Reads;
-use crate::config::{Config, Opening, tune};
+use crate::config::{Config, Opening, hold_little_unsent, tune};
 use crate::decode::Row;
 use crate::error::{ConnectionError, Error, RequestOutcome, Result};
 use crate::groups::hub::Stop;
@@ -50,6 +51,8 @@ struct Io {
     tls: Option<Mutex<rustls::ClientConnection>>,
     /// Held while bytes are taken from the session and written, so they reach the socket in the order taken.
     write_lock: Mutex<()>,
+    /// Whether the system was told to hold little of what has not left.
+    bounded: AtomicBool,
 }
 
 /// The bytes written at once: a server that takes no more of a long statement is noticed between two pieces.
@@ -284,9 +287,15 @@ impl Inner {
 
     /// [`flush`](Self::flush) with the lock of the writers held.
     fn flush_held(&self, _guard: &MutexGuard<'_, ()>) {
-        let out = self.lock().take_outgoing();
+        let (out, counts) = {
+            let mut session = self.lock();
+            (session.take_outgoing(), session.counts_silence())
+        };
         if out.is_empty() {
             return;
+        }
+        if counts && !self.io.bounded.swap(true, Ordering::Relaxed) {
+            hold_little_unsent(&socket2::SockRef::from(&self.io.socket));
         }
         let written = self.io.write(&out, || self.lock().leaving(Instant::now()));
         let after = {
@@ -656,7 +665,7 @@ impl Connection {
         if let Ok(socket) = socket.try_clone() {
             stop.on_raise(move || drop(socket.shutdown(Shutdown::Both)));
         }
-        tune(&socket2::SockRef::from(&socket), &config.opening);
+        tune(&socket2::SockRef::from(&socket));
         let tls = if config.tls {
             let own = within(config.tls_handshake_timeout);
             Some(Mutex::new(handshake(config, &socket, if config.opening.together { deadline } else { own })?))
@@ -671,7 +680,7 @@ impl Connection {
         let inner = Arc::new(Inner {
             session: Mutex::new(Session::new(config, Instant::now())),
             changed: Condvar::new(),
-            io: Io { socket, tls, write_lock: Mutex::new(()) },
+            io: Io { socket, tls, write_lock: Mutex::new(()), bounded: AtomicBool::new(false) },
             host: config.host.clone(),
             port: config.port,
             // A blank database is none: the connection is a server-level one.
@@ -697,6 +706,11 @@ impl Connection {
             Some(Err(e)) => Err(connect_failure(e)),
             None => Err(timed_out(config, "the Connect's answer", config.connect_answer_timeout)),
         }
+    }
+
+    #[cfg(all(test, feature = "tokio", feature = "blocking"))]
+    pub(crate) fn has_little_unsent(&self) -> bool {
+        self.inner().io.bounded.load(Ordering::Relaxed)
     }
 
     pub(crate) fn inner(&self) -> &Arc<Inner> {

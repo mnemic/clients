@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use crate::address::Reads;
-use crate::config::{Config, Opening, tune};
+use crate::config::{Config, Opening, hold_little_unsent, tune};
 use crate::decode::Row;
 use crate::error::{ConnectionError, Error, RequestOutcome, Result};
 use crate::notification::Notification;
@@ -34,6 +34,64 @@ use crate::transaction::Sender;
 
 /// What an answer or a subscription keeps alive until it ends, such as the pool lease it runs on.
 pub(crate) type Hold = Box<dyn Any + Send + Sync>;
+
+/// The socket under a connection. The system holds little of what was written and has not left from the first write on after
+/// `counts` was set: the connection counts its server's silence by then.
+struct Socket {
+    tcp: TcpStream,
+    counts: Arc<AtomicBool>,
+    bounded: bool,
+}
+
+impl Socket {
+    fn new(tcp: TcpStream, counts: Arc<AtomicBool>) -> Self {
+        Self { tcp, counts, bounded: false }
+    }
+
+    fn writing(&mut self) -> Pin<&mut TcpStream> {
+        if !self.bounded && self.counts.load(Ordering::Relaxed) {
+            self.bounded = true;
+            hold_little_unsent(&socket2::SockRef::from(&self.tcp));
+        }
+        Pin::new(&mut self.tcp)
+    }
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.writing().poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        self.writing().poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
 
 /// What both tasks and every caller share.
 pub(crate) struct Shared {
@@ -54,6 +112,8 @@ pub(crate) struct Shared {
     reads: (Reads, Option<Duration>),
     /// Who is told what the connection reads.
     witness: Option<Arc<dyn Witness>>,
+    /// Whether the server's silence is counted, which its socket is told by.
+    counts: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -289,6 +349,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, shared: Arc<Shared>) {
         let woken = shared.write.notified();
         let (out, deadline, stopped) = shared.with(|s, now| {
             s.on_timer(now);
+            shared.counts.store(s.counts_silence(), Ordering::Relaxed);
             (s.take_outgoing(), s.next_deadline(), s.is_stopped())
         });
         if !out.is_empty() {
@@ -546,7 +607,9 @@ impl Connection {
         let tcp = tokio::time::timeout_at(deadline.into(), dial(&config.host, config.port, deadline))
             .await
             .unwrap_or_else(|_| Err(timed_out(config, "the TCP connection", config.connect_timeout)))?;
-        tune(&socket2::SockRef::from(&tcp), &config.opening);
+        tune(&socket2::SockRef::from(&tcp));
+        let counts = Arc::new(AtomicBool::new(false));
+        let tcp = Socket::new(tcp, Arc::clone(&counts));
         let shared = Arc::new(Shared {
             session: Mutex::new(Session::new(config, Instant::now())),
             write: Notify::new(),
@@ -560,6 +623,7 @@ impl Connection {
             telemetry: config.telemetry.clone(),
             reads: (config.opening.reads, config.opening.staleness),
             witness,
+            counts,
         });
         match tls {
             Some((tls, name)) => {
@@ -581,6 +645,11 @@ impl Connection {
             .map_err(|_| timed_out(config, "the Connect's answer", config.connect_answer_timeout))?
             .map_err(connect_failure)?;
         Ok(Self { handle })
+    }
+
+    #[cfg(all(test, feature = "tokio", feature = "blocking"))]
+    pub(crate) fn has_little_unsent(&self) -> bool {
+        self.shared().counts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn shared(&self) -> &Arc<Shared> {

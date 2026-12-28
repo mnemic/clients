@@ -554,6 +554,11 @@ impl<T: Runner> Hub<T> {
         Ok(Some((row.get("Outcome")?, position, reason)))
     }
 
+    /// The error of a call that could not learn what became of a transaction, `error` being what it failed with last.
+    pub(crate) fn unsettled(&self, error: Error, transaction: Option<Uuid>) -> Error {
+        if self.is_closed() { error.unsettled_at_close(transaction) } else { error.unsettled(transaction) }
+    }
+
     /// What became of a transaction, asked by the application, which may know how long ago it began. A question changes
     /// nothing, so one whose answer is lost is put again until the settling time ends, and then the outcome is unknown.
     pub(crate) async fn outcome_of(
@@ -565,14 +570,16 @@ impl<T: Runner> Hub<T> {
         let deadline = Instant::now() + self.config.settle_timeout;
         let mut want = Want::writes();
         let mut backoff = Backoff::new(RetryPolicy::default());
-        let mut asked_before = false;
+        // A pool that was closed before the call says so itself; one that closes meanwhile leaves the outcome unknown.
+        let (open, mut asked_before) = (!self.is_closed(), false);
         let (word, position, reason) = loop {
             let mut recording = self.record_statement("SHOW TRANSACTION OUTCOME");
             let leased = match self.lease_for(&mut want, &mut recording, Ok(())).await {
                 Ok(leased) => leased,
-                // A pool that closed says so itself.
-                Err(error) if !asked_before || matches!(error, Error::Refused(_)) => return Err(error),
-                Err(error) => return Err(error.unsettled(Some(transaction))),
+                Err(error) if asked_before || (open && self.is_closed()) => {
+                    return Err(self.unsettled(error, Some(transaction)));
+                }
+                Err(error) => return Err(error),
             };
             asked_before = true;
             let server = leased.server();
@@ -594,7 +601,7 @@ impl<T: Runner> Hub<T> {
             }
             let pause = backoff.next_delay();
             if Instant::now() + pause >= deadline {
-                return Err(error.unsettled(Some(transaction)));
+                return Err(self.unsettled(error, Some(transaction)));
             }
             asked_last(&mut want, server);
             self.rest(pause, &want).await;

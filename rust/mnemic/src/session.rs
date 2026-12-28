@@ -362,6 +362,11 @@ impl Session {
         self.notice(Notice::Ended(ending));
     }
 
+    /// Whether the silence of the server is counted while it owes an answer.
+    pub(crate) fn counts_silence(&self) -> bool {
+        self.liveness.is_some() && self.is_of_a_group()
+    }
+
     /// Whether the server told of its group.
     fn is_of_a_group(&self) -> bool {
         self.core.server_report().is_some()

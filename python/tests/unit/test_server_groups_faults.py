@@ -416,7 +416,7 @@ def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: s
         lease = pool.acquire()
         servers = getattr(pool, "_target", pool)._servers
         assert eventually(lambda: len(servers.fleet.watches) == 2)
-        relay.holds, accepted = True, relay.accepted
+        relay.holds, accepted, sessions = True, relay.accepted, group.servers["a"].sessions
         call = threads.submit(pool.execute, "WORK")
         assert eventually(lambda: relay.accepted == accepted + 1)
         relay.holds = False
@@ -441,7 +441,9 @@ def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: s
         else:
             pool._run(move)
         call.result(5)
-        assert relay.accepted == accepted + 2
+        # A suspected server is checked too, which is no session.
+        assert group.servers["a"].sessions == sessions + 1
+        assert relay.accepted >= accepted + 2
         assert set(states) <= {mnemic.ServerState.UP}
         lease.release()
 

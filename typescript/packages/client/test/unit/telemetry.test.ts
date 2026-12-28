@@ -9,6 +9,7 @@ import {
   connect,
   createClient,
   mql,
+  MnemicNoServerError,
   MnemicPoolExhaustedError,
   type Client,
   type Connection,
@@ -22,6 +23,7 @@ import { MAX_FRAME_LENGTH, Opcode } from '../../src/protocol/constants.ts';
 import { ProtocolConnection } from '../../src/protocol/connection.ts';
 import { FakeEngine } from '../support/fake-engine.ts';
 import { requestIdOf } from '../support/fake-server.ts';
+import { GroupNetwork } from '../support/group-network.ts';
 import { errorBody, frame, sessionTerminated } from '../support/server-frames.ts';
 
 class PullReader extends MetricReader {
@@ -740,6 +742,45 @@ function untyped(call: unknown): (...args: unknown[]) => Promise<unknown> {
   return call as (...args: unknown[]) => Promise<unknown>;
 }
 
+describe('a client of several servers', () => {
+  it('names the server each statement ran on, each attempt by itself, and one that found none NoServer', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = createClient('tcp://sa:secret@a.test,b.test/kit', {
+      heartbeatInterval: 0,
+      selectTimeoutMs: 30,
+      telemetry: { api },
+      transport: network.transport,
+    });
+    let first = true;
+    network.script = (text) => {
+      const refuses = first && text === 'INSERT';
+      first = false;
+      return refuses ? { kind: 'error', errorClass: 'Transient', code: 'SHUTTING_DOWN', outcome: 0 } : undefined;
+    };
+    await client.execute('INSERT');
+    await client.query('FROM [Kit].[Ids]', undefined, { reads: 'read-only' }).all();
+    network.machine('a').die();
+    network.machine('b').die();
+    await vi.waitFor(() => {
+      expect(client.servers.some(({ state }) => state === 'Up')).toBe(false);
+    });
+    await expect(client.execute('UPDATE')).rejects.toBeInstanceOf(MnemicNoServerError);
+    const seen = spans.getFinishedSpans().map((span) => {
+      const { 'db.operation.name': name, 'server.address': address, 'error.type': type } = span.attributes;
+      return [name, address, type];
+    });
+    expect(seen).toEqual([
+      ['INSERT', 'a.test', 'Transient/SHUTTING_DOWN'],
+      ['INSERT', 'a.test', undefined],
+      ['FROM', 'b.test', undefined],
+      ['UPDATE', 'a.test', 'NoServer'],
+    ]);
+    const pools = (await metric('db.client.connection.limit')).map((point) => point.attributes['db.client.connection.pool.name']);
+    expect(pools).toEqual(expect.arrayContaining(['a.test:5150/kit', 'b.test:5150/kit']));
+    await client.close();
+  });
+});
+
 describe('pool metrics', () => {
   it('count idle and used connections and record create, wait and use times and timeouts', async () => {
     const client = createClient('tcp://sa:secret@fake:5150/kit', {
@@ -840,6 +881,7 @@ describe('names', () => {
     expect(errorType(new MnemicError('x', 'Cancellation', 'SESSION_TERMINATED', null))).toBe('Cancellation/SESSION_TERMINATED');
     expect(errorType(new MnemicProtocolError('x'))).toBe('ProtocolFault');
     expect(errorType(new MnemicPoolExhaustedError('h', 1, 'd', 1, 10))).toBe('PoolExhausted');
+    expect(errorType(new MnemicNoServerError('NO_WRITABLE_SERVER', 15_000, [], true))).toBe('NoServer');
     expect(errorType(new TypeError('not strict UTF-8'))).toBe('Refused');
     expect(errorType(new RangeError('outside INT32'))).toBe('Refused');
     expect(errorType(new Error('something else'))).toBe('_OTHER');

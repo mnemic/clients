@@ -99,7 +99,7 @@ export function operationName(mql: string): string | null {
 /**
  * The conventions' `error.type`: `<Class>/<CODE>` for an error the server answered, a cancellation it answered and a
  * SessionTerminated notice included; otherwise the shared value of the client's own failure: `Cancelled`, `Timeout`,
- * `ConnectionFailed`, `ProtocolFault`, `PoolExhausted`, `Refused` or `_OTHER`. A statement refused because its connection had
+ * `ConnectionFailed`, `ProtocolFault`, `PoolExhausted`, `NoServer`, `Refused` or `_OTHER`. A statement refused because its connection had
  * already ended fails with that end's own failure, and so reports it; one refused for what it holds, for a limit or on a handle the
  * application finished, a connection that used every request identifier and a client it closed among them, is `Refused`.
  */
@@ -123,6 +123,9 @@ export function errorType(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === 'MnemicPoolExhaustedError') {
       return 'PoolExhausted';
+    }
+    if (error.name === 'MnemicNoServerError') {
+      return 'NoServer';
     }
     // The application's own timeout, such as AbortSignal.timeout(), is a Timeout; any other cancellation of its own Cancelled.
     if (error.name === 'TimeoutError') {

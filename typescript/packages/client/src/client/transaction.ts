@@ -19,6 +19,7 @@ import { leadingWord } from './brackets.ts';
 import type { Connection, Delivery } from './connection.ts';
 import { endingOf } from './ending.ts';
 import { ExecuteSink, ResultStream, type ExecuteResult, type QueryOptions, type QueryResult } from './results.ts';
+import { MnemicNoServerError } from './servers.ts';
 import { Statement, statementText } from './statement.ts';
 import type { Operation } from './telemetry.ts';
 
@@ -107,12 +108,16 @@ export class MnemicRollbackFailedError extends AggregateError {
  * whose first failure's own class decides, and never an unknown outcome, whatever its class, since a retry could apply the work
  * twice; a `MnemicRollbackFailedError` answers as its attempt's failure. A transaction function
  * runs its work again after such a failure, but not once the `ROLLBACK` after it failed too, and also runs it again, on a new
- * connection, when the connection ended before its `COMMIT` was written.
+ * connection, when the connection ended before its `COMMIT` was written. A `MnemicNoServerError` is of a retryable class too, unless
+ * the addresses are not of one group: a later call may find a server.
  */
 export function isRetryableError(error: unknown): boolean {
   const failure = error instanceof MnemicRollbackFailedError ? error.failure : error;
   if (failure instanceof MnemicTransactionOutcomeUnknownError) {
     return false;
+  }
+  if (failure instanceof MnemicNoServerError) {
+    return failure.errorClass === 'Transient';
   }
   const errorClass = error instanceof MnemicError || error instanceof MnemicRollbackFailedError ? error.errorClass : null;
   return errorClass === 'Transient' || errorClass === 'Conflict' || errorClass === 'ResourcePressure';
@@ -440,13 +445,14 @@ function nextAfter(deciding: unknown): Next {
  * client refused, or failed unwritten, because the attempt's connection had ended reports that end; one it refused for anything
  * else is the work's own, which no class of the server's makes retryable; and any other failure is the work's, which its class
  * alone decides. Nothing the work throws reports the attempt's connection's end but a failure of that connection's statements,
- * so a failure of another connection, its end or its SessionTerminated error, runs nothing again.
+ * so a failure of another connection, its end or its SessionTerminated error, runs nothing again, nor does another client that found
+ * no server, since it waited for one as long as it should.
  */
 function nextAfterWork(failure: unknown, ended: ReadonlySet<unknown>, refused: ReadonlySet<unknown>): Next {
   if (ended.has(failure)) {
     return 'ended';
   }
-  if (refused.has(failure)) {
+  if (refused.has(failure) || failure instanceof MnemicNoServerError) {
     return 'stop';
   }
   return isRetryableError(failure) ? 'retry' : 'stop';

@@ -311,7 +311,8 @@ export class Client implements AsyncDisposable {
         rules.positioned(performance.now(), database, value, current, sentAt);
       },
       positionLost: () => {
-        if (rules.state === 'Following') {
+        // A server of no group never tells a position, so none is missing there.
+        if (rules.group !== null) {
           rules.positionLost(performance.now(), database);
         }
       },
@@ -388,7 +389,8 @@ export class Client implements AsyncDisposable {
   ): Streamed<R> {
     const { connection } = lease;
     if (this.#servers.rules.state !== 'Following') {
-      const result = connection.query<R>(mql, parameters, options);
+      const read = attempts.read();
+      const result = connection.queryWith<R>(read === undefined ? undefined : { state: 'refused', read }, mql, parameters, options);
       const release = (): Promise<void> => lease.release();
       result.summary().then(release, release);
       return { result, next: Promise.resolve(null) };
@@ -506,8 +508,9 @@ export class Client implements AsyncDisposable {
     const attempts = new Attempts(this.#host, ask, options?.signal);
     let lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
     if (this.#servers.rules.state !== 'Following') {
+      const read = attempts.read();
       try {
-        return await lease.connection.execute(mql, parameters, options);
+        return await lease.connection.executeWith(read === undefined ? undefined : { state: 'refused', read }, mql, parameters, options);
       } finally {
         await lease.release();
       }

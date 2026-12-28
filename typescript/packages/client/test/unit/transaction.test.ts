@@ -10,6 +10,7 @@ import {
   MnemicBatchError,
   MnemicConnectionError,
   MnemicError,
+  MnemicNoServerError,
   MnemicRollbackFailedError,
   mql,
   type Client,
@@ -246,6 +247,21 @@ describe('transaction', () => {
     expect(isRetryableError(new MnemicError('x', 'User', 'UNIQUE_VIOLATION', 1))).toBe(false);
     expect(isRetryableError(new MnemicError('x', 'Cancellation', 'SESSION_TERMINATED', null))).toBe(false);
     expect(isRetryableError(new MnemicConnectionError('x', 'io'))).toBe(false);
+  });
+
+  it('calls a call that found no server retryable, but for addresses of more than one group', () => {
+    const error = new MnemicNoServerError('NO_WRITABLE_SERVER', 15_000, [], true);
+    expect(isRetryableError(error)).toBe(true);
+    expect(isRetryableError(new MnemicRollbackFailedError(error, new Error('y')))).toBe(true);
+    expect(isRetryableError(new MnemicNoServerError('SERVERS_NOT_ONE_GROUP', 0, [], true))).toBe(false);
+  });
+
+  it('does not run again because the work found no server of another client, which waited for one already', async () => {
+    const { db, engine } = await open();
+    const error = new MnemicNoServerError('NO_WRITABLE_SERVER', 15_000, [], true);
+    await expect(db.transaction(() => Promise.reject(error), { retry: FAST })).rejects.toBe(error);
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await db.close();
   });
 
   it('runs again after a ResourcePressure failure, and not after TX_ABORTED alone', async () => {

@@ -15,6 +15,9 @@ import {
   ID_SCHEMA,
   idRow,
   mqlOk,
+  OUTCOME_SCHEMA,
+  outcomeRow,
+  positionAnnotations,
   resetOk,
   resultEnd,
   resultSchema,
@@ -25,9 +28,12 @@ import {
 
 /** What the engine does with one statement: answer it, fail it, or leave it unanswered until a test answers it. */
 export type Answer =
-  | { readonly kind: 'ok'; readonly affected?: bigint }
-  | { readonly kind: 'rows'; readonly ids: readonly number[]; readonly statementOutcome?: boolean }
-  | { readonly kind: 'error'; readonly errorClass: ErrorClass; readonly code: string }
+  | { readonly kind: 'ok'; readonly affected?: bigint; readonly position?: bigint }
+  | { readonly kind: 'rows'; readonly ids: readonly number[]; readonly statementOutcome?: boolean; readonly position?: bigint }
+  /** With `outcome`, the error says that nothing, or that the engine's transaction, may have taken effect. */
+  | { readonly kind: 'error'; readonly errorClass: ErrorClass; readonly code: string; readonly outcome?: 0 | 1 }
+  /** What became of a transaction. */
+  | { readonly kind: 'outcome'; readonly state: string; readonly position?: bigint; readonly reason?: string }
   | { readonly kind: 'hold' }
   | { readonly kind: 'close' }
   /** The server ends the session: SessionTerminated, then the end of the stream. */
@@ -35,7 +41,14 @@ export type Answer =
   /** A server plugin ends the session: SessionEnded, then the end of the stream. */
   | { readonly kind: 'end' };
 
-export interface Received {
+/** How the client marked a statement: its flags, the transaction it names and what its declared read asks. */
+export interface Marks {
+  readonly flags: number;
+  readonly txId: string | null;
+  readonly read: DeclaredRead | null;
+}
+
+export interface Received extends Marks {
   readonly requestId: number;
   readonly mql: string;
 }
@@ -43,12 +56,7 @@ export interface Received {
 export const TX_ID = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
 
 /** The flags of an ExecuteMql payload, the transaction it names and what its declared read asks, or null, and where its text begins. */
-export function flagsOf(payload: Uint8Array): {
-  readonly flags: number;
-  readonly txId: string | null;
-  readonly read: DeclaredRead | null;
-  readonly mqlAt: number;
-} {
+export function flagsOf(payload: Uint8Array): Marks & { readonly mqlAt: number } {
   const flags = payload[4] ?? 0;
   let at = (flags & 0x04) !== 0 ? 13 : 5;
   const txId = (flags & 0x10) !== 0 ? guidFromBytes(payload.subarray(at, at + 16)) : null;
@@ -78,6 +86,8 @@ export class FakeEngine {
   extraState = 0;
   /** Answers by statement text; a statement with none is answered `ok`. */
   script: (mql: string, index: number) => Answer | undefined = () => undefined;
+  /** What follows a cancel; by default the statement stays unanswered. */
+  onCancel: (requestId: number) => void = () => undefined;
   /** Statements left unanswered, by request identifier. */
   readonly held = new Map<number, string>();
   /** The subscriptions the session holds, by identifier: `SUBSCRIBE` adds one, `UNSUBSCRIBE` removes the last one, a reset all. */
@@ -113,12 +123,14 @@ export class FakeEngine {
         return;
       case Opcode.CancelRequest:
         this.cancelled.push(requestIdOf(frame.payload));
+        this.onCancel(requestIdOf(frame.payload));
         return;
       case Opcode.ExecuteMql: {
         const requestId = requestIdOf(frame.payload);
         const mql = mqlOf(frame.payload);
         const index = this.statements.length;
-        this.statements.push({ requestId, mql });
+        const { flags, txId, read } = flagsOf(frame.payload);
+        this.statements.push({ requestId, mql, flags, txId, read });
         const answer = this.script(mql, index) ?? this.#default(mql);
         this.answer(requestId, mql, answer);
         return;
@@ -160,16 +172,33 @@ export class FakeEngine {
         if (mql === 'COMMIT') {
           this.inTransaction = false;
         }
-        server.send(Opcode.Error, errorBody(requestId, this.state, `${answer.code} for '${mql}'.`, answer.errorClass, answer.code));
+        server.send(
+          Opcode.Error,
+          errorBody(
+            requestId,
+            this.state,
+            `${answer.code} for '${mql}'.`,
+            answer.errorClass,
+            answer.code,
+            answer.outcome === undefined || !this.#asked(requestId) ? undefined : answer.outcome === 1 && TX_ID,
+          ),
+        );
         return;
       case 'rows':
         server.send(Opcode.ResultSchema, resultSchema(requestId, ID_SCHEMA));
         for (const id of answer.ids) {
           server.send(Opcode.Row, row(requestId, idRow(id)));
         }
+        this.#tellPosition(requestId, answer.position);
         server.send(Opcode.ResultEnd, resultEnd(requestId, this.state, answer.statementOutcome ?? false));
         return;
+      case 'outcome':
+        server.send(Opcode.ResultSchema, resultSchema(requestId, OUTCOME_SCHEMA));
+        server.send(Opcode.Row, row(requestId, outcomeRow(answer.state, answer.position ?? null, answer.reason ?? null)));
+        server.send(Opcode.ResultEnd, resultEnd(requestId, this.state));
+        return;
       case 'ok': {
+        this.#tellPosition(requestId, answer.position);
         // Keywords in any case, after blanks and comments, as the client's one scanner reads them.
         const first = scanTokens(mql).find((token) => token.kind !== 'line-comment' && token.kind !== 'block-comment');
         const words = first === undefined ? '' : mql.slice(first.start).toUpperCase();
@@ -207,6 +236,17 @@ export class FakeEngine {
         server.send(Opcode.MqlOk, mqlOk(requestId, { sessionState: this.state, affectedCount: affected }));
         return;
       }
+    }
+  }
+
+  /** Whether the request asked for its commit's outcome. */
+  #asked(requestId: number): boolean {
+    return ((this.statements.find((statement) => statement.requestId === requestId)?.flags ?? 0) & 0x08) !== 0;
+  }
+
+  #tellPosition(requestId: number, position: bigint | undefined): void {
+    if (position !== undefined) {
+      this.server.send(Opcode.StatementAnnotations, positionAnnotations(requestId, position));
     }
   }
 

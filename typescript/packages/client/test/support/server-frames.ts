@@ -6,6 +6,7 @@ import { guidToBytes } from '../../src/protocol/guid.ts';
 import { subscriptionKindByte, type SubscriptionKind } from '../../src/protocol/server-frames.ts';
 import { ReportFlag } from '../../src/protocol/server-group.ts';
 import { ERROR_CLASSES, type ErrorClass } from '../../src/errors.ts';
+import { fromHex } from './kit.ts';
 
 /** A whole frame: the length prefix, the opcode and the body. */
 export function frame(opcode: number, payload: Uint8Array): Uint8Array {
@@ -24,19 +25,24 @@ export function resetOk(requestId: number, schemaLevel = 0): Uint8Array {
   return new ByteWriter().u32(requestId).i32(schemaLevel).finish();
 }
 
-/** An Error's body, which `inDoubt` ends with the transaction it leaves in doubt, for a request that asked for its commit's outcome. */
+/**
+ * An Error's body, which for a request that asked for its commit's outcome ends with the transaction it leaves in doubt, or with
+ * `false` when it leaves none.
+ */
 export function errorBody(
   requestId: number,
   sessionState: number,
   message: string,
   errorClass: ErrorClass,
   code: string,
-  inDoubt?: string,
+  inDoubt?: string | false,
 ): Uint8Array {
   const writer = new ByteWriter().u32(requestId).u8(sessionState).text16(message, 'message').u8(ERROR_CLASSES.indexOf(errorClass));
   const encoded = new TextEncoder().encode(code);
   writer.u8(encoded.length).bytes(encoded);
-  if (inDoubt !== undefined) {
+  if (inDoubt === false) {
+    writer.u8(0);
+  } else if (inDoubt !== undefined) {
     writer.u8(1).bytes(guidToBytes(inDoubt));
   }
   return writer.finish();
@@ -164,6 +170,33 @@ export function statementAnnotations(requestId: number, note = 'annotated'): Uin
   const name = new TextEncoder().encode('kit.note');
   const value = new TextEncoder().encode(note);
   return new ByteWriter().u32(requestId).u8(1).u8(name.length).bytes(name).u8(1).i32(value.length).bytes(value).finish();
+}
+
+/** A StatementAnnotations' body that tells the position of an answer whose data is current. */
+export function positionAnnotations(requestId: number, position: bigint): Uint8Array {
+  const writer = new ByteWriter().u32(requestId).u8(2);
+  text8(writer, 'mnemic.position');
+  writer.u8(3).i64(position);
+  text8(writer, 'mnemic.current');
+  return writer.u8(5).u8(1).finish();
+}
+
+/** The schema of an answer that tells what became of a transaction. */
+export const OUTCOME_SCHEMA: Uint8Array = fromHex(
+  'ff0101000000000003000c000007004f7574636f6d650201000800506f736974696f6e0c01000600526561736f6e',
+);
+
+/** The row of such an answer. */
+export function outcomeRow(state: string, position: bigint | null, reason: string | null): Uint8Array {
+  const [word, why] = [state, reason ?? ''].map((text) => new TextEncoder().encode(text)) as [Uint8Array, Uint8Array];
+  const writer = new ByteWriter()
+    .u8((position === null ? 2 : 0) | (reason === null ? 4 : 0))
+    .i32(17)
+    .i32(21 + word.length)
+    .i64(position ?? 0n)
+    .i32(word.length)
+    .bytes(word);
+  return (reason === null ? writer : writer.i32(why.length).bytes(why)).finish();
 }
 
 export function schemaChanged(level: number): Uint8Array {

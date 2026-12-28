@@ -2,12 +2,24 @@
 // Scripted servers of one group behind addresses, for a client that opens its connections through `transport`: each tells its report
 // at Connect and pushes the next one, refuses a user, does not answer, or is gone.
 import { MnemicConnectionError, type Transport, type TransportFactory, type TransportTarget } from '../../src/index.ts';
-import { ByteWriter } from '../../src/protocol/bytes.ts';
+import { ByteReader, ByteWriter } from '../../src/protocol/bytes.ts';
+import { Feature } from '../../src/protocol/connect.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
-import { FakeEngine } from './fake-engine.ts';
+import { FakeEngine, type Answer } from './fake-engine.ts';
 import { requestIdOf } from './fake-server.ts';
 import { groupId } from './group-traces.ts';
 import { connectOk, errorBody, reportBody } from './server-frames.ts';
+
+/** The features a `Connect` asks for. */
+function featuresOf(payload: Uint8Array): number {
+  const reader = new ByteReader(payload, 'Connect');
+  reader.u32('requestId');
+  reader.u16('version');
+  for (const field of ['dbName', 'user', 'password']) {
+    reader.text16(field);
+  }
+  return reader.remaining > 0 ? reader.u32('features') : 0;
+}
 
 export class Machine {
   readonly id: string;
@@ -16,6 +28,12 @@ export class Machine {
   /** `gone` refuses the connection, `silent` answers nothing, `refusing` refuses the user, and `without kit` has no database `kit`. */
   mood: 'well' | 'gone' | 'silent' | 'refusing' | 'without kit' = 'well';
   group = 1;
+  /** Whether it belongs to no group, and tells of none. */
+  alone = false;
+  /** Whether it answers no Ping. */
+  deaf = false;
+  /** The features each `Connect` asked for. */
+  readonly features: number[] = [];
   #number = 0n;
 
   constructor(network: GroupNetwork, id: string) {
@@ -31,10 +49,11 @@ export class Machine {
       instance: this.id,
       number: ++this.#number,
       epoch: Number(epoch),
+      revision: this.#network.revision,
       flags: [...(writer === this.id ? (['writes'] as const) : []), 'reads', 'staleReads', 'outcomes'],
       self: this.id,
       writable: writer,
-      servers: [...this.#network.machines.keys()].map((id) => ({ id, host: `${id}.test`, port: 5150 })),
+      servers: [...this.#network.hosts].map(([id, host]) => ({ id, host, port: 5150 })),
     });
   }
 
@@ -61,15 +80,24 @@ export class Machine {
 
   accept(): Transport {
     const engine = new FakeEngine();
+    engine.script = (mql) => this.#network.script(mql, engine, engine.statements.at(-1)?.requestId ?? 0);
+    engine.onCancel = (requestId) => {
+      if (engine.held.has(requestId)) {
+        engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED', outcome: 0 });
+      }
+    };
     this.engines.push(engine);
     const answer = engine.server.onFrame;
     engine.server.onFrame = (frame, server) => {
-      if (this.mood === 'silent') {
+      if (this.mood === 'silent' || (this.deaf && frame.opcode === Opcode.Ping)) {
         return;
       }
       if (frame.opcode !== Opcode.Connect && frame.opcode !== Opcode.ConnectWithSessionParameters) {
         answer(frame, server);
-      } else if (this.mood === 'refusing') {
+        return;
+      }
+      this.features.push(featuresOf(frame.payload));
+      if (this.mood === 'refusing') {
         server.send(
           Opcode.Error,
           errorBody(requestIdOf(frame.payload), 0, 'The user or the password is wrong.', 'User', 'AUTHENTICATION_FAILED'),
@@ -78,16 +106,27 @@ export class Machine {
         server.send(Opcode.Error, errorBody(requestIdOf(frame.payload), 0, 'There is no database kit.', 'User', 'DATABASE_NOT_FOUND'));
       } else {
         const body = connectOk(requestIdOf(frame.payload), 1);
-        server.send(Opcode.Ok, new ByteWriter().bytes(body).bytes(this.report()).finish());
+        // A session that need not be served here is carried on to the server that takes writes, which writes the report.
+        const carried = ((this.features.at(-1) ?? 0) & Feature.ServedHere) === 0;
+        const report = (carried ? this.#network.machines.get(this.#network.writer) : undefined) ?? this;
+        server.send(Opcode.Ok, this.alone ? body : new ByteWriter().bytes(body).bytes(report.report()).finish());
       }
     };
     return engine.server;
   }
 }
 
-/** The machines of a group, each at `<id>.test:5150`. */
+/** The machines of a group, each at `<id>.test:5150` until two swap. */
 export class GroupNetwork {
   readonly machines = new Map<string, Machine>();
+  /** Where each server of the list is. */
+  readonly hosts = new Map<string, string>();
+  /** What every machine answers a statement; one without an answer is answered as an engine does by itself. */
+  script: (mql: string, engine: FakeEngine, requestId: number) => Answer | undefined = () => undefined;
+  revision = 1;
+  /** The most connections that were being opened to one server at once. */
+  mostOpening = 0;
+  readonly #opening = new Map<string, number>();
   /** Every address a connection was opened to, in order. */
   readonly opened: string[] = [];
   writer: string;
@@ -96,6 +135,7 @@ export class GroupNetwork {
   constructor(...ids: readonly [string, ...string[]]) {
     for (const id of ids) {
       this.machines.set(id, new Machine(this, id));
+      this.hosts.set(id, `${id}.test`);
     }
     this.writer = ids[0];
   }
@@ -119,6 +159,24 @@ export class GroupNetwork {
     }
   }
 
+  /** The server is in the list no more, which the others tell. */
+  leave(id: string): void {
+    this.hosts.delete(id);
+    this.revision++;
+    for (const machine of this.machines.values()) {
+      if (machine.mood === 'well' && machine.id !== id) {
+        machine.push();
+      }
+    }
+  }
+
+  /** Two servers take each other's address, which nobody tells until something else is to be told. */
+  swap(one: string, other: string): void {
+    const [a, b] = [this.hosts.get(one) ?? '', this.hosts.get(other) ?? ''];
+    this.hosts.set(one, b).set(other, a);
+    this.revision++;
+  }
+
   /** Every connection that is open. */
   get open(): FakeEngine[] {
     return [...this.machines.values()].flatMap((machine) => machine.open);
@@ -126,8 +184,13 @@ export class GroupNetwork {
 
   readonly transport: TransportFactory = async ({ host, port }: TransportTarget): Promise<Transport> => {
     this.opened.push(`${host}:${port}`);
-    const machine = this.machines.get(host.replace(/\.test$/u, ''));
+    const [id = ''] = [...this.hosts].find(([, at]) => at === host) ?? [host.replace(/\.test$/u, '')];
+    const machine = this.machines.get(id);
+    const opening = (this.#opening.get(id) ?? 0) + 1;
+    this.#opening.set(id, opening);
+    this.mostOpening = Math.max(this.mostOpening, opening);
     await Promise.resolve();
+    this.#opening.set(id, (this.#opening.get(id) ?? 0) - 1);
     if (machine === undefined || machine.mood === 'gone') {
       throw new MnemicConnectionError(`Connecting to ${host}:${port} failed: refused`, 'connect-failed');
     }

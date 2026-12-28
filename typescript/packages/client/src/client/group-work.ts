@@ -121,7 +121,8 @@ export class Attempts {
       this.#refused = true;
       return true;
     }
-    const wait = this.#host.rules.pause(made, this.#ask, this.#failedOn, this.#refused);
+    // After a conflict the server did not fail, but it is no other than the attempt's, so the first pause stands.
+    const wait = this.#host.rules.pause(made, this.#ask, [...this.#failedOn, on.server], this.#refused);
     if (wait > 0) {
       await pause(this.#retry === null ? wait : backoff(made, this.#retry), this.#signal, this.#host.closed);
     }

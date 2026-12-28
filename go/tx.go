@@ -666,7 +666,7 @@ func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, op
 // work again on another connection is returned. work may run more than once, so effects outside the database belong
 // after RunTx returns; a statement that failed inside it, even one work handled, rolls the transaction back.
 func (c *Conn) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) error) error {
-	return runTx(ctx, &c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, nil)
+	return runTx(ctx, c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, nil)
 }
 
 // BatchStatement is one statement of a batch: MQL text and its arguments, as Exec takes them.

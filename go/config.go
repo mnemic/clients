@@ -52,6 +52,9 @@ type Config struct {
 	// User and Password are the credentials the Connect carries.
 	User     string
 	Password string
+	// secret gives the password of a configuration a connection or a pool holds, whose Password is then empty: printing
+	// what holds the configuration, with any verb, prints an address in its place.
+	secret func() string
 	// TLS is set for tcps://, which connects over TLS, and clear for tcp://.
 	TLS bool
 	// SessionParameters are the session parameters the session starts with, on every connection of a pool: SET overrides
@@ -214,7 +217,7 @@ func ParseConfig(url string) (*Config, error) {
 		host = hostPort[1:end]
 		addr, err := netip.ParseAddr(host)
 		if err != nil || !addr.Is6() || addr.Zone() != "" || strings.Contains(host, "%") {
-			return nil, refuse("ipv6", "[%s] is no IPv6 address without a zone", host)
+			return nil, refuse("ipv6", "its bracketed host is no IPv6 address without a zone")
 		}
 		after := hostPort[end+1:]
 		if after != "" {
@@ -226,7 +229,7 @@ func ParseConfig(url string) (*Config, error) {
 	} else {
 		host, portText, hasPort = strings.Cut(hostPort, ":")
 		if strings.ContainsAny(host, "[]%@/") {
-			return nil, refuse("host", "the host %q holds a character a host does not; an IPv6 address goes in brackets", host)
+			return nil, refuse("host", "its host holds a character a host does not; an IPv6 address goes in brackets")
 		}
 	}
 	if host == "" {
@@ -236,7 +239,7 @@ func ParseConfig(url string) (*Config, error) {
 	if hasPort {
 		n, err := strconv.Atoi(portText)
 		if len(portText) < 1 || len(portText) > 5 || strings.TrimLeft(portText, "0123456789") != "" || err != nil || n < 1 || n > 65535 {
-			return nil, refuse("port", "the port %q is not 1 to 5 ASCII digits naming 1 to 65535", portText)
+			return nil, refuse("port", "its port is not 1 to 5 ASCII digits naming 1 to 65535")
 		}
 		port = n
 	}
@@ -378,11 +381,35 @@ func (c *Config) clone() *Config {
 	return &copied
 }
 
+// password is the password the Connect carries, wherever the configuration keeps it.
+func (c *Config) password() string {
+	if c.secret != nil {
+		return c.secret()
+	}
+	return c.Password
+}
+
+// held is a clone for a connection or a pool to hold, whose password nothing that prints it shows.
+func (c *Config) held() *Config {
+	copied := c.clone()
+	password := c.password()
+	copied.Password = ""
+	copied.secret = func() string { return password }
+	return copied
+}
+
+// given is a clone for the application, whose Password holds the password again.
+func (c *Config) given() *Config {
+	copied := c.clone()
+	copied.Password, copied.secret = c.password(), nil
+	return copied
+}
+
 // connectRequest is the Connect of a connection the configuration opens, which gives its session parameters and asks for
 // every feature the client reads.
 func (c *Config) connectRequest() protocol.ConnectRequest {
 	return protocol.ConnectRequest{
-		Database: c.Database, User: c.User, Password: c.Password, Features: protocol.FeaturesRead, Parameters: c.SessionParameters,
+		Database: c.Database, User: c.User, Password: c.password(), Features: protocol.FeaturesRead, Parameters: c.SessionParameters,
 	}
 }
 

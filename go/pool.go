@@ -114,7 +114,7 @@ type waiter struct {
 // whose session ended or that used up its request identifiers is never leased again. Acquires that find every
 // connection leased wait in arrival order. A Pool is safe for concurrent use.
 type Pool struct {
-	cfg       PoolConfig
+	cfg       *PoolConfig
 	mu        sync.Mutex
 	idle      []idleConn
 	leased    map[*Conn]time.Time
@@ -148,8 +148,8 @@ func NewPoolConfig(cfg *PoolConfig) (*Pool, error) {
 		return nil, errors.New("mnemic: a pool's MaxConnections is 1 or more")
 	}
 	own := *cfg
-	own.Config = *cfg.Config.clone()
-	p := &Pool{cfg: own, leased: map[*Conn]time.Time{}, stop: make(chan struct{}), subs: map[*Lease]struct{}{}}
+	own.Config = *cfg.Config.held()
+	p := &Pool{cfg: &own, leased: map[*Conn]time.Time{}, stop: make(chan struct{}), subs: map[*Lease]struct{}{}}
 	if p.cfg.MaxConnections == 0 {
 		p.cfg.MaxConnections = DefaultMaxConnections
 	}
@@ -687,7 +687,7 @@ func (l *Lease) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) err
 	if err != nil {
 		return err
 	}
-	return runTx(ctx, &c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, l)
+	return runTx(ctx, c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, l)
 }
 
 // Batch runs statements as one atomic batch on the leased connection; see Conn.Batch. Released while the batch runs,

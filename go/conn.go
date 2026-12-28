@@ -23,7 +23,7 @@ import (
 // program that wants statements to run in parallel opens more connections. A Conn sends a Ping after
 // HeartbeatInterval without sending anything, so an idle connection stays open. Close it when done.
 type Conn struct {
-	cfg       Config
+	cfg       *Config
 	nc        net.Conn
 	started   time.Time
 	lastSend  atomic.Int64
@@ -64,7 +64,7 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
-	cfg = cfg.clone()
+	cfg = cfg.held()
 	var tlsCfg *tls.Config
 	if cfg.TLS {
 		var err error
@@ -279,7 +279,7 @@ func interleave(addrs []net.IPAddr) []net.IPAddr {
 
 func newConn(cfg Config, nc net.Conn) *Conn {
 	c := &Conn{
-		cfg:     cfg,
+		cfg:     &cfg,
 		nc:      nc,
 		started: time.Now(),
 		core:    protocol.NewConn(protocol.Options{}),
@@ -469,7 +469,7 @@ func (c *Conn) SessionState() SessionState {
 
 // Config is a copy of the configuration the connection was opened with.
 func (c *Conn) Config() Config {
-	return *c.cfg.clone()
+	return *c.cfg.given()
 }
 
 // Reset returns the session to the state a successful Connect leaves (connection.md#resetsession): it rolls back the

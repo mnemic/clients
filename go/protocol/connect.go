@@ -118,12 +118,31 @@ func isSessionParameterNameChar(r rune) bool {
 type ConnectRequest struct {
 	Database string
 	User     string
-	Password string
+	Password string `json:"-"`
 	// Features are left out of the frame when none is asked for, whose Connect is the one every client of the 1.0
 	// releases sends.
 	Features Features
 	// Parameters, when there are any, make the frame a ConnectWithSessionParameters, which a Connect is otherwise.
 	Parameters []SessionParameter
+}
+
+// Format prints the request for every verb of fmt with *** in place of its password.
+func (req ConnectRequest) Format(f fmt.State, verb rune) {
+	type bare ConnectRequest
+	if req.Password != "" {
+		req.Password = "***"
+	}
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), bare(req))
+}
+
+// String is the request as %+v prints it, without its password.
+func (req ConnectRequest) String() string {
+	return fmt.Sprintf("%+v", req)
+}
+
+// GoString is the request as %#v prints it, without its password.
+func (req ConnectRequest) GoString() string {
+	return fmt.Sprintf("%#v", req)
 }
 
 // connectBody is a Connect's body: protocol version 1, then the database name, the user name, the password and the

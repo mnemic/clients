@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final, NoReturn
 
+from mnemic._fork import INHERITED
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
 from mnemic._secret import Secret
 from mnemic.errors import (
@@ -407,6 +408,13 @@ class Session:
         self.feeds: dict[str, Feed] = {}
         """The subscriptions made through `subscribe`, by identifier, while they last."""
         self._feed_requests: set[int] = set()
+
+    @classmethod
+    def inherited(cls) -> Session:
+        """What stands for a connection's session in a child process, which refuses every request."""
+        session = cls()
+        session.receive(session.protocol.connection_lost(OSError(INHERITED)))
+        return session
 
     @property
     def usable(self) -> bool:

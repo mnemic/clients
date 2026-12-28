@@ -15,6 +15,7 @@ from typing import Self, TypeVar
 
 from mnemic._async import AsyncConnection, AsyncRows, AsyncSubscription, AsyncTransaction
 from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, StatementAnswer, lease_released
+from mnemic._fork import follow_forks
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -289,16 +290,25 @@ class AsyncConnectionPool:
         """The pool's name in its `db.client.connection.*` metrics."""
         self._metrics = PoolInstrumentation(self.name, max_size, self._connect.address) if AVAILABLE else None
         self._telemetry = Instrumentation(self._connect.address, trace_query_text) if AVAILABLE else None
+        self._closed = False
+        self._closed_metrics = False
+        self._begin()
+        follow_forks(self)
+
+    def _begin(self) -> None:
+        """Hold nothing yet."""
         self._published = (0, 0, 0)
         self._leased_at: dict[int, float] = {}
         self._idle: collections.deque[tuple[AsyncConnection, float]] = collections.deque()
         self._leased: dict[int, AsyncConnection] = {}
         self._opening = 0
         self._waiters: collections.deque[asyncio.Future[object]] = collections.deque()
-        self._closed = False
         self._drained: asyncio.Event | None = None
         self._evictor: asyncio.Task[None] | None = None
-        self._closed_metrics = False
+
+    def _forked(self) -> None:
+        """In a child process: begin anew, since the connections are the parent's."""
+        self._begin()
 
     # What the pool holds
 
@@ -454,7 +464,8 @@ class AsyncConnectionPool:
         """Take a lease's connection back: settled, reset when its session holds state, or closed when it cannot
         serve."""
         if self._leased.get(id(connection)) is not connection:
-            if self._closed:
+            if self._closed or connection.closed:
+                # Closed under its holder with the pool, or left to a child process by its parent.
                 return
             raise InterfaceError("The connection was not leased from this pool.")
         reusable = not self._closed and await self._prepare(connection)

@@ -43,6 +43,7 @@ from mnemic._client import (
     raise_for,
     row_of,
 )
+from mnemic._fork import descriptor_of, follow_forks, let_go
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -135,6 +136,9 @@ class _SocketTransport:
     def close(self) -> None:
         _close_socket(self._sock)
 
+    def let_go(self) -> None:
+        let_go(descriptor_of(self._sock))
+
 
 class _TlsTransport:
     """TLS over a blocking socket through memory BIOs.
@@ -224,6 +228,9 @@ class _TlsTransport:
 
     def close(self) -> None:
         _close_socket(self._sock)
+
+    def let_go(self) -> None:
+        let_go(descriptor_of(self._sock))
 
 
 _Transport = _SocketTransport | _TlsTransport
@@ -666,6 +673,7 @@ class Connection:
                 name=f"mnemic-heartbeat-{address.host}:{address.port}",
                 daemon=True,
             )
+        follow_forks(self)
 
     @classmethod
     def connect(
@@ -1357,6 +1365,18 @@ class Connection:
             raise ConnectionFailedError("The server did not answer the Connect in time.") from error
         if not isinstance(event, ConnectOk):
             raise_for(event)
+
+    def _forked(self) -> None:
+        """In a child process: let go of the socket and refuse every call, with locks of its own."""
+        self._transport_closed = self._closed = True
+        self._cond = threading.Condition(threading.Lock())
+        self._write_lock = threading.Lock()
+        self._heartbeat_stop = threading.Event()
+        self._reading = False
+        self._reporter = None
+        self._held = []
+        self._session = Session.inherited()
+        self._transport.let_go()
 
     def _send(
         self,

@@ -37,6 +37,7 @@ from mnemic._client import (
     raise_for,
     row_of,
 )
+from mnemic._fork import descriptor_of, follow_forks, let_go
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -545,6 +546,7 @@ class AsyncConnection:
         self._last_send = time.monotonic()
         self._interval = heartbeat_interval
         self._heartbeat: asyncio.Task[None] | None = None
+        follow_forks(self)
 
     @classmethod
     async def connect(
@@ -1149,6 +1151,15 @@ class AsyncConnection:
             self._heartbeat.cancel()
         self._dispatch(self._session.protocol.close(bound))
         self._close_transport()
+
+    def _forked(self) -> None:
+        """In a child process, where the loop does not run: let go of the socket and refuse every call."""
+        self._transport_closed = self._closed = True
+        self._heartbeat = None
+        self._session = Session.inherited()
+        raw = self._transport.get_extra_info("socket")
+        if raw is not None:
+            let_go(descriptor_of(raw))
 
     async def _authenticate(self) -> None:
         address = self._address

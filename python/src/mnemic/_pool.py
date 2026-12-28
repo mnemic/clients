@@ -21,6 +21,7 @@ from types import TracebackType
 from typing import Final, Self, TypeVar
 
 from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, StatementAnswer, lease_released
+from mnemic._fork import follow_forks
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -360,6 +361,12 @@ class ConnectionPool:
         """The pool's name in its `db.client.connection.*` metrics."""
         self._metrics = PoolInstrumentation(self.name, max_size, self._connect.address) if AVAILABLE else None
         self._telemetry = Instrumentation(self._connect.address, trace_query_text) if AVAILABLE else None
+        self._closed = False
+        self._begin()
+        follow_forks(self)
+
+    def _begin(self) -> None:
+        """Hold nothing yet."""
         self._published = (0, 0, 0)
         self._leased_at: dict[int, float] = {}
         self._lock = threading.Lock()
@@ -368,9 +375,12 @@ class ConnectionPool:
         self._leased: dict[int, Connection] = {}
         self._opening = 0
         self._waiters: collections.deque[_Waiter] = collections.deque()
-        self._closed = False
         self._stop = threading.Event()
         self._evictor: threading.Thread | None = None
+
+    def _forked(self) -> None:
+        """In a child process: begin anew, since the connections are the parent's."""
+        self._begin()
 
     # What the pool holds
 
@@ -524,7 +534,8 @@ class ConnectionPool:
         serve."""
         with self._lock:
             if self._leased.get(id(connection)) is not connection:
-                if self._closed:
+                if self._closed or connection.closed:
+                    # Closed under its holder with the pool, or left to a child process by its parent.
                     return
                 raise InterfaceError("The connection was not leased from this pool.")
             closed = self._closed

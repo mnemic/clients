@@ -211,6 +211,10 @@ export class GroupWorld {
         break;
       case 'answer':
         if (typeof decision.answer !== 'string' && 'server' in decision.answer) {
+          const { server } = decision.answer;
+          const paused = [...decision.call.pausedOn].some(([one, until]) => isNow(one) === server && until > this.#now);
+          // The client of a server that is alone sends nothing again.
+          this.#must(!paused || this.#rules.alone, `a call asks ${server.name} again before its pause is over`);
           this.answered++;
           this.#openings = this.#openings.filter(({ call }) => call !== decision.call);
           this.#open({ ...decision.answer, check: null }, decision.call);

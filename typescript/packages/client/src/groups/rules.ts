@@ -1320,7 +1320,7 @@ export class GroupRules {
       return;
     }
     const fitting = this.#fitting(call);
-    const carrying = fitting.length > 0 ? [] : this.#carrying(call);
+    const carrying = fitting.length > 0 ? [] : this.#carrying(call).filter((server) => !this.#isPaused(call, server));
     if (fitting.length > 0 || carrying.length > 0) {
       const through = fitting.length === 0;
       const server = this.#draw(through ? carrying : fitting, call.draw);
@@ -1433,7 +1433,7 @@ export class GroupRules {
   /** The servers a call may be given one of: those it did not fail on before the others, and none it is to leave alone for now. */
   #fitting(call: GroupCall): GroupServer[] {
     const failed = (server: GroupServer): boolean => call.failedOn.has(server);
-    const ready = (server: GroupServer): boolean => ![...call.pausedOn.keys()].some((paused) => isNow(paused) === server);
+    const ready = (server: GroupServer): boolean => !this.#isPaused(call, server);
     const writable = this.#writable;
     if (call.onlyWritable) {
       // Two that claim one epoch break the protocol: a call the one believed refused goes to the other.
@@ -1457,6 +1457,11 @@ export class GroupRules {
           ? [[...fresh, ...freshWriter]]
           : [fresh, freshWriter];
     return order.find((servers) => servers.length > 0) ?? [];
+  }
+
+  /** Whether a call is to leave this server alone for now, on which its work failed or that refused its `Connect` for now. */
+  #isPaused(call: GroupCall, server: GroupServer): boolean {
+    return [...call.pausedOn.keys()].some((paused) => isNow(paused) === server);
   }
 
   /** The servers that may carry a call on to the one that takes writes, which is named and out of this client's reach. */

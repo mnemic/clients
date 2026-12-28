@@ -399,24 +399,28 @@ fn a_batch_is_sent_again_until_its_commit_is_written<C: Client>() {
     }
 }
 
-/// A `COMMIT` among the statements of a batch may have taken effect, so what follows it is no reason to send it again.
+/// A `COMMIT` among the statements of a batch may have taken effect, so what follows it is no reason to send it again. It is
+/// one behind white space and comments too, in any case.
 fn a_batch_that_commits_itself_is_not_sent_again<C: Client>() {
+    let committed = json!(["position 7, current", "done, no transaction"]);
     let cases = [
-        (json!({"MORE": ["(close)"]}), 7),
-        (json!({"MORE": ["Transient/BUSY, nothing in doubt"]}), 7),
+        (committed.clone(), json!(["(close)"]), 7),
+        (committed, json!(["Transient/BUSY, nothing in doubt"]), 7),
         // Nobody knows whether this one took effect.
-        (json!({"COMMIT": ["(close)"]}), -1),
+        (json!(["(close)"]), json!(["done"]), -1),
     ];
-    for (mut answers, position) in cases {
-        if position == 7 {
-            answers["COMMIT"] = json!(["position 7, current", "done, no transaction"]);
-        }
+    let written = ["COMMIT", "\r\n\t/*one/*in*/another*/--line\ncommit"];
+    for (commit, (first, then, position)) in
+        written.iter().flat_map(|commit| cases.iter().map(move |case| (*commit, case)))
+    {
+        let position = *position;
+        let answers = json!({commit: first, "MORE": then});
         let play = started(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "servers": {"a": {"tells": writes(), "answers": answers}, "b": {"tells": only_reads()}}
         }));
         let client = C::open(play.config());
-        assert!(client.batch(&["WORK", "COMMIT", "BEGIN", "MORE"]).is_err());
+        assert!(client.batch(&["WORK", commit, "BEGIN", "MORE"]).is_err());
         assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
         client.close();
         assert_eq!(play.received("a").iter().filter(|word| *word == "WORK").count(), 1, "{answers}");

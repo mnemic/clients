@@ -67,10 +67,10 @@ final class ScriptedGroup
     }
 
     /** The times the kit plays its scenarios by, and 100 ms for the next check of a client without background work. */
-    public static function timers(int $pauseFirstMs = 20, int $pauseMostMs = 1_000): Timers
+    public static function timers(int $pauseFirstMs = 20, int $pauseMostMs = 1_000, mixed $others = []): Timers
     {
         /** @var array<string, int> $times */
-        $times = array_map(Kit::int(...), Kit::object(Kit::load('groups.json')['times']));
+        $times = array_map(Kit::int(...), Kit::object($others) + Kit::object(Kit::load('groups.json')['times']));
         return new Timers(...['pauseFirstMs' => $pauseFirstMs, 'pauseMostMs' => $pauseMostMs, 'nextCheckMs' => 100] + $times);
     }
 

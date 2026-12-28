@@ -87,6 +87,7 @@ final class UnknownOutcomeTest extends EngineTestCase
             'execute' => [static fn(Connection $connection): object => $connection->execute('DROP')],
             'query' => [static fn(Connection $connection): object => $connection->query('DROP')],
             'rows execute collects' => [static fn(Connection $connection): object => $connection->execute('HALF')],
+            'rows read one by one' => [static fn(Connection $connection): array => iterator_to_array($connection->query('HALF'), false)],
             // A cancellation says that nothing took effect, which nobody knows of a statement never answered.
             'a cancelled statement' => [static fn(Connection $connection): object => $connection->execute('DEAF', timeout: 0.05)],
         ];
@@ -114,7 +115,6 @@ final class UnknownOutcomeTest extends EngineTestCase
         return [
             'the end a plugin asked for' => [static fn(Connection $connection): object => $connection->execute('END')],
             'the end of the session' => [static fn(Connection $connection): object => $connection->execute('TERMINATE')],
-            'rows already on their way' => [static fn(Connection $connection): array => iterator_to_array($connection->query('HALF'), false)],
             'an error that left nothing in doubt' => [static fn(Connection $connection): object => $connection->execute('FAIL')],
         ];
     }

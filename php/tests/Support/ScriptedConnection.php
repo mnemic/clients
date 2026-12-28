@@ -105,7 +105,7 @@ final class ScriptedConnection
     public function tick(): void
     {
         $this->flush();
-        while ($this->open && microtime(true) >= $this->waitsUntil) {
+        while ($this->open && !$this->server->frozen && microtime(true) >= $this->waitsUntil) {
             if ($this->answer === null) {
                 if ($this->queue === []) {
                     return;
@@ -256,6 +256,10 @@ final class ScriptedConnection
         }
         if ($name === '(deaf)') {
             $this->deaf = true;
+            return;
+        }
+        if ($name === '(silent)') {
+            $this->server->frozen = true;
             return;
         }
         if ($name === 'done') {

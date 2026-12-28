@@ -16,6 +16,8 @@ final readonly class Timers
     public function __construct(
         public int $heartbeatMs = 10_000,
         public int $pongMs = 5_000,
+        /** What a server has for a sign of life when another took over from it. */
+        public int $shortPongMs = 2_000,
         /** What a check has until its Connect is written. */
         public int $checkMs = 5_000,
         /** What a check then has for the answer to its Connect. */
@@ -41,6 +43,7 @@ final readonly class Timers
         return new self(
             heartbeatMs: $this->heartbeatMs,
             pongMs: $this->pongMs,
+            shortPongMs: $this->shortPongMs,
             checkMs: $this->checkMs,
             signInMs: $this->signInMs,
             checkGapMs: $this->checkGapMs,

@@ -175,6 +175,7 @@ final class GroupTrace
                 'closeCheck' => self::sorted($decisions, Action::CloseCheck),
                 'ping' => self::sorted($decisions, Action::Ping),
                 'probe' => self::sorted($decisions, Action::Probe),
+                'probeShort' => self::sorted($decisions, Action::ProbeShort),
                 'close' => self::sorted($decisions, Action::Close),
                 'closeThrough' => self::sorted($decisions, Action::CloseThrough),
                 'forget' => self::sorted($decisions, Action::Forget),

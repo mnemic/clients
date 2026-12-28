@@ -201,10 +201,10 @@ final class ServerConnections
     }
 
     /** Ask on every connection that awaits an answer whether the server still answers. */
-    public function probe(): void
+    public function probe(?float $within = null): void
     {
         foreach ($this->connections() as $connection) {
-            $connection->link()->probe();
+            $connection->link()->probe($within);
         }
     }
 

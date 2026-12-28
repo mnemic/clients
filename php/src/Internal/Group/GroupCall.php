@@ -44,6 +44,8 @@ final class GroupCall
     public array $pausedOn = [];
     /** The last server that refused its Connect for now. */
     public ?KnownServer $busy = null;
+    /** The server the attempt before ran on, or null for a first one. */
+    public readonly ?KnownServer $before;
     /** What the attempts before it came to, and once its own ended, what the next one goes on from. */
     public AttemptsMade $attempts;
 
@@ -62,6 +64,7 @@ final class GroupCall
         public readonly array $draw = [0.0, 0.0],
     ) {
         $this->attempts = $goesOnFrom->attempts ?? new AttemptsMade();
+        $this->before = $goesOnFrom?->server;
         if ($goesOnFrom !== null) {
             $this->failedOn = [...$failedOn, ...$goesOnFrom->failedOn];
             $this->writableDecides = $goesOnFrom->writableDecides;

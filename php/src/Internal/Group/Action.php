@@ -21,6 +21,8 @@ enum Action
     case Ping;
     /** Send a Ping on every connection of the server that awaits an answer. */
     case Probe;
+    /** Send a Ping, with the short time for a sign of life, on the server's watch and on every connection of it that awaits an answer. */
+    case ProbeShort;
     /** Close the server's idle connections. */
     case Close;
     /** Close the connections to the server that were opened for it to carry work on. */

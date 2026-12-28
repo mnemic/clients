@@ -68,6 +68,8 @@ final class Servers
     private readonly \SplObjectStorage $through;
     /** @var list<ServerConnections> those of servers the client knows no more, until their last lease came back */
     private array $retired = [];
+    /** The last server that took writes, as far as it was measured. */
+    private ?KnownServer $tookWrites = null;
     /** @var \SplObjectStorage<KnownServer, Watch> */
     private readonly \SplObjectStorage $watches;
     /** @var array<int, CancelHandle> what gives up each check that runs on the loop, by its number */
@@ -234,7 +236,11 @@ final class Servers
                     if ($call->refusal === Refusal::NoServerAnswered) {
                         $this->firstAsked?->failed($this->rules->known);
                     }
-                    throw $this->refusal($call, $seat, $began, $nothingSent, $last);
+                    $refused = $this->refusal($call, $seat, $began, $nothingSent, $last);
+                    if ($refused instanceof NoServerException && $this->follows()) {
+                        $this->telemetry?->choseServer($this->waiter->now() - $began, $call->isDeclared(), false);
+                    }
+                    throw $refused;
                 }
                 if ($cancel?->isCancelled() === true) {
                     throw new CancelledException('The acquire was cancelled before a connection was leased.', false);
@@ -244,10 +250,17 @@ final class Servers
                 if ($ends !== null && $this->waiter->now() >= $ends) {
                     throw new RequestTimeoutException('The timeout passed before a connection was leased, so nothing was sent.', false);
                 }
+                $chosen = $this->waiter->now() - $began;
                 $connection = $call->server === null
                     ? $this->await($seat, $ends, $cancel)
                     : $this->attempt($seat, $began, $acquire, $ends, $cancel);
                 if ($connection !== null) {
+                    if ($this->follows()) {
+                        $this->telemetry?->choseServer($chosen, $call->isDeclared(), true);
+                        if ($call->before !== null && $call->before !== $call->server) {
+                            $this->telemetry?->movedServer();
+                        }
+                    }
                     if ($call->server !== null) {
                         $this->firstAsked?->served($call->server, $this->rules->known);
                     }
@@ -511,6 +524,13 @@ final class Servers
         } finally {
             $this->carrying = false;
         }
+        $writable = $this->rules->known->writable;
+        if ($writable !== null && $writable !== $this->tookWrites) {
+            if ($this->tookWrites !== null) {
+                $this->telemetry?->changedWritable();
+            }
+            $this->tookWrites = $writable;
+        }
         $this->closeChecks();
         $this->arm();
         if ($this->changed && $this->loop !== null) {
@@ -552,6 +572,16 @@ final class Servers
             case Action::Probe:
                 foreach ([$this->pools, $this->through] as $pools) {
                     ($pools[$server] ?? null)?->probe();
+                }
+                return;
+            case Action::ProbeShort:
+                $within = $this->settings->timers->shortPongMs / 1000;
+                ($this->watches[$server] ?? null)?->ping($within);
+                // One the next list names no more is forgotten already, and its leased connections still finish their work.
+                foreach ([$this->pools[$server] ?? null, $this->through[$server] ?? null, ...$this->retired] as $pool) {
+                    if ($pool?->server === $server) {
+                        $pool->probe($within);
+                    }
                 }
                 return;
             case Action::Close:

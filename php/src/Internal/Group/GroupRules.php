@@ -39,6 +39,8 @@ final class GroupRules
     private bool $closed = false;
     private int $lastCheck = 0;
     private int $lastReport = 0;
+    /** @var ?array{KnownServer, int} the server that took writes last, and the epoch it did in; none once another is known to have taken over */
+    private ?array $tookWrites = null;
     /** Since when a server that takes writes says a lower epoch than the highest, and none that is up a higher one. */
     private ?int $epochUnsaidSince = null;
     /** Since when no server that is up has the list the client follows. */
@@ -475,6 +477,9 @@ final class GroupRules
             $this->startListAgain($now);
         }
         $this->findWritable();
+        if ($this->settings->watches && $this->known->writable !== null) {
+            $this->tookWrites = [$this->known->writable, $this->known->epoch];
+        }
         foreach ($this->calls as $call) {
             $this->reconsider($call, $now);
         }
@@ -644,6 +649,7 @@ final class GroupRules
         if ($newer || $byCheck) {
             $this->accept($server, $newer, $now);
         }
+        $this->askTheOneBefore($server);
         foreach ($server->addresses as $known) {
             $known->answersForAnother = false;
         }
@@ -668,6 +674,24 @@ final class GroupRules
             $server->pingDue = $now + $this->timers->heartbeatMs;
         }
         return $server;
+    }
+
+    /**
+     * When a report names another server as taking writes, in a higher epoch than the one that took them before did, that one
+     * is asked whether it still answers: it may have frozen or been cut off, and what is under way there would otherwise wait
+     * for the next Ping of its watch. When `$teller` is that one itself, it has just answered.
+     */
+    private function askTheOneBefore(KnownServer $teller): void
+    {
+        [$before, $epoch] = $this->tookWrites ?? [null, 0];
+        $next = $before === null || $this->known->epoch <= $epoch ? null : $this->known->named();
+        if ($before === null || $next === null || $next === $before) {
+            return;
+        }
+        $this->tookWrites = null;
+        if ($teller !== $before && \in_array($before->state(), [ServerState::Up, ServerState::Suspect], true)) {
+            $this->decide(Action::ProbeShort, $before);
+        }
     }
 
     /**

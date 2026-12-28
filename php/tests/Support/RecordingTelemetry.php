@@ -24,6 +24,8 @@ final class RecordingTelemetry implements Telemetry, PoolTelemetry
     public int $started = 0;
     /** @var list<string> */
     public array $pool = [];
+    /** @var list<string> what the pool measured of several servers */
+    public array $servers = [];
     public ?PoolInfo $info = null;
     /** @var ?\Closure(): PoolStats */
     public ?\Closure $stats = null;
@@ -72,6 +74,26 @@ final class RecordingTelemetry implements Telemetry, PoolTelemetry
     public function timedOut(): void
     {
         $this->pool[] = 'timed out';
+    }
+
+    public function choseServer(float $seconds, bool $reads, bool $found): void
+    {
+        $this->servers[] = ($reads ? 'read' : 'write') . ($found ? ' found' : ' found none');
+    }
+
+    public function movedServer(): void
+    {
+        $this->servers[] = 'moved';
+    }
+
+    public function changedWritable(): void
+    {
+        $this->servers[] = 'writable changed';
+    }
+
+    public function outcomeUnknown(): void
+    {
+        $this->servers[] = 'outcome unknown';
     }
 
     public function close(): void

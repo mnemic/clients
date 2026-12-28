@@ -360,7 +360,8 @@ final class ServerGroupTest extends TestCase
                 $asked[] = $text;
                 return ['schema of an outcome', 'committed', 'end of rows'];
             };
-            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter));
+            // The server is asked to wait no longer than the question has left.
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter, settleTimeout: 10.0));
             $group->changeAfter(300, ['a' => ['epoch' => 8] + self::WRITES]);
             $id = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
             $pool->transactionOutcome($id, age: 2.0, wait: 1.0);

@@ -30,6 +30,8 @@ final class Watch implements Observer
     private ?string $timer = null;
     private ?PingWait $ping = null;
     private bool $closed = false;
+    /** The seconds the Pong of the Ping under way may take. */
+    private float $patience = 0.0;
 
     /**
      * @param float $pongWithin the seconds a Pong may take
@@ -46,13 +48,19 @@ final class Watch implements Observer
         $this->reading = $loop->readable($connection->link()->stream(), $this->read(...));
     }
 
-    /** Send a Ping, unless one still awaits its Pong. */
-    public function ping(): void
+    /**
+     * Send a Ping, whose Pong may take `$within` seconds, or the time every Pong has. One that awaits its Pong already is
+     * enough, and has no more than `$within` from now on.
+     */
+    public function ping(?float $within = null): void
     {
-        if ($this->closed || $this->ping !== null || $this->connection->isEnded()) {
+        $within ??= $this->pongWithin;
+        if ($this->closed || $this->connection->isEnded() || ($this->ping !== null && $within >= $this->patience)) {
             return;
         }
-        $this->ping = $this->connection->link()->ping();
+        $this->stopTimer();
+        $this->patience = $within;
+        $this->ping ??= $this->connection->link()->ping();
         $this->expect();
     }
 
@@ -121,17 +129,19 @@ final class Watch implements Observer
 
     private function expect(int $steps = self::STEPS): void
     {
-        $this->timer = $this->loop->delay($this->pongWithin / self::STEPS, function () use ($steps): void {
+        $this->timer = $this->loop->delay($this->patience / self::STEPS, function () use ($steps): void {
             $this->timer = null;
             $this->read();
             if ($this->closed || $this->ping === null) {
                 return;
             }
-            if ($steps > 1) {
-                $this->expect($steps - 1);
+            // Whatever it sent since is a sign of life, too.
+            $steps = $this->connection->link()->quietFor() < $this->patience / self::STEPS ? self::STEPS : $steps - 1;
+            if ($steps > 0) {
+                $this->expect($steps);
                 return;
             }
-            $this->servers->failed($this->server, new \RuntimeException(\sprintf('no Pong within %.3F s', $this->pongWithin)));
+            $this->servers->failed($this->server, new \RuntimeException(\sprintf('no Pong within %.3F s', $this->patience)));
             $this->end(Failure::Ping);
         });
     }

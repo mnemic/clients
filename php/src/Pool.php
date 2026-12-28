@@ -7,8 +7,11 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\NoServerException;
+use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\ConnectPlan;
@@ -189,19 +192,28 @@ final class Pool
             true,
             $timeout,
             $cancel,
-            fn(Lease $lease, Connection $connection, ?RequestOptions $options, ?float $timeout, ?Pending &$pending): Rows => $connection->rows(
-                $statement,
-                $parameters,
-                $options,
-                $timeout,
-                $cancel,
-                $pending,
-                static function () use ($lease): void {
-                    $lease->release();
-                },
-                // A failure before the first row can still be cured by another server.
-                firstRow: $this->servers->follows(),
-            ),
+            function (Lease $lease, Connection $connection, ?RequestOptions $options, ?float $timeout, ?Pending &$pending) use ($statement, $parameters, $cancel): Rows {
+                // Holds something once the caller has the rows. A failure before that is thrown here, and measured with its attempt.
+                $handedOut = new \ArrayObject();
+                $rows = $connection->rows(
+                    $statement,
+                    $parameters,
+                    $options,
+                    $timeout,
+                    $cancel,
+                    $pending,
+                    function (?\Throwable $error) use ($lease, $handedOut): void {
+                        $lease->release();
+                        if ($error !== null && \count($handedOut) > 0) {
+                            $this->failed($error);
+                        }
+                    },
+                    // A failure before the first row can still be cured by another server.
+                    firstRow: $this->servers->follows(),
+                );
+                $handedOut->append(true);
+                return $rows;
+            },
         );
     }
 
@@ -245,7 +257,11 @@ final class Pool
             }
             if ($this->servers->follows()) {
                 $settling = new Settling($this->servers, $waiter, $this->options->acquireTimeout, $cancel);
-                return TransactionRunner::follow($options, $attempts, $open, $work, $cancel, $waiter, $unbegun, $settling);
+                try {
+                    return TransactionRunner::follow($options, $attempts, $open, $work, $cancel, $waiter, $unbegun, $settling);
+                } catch (\Throwable $error) {
+                    throw $this->failed($error);
+                }
             }
         }
         return TransactionRunner::run($options, true, $open, $work, $cancel, $waiter, $unbegun, pause: $this->servers->pause(...));
@@ -275,14 +291,24 @@ final class Pool
                 [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
             } catch (InvalidOperationException $error) {
                 throw $this->servers->isClosed() && !$wasClosed ? TransactionOutcomeUnknownException::closing($id, $error) : $error;
+            } catch (NoServerException|ConnectionException|PoolExhaustedException $error) {
+                if ($number === 1 || $waiter->now() >= $until) {
+                    throw $number === 1 ? $error : TransactionOutcomeUnknownException::unanswered($id, $error);
+                }
+                // An answer was lost before, and there is time left to ask for it again.
+                $this->servers->pause(min($until, $waiter->now() + $retry->delay($number)), $cancel);
+                continue;
             }
+            // Of several servers the time for the question ends it, also while an answer is on its way.
+            $left = $this->servers->follows() ? max(0.001, $until - $waiter->now()) : null;
             try {
                 // It grew older while the question waited for a server.
                 $ageMs = $age === null ? \INF : ceil(($age + $waiter->now() - $asked) * 1000);
-                return $connection->transactionOutcome($id, $ageMs > self::OLDEST_MS ? null : (int) $ageMs, (int) floor($wait * 1000), null, $cancel);
+                return $connection->transactionOutcome($id, $ageMs > self::OLDEST_MS ? null : (int) $ageMs, (int) floor(min($wait, $left ?? $wait) * 1000), $left, $cancel);
             } catch (MnemicException $error) {
+                $late = $left !== null && $cancel?->isCancelled() !== true && $waiter->now() >= $until;
                 $lost = !$error instanceof CancelledException && Failures::endedSession($error);
-                if (!$this->servers->follows() || !($lost || Failures::server($error)?->errorClass === ErrorClass::Transient)) {
+                if (!$late && ($left === null || !($lost || Failures::server($error)?->errorClass === ErrorClass::Transient))) {
                     throw $error;
                 }
             } finally {
@@ -291,7 +317,7 @@ final class Pool
             // The question changes nothing, so it is asked again.
             $next = $waiter->now() + $retry->delay($number);
             if ($next >= $until) {
-                throw $lost ? TransactionOutcomeUnknownException::unanswered($id, $error) : $error;
+                throw TransactionOutcomeUnknownException::unanswered($id, $error);
             }
             $this->servers->pause($next, $cancel);
         }
@@ -331,7 +357,7 @@ final class Pool
                 $lease->release();
             }
             if ($end === null || !$attempts->after($end, $error)->isAnother()) {
-                throw $error;
+                throw $this->failed($error);
             }
         }
     }
@@ -458,7 +484,7 @@ final class Pool
                 $end = $follows ? AttemptEnd::of($error, $pending, $onlyReads) : null;
             }
             if ($end === null || !$attempts->after($end, $error)->isAnother()) {
-                throw $error;
+                throw $this->failed($error);
             }
         }
     }
@@ -508,6 +534,15 @@ final class Pool
         $connection = $attempts->connection();
         $this->telemetry?->waited($waiter->now() - $started);
         return [new Lease($this, $connection), $connection];
+    }
+
+    /** Measures a call that failed with an outcome nobody knows. */
+    private function failed(\Throwable $error): \Throwable
+    {
+        if ($error instanceof TransactionOutcomeUnknownException && $this->servers->follows()) {
+            $this->telemetry?->outcomeUnknown();
+        }
+        return $error;
     }
 
     /** Records work that got no connection, unless it fails with what ended its last attempt, which was told with that attempt. */

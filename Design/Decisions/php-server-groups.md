@@ -63,7 +63,11 @@ A connection whose call waits for a silent server is closed after a Ping without
 - **A process that stood still.** The time for the Pong is counted in ten steps, and a step counts for no more than its length however late it ends.
 - **A statement that takes long to send,** behind which the Ping waits. Until the Ping has left, each byte that leaves begins the silence anew. On Linux the system may take megabytes at once, so a Ping that has left the client may still wait there. PHP cannot ask how much that is. It has seen how fast the rest of the statement went, and gives the Pong twice the time that what the system took at first needs at that speed, at most 30 s more. A statement the system took whole gives no such measure and gets no more time.
 
+When another server takes over, the one before is asked at once, on its watch and on each connection that awaits an answer, with 2 s for a sign of life. A Ping that waits already gets that time from then on. A normal question ends with the first byte that arrives. This one ends only with its Pong, and each byte begins the 2 s anew, since rows that were on their way when the server froze say nothing of it.
+
 A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
+
+The application's own question about a transaction ends as unknown with the time to settle, whatever the last answer was. So it asks the server to wait no longer than the time that is left.
 
 `GroupRules::attemptEnded` keeps what the attempts of a call came to: five for conflicts, the time for choosing a server for a row of them whose server changed or went away. `Attempts` sleeps only after a conflict. After any other end the next call asks at once, and the rules hold the pause against the servers the work failed on, so it goes on in the moment another server takes over. When the time is over, the call throws what failed last, or a `NoServerException` with that as its previous exception. A batch whose `ROLLBACK` was answered with an error is not sent again, as no function is.
 

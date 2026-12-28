@@ -650,6 +650,12 @@ final class GroupWorld
                     self::hold($this->settings->watches, 'Without watches, a watch sent a Ping.');
                     $this->ping($server);
                     break;
+                case Action::ProbeShort:
+                    \assert($server !== null);
+                    self::hold($this->settings->watches, 'Without watches, a server was asked that another took over from.');
+                    self::hold($server !== $this->rules->known->writable, 'The server that takes writes was asked as one that another took over from.');
+                    self::hold(\in_array($server->state(), [ServerState::Up, ServerState::Suspect], true), \sprintf('A server was asked as one another took over from, though it is %s.', $server->state()->value));
+                    break;
                 case Action::Forget:
                     \assert($server !== null);
                     unset($this->watches[$server]);

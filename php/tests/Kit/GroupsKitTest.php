@@ -34,8 +34,14 @@ use Revolt\EventLoop;
  */
 final class GroupsKitTest extends TestCase
 {
-    /** Without an event loop a client runs one call at a time. */
-    private const array NEED_LOOP = ['an address that leads to another server'];
+    /** Without an event loop a client runs one call at a time, keeps no watch and asks no server that another took over from. */
+    private const array NEED_LOOP = [
+        'an address that leads to another server',
+        'a transaction at a server that falls silent as another takes over',
+        'a write at a server that falls silent as another takes over',
+        'a read at a server that falls silent as another takes over',
+        'a Ping that waits already as another server takes over',
+    ];
 
     private ?\Throwable $last = null;
 
@@ -73,11 +79,12 @@ final class GroupsKitTest extends TestCase
     private function play(ScriptedGroup $group, array $scenario, Waiter $waiter): void
     {
         $url = preg_replace_callback('/\{([a-z])\}/', static fn(array $match): string => '127.0.0.1:' . $group->servers[$match[1]]->port, Kit::string($scenario['url']));
+        $timers = ScriptedGroup::timers(others: $scenario['times'] ?? []);
         $pool = new Pool((string) $url, new PoolOptions(
-            new ConnectionOptions(heartbeatInterval: 0.0, cancelGrace: 0.5, waiter: $waiter, selectTimeout: ScriptedGroup::timers()->selectMs / 1000),
+            new ConnectionOptions(heartbeatInterval: 0.0, cancelGrace: 0.5, waiter: $waiter, selectTimeout: $timers->selectMs / 1000),
             ownWrites: ($scenario['ownWrites'] ?? true) === true,
-            settleTimeout: ScriptedGroup::timers()->settleMs / 1000,
-            timers: ScriptedGroup::timers(),
+            settleTimeout: $timers->settleMs / 1000,
+            timers: $timers,
         ));
         try {
             foreach (Kit::list($scenario['run']) as $place => $step) {
@@ -104,6 +111,10 @@ final class GroupsKitTest extends TestCase
         if (isset($then['declared'])) {
             $expected = Kit::object($then['declared']);
             self::assertEquals($expected, array_intersect_key($declared, $expected), 'what the reads declared');
+        }
+        foreach ($group->servers as $server) {
+            // One that fell silent sees only now that the client closed its connections.
+            $server->frozen = false;
         }
         $until = $waiter->now() + 1.0;
         while ($group->open() > 0 && $waiter->now() < $until) {

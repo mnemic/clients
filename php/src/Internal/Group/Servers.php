@@ -53,6 +53,7 @@ final class Servers
     private const float LISTEN = 0.025;
 
     public readonly GroupSettings $settings;
+    private readonly ?FirstAsked $firstAsked;
     private readonly GroupRules $rules;
     private readonly Waiter $waiter;
     private readonly ?Background $loop;
@@ -109,6 +110,9 @@ final class Servers
             $timers->within($connection->selectTimeout, $options->settleTimeout),
         );
         $this->rules = new GroupRules($this->settings);
+        // On a loop every address is asked at once, and one alone has no order.
+        $memory = $this->loop !== null || $this->settings->direct || \count($this->settings->given) === 1 ? null : $connection->memory();
+        $this->firstAsked = $memory === null ? null : new FirstAsked($memory, $this->settings->given, $url->tls, $connection->readsOf($url));
         $this->watching = $connection->forWatch($this->settings->timers->signInMs / 1000);
         $this->onChanged = $options->onServersChanged;
         $this->pools = new \SplObjectStorage();
@@ -214,12 +218,16 @@ final class Servers
         try {
             if (!$this->started) {
                 $this->started = true;
-                $this->tell(static fn(GroupRules $rules, int $now) => $rules->start($now));
+                $first = $this->firstAsked?->address();
+                $this->tell(static fn(GroupRules $rules, int $now) => $rules->start($now, $first));
             }
             $this->catchUp();
             $this->tell(static fn(GroupRules $rules, int $now) => $rules->choose($now, $call));
             while (true) {
                 if ($call->refusal !== null) {
+                    if ($call->refusal === Refusal::NoServerAnswered) {
+                        $this->firstAsked?->failed($this->rules->known);
+                    }
                     throw $this->refusal($call, $seat, $began, $nothingSent);
                 }
                 if ($cancel?->isCancelled() === true) {
@@ -234,6 +242,9 @@ final class Servers
                     ? $this->await($seat, $ends, $cancel)
                     : $this->attempt($seat, $began, $acquire, $ends, $cancel);
                 if ($connection !== null) {
+                    if ($call->server !== null) {
+                        $this->firstAsked?->served($call->server, $this->rules->known);
+                    }
                     return $connection;
                 }
             }
@@ -653,6 +664,8 @@ final class Servers
             if (!$giveUp->isCancelled() && ($deadline === null || $this->waiter->now() < $deadline)) {
                 $seat->failed($at->server, $error);
                 $this->couldNotOpen($at, $error, $call);
+            } elseif ($error instanceof PoolExhaustedException) {
+                $seat->queued = $error;
             }
             return null;
         } finally {
@@ -740,6 +753,11 @@ final class Servers
     private function refusal(GroupCall $call, Seat $seat, float $began, bool $nothingSent): \Throwable
     {
         $refusal = $call->refusal;
+        if ($seat->queued !== null && ($refusal === Refusal::Opening || $refusal === Refusal::ConnectBusy)) {
+            // Its time ended, and no server failed it.
+            $this->telemetry?->timedOut();
+            return $seat->queued;
+        }
         $waited = $this->waiter->now() - $began;
         $of = $call->refusedBy === null ? null : $this->failures[$call->refusedBy][0] ?? null;
         return match ($refusal) {

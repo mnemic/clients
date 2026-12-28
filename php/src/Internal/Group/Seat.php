@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Internal\Group;
 
 use Mnemic\CancelHandle;
+use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\ServerAddress;
 
 /**
@@ -23,6 +24,8 @@ final class Seat
     public ?\Throwable $failure = null;
     /** @var \SplObjectStorage<KnownServer, \Throwable> the last such failure at each server */
     private readonly \SplObjectStorage $failures;
+    /** What the call fails with when its time ended while it waited for a place in a full pool. */
+    public ?PoolExhaustedException $queued = null;
     private ?KnownServer $server = null;
     private ?ServerAddress $address = null;
     private bool $through = false;
@@ -48,6 +51,7 @@ final class Seat
     /** The call tries the server it was given. */
     public function aim(): CancelHandle
     {
+        $this->queued = null;
         $this->server = $this->call->server;
         $this->address = $this->call->address;
         $this->through = $this->call->through;

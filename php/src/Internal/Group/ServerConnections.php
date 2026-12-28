@@ -69,7 +69,8 @@ final class ServerConnections
     /**
      * A connection leased to the caller, an idle one or a new one to `$address`, or null when a new one turned out to be of
      * another server, whose pool has it then. An acquire that finds every connection leased waits, in arrival order, until
-     * `$until`, and one that waits for its turn to open a connection until `$deadline`.
+     * `$until`, and one that waits for its turn to open a connection until `$deadline`. One given up while it waits for a
+     * place fails as one whose wait ended, which the caller may make its own failure.
      */
     public function acquire(ServerAddress $address, float $started, float $until, ?float $deadline, CancelHandle $giveUp): ?Connection
     {
@@ -78,7 +79,9 @@ final class ServerConnections
             try {
                 $taken = $this->take($address, $started, $until, $deadline, $giveUp, $first);
             } catch (PoolExhaustedException $error) {
-                $this->telemetry?->timedOut();
+                if (!$giveUp->isCancelled()) {
+                    $this->telemetry?->timedOut();
+                }
                 throw $error;
             }
             if ($taken === null) {
@@ -304,7 +307,9 @@ final class ServerConnections
             $end = $full || $deadline === null ? $until : $deadline;
             if ($giveUp->isCancelled() || $blocked || $this->waiter->now() >= $end) {
                 $this->withdraw($wait);
-                $this->checkNotGivenUp($giveUp);
+                if (!$full) {
+                    $this->checkNotGivenUp($giveUp);
+                }
                 throw $full ? $this->exhausted($started) : new ConnectionFailedException(
                     \sprintf('No connection to %s could be opened in time, since others were being opened.', $address),
                     0,

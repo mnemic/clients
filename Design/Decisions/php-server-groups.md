@@ -34,6 +34,10 @@ A call that waits without an event loop reads the idle connections it has every 
 
 A process that begins knows only its addresses. It asks the first of them, and that server names the one that takes writes. So a request costs one sign-in when the first address is the right one, and two otherwise.
 
+What a process does leave for the next is an order: which of the addresses given to ask first. It is the one of the server that served its first call. When no server answered in the time of a call, it is the next address the process did not come to ask, since one server that takes connections and says nothing may have used up all of that time. Without this, each request would find out again that the first server is gone, and with it one request does.
+
+`ServerMemory` is the interface, `Internal\Group\ApcuMemory` its use of the APCu extension, which is on by default where PHP has it on, since it needs no setup and costs microseconds. An application gives its own cache instead, or `false`. What comes out of a cache is not trusted: a value that is none of the addresses given is passed over, so whoever can write to it can change the order and never where a password goes. For the same reason an address that only a server told is never remembered. The key is a hash of the addresses, the scheme and the `reads` of the pool, and holds neither the user nor the password. On an event loop every address is asked at once, so there is no order to remember.
+
 ### Trust is per server
 
 A server's certificate is checked for the host of the address it is reached at, or for the one name the application set. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A certificate that is not trusted is an error of its own inside the client, `CertificateException`, so that a server is `Refused` for it and not merely down.
@@ -47,7 +51,7 @@ A server's certificate is checked for the host of the address it is reached at, 
 ## Consequences
 
 - A PHP process without an event loop finds out that a server is gone by failing on it. The call that does so goes on to another server when the table allows it, and waits for one within `selectTimeout`.
-- Every request begins at the first address given. A host there that swallows packets, rather than refusing them, costs up to 5 s, the time of a check, before the next address is asked.
+- Where nothing is remembered, every request begins at the first address given. A host there that swallows packets, rather than refusing them, costs up to 5 s before the next address is asked. A server there that takes the connection and never answers has the 30 s of any sign-in, longer than a call waits for a server, so the call fails.
 - A blocking `Pool` of several servers holds up to `maxConnections` to each.
 - An application that brings its own `Waiter` gets the behaviour without a loop, even when it runs fibers, since `Waiter` has no way to watch a stream beside a call.
 - A callback in `onServersChanged` runs on the loop as things change. Without a loop it runs as a call of the pool ends.
@@ -57,6 +61,7 @@ A server's certificate is checked for the host of the address it is reached at, 
 - **New methods on `Waiter`** for timers and streams. It is a public interface that applications implement, and each new method would break them.
 - **A watch without an event loop**, read at the start of each call. It would cost a second connection to every server for a process that may live for 50 ms, and nobody would answer its Pings between two calls.
 - **A check as a connection of its own without an event loop**, as the watch is on one. Each request would sign in twice to the server it works with, and a sign-in is deliberately slow.
+- **Persistent sockets between requests** (`STREAM_CLIENT_PERSISTENT`). A later request could not know what session its connection holds, and PHP gives the socket to whatever asks for the same address.
 - **Remembering between requests which server takes writes.** The knowledge is wrong exactly when it matters, after another server took over, and a write sent by it is refused or, worse, waits.
 - **A class of its own for a pool of several servers.** An application would have to know beforehand what its servers are, and would change its code to add a second one.
 
@@ -65,6 +70,7 @@ A server's certificate is checked for the host of the address it is reached at, 
 - `Pool`: the public calls, and the repeats of a statement and a batch. `Internal\TransactionRunner::follow` repeats a transaction function.
 - `Internal\Group\GroupRules` with `Knowledge`, `KnownServer`, `Choosing`, `OwnWrites`, `SentAgain` and `Timers`: the rules.
 - `Internal\Group\Servers`, `ServerConnections`, `Watch` and `Member`: the rules at work, the connections of one server, a watch, and what a pool's connection tells the rules.
+- `ServerMemory`, with `Internal\Group\FirstAsked` and `ApcuMemory`: what a process leaves for the next.
 - `Internal\Group\Attempts` and `Settling`: the attempts of one call, and the question about a lost `COMMIT`.
 - `tests/Kit/GroupRulesKitTest.php` and `tests/Kit/GroupsKitTest.php`: the kit's traces and scenarios. `tests/Support/GroupWorld.php` and `tests/Support/GroupStorm.php`: the random worlds, of the rules and of the whole pool.
 

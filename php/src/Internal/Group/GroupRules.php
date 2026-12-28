@@ -113,10 +113,13 @@ final class GroupRules
         }
     }
 
-    /** The application makes its first call: with several addresses given, all are to be checked. */
-    public function start(int $now): void
+    /** The application makes its first call: with several addresses given, all are to be checked, the one at `$first` before the others where they are checked one at a time. */
+    public function start(int $now, ?ServerAddress $first = null): void
     {
         $this->act($now);
+        if ($first !== null) {
+            usort($this->known->servers, static fn(KnownServer $a, KnownServer $b): int => ($b->at($first) !== null) <=> ($a->at($first) !== null));
+        }
         if (!$this->known->isAlone()) {
             foreach ($this->known->servers as $server) {
                 $this->checkSoon($server, $now);

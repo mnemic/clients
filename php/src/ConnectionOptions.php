@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\Group\ApcuMemory;
 use Mnemic\Internal\Group\Reads;
 use Mnemic\Internal\Group\Staleness;
 use Mnemic\Internal\HoldsSecret;
@@ -120,6 +121,12 @@ final readonly class ConnectionOptions
         Uuid|string|null $group = null,
         /** Seconds a call waits for a server it may go to, every opening of a connection in them. */
         public float $selectTimeout = self::DEFAULT_SELECT_TIMEOUT,
+        /**
+         * Where a process without an event loop leaves word for the next which of several addresses to ask first, so
+         * that a server that is gone slows down one request and not each: the APCu extension by default, where it is on, a memory
+         * of the application's own, or `false` for none.
+         */
+        public ServerMemory|bool $serverMemory = true,
     ) {
         $this->secret = self::hidden($password);
         $this->waiter = $waiter ?? new SelectWaiter();
@@ -175,6 +182,16 @@ final readonly class ConnectionOptions
             throw new ValueException('The URL and the options name different addresses: give them once, or the same ones in both.');
         }
         return [...$url->addresses, ...array_values(array_filter($this->addresses, static fn(ServerAddress $address): bool => !\in_array($address->key(), $named, true)))];
+    }
+
+    /** @internal */
+    public function memory(): ?ServerMemory
+    {
+        return match (true) {
+            $this->serverMemory instanceof ServerMemory => $this->serverMemory,
+            $this->serverMemory && ApcuMemory::isOn() => new ApcuMemory(),
+            default => null,
+        };
     }
 
     /** @internal */

@@ -12,6 +12,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\NoServerException;
+use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\UrlException;
 use Mnemic\Exception\UserException;
@@ -279,6 +280,23 @@ final class ServerGroupTest extends TestCase
             self::assertSame(1, preg_match("/ OPTION\\(AGE '([0-9]+)ms', WAIT '1000ms'\\)\\z/", $asked[0], $match));
             self::assertGreaterThanOrEqual(2_250, (int) $match[1]);
             self::assertStringEndsWith(" OPTION(WAIT '1000ms')", $asked[1]);
+        });
+    }
+
+    /** No server failed a call that waits for a place, so its time to choose a server ends it as a full pool does. */
+    public function testACallWhoseTimeEndsInTheQueueOfAFullPoolSaysThatThePoolIsFull(): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, maxConnections: 1, selectTimeout: 0.2));
+            $lease = $pool->acquire();
+            $error = self::failure(static fn() => $pool->execute('WORK'));
+            self::assertInstanceOf(PoolExhaustedException::class, $error);
+            self::assertGreaterThan(0.15, $error->waited);
+            // A reason of its own stays what it is.
+            $group->changeAfter(50, ['a' => self::NOBODY]);
+            self::assertInstanceOf(NoServerException::class, self::failure(static fn() => $pool->execute('WORK')));
+            $lease->release();
+            $pool->close();
         });
     }
 

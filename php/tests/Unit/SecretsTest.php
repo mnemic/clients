@@ -10,6 +10,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\ConnectionUrl;
 use Mnemic\Exception\UrlException;
 use Mnemic\Internal\ConnectPlan;
+use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\Internal\ConnectRequest;
 use Mnemic\TlsOptions;
@@ -31,6 +32,7 @@ final class SecretsTest extends TestCase
             'a URL' => [$url],
             'the options' => [static fn(): object => new ConnectionOptions(password: self::SECRET)],
             'the pool\'s options' => [static fn(): object => new PoolOptions(new ConnectionOptions(password: self::SECRET))],
+            'a pool' => [static fn(): object => new Pool($url())],
             'the TLS options' => [static fn(): object => new TlsOptions(certificate: 'client.pem', passphrase: self::SECRET)],
             'what a Connect is planned with' => [static fn(): object => ConnectPlan::resolve($url(), new ConnectionOptions())],
             'what a Connect carries' => [static fn(): object => new ConnectRequest('shop', 'app', self::SECRET, 0, [])],

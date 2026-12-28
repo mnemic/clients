@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// What follows an attempt that ended without its result, for a pool that follows a server group (server-groups.md#what-is-sent-again):
+// nothing is sent a second time unless it is known not to have happened, or to have read alone.
+import type { ErrorClass } from '../errors.ts';
+
+/**
+ * What ran: a `statement` that declares no read, or a batch, a `declaredRead`, a `transaction` function, or what is `pinned` to its
+ * connection, on a lease, in a transaction begun by hand or on a connection alone.
+ */
+export type Work = 'statement' | 'declaredRead' | 'transaction' | 'pinned';
+
+/**
+ * How its attempt ended: `notWritten` before a byte of it was, `notRun` by the notice that ended the session, `lost` once written
+ * without an answer, or `answered` by an error of a class, with whether its commit is in doubt where the error says so.
+ */
+export type Ending =
+  | { readonly end: 'notWritten' | 'notRun' | 'lost' }
+  | { readonly end: 'answered'; readonly errorClass: ErrorClass | 'unknown'; readonly outcome: 0 | 1 | null };
+
+/**
+ * What follows: `again`, `uncounted`, again without counting the attempt, `onWritable`, once on the server that takes writes,
+ * `settle`, ask what became of the transaction, `unknown`, fail with an unknown outcome, or `fail` with the attempt's own error.
+ */
+export type Next = 'again' | 'uncounted' | 'onWritable' | 'settle' | 'unknown' | 'fail';
+
+export interface Attempt {
+  readonly work: Work;
+  readonly ending: Ending;
+  /** Whether the application was handed a row of a statement or a declared read. */
+  readonly rows: boolean;
+  /** Whether a server that only reads refused the user of a declared read. */
+  readonly refusedUser: boolean;
+  /** Whether a transaction's `COMMIT` was written. */
+  readonly commitWritten: boolean;
+}
+
+export function whatFollows({ work, ending, rows, refusedUser, commitWritten }: Attempt): Next {
+  if (work === 'pinned') {
+    return 'fail';
+  }
+  const handedOut = rows && work !== 'transaction';
+  switch (ending.end) {
+    case 'notWritten':
+      return handedOut ? 'fail' : 'uncounted';
+    case 'notRun':
+      return handedOut ? 'fail' : 'again';
+    case 'lost':
+      if (work === 'transaction') {
+        return commitWritten ? 'settle' : 'again';
+      }
+      return work === 'statement' ? 'unknown' : handedOut ? 'fail' : 'again';
+    case 'answered':
+      break;
+  }
+  const { errorClass, outcome } = ending;
+  if (work === 'transaction') {
+    if (outcome === 1 || (outcome === null && commitWritten)) {
+      return 'settle';
+    }
+    return errorClass === 'Transient' || errorClass === 'Conflict' || errorClass === 'ResourcePressure' ? 'again' : 'fail';
+  }
+  if (work === 'statement') {
+    return outcome === 1 ? 'unknown' : outcome === 0 && errorClass === 'Transient' && !handedOut ? 'again' : 'fail';
+  }
+  if (handedOut) {
+    return 'fail';
+  }
+  return refusedUser ? 'onWritable' : outcome !== 1 && errorClass === 'Transient' ? 'again' : 'fail';
+}
+
+/** Whether an end says nothing about the server, which then does not count as one the work failed on. */
+export function saysNothingOfTheServer(ending: Ending): boolean {
+  return ending.end === 'answered' && (ending.errorClass === 'Conflict' || ending.errorClass === 'ResourcePressure');
+}
+
+/**
+ * What came of asking what became of a transaction: the word of the answer, the class of an error, no answer, `lost`, or
+ * `notAnswered`, since the server does not answer such questions or the time is over.
+ */
+export type Asked = { readonly answer: string } | { readonly refused: ErrorClass | 'unknown' } | 'lost' | 'notAnswered';
+
+/** What a transaction function does then: `return` its value, run `again`, `ask` once more after a pause, or fail as `unknown`. */
+export type AfterAsking = 'return' | 'again' | 'ask' | 'unknown';
+
+export function afterAsking(asked: Asked): AfterAsking {
+  if (asked === 'lost') {
+    return 'ask';
+  }
+  if (asked === 'notAnswered') {
+    return 'unknown';
+  }
+  if ('refused' in asked) {
+    return asked.refused === 'Transient' ? 'ask' : 'unknown';
+  }
+  switch (asked.answer) {
+    case 'committed':
+      return 'return';
+    case 'not-committed':
+      return 'again';
+    case 'running':
+      return 'ask';
+    default:
+      return 'unknown';
+  }
+}

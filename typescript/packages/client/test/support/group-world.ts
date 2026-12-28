@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: Apache-2.0
+// A random world of servers that take writes in turn, die, start again, move, refuse and are set up anew, played to the rules for
+// several servers. After every step it checks what must hold whatever happened, and now and then it lets the world rest and checks
+// that the client found its way. The traces of the kit show single rules; this shows that no order of events leaves them.
+import type { CallAsk, GroupCall, GroupServer } from '../../src/groups/group-server.ts';
+import { GroupRules, type Decision, type Route } from '../../src/groups/rules.ts';
+import { GROUP_TIMERS } from '../../src/groups/timers.ts';
+import { addressKey, type ServerAddress } from '../../src/protocol/address.ts';
+import type { GroupMember, ServerReport } from '../../src/protocol/server-group.ts';
+import { groupId } from './group-traces.ts';
+
+/** Numbers from 0 up to 1 by a seed (mulberry32), so that a world that failed is played again. */
+export function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+interface Machine {
+  readonly id: string;
+  address: ServerAddress;
+  alive: boolean;
+  refuses: boolean;
+  /** The group it tells of, 0 when it tells of none. */
+  group: number;
+  instance: number;
+  number: bigint;
+  epoch: bigint;
+  /** What it last told, `null` when that changed. */
+  told: ServerReport | null;
+  /** Whether it hears of the others: it knows the newest epoch, and who takes writes. */
+  hears: boolean;
+}
+
+interface Opening {
+  readonly route: Route;
+  readonly call: GroupCall | null;
+  readonly at: number;
+}
+
+export class GroupWorld {
+  readonly #random: () => number;
+  readonly #rules: GroupRules;
+  readonly #watches: boolean;
+  readonly #machines: Machine[] = [];
+  readonly #given: ServerAddress[] = [];
+  /** A given address that leads to one machine or another. */
+  readonly #vip: ServerAddress = { host: 'vip.test', port: 1 };
+  #vipLeadsTo = 0;
+  #openings: Opening[] = [];
+  readonly #watchesOpen = new Map<GroupServer, Machine>();
+  readonly #calls = new Map<GroupCall, number>();
+  readonly #lastCheck = new Map<GroupServer, number>();
+  #writer = 0;
+  #epoch = 1n;
+  /** The version of the list: its number, which a group set up again starts anew, and a part no other list has. */
+  #revision = 1;
+  #lists = 0;
+  #ports = 100;
+  #instances = 0;
+  #now = 0;
+  steps = 0;
+  /** How often a call got a server, and how often the world came to rest with the client at its end. */
+  answered = 0;
+  rested = 0;
+
+  constructor(seed: number) {
+    this.#random = seeded(seed);
+    this.#watches = this.#random() < 0.75;
+    const count = 1 + this.#below(4);
+    for (let i = 0; i < count; i++) {
+      this.#machines.push(this.#machine(`s${i}`));
+    }
+    for (const machine of this.#machines) {
+      if (this.#random() < 0.6) {
+        this.#given.push(machine.address);
+      }
+    }
+    if (this.#given.length === 0 || this.#random() < 0.3) {
+      this.#given.push(this.#vip);
+    }
+    const group = this.#random() < 0.3 ? groupId(1) : null;
+    this.#rules = new GroupRules({ given: this.#given, group, watches: this.#watches, random: this.#random });
+    this.#rules.start(0);
+    this.#act();
+  }
+
+  #machine(id: string): Machine {
+    const address = { host: `${id}.test`, port: this.#ports++ };
+    const instance = this.#instances++;
+    return { id, address, alive: true, refuses: false, group: 1, instance, number: 0n, epoch: this.#epoch, told: null, hears: true };
+  }
+
+  #below(count: number): number {
+    return Math.floor(this.#random() * count);
+  }
+
+  #one<T>(of: readonly T[]): T {
+    const one = of[this.#below(of.length)];
+    if (one === undefined) {
+      throw new Error('Nothing to choose from.');
+    }
+    return one;
+  }
+
+  /** The machine reached at an address, `null` when nothing answers there. */
+  #reached(address: ServerAddress): Machine | null {
+    const key = addressKey(address);
+    const machine =
+      key === addressKey(this.#vip)
+        ? this.#machines[this.#vipLeadsTo % this.#machines.length]
+        : this.#machines.find((m) => addressKey(m.address) === key);
+    return machine?.alive === true ? machine : null;
+  }
+
+  #report(machine: Machine): ServerReport {
+    if (machine.told !== null) {
+      return machine.told;
+    }
+    const writer = this.#machines[this.#writer];
+    const takesWrites = machine === writer;
+    if (machine.hears) {
+      machine.epoch = this.#epoch;
+    }
+    const servers: GroupMember[] = this.#machines.map(({ id, address }) => ({ id, ...address, fingerprint: null }));
+    const member = (of: Machine | undefined): GroupMember | null => servers.find(({ id }) => id === of?.id) ?? null;
+    machine.told = {
+      groupId: groupId(machine.group),
+      instance: String(machine.instance),
+      number: ++machine.number,
+      epoch: machine.epoch,
+      revision: this.#revision.toString(16).padStart(16, '0') + this.#lists.toString(16).padStart(16, '0'),
+      takesWrites,
+      servesCurrentReads: machine.hears,
+      servesStaleReads: true,
+      answersOutcomes: true,
+      stalenessMs: machine.hears ? 0 : null,
+      reason: '',
+      self: member(machine),
+      writable: takesWrites ? member(machine) : machine.hears && writer?.alive === true ? member(writer) : null,
+      servers,
+    };
+    return machine.told;
+  }
+
+  /** Carries out what the rules decided. */
+  #act(): void {
+    for (const decision of this.#rules.take()) {
+      this.#carryOut(decision);
+    }
+  }
+
+  #carryOut(decision: Decision): void {
+    switch (decision.do) {
+      case 'check': {
+        const last = this.#lastCheck.get(decision.server);
+        this.#must(last === undefined || this.#now - last >= GROUP_TIMERS.checkGapMs, `${decision.server.name} is checked too soon`);
+        this.#lastCheck.set(decision.server, this.#now);
+        this.#watchesOpen.delete(decision.server);
+        this.#open({ ...decision, through: false }, null);
+        break;
+      }
+      case 'forget':
+        this.#watchesOpen.delete(decision.server);
+        break;
+      case 'answer':
+        if (typeof decision.answer !== 'string' && 'server' in decision.answer) {
+          this.answered++;
+          this.#openings = this.#openings.filter(({ call }) => call !== decision.call);
+          this.#open({ ...decision.answer, check: null }, decision.call);
+        } else if (typeof decision.answer !== 'string') {
+          this.#calls.delete(decision.call);
+          this.#openings = this.#openings.filter(({ call }) => call !== decision.call);
+        }
+        break;
+      case 'closeIdle':
+      case 'closeCarrying':
+      case 'ping':
+      case 'probe':
+      case 'changed':
+        break;
+    }
+  }
+
+  #open(route: Route, call: GroupCall | null): void {
+    const slow = this.#random() < 0.1;
+    this.#openings.push({ route, call, at: this.#now + 1 + this.#below(slow ? 6_000 : 30) });
+  }
+
+  #opened({ route, call }: Opening): void {
+    const machine = this.#reached(route.address);
+    if (machine === null) {
+      this.#rules.notOpened(this.#now, route, new Error('nothing answers'), call);
+      return;
+    }
+    if (machine.refuses) {
+      this.#rules.refused(this.#now, route, 'credentials', new Error('refused'), call);
+      return;
+    }
+    const server = this.#rules.report(this.#now, route, machine.group === 0 ? null : this.#report(machine));
+    if (route.check !== null) {
+      if (server !== null && this.#watches) {
+        this.#watchesOpen.set(server, machine);
+      }
+    } else if (call !== null && this.#calls.has(call) && server !== null && server === call.given?.server) {
+      this.#rules.left(this.#now, call);
+      this.#calls.delete(call);
+    } else if (call !== null && this.#calls.has(call) && this.#openings.every((opening) => opening.call !== call) && call.given !== null) {
+      this.#rules.notOpened(this.#now, route, new Error('another server answered'), call);
+    }
+  }
+
+  /** The time passes, to the next thing that happens or by `most`. */
+  #pass(most: number): void {
+    const until = this.#now + most;
+    for (;;) {
+      const opening = this.#openings.reduce<Opening | null>((a, b) => (a === null || b.at < a.at ? b : a), null);
+      const next = Math.min(opening?.at ?? Number.POSITIVE_INFINITY, this.#rules.due ?? Number.POSITIVE_INFINITY);
+      if (next > until) {
+        break;
+      }
+      this.#must(next >= this.#now, `a timer is due at ${next}, before now, ${this.#now}`);
+      this.#now = Math.max(this.#now, next);
+      this.#rules.advance(this.#now);
+      this.#act();
+      this.#check();
+      if (opening !== null && opening.at <= this.#now && this.#openings.includes(opening)) {
+        this.#openings = this.#openings.filter((other) => other !== opening);
+        this.#opened(opening);
+        this.#act();
+        this.#check();
+      }
+    }
+    this.#now = until;
+    this.#rules.advance(this.#now);
+    this.#act();
+    this.#check();
+  }
+
+  /** One thing happens, and the client learns of it as it would. */
+  step(): void {
+    this.steps++;
+    const what = this.#random();
+    const machine = this.#one(this.#machines);
+    if (what < 0.3) {
+      this.#pass(this.#below(this.#random() < 0.2 ? 12_000 : 400));
+    } else if (what < 0.5) {
+      this.#call();
+    } else if (what < 0.62) {
+      this.#push(machine);
+    } else if (what < 0.67) {
+      this.#kill(machine);
+    } else if (what < 0.74) {
+      machine.alive = true;
+      machine.instance = this.#instances++;
+      machine.number = 0n;
+      machine.told = null;
+    } else if (what < 0.8) {
+      this.#takeOver();
+    } else if (what < 0.83) {
+      machine.refuses = !machine.refuses;
+    } else if (what < 0.84) {
+      machine.group = this.#one([0, 1, 1, 2]);
+      machine.told = null;
+    } else if (what < 0.86) {
+      machine.hears = !machine.hears;
+      machine.told = null;
+    } else if (what < 0.89) {
+      this.#changeList();
+    } else if (what < 0.91) {
+      this.#vipLeadsTo++;
+      this.#drop((watched) => addressKey(watched.address) === addressKey(this.#vip));
+    } else if (what < 0.915) {
+      // The group is set up again under its id, and its numbers start low.
+      this.#epoch = 1n;
+      this.#revision = 1;
+      this.#lists++;
+      this.#tellNew();
+    } else if (what < 0.95) {
+      const [watched] = this.#watchesOpen;
+      if (watched !== undefined) {
+        this.#watchesOpen.delete(watched[0]);
+        this.#rules.watchEnded(this.#now, watched[0], this.#random() < 0.5);
+      }
+    } else if (what < 0.98) {
+      const server = this.#one(this.#rules.servers);
+      this.#rules.ended(this.#now, server, new Error('ended'));
+    } else {
+      this.#rest();
+    }
+    this.#act();
+    this.#check();
+  }
+
+  #call(): void {
+    const reads = this.#one([null, 'prefer-writable', 'read-only', 'prefer-read-only', 'nearest'] as const);
+    const ask: CallAsk = { reads, stalenessMs: this.#random() < 0.5 ? null : 5_000, after: null, database: 'shop' };
+    const failedOn = this.#rules.servers.filter(() => this.#random() < 0.1);
+    const call = this.#rules.choose(this.#now, ask, [this.#random(), this.#random()], failedOn);
+    if (typeof call.answer === 'string' || (call.answer !== null && 'server' in call.answer)) {
+      this.#calls.set(call, this.#now);
+    }
+  }
+
+  #push(machine: Machine): void {
+    if (this.#random() < 0.5) {
+      machine.told = null;
+    }
+    for (const [server, watched] of [...this.#watchesOpen]) {
+      if (watched === machine && machine.alive && machine.group !== 0) {
+        this.#rules.report(this.#now, { server, address: server.address, check: null, through: false }, this.#report(machine));
+      }
+    }
+  }
+
+  #kill(machine: Machine): void {
+    machine.alive = false;
+    this.#drop((_, watched) => watched === machine);
+  }
+
+  /** Watches end without a word, some at once and some when their server does not answer a Ping. */
+  #drop(which: (server: GroupServer, machine: Machine) => boolean): void {
+    for (const [server, machine] of [...this.#watchesOpen]) {
+      if (which(server, machine)) {
+        this.#watchesOpen.delete(server);
+        this.#rules.watchEnded(this.#now, server, this.#random() < 0.5);
+      }
+    }
+  }
+
+  #takeOver(): void {
+    this.#writer = this.#below(this.#machines.length);
+    this.#epoch++;
+    const writer = this.#machines[this.#writer];
+    if (writer !== undefined) {
+      writer.hears = true;
+    }
+    this.#tellNew();
+  }
+
+  #tellNew(): void {
+    for (const machine of this.#machines) {
+      machine.told = null;
+      this.#push(machine);
+    }
+  }
+
+  #changeList(): void {
+    const writer = this.#machines[this.#writer];
+    if (this.#random() < 0.4 && this.#machines.length > 1) {
+      const gone = this.#one(this.#machines.filter((machine) => machine !== writer));
+      this.#kill(gone);
+      this.#machines.splice(this.#machines.indexOf(gone), 1);
+    } else if (this.#random() < 0.5 && this.#machines.length < 6) {
+      this.#machines.push(this.#machine(`n${this.#ports}`));
+    } else {
+      const moved = this.#one(this.#machines);
+      this.#kill(moved);
+      moved.alive = true;
+      moved.address = { ...moved.address, port: this.#ports++ };
+    }
+    this.#writer = Math.max(0, writer === undefined ? 0 : this.#machines.indexOf(writer));
+    this.#revision++;
+    this.#lists++;
+    this.#tellNew();
+  }
+
+  /** Every machine is well and says the same, and after a while the client knows it. */
+  #rest(): void {
+    for (const machine of this.#machines) {
+      Object.assign(machine, { alive: true, refuses: false, hears: true, group: 1 });
+    }
+    this.#tellNew();
+    this.#act();
+    this.#check();
+    // The list and then the epoch may start again, two heartbeats each, behind checks that wait and that take long.
+    this.#pass(120_000);
+    const writer = this.#machines[this.#writer];
+    const gives = this.#given.map((address) => this.#reached(address)).some((machine) => machine !== null);
+    if (
+      this.#rules.group !== groupId(1) ||
+      this.#rules.alone ||
+      !this.#watches ||
+      (!gives && this.#watchesOpen.size === 0) ||
+      writer === undefined
+    ) {
+      return;
+    }
+    this.rested++;
+    const known = this.#rules.servers.map(
+      ({ id, address, state, report }) =>
+        `${id ?? '?'} at ${address.key} is ${state} and told ${report?.takesWrites === true ? 'that it takes writes in ' : ''}epoch ${report?.epoch ?? '-'}`,
+    );
+    const names = `${known.join(', ')}, by epoch ${this.#rules.epoch}`;
+    this.#must(this.#rules.writable?.id === writer.id, `at rest ${writer.id} takes writes, and the client knows ${names}`);
+    for (const machine of this.#machines) {
+      const server = this.#rules.servers.find(({ id }) => id === machine.id);
+      this.#must(server?.state === 'Up', `at rest ${machine.id} works, and the client knows ${names}`);
+    }
+    this.#must(this.#calls.size === 0, 'at rest a call still waits');
+  }
+
+  /** What holds after every event, whatever it was. */
+  #check(): void {
+    const rules = this.#rules;
+    this.#must(rules.take().length === 0, 'decisions were left');
+    rules.advance(this.#now);
+    this.#must(rules.take().length === 0, 'the same moment decided something more');
+    this.#must(rules.due === null || rules.due > this.#now, 'a timer that is due was left');
+    const keys = rules.servers.flatMap((server) => server.addresses.filter(({ given }) => given).map(({ key }) => key));
+    this.#must(new Set(keys).size === keys.length && keys.length === this.#given.length, `the given addresses are ${keys.join(', ')}`);
+    const ids = rules.servers.flatMap(({ id }) => (id === null ? [] : [id]));
+    this.#must(new Set(ids).size === ids.length, `the ids are ${ids.join(', ')}`);
+    const { writable } = rules;
+    this.#must(writable === null || (writable.state === 'Up' && writable.report?.takesWrites === true), 'the writable takes no writes');
+    const claims = rules.servers.filter(
+      ({ state, report }) => state === 'Up' && report?.takesWrites === true && report.epoch === rules.epoch,
+    );
+    this.#must(claims.length === 0 || writable !== null, 'a server that takes writes in the highest epoch is not believed');
+    for (const server of rules.servers) {
+      const { address, addresses, state, check, checkDue, pingDue, pooled } = server;
+      this.#must(addresses.includes(address), `${server.name} is asked at an address it has not`);
+      this.#must(addresses.filter(({ given }) => !given).length <= 1, `${server.name} has two told addresses`);
+      this.#must(!(pooled && (state === 'Down' || state === 'Refused')), `${server.name} is ${state} with idle connections`);
+      this.#must(checkDue === null || checkDue - this.#now <= GROUP_TIMERS.downMostMs, `${server.name} is checked too late`);
+      if (this.#watches && !rules.alone) {
+        this.#must(check !== null || checkDue !== null || pingDue !== null, `${server.name} is neither watched nor checked`);
+        this.#must(state !== 'Down' || check !== null || checkDue !== null, `${server.name} is Down for good`);
+        this.#must(pingDue === null || state === 'Up', `${server.name} is ${state} and watched`);
+      }
+    }
+    for (const [call, began] of this.#calls) {
+      this.#must(this.#now <= began + 2 * GROUP_TIMERS.selectMs, 'a call waits too long');
+      this.#must(call.answer !== null, 'a call has no answer');
+      if (call.answer === 'wait') {
+        this.#must(call.ask.reads !== null || writable === null, 'a write waits though a server takes writes');
+        this.#must(call.ask.reads !== 'nearest' || writable === null, 'a read that may go anywhere waits though a server takes writes');
+      }
+      const { given } = call;
+      this.#must(
+        given === null || (!given.server.gone && (rules.alone || given.server.state === 'Up')),
+        'a call keeps a server that failed',
+      );
+      this.#must(rules.state !== 'Split', 'a call goes on though the group is split');
+    }
+  }
+
+  #must(holds: boolean, what: string): void {
+    if (!holds) {
+      throw new Error(`After ${this.steps} steps, at ${this.#now} ms: ${what}.`);
+    }
+  }
+}

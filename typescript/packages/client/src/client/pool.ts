@@ -24,11 +24,13 @@ import {
 import { endingOf } from './ending.ts';
 import {
   askOutcome,
+  askUntilSettled,
   Attempts,
   DAY_MS,
   followTransaction,
   inDoubt,
   Since,
+  waitsForServer,
   type Finds,
   type GroupHost,
   type GroupLease,
@@ -613,9 +615,9 @@ export class Client implements AsyncDisposable {
    * Asks the server that takes writes what became of a transaction, such as the one a `MnemicTransactionOutcomeUnknownError` names.
    * `ageMs` is how long ago it began at the time of the call, at most a day and never less than the truth: without it the server cannot
    * tell a transaction it never saw from one it forgot, and answers `unknown`, and by an age that is too short it may answer
-   * `not-committed` for one that committed. The client adds the time the question waits for a server, and asks again when the answer is
-   * lost; when none comes at all it throws a `MnemicTransactionOutcomeUnknownError` of this transaction. A server that belongs to no
-   * group refuses with `FEATURE_NOT_SUPPORTED`.
+   * `not-committed` for one that committed. The client adds the time the question waits for a server. On the servers of a group it asks
+   * again when the answer is lost, and when none has come within `settleTimeoutMs` it throws a `MnemicTransactionOutcomeUnknownError` of
+   * this transaction. A server that belongs to no group refuses with `FEATURE_NOT_SUPPORTED`.
    */
   async transactionOutcome(txId: string, ageMs?: number, options?: { readonly signal?: AbortSignal }): Promise<TransactionOutcome> {
     if (typeof (txId as unknown) !== 'string' || !GUID.test(txId)) {
@@ -625,31 +627,44 @@ export class Client implements AsyncDisposable {
       throw new RangeError('The age of a transaction is more than 0 and at most 86,400,000 milliseconds.');
     }
     const signal = options?.signal;
-    const attempts = new Attempts(this.#host, this.#writes, signal);
     const since = new Since();
-    for (;;) {
-      const lease = await this.#leaseFor('SHOW TRANSACTION OUTCOME', signal, () => attempts.lease());
-      const sent: Delivery = { state: 'refused', asks: true };
-      let failure: unknown;
+    let sentBefore = false;
+    let failure: unknown = null;
+    const outcome = await askUntilSettled(this.#host, signal, async (until) => {
+      let lease: GroupLease;
       try {
-        const age = ageMs === undefined ? null : Math.ceil(ageMs) + since.ms;
-        return this.#outcomeOf(await askOutcome(lease.connection, txId, age === null || age > DAY_MS ? null : age, null, signal, sent));
+        lease = await this.#leaseFor('SHOW TRANSACTION OUTCOME', until, () => this.#host.lease(this.#writes, until, { sentBefore }));
       } catch (error) {
         failure = error;
+        if (this.#servers.rules.state === 'Following' && waitsForServer(error)) {
+          return null;
+        }
+        throw error;
+      }
+      const sent: Delivery = { state: 'refused', asks: true };
+      sentBefore = true;
+      try {
+        const age = ageMs === undefined ? null : Math.ceil(ageMs) + since.ms;
+        return this.#outcomeOf(await askOutcome(lease.connection, txId, age === null || age > DAY_MS ? null : age, null, until, sent));
+      } catch (error) {
+        failure = error;
+        const ending = endingOf(error, sent);
+        const unanswered = ending !== null && (ending.end !== 'answered' || ending.errorClass === 'Transient');
+        if (unanswered && this.#servers.rules.state === 'Following') {
+          return null;
+        }
+        // What was unknown stays so, whatever the answer says of the question's own transaction.
+        throw ending?.end === 'lost' || error instanceof MnemicTransactionOutcomeUnknownError ? inDoubt(error, txId) : error;
       } finally {
         await lease.release();
       }
-      const ending = endingOf(failure, sent);
-      // It asks and writes nothing, so it is sent again as a read is.
-      if (
-        ending === null ||
-        this.#servers.rules.state !== 'Following' ||
-        !(await this.#goOn(attempts, 'declaredRead', { error: failure, ending, lease }))
-      ) {
-        // Nobody answered, so what was unknown stays so.
-        throw ending?.end === 'lost' ? inDoubt(failure, txId) : failure;
-      }
+    });
+    if (outcome === null) {
+      signal?.throwIfAborted();
+      this.#closed.signal.throwIfAborted();
+      throw inDoubt(failure ?? new MnemicConnectionError('No answer came within the settling time.', 'timeout'), txId);
     }
+    return outcome;
   }
 
   #outcomeOf({ state, position, reason }: OutcomeAnswer): TransactionOutcome {

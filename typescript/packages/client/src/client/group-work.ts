@@ -177,9 +177,9 @@ export async function askOutcome(
   };
 }
 
-/** The error for a transaction nobody can tell the outcome of. */
+/** The error for a transaction nobody can tell the outcome of, whatever other one, such as a question's own, `error` names. */
 export function inDoubt(error: unknown, txId: string): MnemicTransactionOutcomeUnknownError {
-  if (error instanceof MnemicTransactionOutcomeUnknownError) {
+  if (error instanceof MnemicTransactionOutcomeUnknownError && error.txId === txId) {
     return error;
   }
   return error instanceof MnemicError
@@ -189,8 +189,15 @@ export function inDoubt(error: unknown, txId: string): MnemicTransactionOutcomeU
 
 const WRITE = { reads: null, stalenessMs: null, after: null } as const;
 
-/** Finds out what became of a transaction within the settling time (server-groups.md#a-lost-commit). */
-async function settle(host: GroupHost, txId: string, began: Since, signal: AbortSignal | undefined): Promise<Exclude<AfterAsking, 'ask'>> {
+/**
+ * Asks with `once` for as long as that gives `null`, with a pause after each, until the settling time ends (server-groups.md#a-lost-commit).
+ * Then it gives `null` itself, as it does when the caller cancels or the pool closes, which `until` tells `once` too.
+ */
+export async function askUntilSettled<T>(
+  host: GroupHost,
+  signal: AbortSignal | undefined,
+  once: (until: AbortSignal, end: number) => Promise<T | null>,
+): Promise<T | null> {
   const { settleMs, pauseFirstMs, pauseMostMs, attempts } = host.timers;
   const end = performance.now() + settleMs;
   const over = new AbortController();
@@ -199,14 +206,41 @@ async function settle(host: GroupHost, txId: string, began: Since, signal: Abort
     over.abort();
   }, settleMs);
   const until = AbortSignal.any([over.signal, host.closed, ...(signal === undefined ? [] : [signal])]);
-  const ask = async (): Promise<Asked> => {
+  try {
+    for (let asked = 1; ; asked++) {
+      const answer = await once(until, end);
+      if (answer !== null) {
+        return answer;
+      }
+      await pause(backoff(asked, { maxAttempts: attempts, initialDelay: pauseFirstMs, maxDelay: pauseMostMs }), until);
+    }
+  } catch (error) {
+    if (until.aborted) {
+      return null;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Whether a question that was given no connection waits for one: while no server takes writes, or the one that does has its places
+ * taken. A refusal of the client or its addresses stays one.
+ */
+export function waitsForServer(error: unknown): boolean {
+  const { errorClass } = error instanceof MnemicError || error instanceof MnemicNoServerError ? error : { errorClass: 'Transient' };
+  return errorClass === 'Transient' || errorClass === 'ResourcePressure';
+}
+
+/** Finds out what became of a transaction within the settling time. */
+async function settle(host: GroupHost, txId: string, began: Since, signal: AbortSignal | undefined): Promise<Exclude<AfterAsking, 'ask'>> {
+  const ask = async (until: AbortSignal, end: number): Promise<Asked> => {
     let lease: GroupLease;
     try {
       lease = await host.lease({ ...WRITE, database: host.database }, until, { sentBefore: true });
     } catch (error) {
-      // While none takes writes, or the one that does has its places taken, it waits; a refusal of the client or its addresses stays one.
-      const { errorClass } = error instanceof MnemicError || error instanceof MnemicNoServerError ? error : { errorClass: 'Transient' };
-      return errorClass === 'Transient' || errorClass === 'ResourcePressure' ? 'lost' : 'notAnswered';
+      return waitsForServer(error) ? 'lost' : 'notAnswered';
     }
     const sent: Delivery = { state: 'refused', asks: true };
     try {
@@ -232,22 +266,11 @@ async function settle(host: GroupHost, txId: string, began: Since, signal: Abort
       await lease.release();
     }
   };
-  try {
-    for (let asked = 1; ; asked++) {
-      const after = afterAsking(await ask());
-      if (after !== 'ask') {
-        return after;
-      }
-      await pause(backoff(asked, { maxAttempts: attempts, initialDelay: pauseFirstMs, maxDelay: pauseMostMs }), until);
-    }
-  } catch (error) {
-    if (until.aborted) {
-      return 'unknown';
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+  const settled = await askUntilSettled(host, signal, async (until, end) => {
+    const after = afterAsking(await ask(until, end));
+    return after === 'ask' ? null : after;
+  });
+  return settled ?? 'unknown';
 }
 
 /**

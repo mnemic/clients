@@ -19,7 +19,6 @@ import {
   type Connection,
   type ConnectOptions,
   type ServerView,
-  type Transport,
   type TransportFactory,
 } from '../../src/index.ts';
 import { Feature } from '../../src/protocol/connect.ts';
@@ -28,6 +27,7 @@ import type { Answer, Marks } from '../support/fake-engine.ts';
 import { GroupNetwork } from '../support/group-network.ts';
 import { groupId } from '../support/group-traces.ts';
 import { errorBody, idRow, ID_SCHEMA, resultEnd, resultSchema, row, sessionEnded } from '../support/server-frames.ts';
+import { ThinLine } from '../support/thin-line.ts';
 
 const PASSWORD = 'a-password-nobody-may-see';
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -128,44 +128,6 @@ const transient: Answer = { kind: 'error', errorClass: 'Transient', code: 'SHUTT
 async function nextRead(network: GroupNetwork, client: Client): Promise<Marks['read']> {
   await client.query('FROM [After]', undefined, { reads: 'read-only', stalenessMs: 100 }).all();
   return marksOf(network, 'FROM [After]').at(-1)?.read ?? null;
-}
-
-/** Bytes that leave slowly, so many each millisecond, and tell how many have, as on a thin line; none while it is `stuck`. */
-class ThinLine implements Transport {
-  sent = 0;
-  stuck = false;
-  readonly #to: Transport;
-  readonly #perMs: number;
-  #waiting = new Uint8Array();
-  #timer: ReturnType<typeof setInterval> | null = null;
-
-  constructor(to: Transport, perMs: number) {
-    this.#to = to;
-    this.#perMs = perMs;
-  }
-
-  read(): Promise<Uint8Array | null> {
-    return this.#to.read();
-  }
-
-  write(chunks: readonly Uint8Array[]): void {
-    this.#waiting = new Uint8Array(Buffer.concat([this.#waiting, ...chunks]));
-    this.#timer ??= setInterval(() => {
-      const leaving = this.stuck ? new Uint8Array() : this.#waiting.slice(0, this.#perMs * 100);
-      if (leaving.length > 0) {
-        this.#waiting = this.#waiting.slice(leaving.length);
-        this.sent += leaving.length;
-        this.#to.write([leaving]);
-      }
-    }, 100);
-  }
-
-  close(): Promise<void> {
-    if (this.#timer !== null) {
-      clearInterval(this.#timer);
-    }
-    return this.#to.close();
-  }
 }
 
 afterEach(async () => {
@@ -784,16 +746,55 @@ describe('the outcome of a transaction', () => {
   });
 
   it('stays unknown, by the id that was asked about, when no answer ever comes, and marks no write as lost', async () => {
+    const doubtful: Answer = { kind: 'error', errorClass: 'Cancellation', code: 'COMMIT_OUTCOME_UNKNOWN', outcome: 1 };
+    for (const [answer, cause] of [
+      [{ kind: 'close' }, MnemicConnectionError],
+      [transient, MnemicError],
+      [doubtful, MnemicError],
+    ] as const) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network, undefined, {}, { settleMs: 400, pauseFirstMs: 1, pauseMostMs: 10 });
+      script(network, { INSERT: { kind: 'ok', position: POSITION }, SHOW: answer });
+      await client.execute('INSERT');
+      const error = await failed(client.transactionOutcome(groupId(9), 1_500));
+      expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+      expect((error as MnemicTransactionOutcomeUnknownError).txId).toBe(groupId(9));
+      expect((error as Error).cause).toBeInstanceOf(cause);
+      if (answer !== doubtful) {
+        // Until the settling time ends, however often that is.
+        expect(sent(network, 'SHOW').length).toBeGreaterThan(5);
+      }
+      expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 100, minPosition: POSITION });
+    }
+  });
+
+  it('fails with what the caller, the end of the client or a refusal says, and not as unknown', async () => {
     const network = new GroupNetwork('a', 'b');
-    const client = clientOf(network);
-    script(network, { INSERT: { kind: 'ok', position: POSITION }, SHOW: { kind: 'close' } });
-    await client.execute('INSERT');
-    const error = await failed(client.transactionOutcome(groupId(9), 1_500));
-    expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
-    expect((error as MnemicTransactionOutcomeUnknownError).txId).toBe(groupId(9));
-    expect((error as Error).cause).toBeInstanceOf(MnemicConnectionError);
-    expect(sent(network, 'SHOW')).toHaveLength(5);
-    expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 100, minPosition: POSITION });
+    const client = clientOf(network, undefined, {}, { settleMs: 60_000, pauseFirstMs: 60_000, pauseMostMs: 60_000 });
+    script(network, { SHOW: { kind: 'error', errorClass: 'User', code: 'FEATURE_NOT_SUPPORTED', outcome: 0 } });
+    expect(await failed(client.transactionOutcome(groupId(9)))).toMatchObject({ code: 'FEATURE_NOT_SUPPORTED' });
+    script(network, { SHOW: transient });
+    const caller = new AbortController();
+    const cancelled = failed(client.transactionOutcome(groupId(9), 1_500, { signal: caller.signal }));
+    await until(() => sent(network, 'SHOW').length === 2, 'the question');
+    const enough = new Error('enough');
+    caller.abort(enough);
+    expect(await cancelled).toBe(enough);
+    const closed = failed(client.transactionOutcome(groupId(9), 1_500));
+    await until(() => sent(network, 'SHOW').length === 3, 'the question');
+    await client.close();
+    expect(await closed).toMatchObject({ reason: 'pool-closed' });
+  });
+
+  it('is asked of the server that takes writes next, however long none does', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.writer = 'nobody';
+    const client = clientOf(network, undefined, {}, { selectMs: 30, settleMs: 20_000 });
+    script(network, { SHOW: { kind: 'outcome', state: 'committed', position: POSITION } });
+    const asked = client.transactionOutcome(groupId(9), 1_500);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    network.takeOver('b');
+    expect(await asked).toMatchObject({ state: 'committed' });
   });
 
   it('is asked with the age at the call and the time the question waited', async () => {

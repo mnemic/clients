@@ -13,8 +13,10 @@ import {
 import { createClientWith } from '../../src/client/pool.ts';
 import { GROUP_TIMERS, type GroupTimers } from '../../src/groups/timers.ts';
 import { openNodeTransport } from '../../src/transport/node.ts';
+import type { TransportFactory } from '../../src/transport/transport.ts';
 import { readKit } from '../support/kit.ts';
 import { ScriptedGroup, type GroupKit, type Scenario, type ScriptedServer, type Tells } from '../support/scripted-group.ts';
+import { ThinLine } from '../support/thin-line.ts';
 
 type Changes = Readonly<Record<string, Tells>>;
 
@@ -22,12 +24,23 @@ interface Step {
   readonly execute?: string;
   readonly query?: string;
   readonly transaction?: readonly string[];
+  /** Statements on a connection the application takes and gives back. */
+  readonly lease?: readonly string[];
+  /** The application asks what became of the transaction the last step left unknown. */
+  readonly transactionOutcome?: { readonly ageMs: number };
   readonly change?: Changes;
+  /** Addresses that lead to another server from now on. */
+  readonly leads?: Readonly<Record<string, string>>;
+  readonly together?: readonly Step[];
+  /** The size of a parameter that makes the request of an `execute` long. */
+  readonly parameterBytes?: number;
   readonly read?: Pick<RequestOptions, 'reads' | 'stalenessMs' | 'after'>;
-  readonly during?: { readonly afterMs: number; readonly change: Changes };
+  readonly during?: { readonly afterMs: number; readonly change?: Changes; readonly standStillMs?: number };
   readonly cancelAfterMs?: number;
   /** How long the application waits after its first row before it takes another. */
   readonly pauseMs?: number;
+  /** How many rows the application takes before it leaves the others. */
+  readonly leaveAfterRows?: number;
   readonly withinMs?: number;
   readonly then?: Readonly<Record<string, unknown>>;
 }
@@ -43,9 +56,54 @@ interface PlayedScenario extends Scenario {
 const KIT = readKit('groups.json') as GroupKit & { readonly scenarios: readonly PlayedScenario[] };
 
 /** What a step may say, so that one the player does not know fails rather than passes unplayed. */
-const MEMBERS = new Set(['execute', 'query', 'transaction', 'change', 'read', 'during', 'cancelAfterMs', 'pauseMs', 'withinMs', 'then']);
+const MEMBERS = new Set([
+  'execute',
+  'query',
+  'transaction',
+  'lease',
+  'transactionOutcome',
+  'change',
+  'leads',
+  'together',
+  'parameterBytes',
+  'read',
+  'during',
+  'cancelAfterMs',
+  'pauseMs',
+  'leaveAfterRows',
+  'withinMs',
+  'then',
+]);
 
 const pass = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Holds the whole process, its timers and its reading too, as a laptop that sleeps or a debugger does. */
+function standStill(ms: number): void {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {
+    // Nothing else of this process runs.
+  }
+}
+
+/**
+ * Connections whose bytes leave no faster than the server at the other end reads. The system would hold megabytes of them on the
+ * loopback, and Node.js cannot give a server's socket the small receive buffer that the kit counts on.
+ */
+function atThePaceOf(group: ScriptedGroup): TransportFactory {
+  return async (target) => {
+    const transport = await openNodeTransport(target);
+    const perSecond = [...group.servers.values()].find(({ port }) => port === target.port)?.readsBytesPerSecond ?? null;
+    return perSecond === null ? transport : new ThinLine(transport, perSecond / 1_000);
+  };
+}
+
+/** A client that plays a scenario, and the transaction whose outcome its last step left unknown. */
+interface Played {
+  readonly client: Client;
+  readonly group: ScriptedGroup;
+  readonly watches: boolean;
+  lost: string | null;
+}
 
 function outcomeOf(error: unknown, signal: AbortSignal): string {
   if (error === null) {
@@ -66,18 +124,24 @@ function outcomeOf(error: unknown, signal: AbortSignal): string {
   return error instanceof MnemicConnectionError ? 'connection' : error instanceof TypeError ? 'refused' : 'another error';
 }
 
-async function play(client: Client, group: ScriptedGroup, step: Step, watches: boolean): Promise<void> {
+async function play(played: Played, step: Step): Promise<void> {
+  const { client, group, watches } = played;
   expect(Object.keys(step).filter((member) => !MEMBERS.has(member))).toEqual([]);
+  await Promise.all((step.together ?? []).map((one) => play(played, one)));
   const began = performance.now();
   if (step.change !== undefined) {
     group.change(step.change);
+  }
+  for (const [address, server] of Object.entries(step.leads ?? {})) {
+    group.lead(address, server);
   }
   const { during } = step;
   const changed =
     during === undefined
       ? null
       : pass(during.afterMs).then(() => {
-          group.change(during.change);
+          group.change(during.change ?? {});
+          standStill(during.standStillMs ?? 0);
         });
   const caller = new AbortController();
   const cancel =
@@ -89,10 +153,20 @@ async function play(client: Client, group: ScriptedGroup, step: Step, watches: b
   const signal = caller.signal;
   let runs = 0;
   let rows = 0;
+  let answer: string | null = null;
   let failure: unknown = null;
   try {
     if (step.execute !== undefined) {
-      await client.execute(step.execute, undefined, { signal });
+      const parameters = step.parameterBytes === undefined ? undefined : { Big: new Uint8Array(step.parameterBytes) };
+      await client.execute(step.execute, parameters, { signal });
+    } else if (step.lease !== undefined) {
+      await using lease = await client.acquire({ signal });
+      for (const statement of step.lease) {
+        await lease.execute(statement, undefined, { signal });
+      }
+    } else if (step.transactionOutcome !== undefined) {
+      expect(played.lost, 'the transaction whose outcome is unknown').not.toBeNull();
+      ({ state: answer } = await client.transactionOutcome(played.lost ?? '', step.transactionOutcome.ageMs, { signal }));
     } else if (step.query !== undefined) {
       for await (const row of client.query(step.query, undefined, { ...step.read, signal })) {
         if (typeof row !== 'object') {
@@ -101,6 +175,9 @@ async function play(client: Client, group: ScriptedGroup, step: Step, watches: b
         rows++;
         if (rows === 1 && step.pauseMs !== undefined) {
           await pass(step.pauseMs);
+        }
+        if (rows === step.leaveAfterRows) {
+          break;
         }
       }
     } else if (step.transaction !== undefined) {
@@ -119,10 +196,13 @@ async function play(client: Client, group: ScriptedGroup, step: Step, watches: b
     failure = error;
   }
   clearTimeout(cancel);
+  if (failure instanceof MnemicTransactionOutcomeUnknownError) {
+    played.lost = failure.txId;
+  }
   const took = performance.now() - began;
   await changed;
   const { writable, ...expected } = step.then ?? {};
-  const actual: Record<string, unknown> = { outcome: outcomeOf(failure, signal), runs, rows, position: client.position };
+  const actual: Record<string, unknown> = { outcome: outcomeOf(failure, signal), runs, rows, answer, position: client.position };
   expect(Object.fromEntries(Object.keys(expected).map((member) => [member, actual[member]])), String(failure)).toEqual(expected);
   expect(took).toBeLessThanOrEqual(step.withinMs ?? Number.POSITIVE_INFINITY);
   if (writable !== undefined) {
@@ -145,9 +225,12 @@ function received<T>(group: ScriptedGroup, key: string, of: (statement: Scripted
 /** What a client that checks one server at a time leaves out (conformance.md#groupsjson). */
 const NEEDS_WATCHES = 'a dead and a silent address delay nothing';
 
+/** The client gives no function a connection without a transaction, whose statements commit one by one (server-groups.md). */
+const NEEDS_FUNCTIONS = new Set(['a function whose failure comes from elsewhere', 'a function whose own write is refused']);
+
 const PLAYS = [true, false].flatMap((watches) =>
   KIT.scenarios
-    .filter(({ name }) => watches || name !== NEEDS_WATCHES)
+    .filter(({ name }) => !NEEDS_FUNCTIONS.has(name) && (watches || name !== NEEDS_WATCHES))
     .map((scenario) => [watches ? scenario.name : `${scenario.name}, without background work`, watches, scenario] as const),
 );
 
@@ -159,11 +242,21 @@ describe('the kit of groups.json', () => {
       const client = createClientWith(
         group.addressed(scenario.url),
         { ownWrites: scenario.ownWrites ?? true },
-        { transport: openNodeTransport, loadTelemetry: null, timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) }, watches },
+        {
+          transport: atThePaceOf(group),
+          loadTelemetry: null,
+          timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) },
+          watches,
+        },
       );
       try {
+        const played: Played = { client, group, watches, lost: null };
         for (const step of scenario.run) {
-          await play(client, group, step, watches);
+          await play(played, step);
+        }
+        // A connection whose rows the application left is given back once the server has answered the cancel.
+        for (const ended = performance.now(); client.stats.leased > 0 && performance.now() - ended < 1_000;) {
+          await pass(5);
         }
         expect(client.stats.leased).toBe(0);
       } finally {

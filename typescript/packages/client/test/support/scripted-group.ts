@@ -41,6 +41,15 @@ interface Script {
   /** What answers a Connect without a database and one with, a list for one after another, `null` for a Connect-Ok. */
   readonly refuses?: { readonly watch?: string; readonly session?: string | readonly (string | null)[] };
   readonly leastAgeMs?: number;
+  /** Whether a question about a transaction may leave out its `WAIT`, as an application's may. */
+  readonly needsNoWait?: boolean;
+  /** The most it reads from each connection in a second. */
+  readonly readsBytesPerSecond?: number;
+}
+
+/** An address that is no server: a new connection there reaches the server it names, and stays with it. */
+interface Leading {
+  readonly leadsTo: string;
 }
 
 export interface Scenario {
@@ -48,7 +57,7 @@ export interface Scenario {
   readonly url: string;
   readonly ownWrites?: boolean;
   readonly countsAnswersAcross?: readonly string[];
-  readonly servers: Readonly<Record<string, Script>>;
+  readonly servers: Readonly<Record<string, Script | Leading>>;
 }
 
 export interface GroupKit {
@@ -64,7 +73,7 @@ export interface ReceivedStatement {
   readonly read: DeclaredRead | null;
 }
 
-const QUESTION = /^SHOW TRANSACTION OUTCOME '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13' OPTION\(AGE '(\d+)(ms|s)', WAIT '(\d+)(ms|s)'\)$/u;
+const QUESTION = /^SHOW TRANSACTION OUTCOME '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13' OPTION\(AGE '(\d+)(ms|s)'(?:, WAIT '(\d+)(ms|s)')?\)$/u;
 
 class Session {
   readonly socket: net.Socket;
@@ -95,6 +104,8 @@ class Session {
 export class ScriptedServer {
   readonly name: string;
   readonly received: ReceivedStatement[] = [];
+  /** The most it reads from each connection in a second, `null` for no bound. */
+  readonly readsBytesPerSecond: number | null;
   /** What each Connect asked for, and for which database. */
   readonly connects: { readonly features: number; readonly database: string }[] = [];
   readonly sessions = new Set<Session>();
@@ -113,8 +124,9 @@ export class ScriptedServer {
     this.#kit = kit;
     this.#group = group;
     this.#tells = script.tells ?? null;
+    this.readsBytesPerSecond = script.readsBytesPerSecond ?? null;
     this.#listener = net.createServer({ noDelay: true }, (socket) => {
-      this.#accept(socket);
+      this.accept(socket);
     });
   }
 
@@ -181,14 +193,26 @@ export class ScriptedServer {
     });
   }
 
-  #accept(socket: net.Socket): void {
+  /** Serves a connection, which may have come by an address that leads here. */
+  accept(socket: net.Socket): void {
     const session = new Session(socket);
     this.sessions.add(session);
     socket.on('error', () => undefined);
     socket.on('close', () => {
       this.sessions.delete(session);
     });
+    const perSecond = this.readsBytesPerSecond;
     socket.on('data', (chunk: Buffer) => {
+      if (perSecond !== null) {
+        // What it leaves unread fills the buffers on the way, and then the client's bytes wait.
+        socket.pause();
+        setTimeout(
+          () => {
+            socket.resume();
+          },
+          (chunk.length / perSecond) * 1_000,
+        );
+      }
       for (const received of session.frames.push(new Uint8Array(chunk))) {
         if (received.opcode === Opcode.Ping) {
           if (!session.deaf && this.#script.silent !== true) {
@@ -265,6 +289,9 @@ export class ScriptedServer {
   #asksAsItShould(mql: string): boolean {
     const [, age, ageUnit, wait, waitUnit] = QUESTION.exec(mql) ?? [];
     const ms = (digits: string | undefined, unit: string | undefined): number => Number(digits) * (unit === 'ms' ? 1 : 1_000);
+    if (wait === undefined && this.#script.needsNoWait === true) {
+      return ms(age, ageUnit) >= (this.#script.leastAgeMs ?? 1);
+    }
     const waited = ms(wait, waitUnit);
     return ms(age, ageUnit) >= (this.#script.leastAgeMs ?? 1) && waited > 0 && waited <= Math.min(5_000, this.#kit.times['settleMs'] ?? 0);
   }
@@ -307,6 +334,8 @@ export class ScriptedServer {
 /** The servers of one scenario. */
 export class ScriptedGroup {
   readonly servers = new Map<string, ScriptedServer>();
+  /** The addresses that are no server, with the one each leads to now. */
+  readonly #leads = new Map<string, { readonly listener: net.Server; to: string }>();
   readonly #across: ReadonlySet<string>;
   readonly #arrivals = new Map<string, number>();
   readonly #replacedKnow: boolean;
@@ -319,16 +348,43 @@ export class ScriptedGroup {
     this.#replacedKnow = replacedKnow;
     this.#across = new Set(scenario.countsAnswersAcross ?? []);
     for (const [name, script] of Object.entries(scenario.servers)) {
-      this.servers.set(name, new ScriptedServer(name, script, kit, this));
+      if ('leadsTo' in script) {
+        const lead = {
+          listener: net.createServer({ noDelay: true }, (socket) => {
+            this.server(lead.to).accept(socket);
+          }),
+          to: script.leadsTo,
+        };
+        this.#leads.set(name, lead);
+      } else {
+        this.servers.set(name, new ScriptedServer(name, script, kit, this));
+      }
     }
   }
 
   async listen(): Promise<void> {
     await Promise.all([...this.servers.values()].map((server) => server.listen()));
+    for (const { listener } of this.#leads.values()) {
+      await new Promise<void>((resolve) => {
+        listener.listen(0, '127.0.0.1', resolve);
+      });
+    }
   }
 
   async close(): Promise<void> {
     await Promise.all([...this.servers.values()].map((server) => server.close()));
+    for (const { listener } of this.#leads.values()) {
+      await new Promise((resolve) => listener.close(resolve));
+    }
+  }
+
+  /** Has an address lead new connections to another server from now on. */
+  lead(address: string, server: string): void {
+    const lead = this.#leads.get(address);
+    if (lead === undefined) {
+      throw new Error(`No address ${address} that leads to a server.`);
+    }
+    lead.to = this.server(server).name;
   }
 
   server(name: string): ScriptedServer {
@@ -339,9 +395,12 @@ export class ScriptedGroup {
     return server;
   }
 
-  /** Text with `{a}` in place of the address of server `a`. */
+  /** Text with `{a}` in place of the address `a`, a server's or one that leads to a server. */
   addressed(text: string): string {
-    return text.replace(/\{(\w+)\}/gu, (_, name: string) => `127.0.0.1:${this.server(name).port}`);
+    return text.replace(/\{(\w+)\}/gu, (_, name: string) => {
+      const lead = this.#leads.get(name);
+      return `127.0.0.1:${lead === undefined ? this.server(name).port : (lead.listener.address() as net.AddressInfo).port}`;
+    });
   }
 
   change(changes: Readonly<Record<string, Tells>>): void {

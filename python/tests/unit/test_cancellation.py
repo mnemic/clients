@@ -234,7 +234,10 @@ def test_async_rows_a_cancelled_request_holds_past_its_bound_close_the_connectio
             # Read until the timeout cancelled the request, then stop reading while its rows keep coming.
             while rows._answer.reason is None:
                 await anext(rows)
-            await asyncio.sleep(0.5)
+            for _ in range(6000):
+                if connection.closed:
+                    break
+                await asyncio.sleep(0.01)
             with pytest.raises(mnemic.ConnectionLostError, match="bytes of rows"):
                 async for _ in rows:
                     pass

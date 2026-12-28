@@ -2,11 +2,14 @@
 package io.mnemic.client.kit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.mnemic.client.SessionParameter;
+import io.mnemic.client.internal.protocol.Address;
 import io.mnemic.client.internal.transport.ConnectionUrl;
 import io.mnemic.client.testing.Kit;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +49,25 @@ class UrlsKitTest {
         assertEquals(Kit.string(entry, "database"), url.database(), "database");
         assertEquals(entry.get("serverLevel"), url.serverLevel(), "serverLevel");
         assertEquals(entry.get("fingerprint"), url.fingerprint(), "fingerprint");
+        List<Object> fingerprints = url.fingerprint() == null ? List.of() : List.of(url.fingerprint());
+        assertEquals(entry.getOrDefault("fingerprints", fingerprints), url.fingerprints(), "fingerprints");
+        List<Address> addresses = new ArrayList<>(List.of(new Address(url.host(), url.port())));
+        if (entry.containsKey("addresses")) {
+            addresses.clear();
+            for (Map<String, Object> address : Kit.objects(entry, "addresses")) {
+                addresses.add(new Address(Kit.string(address, "host"), Kit.integer(address, "port")));
+            }
+        }
+        assertEquals(addresses, url.addresses(), "addresses");
+        assertEquals(
+                entry.get("reads"), url.reads() == null ? null : url.reads().text(), "reads");
+        assertEquals(entry.get("direct"), url.direct(), "direct");
+        assertEquals(
+                entry.get("group"), url.group() == null ? null : url.group().toString(), "group");
+        assertEquals(
+                entry.containsKey("stalenessMs") ? Duration.ofMillis(Kit.integer(entry, "stalenessMs")) : null,
+                url.staleness(),
+                "staleness");
         List<SessionParameter> parameters = new ArrayList<>();
         if (entry.containsKey("sessionParameters")) {
             for (Map<String, Object> parameter : Kit.objects(entry, "sessionParameters")) {
@@ -62,5 +84,6 @@ class UrlsKitTest {
         ConnectionUrl.Refused refused =
                 assertThrows(ConnectionUrl.Refused.class, () -> ConnectionUrl.parse(Kit.string(entry, "url")));
         assertEquals(Kit.string(entry, "rule"), refused.rule(), refused.getMessage());
+        assertFalse(refused.getMessage().contains(Kit.string(entry, "url")), "a refusal quotes no URL");
     }
 }

@@ -43,8 +43,12 @@ class DecoderFuzzTest {
     /** The layout of an Error answering a request that asked for its commit's outcome. */
     private static final Map<String, Object> ASKED_OUTCOME = Map.of("outcome", 1);
 
+    // A Connect-Ok whose Connect asked for the group of its server.
+    private static final Map<String, Object> ASKED_GROUP = Map.of("protocolVersion", 1, "serverGroup", Map.of());
+
     private static final int[] SERVER_OPCODES = {
         Frames.SESSION_ENDED,
+        Frames.SERVER_GROUP,
         Frames.STATEMENT_ANNOTATIONS,
         Frames.OK,
         Frames.ERROR,
@@ -138,6 +142,7 @@ class DecoderFuzzTest {
             @ForAll("serverOpcodes") int opcode, @ForAll @Size(max = 300) byte[] payload) {
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, Map.of()));
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, ASKED_OUTCOME));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, ASKED_GROUP));
     }
 
     @Provide
@@ -152,6 +157,7 @@ class DecoderFuzzTest {
     void aServerFrameParserRefusesAMutatedKitFrameOnlyAsMalformed(@ForAll("mutatedFrames") Object[] frame) {
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], Map.of()));
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], ASKED_OUTCOME));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], ASKED_GROUP));
     }
 
     @Provide

@@ -45,6 +45,8 @@ public final class Frames {
     public static final int SUBSCRIPTION_ENDED = 0x76;
     /** SessionEnded, server to client. */
     public static final int SESSION_ENDED = 0x77;
+    /** ServerGroup, server to client. */
+    public static final int SERVER_GROUP = 0x78;
     /** Ok: Connect-Ok and Reset-Ok, server to client. */
     public static final int OK = 0x80;
     /** Error, server to client. */
@@ -158,6 +160,9 @@ public final class Frames {
         if (options.txId() != null) {
             writer.guid(options.txId());
         }
+        if (options.read() != null) {
+            writer.i32((int) options.read().maxStalenessMs()).i64(options.read().minPosition());
+        }
         writer.i32(text.length).bytes(text);
         Parameters.writeAll(writer, parameters);
         return writer.toByteArray();
@@ -190,8 +195,12 @@ public final class Frames {
         return errorClass;
     }
 
-    /** A Connect-Ok. */
-    public static Event.ConnectOk connectOk(byte[] body) {
+    /**
+     * A Connect-Ok, whose layout the Connect it answers decides.
+     *
+     * @param withReport whether that Connect asked for the server's group, whose report then follows where there is one
+     */
+    public static Event.ConnectOk connectOk(byte[] body, boolean withReport) {
         WireReader reader = new WireReader(body, "A Connect-Ok");
         long requestId = reader.u32("the request identifier");
         int level = reader.i32("the schema level");
@@ -206,8 +215,14 @@ public final class Frames {
         if (Text.isBlank(serverVersion)) {
             throw Malformed.body("A Connect-Ok's server version is blank.");
         }
+        ServerReport report = withReport && reader.remaining() > 0 ? ServerReport.read(reader) : null;
         reader.finish();
-        return new Event.ConnectOk(requestId, level, version, serverVersion);
+        return new Event.ConnectOk(requestId, level, version, serverVersion, report);
+    }
+
+    /** A ServerGroup: one report. */
+    public static Event.ServerGroup serverGroup(byte[] body) {
+        return new Event.ServerGroup(ServerReport.of(body));
     }
 
     /** A Reset-Ok: exactly eight bytes. */
@@ -492,6 +507,25 @@ public final class Frames {
     }
 
     /**
+     * What a declared read allows of its data.
+     *
+     * @param maxStalenessMs the milliseconds the data may be behind, 0 to 3,600,000; 0 asks for current data
+     * @param minPosition the position the data must have reached, or -1 for none
+     */
+    public record ReadBounds(long maxStalenessMs, long minPosition) {
+        /** Current data, from no position on. */
+        public static final ReadBounds CURRENT = new ReadBounds(0, -1);
+
+        /** Checks what a server takes. */
+        public ReadBounds {
+            if (maxStalenessMs < 0 || maxStalenessMs > 3_600_000 || minPosition < -1) {
+                throw new IllegalArgumentException("A declared read's data is at most an hour behind and has reached a"
+                        + " position of 0 or more, or -1 for none.");
+            }
+        }
+    }
+
+    /**
      * The options of an ExecuteMql.
      *
      * @param includeTotalCount whether the ResultEnd carries the total count
@@ -503,6 +537,8 @@ public final class Frames {
      * @param txId the transaction the statement commits in on its own, never the all-zero one, so the program knows it
      *     before the commit; a session holding a transaction or a migration refuses the statement and ends that, and a
      *     server of the 1.0 releases refuses it as malformed
+     * @param read that the statement only reads, and what it allows of its data; never beside {@code txId}, and only for
+     *     a server that told of its group
      */
     public record ExecuteOptions(
             boolean includeTotalCount,
@@ -510,7 +546,8 @@ public final class Frames {
             @Nullable Integer pageOffset,
             @Nullable Integer pageLimit,
             boolean reportCommitOutcome,
-            @Nullable UUID txId) {
+            @Nullable UUID txId,
+            @Nullable ReadBounds read) {
         /** The flag of a request that asks for its commit's outcome, which decides the layout of an Error answering it. */
         static final int REPORT_COMMIT_OUTCOME = 0x08;
 
@@ -523,7 +560,18 @@ public final class Frames {
                 boolean readSources,
                 @Nullable Integer pageOffset,
                 @Nullable Integer pageLimit) {
-            this(includeTotalCount, readSources, pageOffset, pageLimit, false, null);
+            this(includeTotalCount, readSources, pageOffset, pageLimit, false, null, null);
+        }
+
+        /** How the statement is answered and what is asked about its commit, for a statement that is no declared read. */
+        public ExecuteOptions(
+                boolean includeTotalCount,
+                boolean readSources,
+                @Nullable Integer pageOffset,
+                @Nullable Integer pageLimit,
+                boolean reportCommitOutcome,
+                @Nullable UUID txId) {
+            this(includeTotalCount, readSources, pageOffset, pageLimit, reportCommitOutcome, txId, null);
         }
 
         /** Checks the page and the transaction. */
@@ -540,6 +588,9 @@ public final class Frames {
             if (txId != null && txId.getMostSignificantBits() == 0 && txId.getLeastSignificantBits() == 0) {
                 throw new IllegalArgumentException("The transaction a statement names is not the all-zero GUID.");
             }
+            if (txId != null && read != null) {
+                throw new IllegalArgumentException("A declared read commits nothing, so it names no transaction.");
+            }
         }
 
         /** The flags byte. */
@@ -548,7 +599,8 @@ public final class Frames {
                     | (readSources ? 0x02 : 0)
                     | (pageOffset != null ? 0x04 : 0)
                     | (reportCommitOutcome ? REPORT_COMMIT_OUTCOME : 0)
-                    | (txId != null ? 0x10 : 0);
+                    | (txId != null ? 0x10 : 0)
+                    | (read != null ? 0x20 : 0);
         }
     }
 }

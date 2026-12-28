@@ -90,7 +90,7 @@ class ConnectTest {
         List<FrameReader.Frame> again = written(core);
         assertEquals(Frames.CONNECT, again.get(0).opcode());
         assertEquals(
-                "0f000000",
+                "1f000000",
                 Kit.hex(again.get(0).body()).substring(2 * (again.get(0).body().length - 4)));
         core.receiveData(FakeServer.error(2, ErrorClass.USER, "AUTHENTICATION_REQUIRED"));
         core.receiveData(FakeServer.connectOk(3));

@@ -30,8 +30,17 @@ public sealed interface Event {
     /** A frame the server sent without a request. */
     sealed interface Push extends Event {}
 
-    /** The Connect-Ok that answers a Connect. */
-    record ConnectOk(long requestId, int schemaLevel, int protocolVersion, String serverVersion) implements Terminal {}
+    /**
+     * The Connect-Ok that answers a Connect.
+     *
+     * @param report what the server tells of its group, when the Connect asked and there is one
+     */
+    record ConnectOk(
+            long requestId,
+            int schemaLevel,
+            int protocolVersion,
+            String serverVersion,
+            @Nullable ServerReport report) implements Terminal {}
 
     /** The Reset-Ok that answers a ResetSession. */
     record ResetOk(long requestId, int schemaLevel) implements Terminal {}
@@ -144,6 +153,9 @@ public sealed interface Event {
     /** The server ended a change subscription on its own. */
     record SubscriptionEnded(String subscriptionId, String message, ErrorClass errorClass, String code)
             implements Push {}
+
+    /** What the server now knows of its group. */
+    record ServerGroup(ServerReport report) implements Push {}
 
     /** The bound database's schema level rose. */
     record SchemaChanged(int schemaLevel) implements Push {}

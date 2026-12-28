@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-package io.mnemic.client.internal.transport;
+package io.mnemic.client.internal.protocol;
+
+import org.jspecify.annotations.Nullable;
 
 /**
  * The text forms of an IPv6 address, RFC 4291 section 2.2: eight groups of one to four hexadecimal digits, one run of
  * zero groups written {@code ::}, and a trailing dotted IPv4 address in place of the last two groups. A zone
  * ({@code %eth0}) is no part of an address a connection URL holds.
  */
-final class Ipv6 {
+public final class Ipv6 {
     private Ipv6() {}
 
-    static boolean isAddress(String text) {
+    /** Whether the text is an IPv6 address without a zone. */
+    public static boolean isAddress(String text) {
         if (text.isEmpty() || text.indexOf('%') >= 0) {
             return false;
         }
@@ -25,6 +28,38 @@ final class Ipv6 {
         int before = head.isEmpty() ? 0 : groups(head, false);
         int after = tail.isEmpty() ? 0 : groups(tail, true);
         return before >= 0 && after >= 0 && before + after <= 7;
+    }
+
+    /** The 16 bytes of an IPv6 address in any of its text forms, or {@code null} when the text is none. */
+    public static byte @Nullable [] bytes(String text) {
+        if (!isAddress(text)) {
+            return null;
+        }
+        byte[] bytes = new byte[16];
+        int gap = text.indexOf("::");
+        String head = gap < 0 ? text : text.substring(0, gap);
+        String tail = gap < 0 ? "" : text.substring(gap + 2);
+        write(head, bytes, 0);
+        write(tail, bytes, 16 - 2 * Math.max(0, tail.isEmpty() ? 0 : groups(tail, true)));
+        return bytes;
+    }
+
+    private static void write(String run, byte[] bytes, int position) {
+        if (run.isEmpty()) {
+            return;
+        }
+        int at = position;
+        for (String part : run.split(":", -1)) {
+            if (part.indexOf('.') >= 0) {
+                for (String octet : part.split("\\.", -1)) {
+                    bytes[at++] = (byte) Integer.parseInt(octet);
+                }
+            } else {
+                int group = Integer.parseInt(part, 16);
+                bytes[at++] = (byte) (group >> 8);
+                bytes[at++] = (byte) group;
+            }
+        }
     }
 
     /** The groups a run of {@code :}-separated groups counts, or -1 when it is no such run. */

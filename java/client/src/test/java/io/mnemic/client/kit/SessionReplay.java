@@ -121,6 +121,9 @@ final class SessionReplay {
                     outcome.put("result", "connected");
                     outcome.put("schemaLevel", ok.schemaLevel());
                     outcome.put("serverVersion", ok.serverVersion());
+                    if (ok.report() != null) {
+                        outcome.put("serverGroup", KitFrames.report(ok.report()));
+                    }
                 }
                 case Event.ResetOk ok -> {
                     outcome.put("answer", ok.requestId());
@@ -238,6 +241,10 @@ final class SessionReplay {
                 case Event.SchemaChanged changed -> {
                     outcome.put("pushed", "SchemaChanged");
                     outcome.put("schemaLevel", changed.schemaLevel());
+                }
+                case Event.ServerGroup told -> {
+                    outcome.put("pushed", "ServerGroup");
+                    outcome.putAll(KitFrames.report(told.report()));
                 }
                 case Event.SessionTerminated terminated -> {
                     ended = true;

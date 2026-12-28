@@ -5,10 +5,13 @@ import io.mnemic.client.SessionParameter;
 import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.Frames;
+import io.mnemic.client.internal.protocol.ServerReport;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -27,7 +30,8 @@ public final class KitFrames {
             "StatementDrained", ConnectRequest.STATEMENT_DRAINED,
             "SessionEnded", ConnectRequest.SESSION_ENDED,
             "LostTransactionRefusal", ConnectRequest.LOST_TRANSACTION_REFUSAL,
-            "StatementAnnotations", ConnectRequest.STATEMENT_ANNOTATIONS);
+            "StatementAnnotations", ConnectRequest.STATEMENT_ANNOTATIONS,
+            "ServerGroup", ConnectRequest.SERVER_GROUP);
 
     /**
      * Whether the client asks for every feature an entry or a scenario {@code requires}; a name it does not know is one it
@@ -38,11 +42,17 @@ public final class KitFrames {
         return requires.stream().allMatch(name -> (FEATURES.getOrDefault(name, 0) & ConnectRequest.FEATURES_READ) != 0);
     }
 
+    private static boolean asks(Map<String, Object> entry, String feature) {
+        return ((List<?>) entry.getOrDefault("requires", List.of())).contains(feature);
+    }
+
     /** The fields whose presence decides an entry's layout, by the request the entry says it answers. */
     public static Map<String, Object> layout(Map<String, Object> entry) {
         Object answers = entry.get("answers");
         return "Connect".equals(answers)
-                ? Map.of("protocolVersion", 1)
+                ? asks(entry, "ServerGroup")
+                        ? Map.of("protocolVersion", 1, "serverGroup", Map.of())
+                        : Map.of("protocolVersion", 1)
                 : ANSWERS_OUTCOME.equals(answers) ? Map.of("outcome", 1) : Map.of();
     }
 
@@ -77,7 +87,12 @@ public final class KitFrames {
                 offset == null ? null : ((BigDecimal) offset).intValueExact(),
                 limit == null ? null : ((BigDecimal) limit).intValueExact(),
                 fields.containsKey("flags") && (Kit.integer(fields, "flags") & 0x08) != 0,
-                fields.get("txId") == null ? null : UUID.fromString(Kit.string(fields, "txId")));
+                fields.get("txId") == null ? null : UUID.fromString(Kit.string(fields, "txId")),
+                fields.containsKey("maxStalenessMs")
+                        ? new Frames.ReadBounds(
+                                ((BigDecimal) fields.get("maxStalenessMs")).longValueExact(),
+                                Long.parseLong(Kit.string(fields, "minPosition")))
+                        : null);
     }
 
     /** The parameters an ExecuteMql's kit fields name, each as the Java value that binds with its tag. */
@@ -134,11 +149,14 @@ public final class KitFrames {
         switch (opcode) {
             case Frames.OK -> {
                 if (expected.containsKey("protocolVersion")) {
-                    Event.ConnectOk ok = Frames.connectOk(payload);
+                    Event.ConnectOk ok = Frames.connectOk(payload, expected.containsKey("serverGroup"));
                     fields.put("requestId", ok.requestId());
                     fields.put("schemaLevel", ok.schemaLevel());
                     fields.put("protocolVersion", ok.protocolVersion());
                     fields.put("serverVersion", ok.serverVersion());
+                    if (ok.report() != null) {
+                        fields.put("serverGroup", report(ok.report()));
+                    }
                 } else {
                     Event.ResetOk ok = Frames.resetOk(payload);
                     fields.put("requestId", ok.requestId());
@@ -240,8 +258,38 @@ public final class KitFrames {
                 fields.put("requestId", Frames.requestIdOf(payload));
                 fields.put("row", Kit.hex(java.util.Arrays.copyOfRange(payload, 4, payload.length)));
             }
+            case Frames.SERVER_GROUP ->
+                fields.putAll(report(Frames.serverGroup(payload).report()));
             default -> throw new IllegalArgumentException("No server frame 0x" + Integer.toHexString(opcode));
         }
+        return fields;
+    }
+
+    /** A server group's report as the kit's fields hold one. */
+    public static Map<String, Object> report(ServerReport report) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("groupId", report.groupId().toString());
+        fields.put("instance", HexFormat.of().toHexDigits(Long.reverseBytes(report.instance())));
+        fields.put("number", Long.toString(report.number()));
+        fields.put("epoch", Long.toString(report.epoch()));
+        fields.put("revision", report.revision().toString());
+        fields.put("flags", BigDecimal.valueOf(report.flags()));
+        fields.put("stalenessMs", BigDecimal.valueOf(report.stalenessMs()));
+        fields.put("reason", report.reason());
+        fields.put("self", BigDecimal.valueOf(report.self()));
+        fields.put("writable", BigDecimal.valueOf(report.writable()));
+        List<Object> servers = new ArrayList<>();
+        for (ServerReport.Server server : report.servers()) {
+            Map<String, Object> listed = new LinkedHashMap<>();
+            listed.put("id", server.id());
+            listed.put("host", server.address().host());
+            listed.put("port", BigDecimal.valueOf(server.address().port()));
+            listed.put(
+                    "fingerprint",
+                    server.fingerprint() == null ? null : server.fingerprint().toLowerCase(Locale.ROOT));
+            servers.add(listed);
+        }
+        fields.put("servers", servers);
         return fields;
     }
 

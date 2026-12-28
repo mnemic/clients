@@ -34,9 +34,15 @@ public record ConnectRequest(
     /** A StatementAnnotations frame before the end of each answer whose values a server plugin set. */
     public static final int STATEMENT_ANNOTATIONS = 0x08;
 
+    /** The report of the server's group in the Connect-Ok, and a ServerGroup frame whenever it changes. */
+    public static final int SERVER_GROUP = 0x10;
+
+    /** The server the client reached serves the session itself, since the client chose it; no answer changes by it. */
+    public static final int SERVED_HERE = 0x20;
+
     /** Every feature the client reads, which each of its connections asks for. */
     public static final int FEATURES_READ =
-            STATEMENT_DRAINED | SESSION_ENDED | LOST_TRANSACTION_REFUSAL | STATEMENT_ANNOTATIONS;
+            STATEMENT_DRAINED | SESSION_ENDED | LOST_TRANSACTION_REFUSAL | STATEMENT_ANNOTATIONS | SERVER_GROUP;
 
     /** The most session parameters a Connect gives. */
     public static final int MAX_PARAMETERS = 64;
@@ -55,6 +61,11 @@ public record ConnectRequest(
     /** A Connect that asks for every feature the client reads. */
     public ConnectRequest(String dbName, String user, String password, List<SessionParameter> parameters) {
         this(dbName, user, password, FEATURES_READ, parameters);
+    }
+
+    /** The same Connect, asking for these features. */
+    public ConnectRequest withFeatures(int asked) {
+        return new ConnectRequest(dbName, user, password, asked, parameters);
     }
 
     /** The database and the user; never the password, nor a session parameter's value. */

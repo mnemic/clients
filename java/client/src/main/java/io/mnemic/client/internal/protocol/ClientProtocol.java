@@ -132,6 +132,7 @@ public final class ClientProtocol {
     private String boundDatabase = "";
 
     private @Nullable String serverVersion;
+    private @Nullable ServerReport serverReport;
     private int schemaLevel;
     private int schemaFloor;
     private SessionState sessionState = SessionState.NONE;
@@ -157,6 +158,11 @@ public final class ClientProtocol {
     /** The server's release from the last Connect-Ok, for diagnostics only. */
     public @Nullable String serverVersion() {
         return serverVersion;
+    }
+
+    /** What the server last told of its group, or {@code null} while it told of none. */
+    public @Nullable ServerReport serverReport() {
+        return serverReport;
     }
 
     /** The features the last successful Connect asked for: none once a server refused them and it went without them. */
@@ -592,6 +598,14 @@ public final class ClientProtocol {
                 schemaLevel = changed.schemaLevel();
                 events.add(changed);
             }
+            case Frames.SERVER_GROUP -> {
+                requireAsked(ConnectRequest.SERVER_GROUP, "A ServerGroup");
+                Event.ServerGroup told = Frames.serverGroup(body);
+                if (told.report().newerThan(serverReport)) {
+                    serverReport = told.report();
+                    events.add(told);
+                }
+            }
             case Frames.SESSION_TERMINATED -> {
                 Event.SessionTerminated terminated = Frames.sessionTerminated(body);
                 events.add(terminated);
@@ -678,7 +692,8 @@ public final class ClientProtocol {
                     FaultCategory.GRAMMAR,
                     "A " + request.kind + " is answered with the opcode 0x%02x.".formatted(opcode));
         } else if (request.kind == Kind.CONNECT) {
-            connected(request, Frames.connectOk(body), events);
+            boolean asked = (Objects.requireNonNull(request.connect).features() & ConnectRequest.SERVER_GROUP) != 0;
+            connected(request, Frames.connectOk(body, asked), events);
         } else {
             reset(request, Frames.resetOk(body), events);
         }
@@ -764,6 +779,7 @@ public final class ClientProtocol {
         bound = !Text.isBlank(dbName);
         boundDatabase = dbName;
         serverVersion = ok.serverVersion();
+        serverReport = ok.report();
         schemaLevel = ok.schemaLevel();
         schemaFloor = rebinding ? Math.max(schemaFloor, ok.schemaLevel()) : ok.schemaLevel();
         events.add(ok);

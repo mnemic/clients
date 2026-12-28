@@ -441,7 +441,8 @@ public final class ConnectionOptions {
         /**
          * Reports a {@code COMMIT}, and a statement sent on its own, that was written and never answered as a
          * {@link TransactionOutcomeUnknownException} naming the transaction that may have committed, in place of the
-         * connection's failure, which is its cause; not by default. Every request then asks for its commit's outcome,
+         * connection's failure, which is its cause; not by default. A statement whose rows broke off is one of them,
+         * however its rows are read. Every request then asks for its commit's outcome,
          * and a statement sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse
          * with {@code MALFORMED_REQUEST}. A read is reported so too, since the client never reads a statement's text.
          */

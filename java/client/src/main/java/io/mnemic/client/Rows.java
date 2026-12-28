@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import org.jspecify.annotations.Nullable;
@@ -64,7 +65,7 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     private @Nullable End end;
     private boolean iterated;
     private boolean closed;
-    private @Nullable Runnable onEnd;
+    private @Nullable Consumer<@Nullable RuntimeException> onEnd;
 
     Rows(ResultSchema schema, Source source) {
         this.schema = schema;
@@ -106,13 +107,13 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
             row = source.next();
         } catch (RuntimeException failure) {
             closed = true;
-            runOnEnd();
+            runOnEnd(failure);
             throw failure;
         }
         if (row == null) {
             end = source.end();
             closed = true;
-            runOnEnd();
+            runOnEnd(null);
             return false;
         }
         peeked = row;
@@ -283,24 +284,24 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
             }
             closed = true;
         } finally {
-            runOnEnd();
+            runOnEnd(null);
         }
     }
 
-    /** Runs {@code action} once the rows end, fail or are closed: a pooled query's lease going back. */
-    Rows onEnd(Runnable action) {
+    /** Runs {@code action} once the rows end, fail, with the failure, or are closed: a pooled query's lease going back. */
+    Rows onEnd(Consumer<@Nullable RuntimeException> action) {
         onEnd = action;
         if (closed) {
-            runOnEnd();
+            runOnEnd(null);
         }
         return this;
     }
 
-    private void runOnEnd() {
-        Runnable action = onEnd;
+    private void runOnEnd(@Nullable RuntimeException failure) {
+        Consumer<@Nullable RuntimeException> action = onEnd;
         onEnd = null;
         if (action != null) {
-            action.run();
+            action.accept(failure);
         }
     }
 }

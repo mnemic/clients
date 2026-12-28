@@ -13,6 +13,7 @@ import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -105,7 +106,7 @@ class GroupScenariosTest {
                     servers.url(Kit.string(scenario, "url")),
                     PoolOptions.builder()
                             .ownWrites(!Boolean.FALSE.equals(scenario.get("ownWrites")))
-                            .timers(timers())
+                            .timers(timers(scenario))
                             .build());
             List<String> differences = new ArrayList<>();
             try (pool) {
@@ -121,7 +122,18 @@ class GroupScenariosTest {
                 }
             }
             Map<String, Object> then = Kit.object(scenario, "then");
-            compare(servers, then, "received", differences);
+            if (then.containsKey("received")) {
+                compare(servers, then, "received", differences);
+            }
+            if (then.containsKey("atMost")) {
+                Map<String, Object> most = Kit.object(then, "atMost");
+                most.forEach((letter, count) -> {
+                    int received = servers.servers.get(letter).received.size();
+                    if (received > Kit.integer(most, letter)) {
+                        differences.add(letter + " received " + received + ", more than " + count);
+                    }
+                });
+            }
             if (then.containsKey("declared")) {
                 compare(servers, then, "declared", differences);
             }
@@ -161,6 +173,9 @@ class GroupScenariosTest {
                 differences.add(name + ", " + each.getKey() + ": " + found + " in place of " + each.getValue() + " "
                         + got.getOrDefault("failure", ""));
             }
+        }
+        if (step.containsKey("atLeastMs") && took < Kit.integer(step, "atLeastMs")) {
+            differences.add(name + " took only " + took + " ms");
         }
         if (step.containsKey("withinMs") && took > Kit.integer(step, "withinMs") + GRACE_MS) {
             differences.add(name + " took " + took + " ms");
@@ -202,11 +217,15 @@ class GroupScenariosTest {
         }
     }
 
-    private static GroupTimers timers() {
-        Map<String, Object> times = Kit.object(FILE, "times");
+    private static GroupTimers timers(Map<String, Object> scenario) {
+        Map<String, Object> times = new HashMap<>(Kit.object(FILE, "times"));
+        if (scenario.containsKey("times")) {
+            times.putAll(Kit.object(scenario, "times"));
+        }
         return new GroupTimers(
                 Kit.integer(times, "heartbeatMs"),
                 Kit.integer(times, "pongMs"),
+                Kit.integer(times, "shortPongMs"),
                 Kit.integer(times, "checkMs"),
                 Kit.integer(times, "signInMs"),
                 Kit.integer(times, "checkGapMs"),
@@ -331,7 +350,7 @@ class GroupScenariosTest {
                 pool.runTransaction(transaction -> {
                     counted.incrementAndGet();
                     for (Object statement : (List<?>) step.get("transaction")) {
-                        transaction.execute((String) statement);
+                        transaction.execute(Statement.of((String) statement), options(step, handle));
                     }
                     return null;
                 });

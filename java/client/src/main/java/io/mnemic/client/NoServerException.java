@@ -42,7 +42,13 @@ public final class NoServerException extends MnemicException {
      * @param nothingSent whether nothing of the call's work was ever sent to a server
      */
     public NoServerException(String code, Duration waited, List<PoolServer> servers, boolean nothingSent) {
-        super(message(Objects.requireNonNull(code, "code"), waited, servers, nothingSent), null);
+        this(code, waited, servers, nothingSent, null);
+    }
+
+    /** The exception of a call whose attempt before failed with the cause. */
+    NoServerException(
+            String code, Duration waited, List<PoolServer> servers, boolean nothingSent, @Nullable Throwable cause) {
+        super(message(Objects.requireNonNull(code, "code"), waited, servers, nothingSent), cause);
         this.code = code;
         this.waited = waited;
         this.servers = List.copyOf(servers);

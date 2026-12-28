@@ -420,6 +420,24 @@ final class WireConnection implements Connection {
         return probe(timeout, System::nanoTime);
     }
 
+    /** Gives each {@link #probe} that waits this time from now on in place of its own. Whether any does. */
+    boolean hurry(Duration timeout) {
+        lock.lock();
+        try {
+            boolean any = false;
+            for (PingWaiter waiter : pings) {
+                if (waiter.probes) {
+                    waiter.hurried = timeout;
+                    Objects.requireNonNull(waiter.changed).signal();
+                    any = true;
+                }
+            }
+            return any;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** {@link #probe(Duration)} by a clock that a test may let jump. */
     long probe(Duration timeout, LongSupplier clock) {
         long started = clock.getAsLong();
@@ -431,6 +449,7 @@ final class WireConnection implements Connection {
             }
             core.ping(payload(started));
             waiter = new PingWaiter(lock.newCondition());
+            waiter.probes = true;
             pings.addLast(waiter);
         } finally {
             lock.unlock();
@@ -441,6 +460,11 @@ final class WireConnection implements Connection {
         lock.lock();
         try {
             while (waiter.answeredAt < 0 && !waiter.failed) {
+                Duration hurried = waiter.hurried;
+                if (hurried != null) {
+                    waiter.hurried = null;
+                    silence = new Silence(hurried.toNanos(), clock.getAsLong());
+                }
                 long left = waiter.written ? waiter.writtenAt : lastLeft;
                 long alive = lastRead - left > 0 ? lastRead : left;
                 if (silence.lasted(clock.getAsLong(), alive, !paused)) {
@@ -2017,6 +2041,12 @@ final class WireConnection implements Connection {
         volatile long writtenAt;
         volatile boolean written;
 
+        /** Whether it asks for a sign of life, and the time it has for one from now on, when that changed. */
+        boolean probes;
+
+        @Nullable
+        Duration hurried;
+
         /** Whether the Ping is among the bytes taken to be written now, which it is once. */
         boolean take() {
             boolean first = !taken;
@@ -2180,17 +2210,13 @@ final class WireConnection implements Connection {
         /**
          * The failure of the request, which gets no answer: the connection's, or its cancellation when the notice that ended
          * the session failed a request its caller cancelled, since the session never ran it to an outcome. A commit the
-         * connection reports on that was written and never answered is of unknown outcome, cancelled or not; the notice
-         * that ends a session fails only requests that never ran, and rows already with their caller end in the
-         * connection's failure itself.
+         * connection reports on that was written and never answered is of unknown outcome, cancelled or not, also when some
+         * of its rows are already with their caller; the notice that ends a session fails only requests that never ran.
          */
         MnemicException failure(Event.RequestFailed failed) {
             MnemicException failure = forCaller(failed.error());
             UUID transaction = commits;
-            if (transaction != null
-                    && failed.written()
-                    && (!streamed || severalServers)
-                    && failure instanceof ConnectionException) {
+            if (transaction != null && failed.written() && failure instanceof ConnectionException) {
                 return TransactionOutcomeUnknownException.unanswered(transaction, failure);
             }
             return reason != null && failure instanceof ServerException notice ? cancelled(null, notice) : failure;
@@ -2221,8 +2247,7 @@ final class WireConnection implements Connection {
                 while (true) {
                     Event.Terminal settled = terminal;
                     MnemicException failure = settled == null ? null : terminalFailure();
-                    // Of several servers a failure comes behind the rows read before it, so that work of which a row
-                    // was
+                    // Of several servers a failure comes behind the rows read before it, so that work whose rows were
                     // handed over is never sent again.
                     if (failure != null && (rows.isEmpty() || reason != null || !severalServers)) {
                         rows.clear();

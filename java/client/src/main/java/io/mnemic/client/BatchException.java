@@ -3,6 +3,7 @@ package io.mnemic.client;
 
 import java.io.Serial;
 import java.util.List;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A batch that stopped: the statement at {@link #index()} failed, and nothing the batch sent committed, unless a statement
@@ -20,6 +21,7 @@ public final class BatchException extends MnemicException {
     private final int index;
     private final transient List<Outcome> outcomes;
     private final MnemicException failure;
+    private boolean rollbackRefused;
 
     /**
      * Makes the exception of a batch that stopped.
@@ -48,6 +50,20 @@ public final class BatchException extends MnemicException {
     /** The answers of the statements before the one that failed. */
     public List<Outcome> outcomes() {
         return outcomes;
+    }
+
+    /** Holds the error the batch's {@code ROLLBACK} was answered with, if any, after which nothing of it runs again. */
+    BatchException withRollbackRefused(@Nullable MnemicException refusal) {
+        if (refusal != null) {
+            rollbackRefused = true;
+            addSuppressed(refusal);
+        }
+        return this;
+    }
+
+    /** Whether the server answered the batch's {@code ROLLBACK} with an error. */
+    boolean rollbackRefused() {
+        return rollbackRefused;
     }
 
     /** The failure that stopped the batch. */

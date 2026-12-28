@@ -188,6 +188,22 @@ public final class ConnectionPool implements AutoCloseable {
         }
     }
 
+    /** Decides what follows an attempt that failed, and counts the call when it ends in an unknown outcome. */
+    private void counted(Runnable decision) {
+        try {
+            decision.run();
+        } catch (TransactionOutcomeUnknownException unknown) {
+            noteOutcome(unknown);
+            throw unknown;
+        }
+    }
+
+    private void noteOutcome(@Nullable RuntimeException failure) {
+        if (failure instanceof TransactionOutcomeUnknownException) {
+            connections.outcomeUnknown();
+        }
+    }
+
     /**
      * Reports an operation that ended without a connection leased for it, on the thread that ran it: one that failed
      * before a lease, with its failure, or an empty batch, which needs none, without.
@@ -215,13 +231,16 @@ public final class ConnectionPool implements AutoCloseable {
                 if (call.following()) {
                     rows.first();
                 }
-                return rows.onEnd(lease::close);
+                return rows.onEnd(failure -> {
+                    noteOutcome(failure);
+                    lease.close();
+                });
             } catch (RuntimeException failure) {
                 failed = failure;
             }
             PoolCall.noteEnd(lease.member());
             lease.close();
-            call.failed(failed, lease.member(), delivery);
+            counted(() -> call.failed(failed, lease.member(), delivery));
         }
     }
 
@@ -256,7 +275,7 @@ public final class ConnectionPool implements AutoCloseable {
             } catch (RuntimeException failure) {
                 failed = failure;
             }
-            call.failed(failed, lease.member(), delivery);
+            counted(() -> call.failed(failed, lease.member(), delivery));
         }
     }
 
@@ -282,7 +301,10 @@ public final class ConnectionPool implements AutoCloseable {
      * ends rolls its transaction back, or a retryable error the connection ended behind. An attempt that gets no lease
      * reports its {@code BEGIN} as an operation that failed, as a statement of the pool's does. Of several servers each
      * attempt runs on the one that takes writes then, and a {@code COMMIT} whose answer was lost is asked about, so the
-     * work's value is returned when it committed and the work runs again when it did not.
+     * work's value is returned when it committed and the work runs again when it did not. The retry policy's attempts and
+     * waits then hold for errors of the classes {@code Conflict} and {@code ResourcePressure}. After any other end, as when
+     * the server went away or no longer takes writes, the work runs again for as long as a call may wait for a server
+     * ({@link PoolOptions.Builder#selectTimeout}). A policy of one attempt never runs the work twice.
      */
     public <T extends @Nullable Object> T runTransaction(
             TransactionOptions transactionOptions, TransactionWork<T> work) {
@@ -303,7 +325,12 @@ public final class ConnectionPool implements AutoCloseable {
                 return null;
             }
         };
-        return Transactions.run(leases, transactionOptions, work, call);
+        try {
+            return Transactions.run(leases, transactionOptions, work, call);
+        } catch (TransactionOutcomeUnknownException unknown) {
+            noteOutcome(unknown);
+            throw unknown;
+        }
     }
 
     /** Runs work in a transaction with the default retry policy. */
@@ -336,7 +363,7 @@ public final class ConnectionPool implements AutoCloseable {
             } catch (RuntimeException failure) {
                 failed = failure;
             }
-            call.batchFailed(failed, lease.member());
+            counted(() -> call.batchFailed(failed, lease.member()));
         }
     }
 

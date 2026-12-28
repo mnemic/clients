@@ -40,6 +40,7 @@ class GroupRulesKitTest {
         Map<String, Long> held = Map.ofEntries(
                 Map.entry("heartbeatMs", standard.heartbeatMs()),
                 Map.entry("pongMs", standard.pongMs()),
+                Map.entry("shortPongMs", standard.shortPongMs()),
                 Map.entry("checkMs", standard.checkMs()),
                 Map.entry("signInMs", standard.signInMs()),
                 Map.entry("checkGapMs", standard.checkGapMs()),

@@ -32,11 +32,21 @@ Every thread a pool starts is a virtual one that the pool knows. `close` interru
 
 `PoolCall` is one call of the application: where each attempt goes, which servers failed it, how much of its time is left, and whether another attempt follows, which only the table says. It reads what became of a request from the request itself, not from the exception, since two ends the table tells apart can reach the application as one type. `query` waits for the first row before it returns, because from then on nothing is sent again, and rows read before a failure are handed over before it.
 
-A server may accept each session and end it at once. From the second attempt in a row of which nothing was written, a call pauses before it takes another connection. The pause is part of its wait in `ServerConnections`, so the end of the time to choose a server, a cancellation and the closing of the pool end it too.
+What ended an attempt decides how the next one is bounded, and `GroupRules.ended` keeps that account. Attempts that met a conflict or a lack of resources are counted, and the caller's thread sleeps between them. Attempts that met a change, a server that went away or lost the right to take writes, share one time and no number, since a change of the server that takes writes can need any number of them. Their pause is not slept: it only keeps the servers the call failed on from being chosen until it is over, so a call goes to another server that fits at once, and the end of the time, a cancellation and the closing of the pool end the pause with the wait. When the time is over the call fails with what ended its last attempt, or with the lack of a server and that failure as its cause.
 
-The work of a transaction function may fail by its own while every statement it sent on this pool succeeded, for instance by an error of a second database. As with one server, the attempt is rolled back first and the class of that failure decides. It says nothing about the server, which stays the first choice for the next attempt. After a `COMMIT` the work sent itself nothing runs again. The application's `RetryPolicy` still bounds the attempts. It may allow less than the table and never more.
+A server may accept each session and end it at once. An attempt of which nothing was written counts for nothing, and from the second in a row the server pauses for the call in the same way.
+
+The work of a transaction function may fail by its own while every statement it sent on this pool succeeded, for instance by an error of a second database. As with one server, the attempt is rolled back first and the class of that failure decides. It says nothing about the server, which stays the first choice for the next attempt. After a `COMMIT` the work sent itself nothing runs again. The application's `RetryPolicy` sets the number of attempts after a conflict and the waits between them, and the classes it leaves out end the work whatever the table says. A policy of one attempt means that the work never runs twice, so a change ends it too.
+
+A `ROLLBACK` lost with its connection is no failure of its own, with one server as with several: the end of the session rolls the transaction back. One the server answered with an error stops everything, since the session may still hold the transaction, and a batch notes it on its exception.
 
 A write whose position nobody knows is noted at the connection, whoever sent it: a statement of the pool, of a lease or of a function, a `COMMIT` sent as text, and rows the caller stopped reading. A lost statement inside a transaction is none, unless a `COMMIT` or `ROLLBACK` was still on its way when it was sent, since it may have run behind it. So the next declared read is current also when the application never told the pool of the loss.
+
+### What a server is asked, and what is ended for it
+
+When a server tells with a higher epoch that it takes the writes, the one before has two seconds to show a sign of life, on its watch and on each connection that awaits an answer, so calls that hang on a server that stood still end early. A Ping that already waits is not sent twice. Its wait takes the shorter time from then on (`WireConnection.hurry`).
+
+The pool ends what it is opening at a server that stopped fitting, by an interrupt of the virtual thread that opens it. The opening leaves its place and its turn at once, and how it ends says nothing any more, neither about the server, which may be well again by then, nor to a call. A caller's own thread is never interrupted: it opens only while one server is all there is.
 
 ### An interrupt during a COMMIT leaves its outcome in doubt
 
@@ -62,6 +72,7 @@ A server's certificate is checked for the host of the address it is reached at. 
 - A pool that follows a group keeps virtual threads and one timer between two calls. One that does not keeps what it kept before.
 - An application's calls run on its own threads. A thread that waits for a server waits on a condition, which holds no platform thread when it is a virtual one.
 - `execute` stays on the server that takes writes whatever the pool's `reads` say, since its text is not read to find out whether it writes. An application names the reads that may go elsewhere by `query` or by the call's own options.
+- What a pool measures of its choices names no server. It goes to `Instrumentation.startServerGroup`, a default method that returns nothing, so an implementation written for 1.0 still compiles and measures what it did.
 - `pool::acquire` stays an exact method reference, because the lease for reads has a name of its own, `acquireRead`.
 
 ## Rejected alternatives
@@ -79,7 +90,7 @@ A server's certificate is checked for the host of the address it is reached at. 
 - `ServerConnections`: the rules at work, with the pools, the watches, the timer, the callback and closing. `SingleConnection`: `Mnemic.connect`.
 - `internal.groups`: `GroupRules` with `GroupServer`, `GroupCall`, `Failure`, `GroupTimers`, `Position` and `SentAgain`.
 - `WireConnection` tells its listener of reports, its end and positions. `Silence` counts how long a server sent nothing. `ServerReport` reads what a server tells of its group.
-- `GroupRulesKitTest` and `GroupScenariosTest`: the kit's traces and scenarios. The two scenarios with a `function` are left out, since this client gives an application no function without a transaction that a pool would run again. `GroupWorldTest`: the random worlds. `SeveralServersTest`: a full pool, leases, batches, interrupts, telemetry, passwords and closing. `SeveralServersLossTest`: lost writes, slow sending, an address that leads elsewhere, and calls that wait while the pool closes. `SilenceTest`: when a server counts as silent.
+- `GroupRulesKitTest` and `GroupScenariosTest`: the kit's traces and scenarios. The two scenarios with a `function` are left out, since this client gives an application no function without a transaction that a pool would run again. `GroupWorldTest`: the random worlds. `SeveralServersTest`: a full pool, leases, batches, interrupts, telemetry, passwords and closing. `SeveralServersLossTest`: lost writes, openings the pool ends, slow sending, an address that leads elsewhere, and calls that wait while the pool closes. `SilenceTest`: when a server counts as silent.
 
 ## References
 

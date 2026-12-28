@@ -41,7 +41,8 @@ import org.jspecify.annotations.Nullable;
  * Reports what the client does to OpenTelemetry, by the database-client semantic conventions with the values the
  * conventions page lists: each operation (a statement, or a batch of two or more as one) is a span of kind
  * {@code CLIENT}, a child of the span active where it started, and a {@code db.client.operation.duration} measurement;
- * each pool reports the {@code db.client.connection.*} metrics under its name. Give it to a connection or pool through
+ * each pool reports the {@code db.client.connection.*} metrics under its name, and one that follows several servers the
+ * {@code mnemic.client.*} metrics of its choices, which name no server. Give it to a connection or pool through
  * {@link io.mnemic.client.ConnectionOptions.Builder#instrumentation}.
  *
  * <p>A span is named {@code {db.operation.name} {target}}, or {@code {target}} for text that starts with no keyword,
@@ -73,10 +74,17 @@ public final class MnemicTelemetry implements Instrumentation {
     private static final AttributeKey<Long> SERVER_PORT = AttributeKey.longKey("server.port");
     private static final AttributeKey<String> POOL_NAME = AttributeKey.stringKey("db.client.connection.pool.name");
     private static final AttributeKey<String> CONNECTION_STATE = AttributeKey.stringKey("db.client.connection.state");
+    private static final AttributeKey<String> ACCESS = AttributeKey.stringKey("mnemic.client.access");
+
+    private static final Attributes GROUP = Attributes.of(SYSTEM, "mnemic");
+    private static final Attributes READ = GROUP.toBuilder().put(ACCESS, "read").build();
+    private static final Attributes WRITE =
+            GROUP.toBuilder().put(ACCESS, "write").build();
 
     private final Tracer tracer;
     private final Meter meter;
     private final DoubleHistogram duration;
+    private final ServerGroup serverGroup;
     private final boolean recordQueryText;
 
     private MnemicTelemetry(OpenTelemetry openTelemetry, boolean recordQueryText) {
@@ -91,6 +99,7 @@ public final class MnemicTelemetry implements Instrumentation {
         this.meter = meters.build();
         this.recordQueryText = recordQueryText;
         this.duration = seconds(meter, "db.client.operation.duration", "Duration of database client operations.");
+        this.serverGroup = new ServerGroup(meter);
     }
 
     /** Reports to the OpenTelemetry given, without recording statements' texts. */
@@ -233,6 +242,71 @@ public final class MnemicTelemetry implements Instrumentation {
     @Override
     public PoolInstruments startPool(PoolInfo pool) {
         return new Pool(pool);
+    }
+
+    @Override
+    public ServerGroupInstruments startServerGroup() {
+        return serverGroup;
+    }
+
+    /** The choices of every pool that follows several servers. */
+    private static final class ServerGroup implements ServerGroupInstruments {
+        private final DoubleHistogram waitTime;
+        private final LongCounter moves;
+        private final LongCounter changes;
+        private final LongCounter unknown;
+
+        ServerGroup(Meter meter) {
+            this.waitTime = seconds(
+                    meter, "mnemic.client.server.wait_time", "The time a call waited until a server fitted it.");
+            this.moves = counter(
+                    meter,
+                    "mnemic.client.server.moves",
+                    "{move}",
+                    "The number of times a call went on at another server than its attempt before.");
+            this.changes = counter(
+                    meter,
+                    "mnemic.client.server.writable_changes",
+                    "{change}",
+                    "The number of times a pool saw another server take over the writes.");
+            this.unknown = counter(
+                    meter,
+                    "mnemic.client.unknown_outcomes",
+                    "{call}",
+                    "The number of calls that failed without anybody knowing whether their work took effect.");
+        }
+
+        private static LongCounter counter(Meter meter, String name, String unit, String description) {
+            return meter.counterBuilder(name)
+                    .setDescription(description)
+                    .setUnit(unit)
+                    .build();
+        }
+
+        @Override
+        public void serverWaited(Duration time, boolean read, boolean found) {
+            Attributes access = read ? READ : WRITE;
+            waitTime.record(
+                    time.toNanos() / 1e9,
+                    found
+                            ? access
+                            : access.toBuilder().put(ERROR_TYPE, "NoServer").build());
+        }
+
+        @Override
+        public void callMoved() {
+            moves.add(1, GROUP);
+        }
+
+        @Override
+        public void writableServerChanged() {
+            changes.add(1, GROUP);
+        }
+
+        @Override
+        public void outcomeUnknown() {
+            unknown.add(1, GROUP);
+        }
     }
 
     /** One operation in flight: its span, and its duration when it ends. */

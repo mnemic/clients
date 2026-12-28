@@ -16,7 +16,7 @@ import org.jspecify.annotations.Nullable;
  * {@code BEGIN}'s, the work's own or its {@code COMMIT}'s. An error of a retryable class runs the attempt again on the
  * same connection, or on another where the connection ended after it; the end of the session before {@code COMMIT} was
  * written runs it again on another connection; nothing else runs it again, nor a {@code COMMIT} whose outcome is
- * unknown, a written {@code ROLLBACK} that failed, or {@code ROLLBACK_CLEANUP_FAILED} from any statement of the attempt.
+ * unknown, a {@code ROLLBACK} the server refused, or {@code ROLLBACK_CLEANUP_FAILED} from any statement of the attempt.
  * A source without another connection reports the failure where the attempt would need one.
  *
  * <p>On a pool that works with several servers each attempt chooses its server anew, the table of {@link SentAgain} says
@@ -184,14 +184,8 @@ final class Transactions {
                     held = null;
                     PoolCall.noteEnd(leased.member());
                     current.release();
-                    switch (follows(call, failed, tried, policy, attempt, leased.member())) {
-                        case RETURN -> {
-                            return returned(tried);
-                        }
-                        case AGAIN -> attempt++;
-                        default -> {
-                            // Nothing of the attempt was written, so it counts as none.
-                        }
+                    if (committed(call, failed, tried, policy, leased.member())) {
+                        return returned(tried);
                     }
                     continue;
                 }
@@ -225,16 +219,11 @@ final class Transactions {
     }
 
     /**
-     * What follows an attempt that failed on one of several servers, once it paused: another attempt, one that counts or not,
-     * or the return of the work's value, since its transaction committed. Any other end is thrown.
+     * Whether the transaction of an attempt that failed on one of several servers committed after all, so that the work's
+     * value is returned. When not, another attempt follows; any other end is thrown.
      */
-    private static SentAgain.Next follows(
-            PoolCall call,
-            Failed failed,
-            Tried<?> tried,
-            RetryPolicy policy,
-            int attempt,
-            ServerConnections.Member member) {
+    private static boolean committed(
+            PoolCall call, Failed failed, Tried<?> tried, RetryPolicy policy, ServerConnections.Member member) {
         SentAgain.Attempt ended = ended(failed, tried);
         SentAgain.Next next = ended == null ? SentAgain.Next.FAIL : SentAgain.after(SentAgain.Work.TRANSACTION, ended);
         RuntimeException reported = failed.reported;
@@ -242,28 +231,19 @@ final class Transactions {
         if (next == SentAgain.Next.SETTLE && transaction != null && reported instanceof MnemicException lost) {
             next = call.settle(transaction, tried.began);
             if (next == SentAgain.Next.RETURN) {
-                return next;
+                return true;
             }
-            if (next != SentAgain.Next.AGAIN) {
+            if (next != SentAgain.Next.CHANGED) {
                 throw call.unsettled(lost, transaction);
             }
             reported = TransactionOutcomeUnknownException.notCommitted(lost);
-        } else if (next == SentAgain.Next.AGAIN && failed.next == Next.NONE) {
+        } else if (next != SentAgain.Next.UNCOUNTED && failed.next == Next.NONE) {
             // The policy retries less than the table, or the attempt was stopped.
             throw reported;
         }
-        if (next == SentAgain.Next.UNCOUNTED) {
-            call.notWritten(member);
-            return next;
-        }
-        if (next != SentAgain.Next.AGAIN
-                || attempt >= policy.attempts()
-                || Thread.currentThread().isInterrupted()) {
-            throw reported;
-        }
         boolean keeps = ended != null && (tried.byItself || SentAgain.keepsServer(ended.errorClass()));
-        call.again(reported, keeps ? null : member, policy.delay(attempt).toMillis());
-        return next;
+        call.goOn(next, reported, member, keeps, policy);
+        return false;
     }
 
     /** How an attempt ended, for the table; {@code null} when it speaks of no such end. */
@@ -351,7 +331,7 @@ final class Transactions {
             tried.byItself = failure == null && !transaction.reportsEnd(thrown);
             throw rolledBack(transaction, thrown, failure, policy);
         } catch (Throwable fatal) {
-            MnemicException failed = transaction.rollbackNow();
+            MnemicException failed = refusedRollback(transaction);
             if (failed != null) {
                 fatal.addSuppressed(failed);
             }
@@ -373,7 +353,7 @@ final class Transactions {
         try {
             transaction.commitNow(commit);
         } catch (MnemicException refused) {
-            boolean stopped = transaction.rollbackNow() != null || transaction.recoveryRequired();
+            boolean stopped = refusedRollback(transaction) != null || transaction.recoveryRequired();
             throw new Failed(
                     refused, next(refused, endedBeforeCommit(refused), !mayHaveCommitted(refused), stopped, policy));
         }
@@ -387,7 +367,7 @@ final class Transactions {
      * of the session when it is the very refusal the connection made because the session had already ended, and
      * otherwise by its class, so a refusal of the client's own the work catches decides nothing. The application
      * receives what the work threw, or the statement's failure when the work threw nothing, with the failure of a
-     * written {@code ROLLBACK} that failed, which stops the retries whatever decided. {@code ROLLBACK_CLEANUP_FAILED}
+     * {@code ROLLBACK} the server refused, which stops the retries whatever decided. {@code ROLLBACK_CLEANUP_FAILED}
      * from any statement stops them too: the database refuses ordinary statements until it is reopened.
      */
     private static Failed rolledBack(
@@ -395,7 +375,7 @@ final class Transactions {
             @Nullable RuntimeException thrown,
             @Nullable MnemicException statementFailure,
             RetryPolicy policy) {
-        MnemicException rollbackFailure = transaction.rollbackNow();
+        MnemicException rollbackFailure = refusedRollback(transaction);
         RuntimeException reported = thrown != null ? thrown : Objects.requireNonNull(statementFailure);
         Throwable decisive = statementFailure != null ? statementFailure : reported;
         boolean endedSession = statementFailure != null
@@ -409,6 +389,16 @@ final class Transactions {
         }
         boolean stopped = rollbackFailure != null || transaction.recoveryRequired() || transaction.stopped();
         return new Failed(reported, next(decisive, endedSession, true, stopped, policy));
+    }
+
+    /**
+     * Rolls back when the session holds the transaction, and gives the error a {@code ROLLBACK} was answered with, after
+     * which the session may still hold it. One lost with its connection is no failure: the end of the session rolled the
+     * transaction back, whether the {@code ROLLBACK} ran or not.
+     */
+    private static @Nullable MnemicException refusedRollback(TransactionHandle transaction) {
+        MnemicException failure = transaction.rollbackNow();
+        return failure == null || WireConnection.endsSession(failure) ? null : failure;
     }
 
     @SuppressWarnings("ReferenceEquality") // The very failure, not an equal one, is looked for in the chain.

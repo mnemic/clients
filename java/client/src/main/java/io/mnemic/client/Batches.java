@@ -187,7 +187,7 @@ final class Batches {
             for (Object request : unanswered) {
                 connection.awaitSettled(request);
             }
-            rollback(connection, lease);
+            MnemicException refusal = rollback(connection, lease);
             if (why != null) {
                 throw stoppedFailure(why, failure);
             }
@@ -199,7 +199,7 @@ final class Batches {
                         "The batch stopped before every statement was sent.", RequestOutcome.NOT_SENT, null);
                 failedAt = outcomes.size();
             }
-            throw new BatchException(failedAt, outcomes, failure);
+            throw new BatchException(failedAt, outcomes, failure).withRollbackRefused(refusal);
         }
         refuseGivenBack(lease);
         UUID transaction = begun.transactionId().orElse(null);
@@ -212,7 +212,7 @@ final class Batches {
         } catch (MnemicException answered) {
             MnemicException refused =
                     transaction == null ? answered : TransactionOutcomeUnknownException.ofCommit(answered, transaction);
-            rollback(connection, lease);
+            MnemicException refusal = rollback(connection, lease);
             if (refused instanceof TransactionOutcomeUnknownException) {
                 // A batch's exception says that nothing committed, which an unknown outcome does not.
                 throw refused;
@@ -224,7 +224,7 @@ final class Batches {
             if (late != null && refused instanceof CancelledException) {
                 throw stoppedFailure(late, refused);
             }
-            throw new BatchException(statements.size(), outcomes, refused);
+            throw new BatchException(statements.size(), outcomes, refused).withRollbackRefused(refusal);
         }
         return outcomes;
     }
@@ -262,12 +262,14 @@ final class Batches {
     /**
      * Rolls back what the session holds; a rollback that fails closes the connection, whose end rolls it back. On a
      * lease given back nothing is sent: the pool's reset rolled the transaction back.
+     *
+     * @return the error the {@code ROLLBACK} was answered with, or {@code null}, also when it was lost with its connection
      */
-    private static void rollback(WireConnection connection, @Nullable Lease lease) {
+    private static @Nullable MnemicException rollback(WireConnection connection, @Nullable Lease lease) {
         if ((lease != null && lease.released())
                 || !connection.isOpen()
                 || !connection.sessionState().holdsTransaction()) {
-            return;
+            return null;
         }
         try {
             WireConnection.withInterruptSetAside(() ->
@@ -277,6 +279,8 @@ final class Batches {
             // ours.
         } catch (MnemicException failed) {
             connection.close();
+            return WireConnection.endsSession(failed) ? null : failed;
         }
+        return null;
     }
 }

@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.internal.groups.GroupTimers;
+import io.mnemic.client.testing.FakeEngine;
+import io.mnemic.client.testing.FakeServer;
 import io.mnemic.client.testing.Json;
 import io.mnemic.client.testing.Kit;
 import io.mnemic.client.testing.ScriptedServer;
@@ -36,7 +38,7 @@ class SeveralServersTest {
     private static final Map<String, Object> FILE = Kit.load("groups.json");
 
     static final String WRITES = "{'epoch': 7, 'flags': ['writes', 'reads', 'staleReads', 'outcomes']}";
-    private static final String READS = "{'epoch': 7, 'flags': ['reads', 'staleReads'], 'writable': 'a'}";
+    static final String READS = "{'epoch': 7, 'flags': ['reads', 'staleReads'], 'writable': 'a'}";
 
     /** Servers {@code a}, which takes writes, and {@code b}, which only reads, each with answers of its own. */
     static ScriptedServer.Scenario two(String answersOfA, String answersOfB) throws Exception {
@@ -54,8 +56,7 @@ class SeveralServersTest {
     }
 
     static PoolOptions.Builder options(long selectMs, long settleMs) {
-        return PoolOptions.builder()
-                .timers(new GroupTimers(200, 2_000, 2_000, 3_000, 20, 20, 100, 200, selectMs, settleMs, 15, 2_000));
+        return PoolOptions.builder().timers(GroupTimers.STANDARD.with(selectMs, settleMs));
     }
 
     static ConnectionPool pool(ScriptedServer.Scenario servers, String url, PoolOptions.Builder options) {
@@ -75,6 +76,7 @@ class SeveralServersTest {
     }
 
     static final String URL = "tcp://app:s3cr3t-word@{a}/shop";
+    static final String BOTH = "tcp://app:s3cr3t-word@{a},{b}/shop";
 
     // Choosing
 
@@ -468,6 +470,118 @@ class SeveralServersTest {
                 assertEquals(1, pools.get(b).counts().get().idle());
             }
             assertEquals(2, closed.get());
+        }
+    }
+
+    @Test
+    void whatAPoolTellsOfItsChoicesNamesNoServer() throws Exception {
+        List<String> told = new CopyOnWriteArrayList<>();
+        Instrumentation observer = new Quiet() {
+            @Override
+            public ServerGroupInstruments startServerGroup() {
+                return new ServerGroupInstruments() {
+                    @Override
+                    public void serverWaited(Duration time, boolean read, boolean found) {
+                        assertFalse(time.isNegative());
+                        assertTrue(found || time.toMillis() >= 300, () -> "it waited " + time);
+                        told.add((read ? "read" : "write") + (found ? "" : " NoServer"));
+                    }
+
+                    @Override
+                    public void callMoved() {
+                        told.add("moved");
+                    }
+
+                    @Override
+                    public void writableServerChanged() {
+                        told.add("changed");
+                    }
+
+                    @Override
+                    public void outcomeUnknown() {
+                        told.add("unknown");
+                    }
+                };
+            }
+        };
+        ConnectionOptions connection =
+                ConnectionOptions.builder().instrumentation(observer).build();
+        String taken = "[{'change': {'b': {'epoch': 8, 'flags': ['writes', 'reads']}}},"
+                + " {'push': {'epoch': 8, 'flags': ['reads'], 'writable': 'b'}}, 'Transient/BUSY, nothing in doubt']";
+        try (ScriptedServer.Scenario servers =
+                two("{'WORK': " + taken + "}", "{'MORE': ['(close)'], 'ROWS': ['schema', 'row', '(close)']}")) {
+            try (ConnectionPool pool =
+                    pool(servers, BOTH, options(10_000, 3_000).connection(connection))) {
+                pool.execute("WORK");
+                eventually("the change was told", () -> told.contains("changed"));
+                assertEquals(List.of("changed", "moved", "write", "write"), sorted(told));
+                told.clear();
+
+                assertThrows(TransactionOutcomeUnknownException.class, () -> pool.execute("MORE"));
+                assertEquals(List.of("unknown", "write"), sorted(told));
+                told.clear();
+
+                try (Rows rows = pool.query(Statement.of("ROWS"))) {
+                    assertThrows(TransactionOutcomeUnknownException.class, rows::toList);
+                }
+                assertEquals(List.of("unknown", "write"), sorted(told));
+                told.clear();
+
+                pool.query(
+                                Statement.of("ROWS"),
+                                RequestOptions.builder().reads(Reads.READ_ONLY).build())
+                        .close();
+                assertEquals(List.of("read"), sorted(told));
+                told.clear();
+            }
+            String readers =
+                    "{'b': {'tells': {'epoch': 7, 'flags': ['reads']}}, 'a': {'tells': {'epoch': 7, 'flags': []}}}";
+            try (ScriptedServer.Scenario none = servers(readers);
+                    ConnectionPool pool = pool(none, BOTH, options(300, 3_000).connection(connection))) {
+                assertThrows(NoServerException.class, () -> pool.execute("WORK"));
+                assertEquals(List.of("write NoServer"), told);
+                told.clear();
+            }
+            // One server that belongs to no group.
+            try (FakeServer one = new FakeServer(new FakeEngine());
+                    ConnectionPool pool = Mnemic.pool(
+                            one.url("shop"),
+                            PoolOptions.builder().connection(connection).build())) {
+                pool.execute("INSERT INTO [S].[T] ([Id]: 1)");
+                assertEquals(List.of(), told);
+            }
+        }
+    }
+
+    private static List<String> sorted(List<String> told) {
+        return told.stream().sorted().toList();
+    }
+
+    /** An instrumentation that observes nothing. */
+    private static class Quiet implements Instrumentation {
+        @Override
+        public Operation startOperation(OperationInfo operation) {
+            return failure -> {};
+        }
+
+        @Override
+        public PoolInstruments startPool(PoolInfo pool) {
+            return new PoolInstruments() {
+                @Override
+                public void connectionCreated(Duration took) {}
+
+                @Override
+                public void acquireWaited(Duration waited) {}
+
+                @Override
+                public void connectionUsed(Duration held) {}
+
+                @Override
+                public void acquireTimedOut() {}
+
+                @Override
+                public void close() {}
+            };
         }
     }
 

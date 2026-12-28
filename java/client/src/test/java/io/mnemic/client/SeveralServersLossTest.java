@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
+import static io.mnemic.client.SeveralServersTest.BOTH;
+import static io.mnemic.client.SeveralServersTest.READS;
 import static io.mnemic.client.SeveralServersTest.URL;
 import static io.mnemic.client.SeveralServersTest.WRITES;
 import static io.mnemic.client.SeveralServersTest.eventually;
@@ -12,20 +14,24 @@ import static io.mnemic.client.SeveralServersTest.two;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.internal.groups.GroupTimers;
+import io.mnemic.client.testing.FakeServer;
 import io.mnemic.client.testing.Relay;
 import io.mnemic.client.testing.ScriptedServer;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +41,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** What a review found in the pool of another client, which no trace and no scenario of the kit shows. */
 class SeveralServersLossTest {
@@ -144,7 +151,14 @@ class SeveralServersLossTest {
                 + (pauses ? own ? "['schema of an outcome', 'running', 'end of rows']" : "['(close)']" : "[]") + "}";
         for (int round = 0; round < 4; round++) {
             try (ScriptedServer.Scenario servers = two(answers, "{}")) {
-                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000));
+                // A server is checked again at once, so that the seven questions fit into the settling time.
+                ConnectionPool pool = pool(
+                        servers,
+                        URL,
+                        options(10_000, 3_000)
+                                .timers(new GroupTimers(
+                                        10_000, 5_000, 2_000, 5_000, 30_000, 20, 20, 100, 200, 10_000, 3_000, 15,
+                                        2_000)));
                 AtomicReference<UUID> transaction = new AtomicReference<>(ASKED);
                 CompletableFuture<Object> work = CompletableFuture.supplyAsync(() -> {
                     if (!own) {
@@ -407,6 +421,139 @@ class SeveralServersLossTest {
                 Map.class, servers.servers.get("a").declaredReads().getLast());
     }
 
+    /** The caller gave up, so work that would go on ends as cancelled, and not with what ended its last attempt. */
+    @Test
+    void anInterruptAsAServerRefusesIsACancellation() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['Transient/BUSY, nothing in doubt']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            CancelledException cancelled = assertThrows(
+                    CancelledException.class,
+                    () -> pool.runTransaction(transaction -> {
+                        try {
+                            return transaction.execute("WORK");
+                        } catch (ServerException refused) {
+                            Thread.currentThread().interrupt();
+                            throw refused;
+                        }
+                    }));
+            assertTrue(Thread.interrupted(), "the interrupt flag is kept");
+            assertEquals("BUSY", ((ServerException) cancelled.getSuppressed()[0]).code());
+            assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
+        }
+    }
+
+    @Test
+    void aCallThatFindsNoServerAfterAChangeHoldsWhatEndedItsLastAttempt() throws Exception {
+        try (ScriptedServer.Scenario servers = two(
+                        "{'WORK': [{'push': {'epoch': 8, 'flags': ['reads']}}, 'Transient/BUSY, nothing in doubt']}",
+                        "{}");
+                ConnectionPool pool = pool(servers, URL, options(700, 3_000))) {
+            NoServerException none = assertThrows(NoServerException.class, () -> pool.execute("WORK"));
+            assertEquals(NoServerException.NO_WRITABLE_SERVER, none.code());
+            assertEquals("BUSY", ((ServerException) Objects.requireNonNull(none.getCause())).code());
+        }
+    }
+
+    @Test
+    void aServerThatRefusesUntilTheTimeIsOverEndsTheCallWithItsLastRefusal() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['Transient/BUSY, nothing in doubt']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(700, 3_000))) {
+            long began = System.nanoTime();
+            assertEquals(
+                    "BUSY",
+                    assertThrows(ServerException.class, () -> pool.execute("WORK"))
+                            .code());
+            long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+            assertTrue(took >= 690, "the change had its time: " + took + " ms");
+            assertTrue(received(servers, "a").size() > 5, () -> received(servers, "a") + " is more than five attempts");
+        }
+    }
+
+    /** An application that allows one attempt has a function that never runs twice, whatever ended it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"Transient/BUSY, nothing in doubt", "Conflict/WRITE_CONFLICT, nothing in doubt", "(close)"})
+    void aFunctionWithOneAttemptRunsOnce(String ends) throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['" + ends + "']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            assertThrows(
+                    MnemicException.class,
+                    () -> pool.runTransaction(
+                            TransactionOptions.defaults().retry(RetryPolicy.NONE),
+                            transaction -> transaction.execute("WORK")));
+            assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
+        }
+    }
+
+    /** A batch whose ROLLBACK is lost left nothing behind; after one that was refused the session may hold it still. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aBatchIsSentAgainWhenItsRollbackWasLostAndNotWhenItWasRefused(boolean refused) throws Exception {
+        String rollback = refused ? "User/INVALID_STATEMENT, nothing in doubt" : "(close)";
+        try (ScriptedServer.Scenario servers = two(
+                        "{'WORK': [['Transient/BUSY, in the transaction'], ['done']], 'ROLLBACK': ['" + rollback
+                                + "']}",
+                        "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            if (refused) {
+                BatchException stopped =
+                        assertThrows(BatchException.class, () -> pool.batch(List.of(Statement.of("WORK"))));
+                assertEquals("BUSY", ((ServerException) stopped.failure()).code());
+                assertEquals("INVALID_STATEMENT", ((ServerException) stopped.getSuppressed()[0]).code());
+                assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
+            } else {
+                pool.batch(List.of(Statement.of("WORK")));
+                assertEquals(List.of("BEGIN", "WORK", "BEGIN", "WORK", "COMMIT"), received(servers, "a"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void aServerThatEndsASessionNobodyUsesIsChecked(boolean watches, boolean terminated) throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                ConnectionPool pool = pool(servers, BOTH, options(10_000, 3_000))) {
+            pool.execute("WORK");
+            ScriptedServer a = servers.servers.get("a");
+            assertNull(pool.servers().getFirst().lastFailure());
+            a.end(watches, terminated ? FakeServer.sessionTerminated() : FakeServer.sessionEnded("RESTART"));
+            eventually(
+                    "the end is held against the server",
+                    () -> pool.servers().getFirst().lastFailure() != null);
+            pool.execute("WORK");
+        }
+    }
+
+    /**
+     * The pool ends the openings at a server that went away for a moment, whose answers would never come. When it is back
+     * they hold up no other, no call fails, and the server is held to have failed no more than once.
+     */
+    @ParameterizedTest
+    @CsvSource({"1, 1", "2, 10"})
+    void anOpeningThatHangsOnAServerThatCameBackHoldsUpNoCall(int calls, int size) throws Exception {
+        String hanging = "'(never)', ".repeat(calls);
+        List<List<PoolServer>> told = new CopyOnWriteArrayList<>();
+        try (ScriptedServer.Scenario servers = servers("{'a': {'tells': " + WRITES + ", 'refuses': {'session': ["
+                        + hanging + "null]}}, 'b': {'tells': " + READS + "}}");
+                ConnectionPool pool =
+                        pool(servers, BOTH, options(10_000, 3_000).maxSize(size).onServersChanged(told::add))) {
+            ScriptedServer a = servers.servers.get("a");
+            List<CompletableFuture<Outcome>> working = new ArrayList<>();
+            for (int call = 0; call < calls; call++) {
+                working.add(CompletableFuture.supplyAsync(() -> pool.execute("WORK")));
+            }
+            eventually("the openings hang", () -> a.signedIn(true) == calls);
+            a.end(true, FakeServer.sessionEnded("RESTART"));
+            for (CompletableFuture<Outcome> call : working) {
+                call.get(3, TimeUnit.SECONDS);
+            }
+            assertEquals(Collections.nCopies(calls, "WORK"), received(servers, "a"));
+            eventually("the openings that hung are closed", () -> a.open() == 1 + calls);
+            int then = told.size();
+            Thread.sleep(300);
+            assertEquals(then, told.size(), "nothing is held against the server afterwards");
+        }
+    }
+
     @Test
     void aStatementThatTakesLongToSendIsNotCutOff() throws Exception {
         try (ScriptedServer.Scenario servers = two("{}", "{}");
@@ -415,9 +562,8 @@ class SeveralServersLossTest {
             ConnectionPool pool =
                     pool(servers, "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop", impatient());
             try (pool) {
-                // The statement takes more than 2 s to pass and a Pong has half a second. On Linux the system would
-                // take
-                // the last megabytes at once, with the Ping behind them, so the client lets it hold little.
+                // The statement takes more than 2 s to pass and a Pong has half a second. Linux would take the last
+                // megabytes at once, with the Ping behind them, so the client lets it hold little.
                 try (Connection lease = pool.acquire()) {
                     eventually("the pool follows", () -> pool.servers().size() == 2);
                     long began = System.nanoTime();
@@ -455,7 +601,7 @@ class SeveralServersLossTest {
     /** With a Pong due after half a second. */
     private static PoolOptions.Builder impatient() {
         return options(10_000, 3_000)
-                .timers(new GroupTimers(200, 500, 2_000, 3_000, 20, 20, 100, 200, 10_000, 3_000, 15, 2_000));
+                .timers(new GroupTimers(200, 500, 300, 2_000, 3_000, 20, 20, 100, 200, 10_000, 3_000, 15, 2_000));
     }
 
     @Test

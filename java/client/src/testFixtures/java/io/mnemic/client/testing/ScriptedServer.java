@@ -42,6 +42,11 @@ public final class ScriptedServer implements AutoCloseable {
     public static final class Scenario implements AutoCloseable {
         public final Map<String, ScriptedServer> servers = new LinkedHashMap<>();
         private final Map<String, Object> file;
+        private static final String OPEN = ", in the transaction";
+
+        /** Where an answer's frame says whether the session holds a transaction. */
+        private static final int TRANSACTION_STATE = 9;
+
         private final Set<Object> across;
         private final Map<String, Integer> arrivals = new ConcurrentHashMap<>();
 
@@ -103,8 +108,15 @@ public final class ScriptedServer implements AutoCloseable {
             }
         }
 
+        /** A frame of the file, or an Error of it that leaves the transaction open. */
         private byte[] frame(String name) {
-            return Kit.hex(Kit.string(Kit.object(file, "frames"), name));
+            Map<String, Object> frames = Kit.object(file, "frames");
+            if (frames.containsKey(name) || !name.endsWith(OPEN)) {
+                return Kit.hex(Kit.string(frames, name));
+            }
+            byte[] error = Kit.hex(Kit.string(frames, name.replace(OPEN, ", nothing in doubt")));
+            error[TRANSACTION_STATE] = 1;
+            return error;
         }
 
         @Override
@@ -113,6 +125,9 @@ public final class ScriptedServer implements AutoCloseable {
             relays.values().forEach(Relay::close);
         }
     }
+
+    /** The refusal of a Connect that gets no answer. */
+    private static final String NEVER = "(never)";
 
     private final Scenario scenario;
     private final String letter;
@@ -127,6 +142,9 @@ public final class ScriptedServer implements AutoCloseable {
     private long number;
     private int databaseConnects;
 
+    /** Whether it answers nothing any more on any connection, as a process that was stopped. */
+    private volatile boolean silent;
+
     /** The statements received, and the bounds each was sent with, as the kit writes them. */
     public final List<String> received = new CopyOnWriteArrayList<>();
 
@@ -138,6 +156,7 @@ public final class ScriptedServer implements AutoCloseable {
         this.letter = letter;
         this.script = script;
         this.tells = (Map<String, Object>) script.get("tells");
+        this.silent = Boolean.TRUE.equals(script.get("silent"));
         this.dead = Boolean.TRUE.equals(script.get("dead"));
         this.bytesPerSecond =
                 script.containsKey("readsBytesPerSecond") ? Kit.integer(script, "readsBytesPerSecond") : 0;
@@ -168,6 +187,29 @@ public final class ScriptedServer implements AutoCloseable {
     /** The connections whose other side is still open. */
     public long open() {
         return sessions.stream().filter(session -> !session.ended).count();
+    }
+
+    /** Ends each watch, or else each other connection, with the notice, as a server that goes away for a moment. */
+    public void end(boolean watches, byte[] notice) {
+        for (Session session : sessions) {
+            if (session.database == (watches ? 0 : 1)) {
+                session.write(notice);
+                session.endStream();
+            }
+        }
+    }
+
+    /** Waits until a client watched the server, so that it hears of a change as it happens and not as it signs in. */
+    private void awaitWatch() {
+        long until = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+        try {
+            while (sessions.stream().noneMatch(session -> session.told && session.database == 0)
+                    && System.nanoTime() < until) {
+                Thread.sleep(1);
+            }
+        } catch (InterruptedException over) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void accept() {
@@ -323,7 +365,7 @@ public final class ScriptedServer implements AutoCloseable {
                         return;
                     }
                     byte[] frame = in.readNBytes(Bytes.i32(header, 0));
-                    if (Boolean.TRUE.equals(script.get("silent"))) {
+                    if (silent) {
                         continue;
                     }
                     int opcode = frame[0] & 0xFF;
@@ -368,6 +410,9 @@ public final class ScriptedServer implements AutoCloseable {
         }
 
         void write(byte[] frames) {
+            if (silent) {
+                return;
+            }
             writing.lock();
             try {
                 socket.getOutputStream().write(frames);
@@ -387,6 +432,9 @@ public final class ScriptedServer implements AutoCloseable {
             }
             features = at < body.length ? Bytes.i32(body, at) : 0;
             String refusal = refusal(database > 0);
+            if (NEVER.equals(refusal)) {
+                return;
+            }
             if (refusal != null) {
                 write(addressed(scenario.frame(refusal), body));
                 return;
@@ -478,6 +526,7 @@ public final class ScriptedServer implements AutoCloseable {
                 switch ((String) entry) {
                     case "(close)" -> endStream();
                     case "(deaf)" -> deaf = true;
+                    case "(silent)" -> silent = true;
                     case "done" ->
                         write(addressed(
                                 scenario.frame(inside ? "done, in the transaction" : "done, no transaction"), request));
@@ -496,6 +545,8 @@ public final class ScriptedServer implements AutoCloseable {
             if (act.get("push") instanceof Map<?, ?> report) {
                 push((Map<String, Object>) report);
             } else if (act.get("change") instanceof Map<?, ?> reports) {
+                reports.keySet()
+                        .forEach(changing -> scenario.server((String) changing).awaitWatch());
                 scenario.change((Map<String, Object>) reports);
             } else if (act.get("waitMs") instanceof BigDecimal wait) {
                 try {

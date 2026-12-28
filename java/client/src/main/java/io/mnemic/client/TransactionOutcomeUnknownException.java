@@ -13,8 +13,8 @@ import org.jspecify.annotations.Nullable;
  * <p>It is still the error the server answered, with its class and code, for an error the server marked with the
  * transaction it left in doubt and for a {@code COMMIT} answered {@code COMMIT_OUTCOME_UNKNOWN}. On a connection opened
  * with {@link ConnectionOptions.Builder#reportUnknownCommitOutcomes} it is also the failure of a {@code COMMIT}, or of a
- * statement sent on its own, that was written and never answered: {@code Cancellation / COMMIT_OUTCOME_UNKNOWN}, whose
- * cause is the connection's failure. No transaction function runs its work again after one.
+ * statement sent on its own, that was written and never answered to its end: {@code Cancellation / COMMIT_OUTCOME_UNKNOWN},
+ * whose cause is the connection's failure. No transaction function runs its work again after one.
  */
 public final class TransactionOutcomeUnknownException extends ServerException {
     @Serial

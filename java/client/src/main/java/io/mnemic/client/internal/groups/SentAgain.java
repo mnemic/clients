@@ -37,8 +37,10 @@ public final class SentAgain {
 
     /** What follows. */
     public enum Next {
-        /** The work is sent again, as the next attempt. */
+        /** The work is sent again after a pause, as the next of the attempts that are counted. */
         AGAIN,
+        /** The server changed or went away: the work is sent again as long as there is time for a change. */
+        CHANGED,
         /** The work is sent again, and the attempt counts as none. */
         UNCOUNTED,
         /** The work is sent once more, to the server that takes writes, whose answer is final. */
@@ -86,7 +88,7 @@ public final class SentAgain {
     private static Next afterStatement(Attempt attempt) {
         return switch (attempt.end()) {
             case NOT_WRITTEN -> attempt.rows() ? Next.FAIL : Next.UNCOUNTED;
-            case NOT_RUN -> attempt.rows() ? Next.FAIL : Next.AGAIN;
+            case NOT_RUN -> attempt.rows() ? Next.FAIL : Next.CHANGED;
             case LOST -> Next.UNKNOWN;
             case ANSWERED -> {
                 if (attempt.inDoubt() == null) {
@@ -95,7 +97,7 @@ public final class SentAgain {
                 if (attempt.inDoubt()) {
                     yield Next.UNKNOWN;
                 }
-                yield attempt.errorClass() == ErrorClass.TRANSIENT && !attempt.rows() ? Next.AGAIN : Next.FAIL;
+                yield attempt.errorClass() == ErrorClass.TRANSIENT && !attempt.rows() ? Next.CHANGED : Next.FAIL;
             }
         };
     }
@@ -106,13 +108,13 @@ public final class SentAgain {
         }
         return switch (attempt.end()) {
             case NOT_WRITTEN -> Next.UNCOUNTED;
-            case NOT_RUN, LOST -> Next.AGAIN;
+            case NOT_RUN, LOST -> Next.CHANGED;
             case ANSWERED -> {
                 if (attempt.refusedUser()) {
                     yield Next.ON_WRITABLE;
                 }
                 boolean inDoubt = attempt.inDoubt() != null && attempt.inDoubt();
-                yield attempt.errorClass() == ErrorClass.TRANSIENT && !inDoubt ? Next.AGAIN : Next.FAIL;
+                yield attempt.errorClass() == ErrorClass.TRANSIENT && !inDoubt ? Next.CHANGED : Next.FAIL;
             }
         };
     }
@@ -120,17 +122,17 @@ public final class SentAgain {
     private static Next afterTransaction(Attempt attempt) {
         return switch (attempt.end()) {
             case NOT_WRITTEN -> Next.UNCOUNTED;
-            case NOT_RUN -> Next.AGAIN;
-            case LOST -> attempt.commitWritten() ? Next.SETTLE : Next.AGAIN;
+            case NOT_RUN -> Next.CHANGED;
+            case LOST -> attempt.commitWritten() ? Next.SETTLE : Next.CHANGED;
             case ANSWERED -> {
                 if (attempt.inDoubt() == null ? attempt.commitWritten() : attempt.inDoubt()) {
                     yield Next.SETTLE;
                 }
-                yield attempt.errorClass() == ErrorClass.TRANSIENT
-                                || attempt.errorClass() == ErrorClass.CONFLICT
-                                || attempt.errorClass() == ErrorClass.RESOURCE_PRESSURE
-                        ? Next.AGAIN
-                        : Next.FAIL;
+                yield switch (attempt.errorClass()) {
+                    case TRANSIENT -> Next.CHANGED;
+                    case CONFLICT, RESOURCE_PRESSURE -> Next.AGAIN;
+                    case null, default -> Next.FAIL;
+                };
             }
         };
     }
@@ -144,7 +146,7 @@ public final class SentAgain {
     public static Next settled(String word) {
         return switch (word) {
             case "committed" -> Next.RETURN;
-            case "not-committed" -> Next.AGAIN;
+            case "not-committed" -> Next.CHANGED;
             case "running" -> Next.ASK;
             default -> Next.UNKNOWN;
         };

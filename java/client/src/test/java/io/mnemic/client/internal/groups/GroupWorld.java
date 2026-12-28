@@ -149,6 +149,13 @@ final class GroupWorld {
     private final List<Address> given = new ArrayList<>();
     private final List<Line> lines = new ArrayList<>();
     private final Map<GroupCall, Long> calls = new LinkedHashMap<>();
+
+    /** The attempts that run on a connection, with its server. */
+    private final Map<GroupCall, GroupServer> working = new LinkedHashMap<>();
+
+    /** When the time for a change ends for the calls that go on after one. */
+    private final Map<GroupCall, Long> changeEnds = new HashMap<>();
+
     private final Map<GroupServer, Long> lastCheck = new HashMap<>();
     private Listed list;
     private long revision = 1;
@@ -212,7 +219,7 @@ final class GroupWorld {
 
     /** One random step, after which everything that must hold is checked. */
     void step() {
-        switch (random.nextInt(26)) {
+        switch (random.nextInt(29)) {
             case 0, 1, 2 -> pass(random.nextInt(300));
             case 3 -> pass(random.nextInt(12_000));
             case 4, 5, 6, 7, 8 -> open();
@@ -281,6 +288,7 @@ final class GroupWorld {
                     node.push();
                 }
             }
+            case 25, 26, 27 -> goOn();
             default -> leave();
         }
         check();
@@ -379,6 +387,7 @@ final class GroupWorld {
         if (call != null && call.given() instanceof GroupCall.Chosen chosen && chosen.server() == server) {
             calls.remove(call);
             rules.left(now, call);
+            working.put(call, server);
         }
         carryOut();
         if (call != null
@@ -466,6 +475,48 @@ final class GroupWorld {
         return call;
     }
 
+    /** An attempt ends, and its work goes on with another one or has failed. */
+    private void goOn() {
+        if (working.isEmpty()) {
+            return;
+        }
+        GroupCall call = pick(new ArrayList<>(working.keySet()));
+        GroupServer server = Objects.requireNonNull(working.remove(call));
+        SentAgain.Next next = pick(List.of(
+                SentAgain.Next.CHANGED, SentAgain.Next.CHANGED, SentAgain.Next.UNCOUNTED, SentAgain.Next.AGAIN));
+        boolean keeps = random.nextInt(4) == 0;
+        int counted = call.counted();
+        long pause = rules.ended(now, call, server, next, keeps, random.nextDouble(), GroupTimers.ATTEMPTS);
+        note("ended " + next + (keeps ? " not on " : " on ") + server + " and pauses " + pause);
+        Long ends = changeEnds.remove(call);
+        if (next == SentAgain.Next.CHANGED && ends == null) {
+            ends = now + TIMERS.selectMs();
+        } else if (next == SentAgain.Next.AGAIN) {
+            ends = null;
+        }
+        if (pause == GroupRules.NO_MORE) {
+            require(
+                    next == SentAgain.Next.AGAIN
+                            ? counted == GroupTimers.ATTEMPTS - 1
+                            : next == SentAgain.Next.CHANGED && ends != null && ends <= now,
+                    "work gave up early after " + next);
+            carryOut();
+            return;
+        }
+        require(call.counted() == counted + (next == SentAgain.Next.AGAIN ? 1 : 0), next + " was counted wrongly");
+        if (next == SentAgain.Next.AGAIN) {
+            pass(pause);
+        }
+        GroupCall then = new GroupCall(
+                call.reads, call.stalenessMs, null, "shop", Set.of(), random.nextDouble(), random.nextDouble());
+        calls.put(then, now);
+        if (ends != null) {
+            changeEnds.put(then, ends);
+        }
+        rules.choose(now, then, call);
+        carryOut();
+    }
+
     private void leave() {
         if (!calls.isEmpty()) {
             GroupCall call = pick(new ArrayList<>(calls.keySet()));
@@ -481,6 +532,10 @@ final class GroupWorld {
         GroupRules.Decisions decisions = rules.decisions();
         for (GroupServer server : decisions.probes()) {
             note("suspect " + server);
+        }
+        for (GroupServer server : decisions.shortProbes()) {
+            note("asks in a hurry " + server);
+            require(server != rules.writable(), "the server that takes writes is asked as the one before");
         }
         for (long number : decisions.closeWatches()) {
             lines.removeIf(line -> line.check == number);
@@ -619,11 +674,17 @@ final class GroupWorld {
             GroupCall call = entry.getKey();
             require(call.given() != null, "a call was given nothing");
             require(rules.alone() || now - entry.getValue() <= 4 * TIMERS.selectMs(), "a call waits for ever");
+            require(
+                    now < changeEnds.getOrDefault(call, GroupRules.NEVER),
+                    "a call waits longer than a change may take");
             if (call.given() instanceof GroupCall.Chosen chosen && !rules.alone()) {
                 require(!chosen.server().gone(), "a call has a forgotten server");
                 require(chosen.server().state() == GroupServer.State.UP, "a call has a server that is not up");
                 require(rules.state() != GroupRules.GroupState.SPLIT, "a call has a server in a split group");
                 require(chosen.address().equals(chosen.server().address()), "a call goes to an address of before");
+                require(
+                        now >= call.heldUntil || !call.held.contains(chosen.server()),
+                        "a call has a server that pauses for it");
             }
         }
         require(rules.nextDue() > now, "a timer is due and nobody acts on it");

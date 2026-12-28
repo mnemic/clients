@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
 /** Plays a trace of the kit's {@code group-rules.json} to the rules and compares what they hold after each step. */
@@ -139,13 +140,8 @@ final class GroupTraces {
             choose(at, Kit.object(step, "choose"));
         } else if (step.containsKey("left")) {
             rules.left(at, calls.get(Kit.integer(Kit.object(step, "left"), "call")));
-        } else if (step.containsKey("pause")) {
-            Map<String, Object> asked = Kit.object(step, "pause");
-            pause = rules.pauseMs(
-                    at,
-                    Kit.integer(asked, "attempt"),
-                    call(asked),
-                    number(asked, "unit").doubleValue());
+        } else if (step.containsKey("ended")) {
+            pause = ended(at, Kit.object(step, "ended"));
         } else if (step.containsKey("position")) {
             position(at, Kit.object(step, "position"));
         } else if (step.containsKey("close")) {
@@ -191,6 +187,27 @@ final class GroupTraces {
         GroupCall call = call(asked);
         calls.put(Kit.integer(asked, "call"), call);
         rules.choose(at, call, asked.containsKey("goesOnFrom") ? calls.get(Kit.integer(asked, "goesOnFrom")) : null);
+    }
+
+    /** The pause after an attempt, or {@code null} when its work has failed. */
+    private @Nullable Long ended(long at, Map<String, Object> ended) {
+        GroupCall call = calls.get(Kit.integer(ended, "call"));
+        SentAgain.Next next = Stream.of(SentAgain.Next.values())
+                .filter(one -> one.name().equalsIgnoreCase(Kit.string(ended, "next")))
+                .findFirst()
+                .orElseThrow();
+        if (!(call.given() instanceof GroupCall.Chosen chosen)) {
+            throw new AssertionError("call without a connection in " + ended);
+        }
+        long paused = rules.ended(
+                at,
+                call,
+                chosen.server(),
+                next,
+                next == SentAgain.Next.AGAIN,
+                number(ended, "unit").doubleValue(),
+                ended.containsKey("attempts") ? Kit.integer(ended, "attempts") : GroupTimers.ATTEMPTS);
+        return paused == GroupRules.NO_MORE ? null : paused;
     }
 
     private GroupCall call(Map<String, Object> asked) {
@@ -353,6 +370,7 @@ final class GroupTraces {
                         .toList();
             case "ping" -> names(decisions.pings());
             case "probe" -> names(decisions.probes());
+            case "probeShort" -> names(decisions.shortProbes());
             case "close" -> names(decisions.closeIdle());
             case "closeThrough" -> names(decisions.closeThrough());
             case "forget" -> names(decisions.forgotten());

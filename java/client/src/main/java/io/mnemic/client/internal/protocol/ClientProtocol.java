@@ -636,8 +636,10 @@ public final class ClientProtocol {
     private void endSession(Supplier<MnemicException> failure, List<Event> events) {
         notice = failure;
         failAll(events, (request, written) -> failure.get());
-        dropRoutes(events, failure.get());
+        MnemicException reason = failure.get();
+        dropRoutes(events, reason);
         state = State.TERMINATED;
+        end = reason;
         out.reset();
     }
 

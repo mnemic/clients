@@ -13,6 +13,7 @@ import io.mnemic.client.internal.protocol.ServerReport;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,9 @@ import org.jspecify.annotations.Nullable;
  * <p>Not thread-safe: its pool calls it under one lock.
  */
 public final class GroupRules {
+    /** No further attempt. */
+    public static final long NO_MORE = -1;
+
     /** The time that never comes. */
     public static final long NEVER = Long.MAX_VALUE;
 
@@ -87,6 +91,8 @@ public final class GroupRules {
      * @param checks the checks to begin
      * @param pings the servers whose watch sends a Ping
      * @param probes the servers whose connections that await an answer send a Ping at once
+     * @param shortProbes the servers whose watch, and whose connections that await an answer, send a Ping at once and have
+     *     the short time for a sign of life, since another took over from them
      * @param closeIdle the servers whose idle connections close
      * @param closeThrough the servers whose connections that carry work on close
      * @param forgotten the servers the client knows no more: their idle connections close, and leased ones on return
@@ -98,6 +104,7 @@ public final class GroupRules {
             List<Check> checks,
             Set<GroupServer> pings,
             Set<GroupServer> probes,
+            Set<GroupServer> shortProbes,
             Set<GroupServer> closeIdle,
             Set<GroupServer> closeThrough,
             Set<GroupServer> forgotten,
@@ -172,9 +179,16 @@ public final class GroupRules {
     private int learned;
     private long time = Long.MIN_VALUE;
 
+    /** The server that took over the writes last, as a report told it, and its epoch. */
+    private @Nullable GroupServer taker;
+
+    private @Nullable String takerId;
+    private long takerEpoch = -1;
+
     private List<Check> checks = new ArrayList<>();
     private Set<GroupServer> pings = new LinkedHashSet<>();
     private Set<GroupServer> probes = new LinkedHashSet<>();
+    private Set<GroupServer> shortProbes = new LinkedHashSet<>();
     private Set<GroupServer> closeIdle = new LinkedHashSet<>();
     private Set<GroupServer> closeThrough = new LinkedHashSet<>();
     private Set<GroupServer> forgotten = new LinkedHashSet<>();
@@ -201,10 +215,20 @@ public final class GroupRules {
     /** What to do about the events since the last call, which leaves nothing to do. */
     public Decisions decisions() {
         Decisions decisions = new Decisions(
-                checks, pings, probes, closeIdle, closeThrough, forgotten, closeWatches, givenCalls, changed);
+                checks,
+                pings,
+                probes,
+                shortProbes,
+                closeIdle,
+                closeThrough,
+                forgotten,
+                closeWatches,
+                givenCalls,
+                changed);
         checks = new ArrayList<>();
         pings = new LinkedHashSet<>();
         probes = new LinkedHashSet<>();
+        shortProbes = new LinkedHashSet<>();
         closeIdle = new LinkedHashSet<>();
         closeThrough = new LinkedHashSet<>();
         forgotten = new LinkedHashSet<>();
@@ -228,7 +252,7 @@ public final class GroupRules {
         }
         if (!alone()) {
             for (GroupCall call : calls) {
-                due = Math.min(due, call.pausing ? Math.min(call.deadline, call.notBefore) : call.deadline);
+                due = Math.min(due, call.pausing ? Math.min(call.deadline, call.resumes) : call.deadline);
             }
         }
         return due;
@@ -389,6 +413,9 @@ public final class GroupRules {
             }
         }
         settle(now);
+        if (server != null) {
+            askTheOneBefore(server);
+        }
         return server;
     }
 
@@ -472,7 +499,8 @@ public final class GroupRules {
     /**
      * A call asks for a server.
      *
-     * @param before the call's attempt before, of which nothing was written, whose time to choose a server it shares
+     * @param before the call's attempt before, which {@link #ended} told of, or {@code null} for its first; the same call when
+     *     it asks once more
      */
     public void choose(long now, GroupCall call, @Nullable GroupCall before) {
         started = true;
@@ -481,11 +509,16 @@ public final class GroupRules {
             give(call, new Failed(Reason.CLOSED, null));
             return;
         }
-        call.deadline = before == null ? now + timers.selectMs() : before.deadline;
-        if (before != null) {
-            call.startedAgain = before.startedAgain;
-            call.busy = before.busy;
-            call.busyStep = before.busyStep;
+        if (before != null && !before.equals(call)) {
+            call.goOnFrom(before);
+        }
+        call.given = null;
+        if (call.changeEnds != NEVER) {
+            // A server that loses the right to take writes does not start the time for a change again.
+            call.deadline = call.changeEnds;
+            call.startedAgain = true;
+        } else if (!call.sharesTime && !call.equals(before)) {
+            call.deadline = now + timers.selectMs();
         }
         calls.add(call);
         settle(now);
@@ -498,21 +531,76 @@ public final class GroupRules {
     }
 
     /**
-     * How long work pauses before its next attempt.
+     * An attempt that had its connection ended, and its work goes on or has failed. Another attempt goes on from the call by
+     * {@link #choose}: after {@link SentAgain.Next#AGAIN} when the pause is over, and otherwise at once, since the pause
+     * then holds for the servers the call failed on, and another one that fits is not to be slept through.
      *
-     * @param attempt the attempt that ended, from 1
-     * @param next the next attempt, not yet asking
+     * @param server the server of the attempt
+     * @param next what follows by the table
+     * @param keeps whether the call did not fail on that server
      * @param unit a number drawn from 0 up to 1
+     * @param attempts how many attempts that end in a conflict the application allows
+     * @return the pause in milliseconds, or {@link #NO_MORE} when the work fails with what ended the attempt
      */
-    public long pauseMs(long now, int attempt, GroupCall next, double unit) {
+    public long ended(
+            long now,
+            GroupCall call,
+            GroupServer server,
+            SentAgain.Next next,
+            boolean keeps,
+            double unit,
+            int attempts) {
         advance(now);
-        if (attempt == 1 && !alone()) {
-            GroupServer fits = pick(next);
-            if (fits != null && !next.failedOn.contains(fits)) {
-                return 0;
-            }
+        call.goesOn = true;
+        call.held = Set.of();
+        if (!keeps) {
+            call.failedOn.add(server);
         }
-        return GroupTimers.pauseMs(attempt, unit);
+        return switch (next) {
+            case AGAIN -> {
+                if (call.counted + 1 >= attempts) {
+                    yield NO_MORE;
+                }
+                call.counted++;
+                call.changes = 0;
+                call.changeEnds = NEVER;
+                call.unwritten = 0;
+                call.sharesTime = false;
+                yield GroupTimers.pauseMs(call.counted, unit);
+            }
+            case CHANGED -> {
+                if (attempts == 1 || call.changeEnds <= now) {
+                    yield NO_MORE;
+                }
+                if (call.changeEnds == NEVER) {
+                    call.changeEnds = now + timers.selectMs();
+                }
+                call.changes++;
+                call.unwritten = 0;
+                call.sharesTime = false;
+                yield hold(now, call, server, GroupTimers.pauseMs(call.changes, unit));
+            }
+            case UNCOUNTED -> {
+                // The connection may only have been idle for too long. A server that ends each session gets a pause.
+                long pause = call.unwritten == 0 ? 0 : GroupTimers.pauseMs(call.unwritten, unit);
+                call.unwritten++;
+                call.sharesTime = true;
+                yield hold(now, call, server, pause);
+            }
+            case ON_WRITABLE -> {
+                call.unwritten = 0;
+                call.sharesTime = false;
+                yield 0;
+            }
+            default -> NO_MORE;
+        };
+    }
+
+    private static long hold(long now, GroupCall call, GroupServer server, long pause) {
+        call.held = new HashSet<>(call.failedOn);
+        call.held.add(server);
+        call.heldUntil = now + pause;
+        return pause;
     }
 
     /**
@@ -1115,6 +1203,30 @@ public final class GroupRules {
         }
     }
 
+    /**
+     * When another server takes writes in a higher epoch, the one that took them before is asked at once whether it still
+     * answers, once for each that took over, and not when it said so itself.
+     */
+    private void askTheOneBefore(GroupServer teller) {
+        String next = writable == null ? named(newest()) : writable.id;
+        if (next == null) {
+            return;
+        }
+        GroupServer before = taker;
+        boolean another = !next.equals(takerId);
+        if (another
+                && before != null
+                && epoch > takerEpoch
+                && !before.equals(teller)
+                && (before.state == State.UP || before.state == State.SUSPECT)) {
+            shortProbes.add(before);
+        }
+        GroupServer known = byId(next);
+        taker = known == null && !another ? before : known;
+        takerId = next;
+        takerEpoch = epoch;
+    }
+
     /** Goes on from a lower epoch, or an older list, that alone was heard for two heartbeats. */
     private void startAgain(long now) {
         if (options.direct()) {
@@ -1212,10 +1324,8 @@ public final class GroupRules {
             }
             boolean paused = call.pausing;
             Given next = next(call);
-            call.pausing = next instanceof Chosen chosen
-                    && !chosen.through()
-                    && call.busyOn.contains(chosen.server())
-                    && now < call.notBefore;
+            call.resumes = next instanceof Chosen chosen && !alone() ? resumes(call, chosen.server()) : Long.MIN_VALUE;
+            call.pausing = now < call.resumes;
             if (call.pausing) {
                 give(call, GroupCall.WAIT);
             } else if (next != null) {
@@ -1224,6 +1334,13 @@ public final class GroupRules {
                 wait(now, call);
             }
         }
+    }
+
+    /** When the pauses of a call that hold for a server are over. */
+    private static long resumes(GroupCall call, GroupServer server) {
+        return Math.max(
+                call.busyOn.contains(server) ? call.notBefore : Long.MIN_VALUE,
+                call.held.contains(server) ? call.heldUntil : Long.MIN_VALUE);
     }
 
     /** The call begins to wait, and the first one that does has every server that is down checked now. */
@@ -1317,6 +1434,9 @@ public final class GroupRules {
         }
         if (call.given instanceof Chosen) {
             return new Failed(Reason.OPENING, null);
+        }
+        if (call.goesOn && pick(call) != null) {
+            return new Failed(Reason.LAST, null);
         }
         if (servers.stream().anyMatch(server -> server.state == State.UP)) {
             return new Failed(call.reads == null ? Reason.NO_WRITABLE_SERVER : Reason.NO_READABLE_SERVER, null);
@@ -1472,6 +1592,17 @@ public final class GroupRules {
 
     /** The server the newest report of the highest epoch names as taking writes. */
     private @Nullable GroupServer named() {
+        String id = named(newest());
+        return id == null ? null : byId(id);
+    }
+
+    private static @Nullable String named(@Nullable ServerReport report) {
+        ServerReport.Server named = report == null ? null : report.named();
+        return named == null ? null : named.id();
+    }
+
+    /** The newest report of the highest epoch, or {@code null}. */
+    private @Nullable ServerReport newest() {
         GroupServer newest = null;
         for (GroupServer server : servers) {
             if (server.report != null
@@ -1480,9 +1611,7 @@ public final class GroupRules {
                 newest = server;
             }
         }
-        ServerReport.Server named =
-                newest == null ? null : Objects.requireNonNull(newest.report).named();
-        return named == null ? null : byId(named.id());
+        return newest == null ? null : newest.report;
     }
 
     /** Draws two of the fastest servers and takes the one with fewer connections in use. */

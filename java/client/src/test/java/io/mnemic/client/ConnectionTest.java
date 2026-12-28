@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
@@ -367,6 +368,24 @@ class ConnectionTest {
                 assertTrue(((WireConnection) connection).probe(Duration.ofMillis(500), clock) >= 0);
                 assertTrue(connection.isOpen());
             }
+        }
+    }
+
+    /** The time of a Ping that already waits becomes the shorter one from now on, and no second Ping is sent. */
+    @Test
+    void aPingThatWaitsCanBeGivenLessTime() throws Exception {
+        try (FakeServer server = new FakeServer((session, opcode, body) -> {});
+                Connection connection = Mnemic.connect(server.url("kit"))) {
+            server.answerPings = false;
+            WireConnection wire = (WireConnection) connection;
+            assertFalse(wire.hurry(Duration.ofMillis(100)), "nothing waits yet");
+            long began = System.nanoTime();
+            CompletableFuture<Long> probe = CompletableFuture.supplyAsync(() -> wire.probe(Duration.ofMinutes(1)));
+            server.next(Frames.PING);
+            assertTrue(wire.hurry(Duration.ofMillis(100)));
+            assertEquals(-1, probe.get(20, TimeUnit.SECONDS));
+            assertTrue(System.nanoTime() - began >= TimeUnit.MILLISECONDS.toNanos(100));
+            assertEquals(List.of(), server.readSoFar(Frames.PING), "no second Ping");
         }
     }
 

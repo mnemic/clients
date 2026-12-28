@@ -450,7 +450,8 @@ class SessionFeaturesTest {
     }
 
     @Test
-    void aStatementTheSessionsEndFailedIsNeverOfUnknownOutcomeNorAreRowsAlreadyWithTheirCaller() throws Exception {
+    void aStatementTheSessionsEndFailedIsNeverOfUnknownOutcomeAndRowsThatBreakOffAreHoweverTheyAreRead()
+            throws Exception {
         FakeEngine ends = new FakeEngine();
         ends.script = SessionFeaturesTest::endSession;
         try (FakeServer server = new FakeServer(ends);
@@ -466,7 +467,11 @@ class SessionFeaturesTest {
         try (FakeServer server = new FakeServer(cut)) {
             try (Connection connection = Mnemic.connect(server.url("kit"), asking());
                     Rows rows = connection.query("FROM [A].[B]")) {
-                assertThrows(ConnectionException.class, () -> rows.toList());
+                UUID named = server.next(Frames.EXECUTE_MQL).txId();
+                TransactionOutcomeUnknownException cutOff =
+                        assertThrows(TransactionOutcomeUnknownException.class, () -> rows.toList());
+                assertEquals(named, cutOff.transactionId());
+                assertInstanceOf(ConnectionException.class, cutOff.getCause());
             }
             try (Connection connection = Mnemic.connect(server.url("kit"), asking())) {
                 assertThrows(TransactionOutcomeUnknownException.class, () -> connection.execute("FROM [A].[B]"));

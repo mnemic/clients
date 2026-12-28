@@ -26,6 +26,14 @@ public interface Instrumentation {
      */
     PoolInstruments startPool(PoolInfo pool);
 
+    /**
+     * A pool was created; what observes the choice of a server for each of its calls. Only a pool that follows several
+     * servers reports anything to it. By default nothing observes that.
+     */
+    default @Nullable ServerGroupInstruments startServerGroup() {
+        return null;
+    }
+
     /** An operation in progress. */
     interface Operation {
         /**
@@ -109,5 +117,28 @@ public interface Instrumentation {
         /** The pool closed; its instruments observe nothing more. */
         @Override
         void close();
+    }
+
+    /**
+     * What a pool that follows several servers tells of its calls. No server is named, since a group's servers come and go.
+     * It is called on the threads of the calls and of the pool, several at a time.
+     */
+    interface ServerGroupInstruments {
+        /**
+         * An attempt of a call waited this long until a server fitted it, without opening the connection.
+         *
+         * @param read whether the call is a declared read
+         * @param found whether a server fitted in time
+         */
+        void serverWaited(Duration time, boolean read, boolean found);
+
+        /** A call went on at another server than its attempt before. */
+        void callMoved();
+
+        /** The pool saw another server take over the writes. */
+        void writableServerChanged();
+
+        /** A call failed without anybody knowing whether its work took effect. */
+        void outcomeUnknown();
     }
 }

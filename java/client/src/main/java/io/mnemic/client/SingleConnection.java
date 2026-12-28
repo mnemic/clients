@@ -7,7 +7,6 @@ import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.internal.protocol.ServerReport;
 import io.mnemic.client.internal.transport.ConnectionUrl;
 import java.time.Duration;
-import java.util.Set;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import org.jspecify.annotations.Nullable;
 
@@ -65,9 +64,7 @@ final class SingleConnection {
         try {
             @Nullable Reads reads = settings.reads() == Reads.WRITABLE ? null : settings.reads();
             return connections.keep(connections.take(
-                    connections.caller(reads, settings.stalenessMs(), null, Set.of()),
-                    null,
-                    ServerConnections.Limits.NONE));
+                    connections.caller(reads, settings.stalenessMs(), null), null, ServerConnections.Limits.NONE));
         } finally {
             connections.close(Duration.ZERO);
             scheduler.shutdownNow();

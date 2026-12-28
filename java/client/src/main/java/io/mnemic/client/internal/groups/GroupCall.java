@@ -58,6 +58,8 @@ public class GroupCall {
         CERTIFICATE,
         /** The position to read after is of another group or database, or the server has no group. */
         AFTER,
+        /** A server fits, and the time ended in the pause after the last attempt, whose failure is the call's. */
+        LAST,
         /** The pool is closed. */
         CLOSED
     }
@@ -109,8 +111,34 @@ public class GroupCall {
     long busyStep;
     long notBefore = Long.MIN_VALUE;
 
-    /** Whether it waits for that moment only, and for no server. */
+    /** Whether it waits for a pause to end only, and for no server, and when that is. */
     boolean pausing;
+
+    long resumes;
+
+    // What the attempts before this one left, and with GroupRules.ended this one too
+
+    /** The attempts that ended in a conflict or for a lack of resources. */
+    int counted;
+
+    /** The attempts in a row whose server changed or went away, and when their time is over, while there is such a row. */
+    int changes;
+
+    long changeEnds = GroupRules.NEVER;
+
+    /** The attempts in a row of which nothing was written. */
+    int unwritten;
+
+    /** Whether nothing of the last attempt was written, so that the next shares its time to choose a server. */
+    boolean sharesTime;
+
+    /** The servers that are not asked before the pause after the last attempt is over, and when that is. */
+    Set<GroupServer> held = Set.of();
+
+    long heldUntil;
+
+    /** Whether there was an attempt before. */
+    boolean goesOn;
 
     @Nullable
     Given given;
@@ -122,7 +150,7 @@ public class GroupCall {
      * @param stalenessMs the age a declared read allows, 0 for current data
      * @param after the position a declared read shows the writes up to
      * @param database the call's database
-     * @param failedOn the servers the call's earlier attempts failed on
+     * @param failedOn servers the call goes to last, beside those its attempts failed on
      * @param first a number drawn from 0 up to 1
      * @param second another
      */
@@ -141,6 +169,35 @@ public class GroupCall {
         this.failedOn = new HashSet<>(failedOn);
         this.first = first;
         this.second = second;
+    }
+
+    /** Takes over what the attempts up to this one left. */
+    void goOnFrom(GroupCall before) {
+        failedOn.addAll(before.failedOn);
+        counted = before.counted;
+        changes = before.changes;
+        changeEnds = before.changeEnds;
+        unwritten = before.unwritten;
+        sharesTime = before.sharesTime;
+        held = before.held;
+        heldUntil = before.heldUntil;
+        goesOn = before.goesOn;
+        if (sharesTime) {
+            deadline = before.deadline;
+            startedAgain = before.startedAgain;
+            busy = before.busy;
+            busyStep = before.busyStep;
+        }
+    }
+
+    /** How many attempts were counted, those that ended in a conflict or for a lack of resources. */
+    public int counted() {
+        return counted;
+    }
+
+    /** Whether the call is a declared read. */
+    public boolean declaresRead() {
+        return reads != null;
     }
 
     /** What the call was given last. */

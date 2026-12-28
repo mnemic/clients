@@ -115,7 +115,7 @@ public interface Connection extends AutoCloseable {
      * the session under it, caught by the work or not, decides, and otherwise what the work threw or the
      * {@code COMMIT}'s failure, and a transaction one of whose statements failed is rolled back rather than committed.
      * A statement refused because the session had already ended decides only when the work throws that refusal. A
-     * {@code COMMIT} whose outcome is unknown, and a written {@code ROLLBACK} that failed, are never retried. On a
+     * {@code COMMIT} whose outcome is unknown, and a {@code ROLLBACK} the server refused, are never retried. On a
      * connection every attempt shares its session, so a connection that ended fails the function where a pool's
      * function runs the work again on a new connection: after the end of the session before {@code COMMIT} was
      * written, and after a retryable error the connection ended behind.

@@ -7,6 +7,7 @@ import io.mnemic.client.internal.groups.GroupRules;
 import io.mnemic.client.internal.groups.GroupServer;
 import io.mnemic.client.internal.groups.GroupTimers;
 import io.mnemic.client.internal.groups.Position;
+import io.mnemic.client.internal.groups.SentAgain;
 import io.mnemic.client.internal.protocol.Address;
 import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Frames;
@@ -147,27 +148,28 @@ final class ServerConnections {
         /** Since when every connection of the pool it waits at is leased; 0 while one may come otherwise. */
         private long fullSince;
 
-        /** The attempts in a row of which nothing was written, since the connection they got had ended. */
-        int unwritten;
+        /** The server given last and since when, by {@link System#nanoTime()}; 0 while none is. */
+        private @Nullable GroupServer chosen;
 
-        /** Until when it waits before it takes another connection, as {@link System#nanoTime()}; 0 for no pause. */
-        private long restsUntil;
+        private long chosenAt;
+
+        /** The server of this attempt, or of the one before while this one has no connection. */
+        private @Nullable GroupServer server;
+
+        /** What ended this attempt, or the one before while this one has no connection. */
+        @Nullable
+        RuntimeException ended;
 
         private @Nullable RuntimeException lastFailure;
 
         private Caller(
-                Condition changed,
-                @Nullable Reads reads,
-                long stalenessMs,
-                @Nullable Position after,
-                String database,
-                Set<GroupServer> failedOn) {
+                Condition changed, @Nullable Reads reads, long stalenessMs, @Nullable Position after, String database) {
             super(
                     reads,
                     stalenessMs,
                     after,
                     database,
-                    failedOn,
+                    Set.of(),
                     ThreadLocalRandom.current().nextDouble(),
                     ThreadLocalRandom.current().nextDouble());
             this.changed = changed;
@@ -222,6 +224,9 @@ final class ServerConnections {
         final ArrayDeque<Member> idle = new ArrayDeque<>();
         final ArrayDeque<Caller> waiters = new ArrayDeque<>();
 
+        /** What is being opened and was not ended by the pool. */
+        final Set<Opening> openings = new LinkedHashSet<>();
+
         /** The connections held and being opened. */
         int open;
 
@@ -252,6 +257,9 @@ final class ServerConnections {
 
         @Nullable
         Caller owner;
+
+        /** What opens it, unless a caller's own thread does. */
+        private @Nullable Thread thread;
 
         Opening(ServerPool pool, GroupRules.Link link, @Nullable String fingerprint, Caller owner) {
             this.pool = pool;
@@ -334,8 +342,16 @@ final class ServerConnections {
             note(answered);
         }
 
+        /** Asks at once, with the short time for a sign of life; a Ping that waits already has that time from now on. */
+        private void probeShort() {
+            Duration time = Duration.ofMillis(timers.shortPongMs());
+            if (!connection.hurry(time)) {
+                probe(time);
+            }
+        }
+
         /** Asks a connection that awaits an answer whether its server is still there, and closes it when not. */
-        private void probe() {
+        private void probe(Duration time) {
             if (!probed.compareAndSet(false, true)) {
                 return;
             }
@@ -343,10 +359,10 @@ final class ServerConnections {
                 try {
                     // Closing the pool interrupts the probe, and says nothing of the server.
                     if (connection.answering()
-                            && connection.probe(Duration.ofMillis(timers.pongMs())) < 0
+                            && connection.probe(time) < 0
                             && !Thread.currentThread().isInterrupted()) {
-                        connection.giveUp(new TimeoutException("The server sent nothing for " + timers.pongMs()
-                                + " ms while an answer was due, neither a Pong nor anything else."));
+                        connection.giveUp(new TimeoutException("The server sent nothing in the time for a sign of life"
+                                + " while an answer was due, neither a Pong nor anything else."));
                     }
                 } finally {
                     probed.set(false);
@@ -454,14 +470,23 @@ final class ServerConnections {
             // A watch runs no statement.
         }
 
+        /** Asks at once, with the short time for a sign of life, as {@link Member#probeShort}. Called under the lock. */
+        void pingShort() {
+            Duration time = Duration.ofMillis(timers.shortPongMs());
+            WireConnection pinged = connection;
+            if (pinged != null && !pinged.hurry(time)) {
+                ping(time);
+            }
+        }
+
         /** Measures a round trip; without an answer the watch ends. Called under the lock. */
-        void ping() {
+        void ping(Duration time) {
             WireConnection pinged = connection;
             if (pinged == null) {
                 return;
             }
             background("mnemic-ping-", check.address(), () -> {
-                long nanos = pinged.probe(Duration.ofMillis(timers.pongMs()));
+                long nanos = pinged.probe(time);
                 if (nanos >= 0) {
                     tell(now -> {
                         if (!stopped) {
@@ -470,9 +495,7 @@ final class ServerConnections {
                         return null;
                     });
                 } else if (pinged.isOpen()) {
-                    failed(
-                            Failure.PING,
-                            new TimeoutException("The server answered no Ping within " + timers.pongMs() + " ms."));
+                    failed(Failure.PING, new TimeoutException("The server answered no Ping in time."));
                     pinged.close();
                 }
             });
@@ -503,6 +526,12 @@ final class ServerConnections {
 
     /** What observes the connections to each address, by its key; the first address's begins with the pool. */
     private final Map<String, Instrumentation.PoolInstruments> instruments = new ConcurrentHashMap<>();
+
+    /** What observes the choice of servers. */
+    private final Instrumentation.@Nullable ServerGroupInstruments choices;
+
+    /** The id of the server that took writes last. */
+    private @Nullable String writableId;
 
     /** What ends early when the pool closes: the pauses between two attempts. */
     private final Map<Object, Runnable> onClose = new HashMap<>();
@@ -559,6 +588,7 @@ final class ServerConnections {
                 timers,
                 () -> 0.5 + ThreadLocalRandom.current().nextDouble() / 2));
         this.instrumentation = instrumentation;
+        this.choices = instrumentation == null ? null : instrumentation.startServerGroup();
         instruments(url.address());
     }
 
@@ -681,9 +711,16 @@ final class ServerConnections {
         }
     }
 
-    /** Whether another server than those an attempt failed on fits it now, so that it need not pause. */
-    boolean anotherFits(GroupCall next) {
-        return tell(now -> rules.pauseMs(now, 1, next, 1) == 0);
+    /** Tells the rules that an attempt ended: the pause after it, or {@link GroupRules#NO_MORE}. */
+    long ended(Caller call, Member member, SentAgain.Next next, boolean keeps, int attempts) {
+        return tell(now -> rules.ended(
+                now,
+                call,
+                member.server(),
+                next,
+                keeps,
+                ThreadLocalRandom.current().nextDouble(),
+                attempts));
     }
 
     /** What a question about a lost {@code COMMIT} told of the position of its writes, {@code null} for nothing. */
@@ -692,8 +729,8 @@ final class ServerConnections {
     }
 
     /** A caller for an attempt of a declared read, or of any other work. */
-    Caller caller(@Nullable Reads reads, long stalenessMs, @Nullable Position after, Set<GroupServer> failedOn) {
-        return new Caller(lock.newCondition(), reads, stalenessMs, after, url.boundDatabase(), failedOn);
+    Caller caller(@Nullable Reads reads, long stalenessMs, @Nullable Position after) {
+        return new Caller(lock.newCondition(), reads, stalenessMs, after, url.boundDatabase());
     }
 
     /** The group the pool's servers told of, or {@code null}. */
@@ -712,7 +749,7 @@ final class ServerConnections {
     /**
      * Leases a connection to a server that fits the caller, waiting for one as long as the rules say.
      *
-     * @param before the attempt before, of which nothing was written, whose time to choose a server it shares
+     * @param before the attempt before, of which {@link #ended} told, or {@code null} for the first
      */
     Member take(Caller call, @Nullable Caller before, Limits limits) {
         long started = System.nanoTime();
@@ -720,9 +757,9 @@ final class ServerConnections {
         Runnable detach = cancel == null ? () -> {} : cancel.attach(() -> wake(call));
         try {
             if (before != null) {
-                call.unwritten = before.unwritten;
+                call.ended = before.ended;
+                call.server = before.server;
             }
-            rest(call);
             ask(call, before);
             while (true) {
                 Member member = await(call, started, limits);
@@ -736,9 +773,14 @@ final class ServerConnections {
                     if (!usable(member)) {
                         discard(member);
                         if (fresh) {
-                            // A connection that was idle for a while says nothing about the next one.
-                            call.unwritten++;
-                            rest(call);
+                            // One that was idle for a while says nothing about the next one. A server that ends each
+                            // session as it begins gets a pause.
+                            call.ended = new ConnectionException(
+                                    "The connection ended before anything was sent on it.",
+                                    RequestOutcome.NOT_SENT,
+                                    member.connection.endedBy());
+                            call.server = member.server();
+                            ended(call, member, SentAgain.Next.UNCOUNTED, false, GroupTimers.ATTEMPTS);
                         }
                         ask(call, call);
                         continue;
@@ -748,21 +790,53 @@ final class ServerConnections {
                 if (observed != null) {
                     observed.acquireWaited(Duration.ofNanos(System.nanoTime() - started));
                 }
+                chose(call, member.server(), started);
                 return member;
             }
+        } catch (NoServerException none) {
+            if (choices != null) {
+                choices.serverWaited(none.waited(), call.declaresRead(), false);
+            }
+            throw none;
         } finally {
             detach.run();
             leave(call);
         }
     }
 
-    /** From the second attempt in a row of which nothing was written, a server that ends each session gets a pause. */
-    private void rest(Caller call) {
-        call.restsUntil = call.unwritten < 2
-                ? 0
-                : System.nanoTime()
-                        + TimeUnit.MILLISECONDS.toNanos(GroupTimers.pauseMs(
-                                call.unwritten - 1, ThreadLocalRandom.current().nextDouble()));
+    /** Tells of the server a call got, once one was chosen among several. */
+    private void chose(Caller call, GroupServer server, long started) {
+        if (choices != null && call.chosenAt != 0) {
+            choices.serverWaited(Duration.ofNanos(call.chosenAt - started), call.declaresRead(), true);
+            if (call.server != null && !call.server.equals(server)) {
+                choices.callMoved();
+            }
+        }
+        call.server = server;
+    }
+
+    /** A call of the pool that follows several servers failed with an unknown outcome. */
+    void outcomeUnknown() {
+        if (choices != null && following) {
+            choices.outcomeUnknown();
+        }
+    }
+
+    /** Tells of another server that took over the writes, on a thread of its own. Called under the lock. */
+    private void noteWritable() {
+        GroupServer writable = rules.writable();
+        String id = writable == null ? null : writable.id();
+        if (choices == null || id == null || id.equals(writableId)) {
+            return;
+        }
+        if (writableId != null) {
+            try {
+                scheduler.execute(choices::writableServerChanged);
+            } catch (RejectedExecutionException closing) {
+                // A pool that closes tells nothing any more.
+            }
+        }
+        writableId = id;
     }
 
     private void ask(Caller call, @Nullable Caller before) {
@@ -813,10 +887,14 @@ final class ServerConnections {
                     throw failure(call, failed, started);
                 }
                 boolean alone = rules.alone();
-                if (call.restsUntil != 0 && (alone || call.restsUntil - System.nanoTime() <= 0)) {
-                    call.restsUntil = 0;
+                if (alone || !(given instanceof GroupCall.Chosen)) {
+                    call.chosenAt = 0;
                 }
-                if (given instanceof GroupCall.Chosen chosen && call.restsUntil == 0) {
+                if (given instanceof GroupCall.Chosen chosen) {
+                    if (!alone && (call.chosenAt == 0 || !chosen.server().equals(call.chosen))) {
+                        call.chosen = chosen.server();
+                        call.chosenAt = System.nanoTime();
+                    }
                     ServerPool pool = poolOf(chosen.server());
                     if (call.queued != null && (call.queued != pool || call.through != chosen.through())) {
                         unqueue(call);
@@ -870,9 +948,6 @@ final class ServerConnections {
         if (limits.timeout() != null) {
             left = Math.min(left, Math.max(1, limits.deadline() - System.nanoTime()));
         }
-        if (call.restsUntil != 0) {
-            left = Math.min(left, Math.max(1, call.restsUntil - System.nanoTime()));
-        }
         waiting.add(call);
         try {
             if (left == Long.MAX_VALUE) {
@@ -918,7 +993,12 @@ final class ServerConnections {
                                 + " this pool, or its server belongs to no group; nothing was sent.");
             case NO_WRITABLE_SERVER, NO_READABLE_SERVER, NO_SERVER_ANSWERED, SERVERS_NOT_ONE_GROUP ->
                 new NoServerException(
-                        failed.why().name(), Duration.ofNanos(System.nanoTime() - started), view(), !call.sentBefore);
+                        failed.why().name(),
+                        Duration.ofNanos(System.nanoTime() - started),
+                        view(),
+                        !call.sentBefore,
+                        call.ended);
+            case LAST -> Objects.requireNonNull(call.ended);
             default -> {
                 Throwable known = cause == null ? call.lastFailure : cause;
                 if (known instanceof MnemicException failure) {
@@ -977,6 +1057,7 @@ final class ServerConnections {
         boolean through = call.given() instanceof GroupCall.Chosen chosen && chosen.through();
         GroupRules.Link link = new GroupRules.Link(pool.server, pool.server.address(), 0, through);
         Opening opening = new Opening(pool, link, rules.trusts(pool.server), call);
+        pool.openings.add(opening);
         call.opening = opening;
         return opening;
     }
@@ -1006,6 +1087,10 @@ final class ServerConnections {
         lock.lock();
         try {
             ServerPool pool = opening.pool;
+            if (!pool.openings.remove(opening)) {
+                ends = true;
+                return null;
+            }
             pool.opening--;
             disown(opening);
             GroupServer server = null;
@@ -1062,6 +1147,9 @@ final class ServerConnections {
     private void notOpened(Opening opening, RuntimeException failure, boolean tell) {
         tell(now -> {
             ServerPool pool = opening.pool;
+            if (!pool.openings.remove(opening)) {
+                return null;
+            }
             pool.open--;
             pool.opening--;
             Caller owner = opening.owner;
@@ -1069,6 +1157,7 @@ final class ServerConnections {
             if (tell && !closed) {
                 if (owner != null) {
                     owner.lastFailure = failure;
+                    owner.chosenAt = 0;
                 }
                 rules.failed(now, opening.link, kind(failure), owner != null && owner.asking ? owner : null, failure);
                 decide();
@@ -1077,6 +1166,23 @@ final class ServerConnections {
             returned.signalAll();
             return null;
         });
+    }
+
+    /**
+     * Ends the openings at a server that stopped fitting. How they end says nothing any more about the server, which may be
+     * well again by then, nor about the callers that waited for them. Called under the lock.
+     */
+    private void endOpenings(ServerPool pool) {
+        for (Opening opening : pool.openings) {
+            pool.open--;
+            pool.opening--;
+            disown(opening);
+            if (opening.thread != null && opening.thread != Thread.currentThread()) {
+                opening.thread.interrupt();
+            }
+        }
+        pool.openings.clear();
+        returned.signalAll();
     }
 
     private static void disown(Opening opening) {
@@ -1149,7 +1255,7 @@ final class ServerConnections {
             pool.open++;
             pool.opening++;
             Opening opening = opening(pool, next);
-            background("mnemic-opening-", opening.link.address(), () -> openFor(opening));
+            opening.thread = background("mnemic-opening-", opening.link.address(), () -> openFor(opening));
         }
     }
 
@@ -1460,6 +1566,7 @@ final class ServerConnections {
             pools.forEach(pool -> pool.members.forEach(member -> member.connection.followServers()));
         }
         following = follows;
+        noteWritable();
         for (GroupRules.Check check : decisions.checks()) {
             Watch watch = new Watch(check);
             watches.put(check.number(), watch);
@@ -1471,15 +1578,23 @@ final class ServerConnections {
                 watch.stop();
             }
         }
+        Duration time = Duration.ofMillis(timers.pongMs());
         for (GroupServer server : decisions.pings()) {
-            for (Watch watch : watches.values()) {
-                if (watch.server == server) {
-                    watch.ping();
-                }
-            }
-            probe(server);
+            watchesOf(server).forEach(watch -> watch.ping(time));
+            leasedAt(server).forEach(member -> member.probe(time));
         }
-        decisions.probes().forEach(this::probe);
+        for (GroupServer server : decisions.probes()) {
+            leasedAt(server).forEach(member -> member.probe(time));
+        }
+        for (GroupServer server : decisions.shortProbes()) {
+            watchesOf(server).forEach(Watch::pingShort);
+            leasedAt(server).forEach(Member::probeShort);
+        }
+        if (!rules.alone()) {
+            pools.stream()
+                    .filter(pool -> !pool.openings.isEmpty() && pool.server.state() != GroupServer.State.UP)
+                    .forEach(this::endOpenings);
+        }
         decisions.closeIdle().forEach(server -> closeIdle(server, false));
         decisions.forgotten().forEach(server -> closeIdle(server, false));
         decisions.closeThrough().forEach(server -> closeIdle(server, true));
@@ -1492,14 +1607,16 @@ final class ServerConnections {
         schedule();
     }
 
-    private void probe(GroupServer server) {
-        if (server.pool() instanceof ServerPool pool) {
-            for (Member member : pool.members) {
-                if (leased.contains(member)) {
-                    member.probe();
-                }
-            }
-        }
+    private List<Watch> watchesOf(GroupServer server) {
+        return watches.values().stream()
+                .filter(watch -> watch.server.equals(server))
+                .toList();
+    }
+
+    private List<Member> leasedAt(GroupServer server) {
+        return server.pool() instanceof ServerPool pool
+                ? pool.members.stream().filter(leased::contains).toList()
+                : List.of();
     }
 
     private void closeIdle(GroupServer server, boolean onlyThrough) {

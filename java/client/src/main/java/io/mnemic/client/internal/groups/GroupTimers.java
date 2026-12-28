@@ -7,6 +7,7 @@ package io.mnemic.client.internal.groups;
  *
  * @param heartbeatMs between two Pings of a watch, and of a connection that awaits an answer
  * @param pongMs how long a Pong may take
+ * @param shortPongMs how long a Pong may take from a server that another took over from
  * @param checkMs how long a check has until its Connect is written
  * @param signInMs how long the Connect's answer may take then
  * @param checkGapMs at least between the starts of two checks of one server
@@ -21,6 +22,7 @@ package io.mnemic.client.internal.groups;
 public record GroupTimers(
         long heartbeatMs,
         long pongMs,
+        long shortPongMs,
         long checkMs,
         long signInMs,
         long checkGapMs,
@@ -33,7 +35,7 @@ public record GroupTimers(
         long staleFloorMs) {
     /** The timers of the page. */
     public static final GroupTimers STANDARD =
-            new GroupTimers(10_000, 5_000, 5_000, 30_000, 500, 500, 10_000, 10_000, 15_000, 30_000, 15, 2_000);
+            new GroupTimers(10_000, 5_000, 2_000, 5_000, 30_000, 500, 500, 10_000, 10_000, 15_000, 30_000, 15, 2_000);
 
     /** The attempts of one piece of work, the first included. */
     public static final int ATTEMPTS = 5;
@@ -49,6 +51,7 @@ public record GroupTimers(
         return new GroupTimers(
                 heartbeatMs,
                 pongMs,
+                shortPongMs,
                 checkMs,
                 signInMs,
                 checkGapMs,

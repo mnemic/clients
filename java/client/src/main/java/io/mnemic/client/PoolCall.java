@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
-import io.mnemic.client.internal.groups.GroupServer;
+import io.mnemic.client.internal.groups.GroupRules;
 import io.mnemic.client.internal.groups.GroupTimers;
 import io.mnemic.client.internal.groups.Position;
 import io.mnemic.client.internal.groups.SentAgain;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.Frames;
 import java.time.Duration;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
@@ -38,14 +36,9 @@ final class PoolCall {
     private final @Nullable Position after;
     private final ServerConnections.Limits limits;
 
-    /** The servers the attempts before failed on. */
-    private Set<GroupServer> failedOn = Set.of();
-
-    /** The attempt before, when nothing of it was written, whose time to choose a server the next one shares. */
-    private ServerConnections.@Nullable Caller before;
-
+    /** The attempt that runs or ended last, from which the next one goes on. */
     private ServerConnections.@Nullable Caller current;
-    private int attempt = 1;
+
     private boolean sent;
 
     /** Whether the server that takes writes has the last word on a declared read, and the refusal that says so. */
@@ -103,11 +96,11 @@ final class PoolCall {
     /** Leases a connection for the next attempt. */
     Lease lease() {
         ServerConnections.Caller caller =
-                connections.caller(onWritable ? null : reads, stalenessMs, onWritable ? null : after, failedOn);
+                connections.caller(onWritable ? null : reads, stalenessMs, onWritable ? null : after);
         caller.sentBefore = sent;
         ServerConnections.Member member;
         try {
-            member = connections.take(caller, before, limits);
+            member = connections.take(caller, current, limits);
         } catch (NoServerException none) {
             if (refusal != null) {
                 // No server came to have the last word on a read another server refused.
@@ -115,6 +108,11 @@ final class PoolCall {
                 throw refusal;
             }
             throw none;
+        } catch (CancelledException stopped) {
+            if (caller.ended != null) {
+                stopped.addSuppressed(caller.ended);
+            }
+            throw stopped;
         }
         current = caller;
         return Lease.of(pool, member, this);
@@ -127,7 +125,7 @@ final class PoolCall {
 
     /** The bounds of a declared read as they are now, or {@code null} for any other statement. */
     Frames.@Nullable ReadBounds bounds() {
-        return reads == null ? null : connections.bounds(connections.caller(reads, stalenessMs, after, Set.of()));
+        return reads == null ? null : connections.bounds(connections.caller(reads, stalenessMs, after));
     }
 
     /** The options with what is left of the caller's time. */
@@ -148,7 +146,7 @@ final class PoolCall {
     }
 
     /**
-     * Returns when the statement goes on with another attempt, after its pause, and throws its failure when it does not.
+     * Returns when the statement goes on with another attempt, and throws its failure when it does not.
      *
      * @param delivery what became of the request
      */
@@ -158,7 +156,7 @@ final class PoolCall {
         }
         noteEnd(member);
         SentAgain.Attempt ended = attempt(delivery, member);
-        if (ended == null || delivery.cancelled() || Thread.currentThread().isInterrupted()) {
+        if (ended == null || delivery.cancelled()) {
             throw failure;
         }
         follow(SentAgain.after(work, ended), ended, failure, member);
@@ -169,9 +167,7 @@ final class PoolCall {
      * its own, so what ended it before its {@code COMMIT} was written left nothing behind.
      */
     void batchFailed(RuntimeException failure, ServerConnections.Member member) {
-        if (!following()
-                || !(failure instanceof BatchException stopped)
-                || Thread.currentThread().isInterrupted()) {
+        if (!following() || !(failure instanceof BatchException stopped) || stopped.rollbackRefused()) {
             throw failure;
         }
         noteEnd(member);
@@ -228,63 +224,42 @@ final class PoolCall {
 
     private void follow(
             SentAgain.Next next, SentAgain.Attempt ended, RuntimeException failure, ServerConnections.Member member) {
-        switch (next) {
-            case UNCOUNTED -> notWritten(member);
-            case AGAIN -> {
-                if (attempt >= GroupTimers.ATTEMPTS) {
-                    throw failure;
-                }
-                again(
-                        failure,
-                        SentAgain.keepsServer(ended.errorClass()) ? null : member,
-                        GroupTimers.pauseMs(attempt, ThreadLocalRandom.current().nextDouble()));
-            }
-            case ON_WRITABLE -> {
-                refusal = failure;
-                onWritable = true;
-                again(failure, member, 0);
-            }
-            default -> throw failure;
+        if (next == SentAgain.Next.ON_WRITABLE) {
+            refusal = failure;
+            onWritable = true;
         }
-    }
-
-    /** Goes on after an attempt of which nothing was written, which counts as none; the next one pauses as it has to. */
-    void notWritten(ServerConnections.Member member) {
-        before = current;
-        avoid(member);
-        if (current != null) {
-            current.unwritten++;
-        }
+        goOn(next, failure, member, SentAgain.keepsServer(ended.errorClass()), null);
     }
 
     /**
-     * Goes on with the next attempt after a pause, which is left out before the second one when another server that fits is
-     * known.
+     * Returns when the work goes on with another attempt, and throws its failure when it has failed, or the cancellation when
+     * the caller gave up meanwhile. The pause after a conflict is over then; any other is part of the time in which the next
+     * attempt chooses a server.
      *
-     * @param member the connection whose server goes last from now on, or {@code null} when it does not
+     * @param next what follows by the table
+     * @param keeps whether the call did not fail on the connection's server
+     * @param policy the attempts and pauses an application set for conflicts, or {@code null}
      */
-    void again(RuntimeException failure, ServerConnections.@Nullable Member member, long pauseMs) {
-        sent = true;
-        before = null;
-        if (member != null) {
-            avoid(member);
+    void goOn(
+            SentAgain.Next next,
+            RuntimeException failure,
+            ServerConnections.Member member,
+            boolean keeps,
+            @Nullable RetryPolicy policy) {
+        ServerConnections.Caller call = Objects.requireNonNull(current);
+        long pause =
+                connections.ended(call, member, next, keeps, policy == null ? GroupTimers.ATTEMPTS : policy.attempts());
+        if (pause == GroupRules.NO_MORE) {
+            throw failure;
         }
-        boolean elsewhere = attempt == 1
-                && member != null
-                && connections.anotherFits(connections.caller(onWritable ? null : reads, stalenessMs, after, failedOn));
-        attempt++;
-        if (!elsewhere) {
-            pause(pauseMs, failure);
+        if (Thread.currentThread().isInterrupted()) {
+            throw interrupted(null, failure);
         }
-    }
-
-    private void avoid(ServerConnections.Member member) {
-        Set<GroupServer> all = new HashSet<>(failedOn);
-        if (current != null) {
-            all.addAll(current.failedOn());
+        call.ended = failure;
+        sent |= next != SentAgain.Next.UNCOUNTED;
+        if (next == SentAgain.Next.AGAIN) {
+            pause(policy == null ? pause : policy.delay(call.counted()).toMillis(), failure);
         }
-        all.add(member.server());
-        failedOn = all;
     }
 
     /** Waits before the next attempt, unless the caller gives up. */
@@ -301,10 +276,7 @@ final class PoolCall {
             limits.check(sent);
         } catch (InterruptedException interruption) {
             Thread.currentThread().interrupt();
-            CancelledException stopped = new CancelledException(
-                    "The thread was interrupted before the work was sent again.", null, interruption);
-            stopped.addSuppressed(last);
-            throw stopped;
+            throw interrupted(interruption, last);
         } catch (CancelledException stopped) {
             stopped.addSuppressed(last);
             throw stopped;
@@ -312,6 +284,13 @@ final class PoolCall {
             detach.run();
             closed.run();
         }
+    }
+
+    private static CancelledException interrupted(@Nullable InterruptedException interruption, RuntimeException last) {
+        CancelledException stopped = new CancelledException(
+                "The thread was interrupted before the work was sent again.", null, interruption);
+        stopped.addSuppressed(last);
+        return stopped;
     }
 
     // A lost COMMIT
@@ -334,7 +313,7 @@ final class PoolCall {
      * Asks the server that takes writes what became of a transaction whose {@code COMMIT} was not answered, until it knows,
      * the settling time ends or the caller gives up.
      *
-     * @return {@link SentAgain.Next#RETURN} when it committed, {@link SentAgain.Next#AGAIN} when it did not, and
+     * @return {@link SentAgain.Next#RETURN} when it committed, {@link SentAgain.Next#CHANGED} when it did not, and
      *     {@link SentAgain.Next#UNKNOWN}
      */
     SentAgain.Next settle(UUID transaction, Began began) {
@@ -374,8 +353,8 @@ final class PoolCall {
                         return SentAgain.Next.UNKNOWN;
                     }
                 }
-                case AGAIN -> {
-                    return SentAgain.Next.AGAIN;
+                case CHANGED -> {
+                    return SentAgain.Next.CHANGED;
                 }
                 case RETURN -> {
                     connections.settled(answer.position(), answer.askedAt());
@@ -484,7 +463,7 @@ final class PoolCall {
         ServerConnections.Member member;
         long leasedAt = System.nanoTime();
         try {
-            member = connections.take(connections.caller(null, 0, null, Set.of()), null, limits);
+            member = connections.take(connections.caller(null, 0, null), null, limits);
         } catch (ConnectionException unopened) {
             return Answer.none(SentAgain.Next.ASK, unopened);
         }

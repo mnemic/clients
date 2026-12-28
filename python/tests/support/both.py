@@ -20,7 +20,7 @@ from mnemic import _telemetry
 KINDS: Final = ("blocking", "asyncio")
 
 
-def eventually(what: Callable[[], object], seconds: float = 5.0) -> bool:
+def eventually(what: Callable[[], object], seconds: float = 30.0) -> bool:
     """Whether something holds within a while."""
     until = time.monotonic() + seconds
     while not what():

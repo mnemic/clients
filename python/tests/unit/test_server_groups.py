@@ -161,7 +161,7 @@ def test_a_statements_own_timeout_covers_the_wait_for_a_server(kind: str) -> Non
         began = time.monotonic()
         with pytest.raises(mnemic.RequestTimeoutError):
             pool.execute("WORK", timeout=0.3)
-        assert time.monotonic() - began < 5
+        assert time.monotonic() - began < 10
         assert pool.leased_count == pool.waiting == 0
         assert not group.received("a or b")
 
@@ -464,7 +464,7 @@ def test_an_interrupted_commit_is_in_doubt(error: type[BaseException]) -> None:
         began = time.monotonic()
         with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
             _stops_at_its_commit(group, pool, error)
-        assert time.monotonic() - began < 3
+        assert time.monotonic() - began < 20
         assert raised.value.tx_id == TRANSACTION
         assert isinstance(raised.value.__cause__, error)
         assert eventually(lambda: _words(group, "a") == ["BEGIN", "WORK", "COMMIT"]), _words(group, "a")

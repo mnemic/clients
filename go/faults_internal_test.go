@@ -402,6 +402,19 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		"UNKNOWN": ["Cancellation/COMMIT_OUTCOME_UNKNOWN"], "ROWSLOST": ["schema", "row", "(close)"], "ROWSLATE": ["schema", "row", {"waitMs": 200}, "end of rows"]`
 	const closes, silent, plain = `, "COMMIT": ["(close)"]`, `, "COMMIT": []`, `, "COMMIT": ["done, no transaction"]`
 	ctx, writes := context.Background(), RequestOptions{Reads: ReadsWritable}
+	var p *groupPlayer
+	// endedAt is a context that ends once the server has the statement, which is what makes its position unknown.
+	endedAt := func(ctx context.Context, word string) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		go func() {
+			for ; ctx.Err() == nil; time.Sleep(time.Millisecond) {
+				if slices.Contains(p.servers["a"].words(), word) {
+					cancel()
+				}
+			}
+		}()
+		return ctx, cancel
+	}
 	fails := func(_ any, err error) error {
 		if err == nil {
 			return errors.New("it did not fail")
@@ -440,7 +453,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		}, false},
 		"on a lease, lost": {plain, leased(func(lease *Lease) error { return fails(lease.Exec(ctx, "LOST")) }), false},
 		"on a lease, cancelled": {plain, leased(func(lease *Lease) error {
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			ctx, cancel := endedAt(ctx, "SILENT")
 			defer cancel()
 			return fails(lease.Exec(ctx, "SILENT"))
 		}), false},
@@ -478,11 +491,15 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 				return fmt.Errorf("no row: %w", err)
 			}
 			cancel()
-			time.Sleep(20 * time.Millisecond)
+			// The program reads no more of the rows, so nothing but the pool says when it took note of the end.
+			soon(p.T, "the end of the rows", func() bool {
+				bounds := pool.f.bounds(&pool.f.newCall(asked{reads: ReadsNearest, staleness: 30 * time.Second}).Call)
+				return bounds != nil && bounds.MinPosition != 7
+			})
 			return nil
 		}, false},
 		"a function that caught it": {silent, func(pool *Pool) error {
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			ctx, cancel := endedAt(ctx, "COMMIT")
 			defer cancel()
 			return fails(nil, pool.RunTx(context.WithoutCancel(ctx), TxOptions{}, func(tx *Tx) error {
 				_ = fails(tx.Exec(ctx, "COMMIT"))
@@ -490,7 +507,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 			}))
 		}, false},
 		"a function cancelled at its COMMIT": {silent, func(pool *Pool) error {
-			ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			ctx, cancel := endedAt(ctx, "COMMIT")
 			defer cancel()
 			return fails(nil, pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil }))
 		}, false},
@@ -510,7 +527,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 	} {
 		for _, direct := range []string{"", "&direct=true"} {
 			t.Run(name+direct, func(t *testing.T) {
-				p := scripted(t, "{a}/shop?reads=nearest&staleness=30s"+direct, `"a": {`+takesWrites+`, "answers": {`+answers+c.more+`}}`)
+				p = scripted(t, "{a}/shop?reads=nearest&staleness=30s"+direct, `"a": {`+takesWrites+`, "answers": {`+answers+c.more+`}}`)
 				p.frames["Cancellation/COMMIT_OUTCOME_UNKNOWN"] = hex.EncodeToString(kit.Error(0, 0, protocol.ClassCancellation, commitOutcomeUnknown, "Unknown."))
 				pool := p.follow(func(cfg *PoolConfig) { cfg.CancelGrace = 50 * time.Millisecond })
 				if _, err := pool.Exec(ctx, "KNOWN"); err != nil {

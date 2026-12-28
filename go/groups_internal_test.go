@@ -39,7 +39,7 @@ func TestGroupScenarios(t *testing.T) {
 			switch {
 			case s.has(func(step *groupStep) bool { return step.Function != nil }):
 				t.Skip("the pool has no function on a connection without a transaction")
-			case s.has(func(step *groupStep) bool { return step.During != nil && step.During.StandStillMs != 0 }) && !alone():
+			case s.standsStill() && !alone():
 				playAlone(t)
 			default:
 				file.player(t, s).play()
@@ -211,13 +211,28 @@ type groupPlayer struct {
 	prepare func(*scriptedServer)
 }
 
+// standsStill reports whether the whole process is held in s.
+func (s *scenarioOfGroups) standsStill() bool {
+	return s.has(func(step *groupStep) bool { return step.During != nil && step.During.StandStillMs != 0 })
+}
+
+// ms is a time of the scenario as it is played. One that holds the process is played four times slower, its times all alike:
+// the scripted server shares the process, and has 125 ms left to answer in once that goes on, too little on a busy machine.
+func (p *groupPlayer) ms(n int) time.Duration {
+	pace := time.Duration(1)
+	if p.scenario.standsStill() {
+		pace = 4
+	}
+	return time.Duration(n) * time.Millisecond * pace
+}
+
 func (p *groupPlayer) times(given map[string]int) {
 	of := func(name string) time.Duration {
 		ms, there := given[name]
 		if !there {
 			p.Fatalf("the scenarios give no %s", name)
 		}
-		return time.Duration(ms) * time.Millisecond
+		return p.ms(ms)
 	}
 	p.timers = defaultGroupTimes()
 	p.timers.Heartbeat, p.timers.pong, p.timers.shortPong = of("heartbeatMs"), of("pongMs"), of("shortPongMs")
@@ -319,15 +334,15 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if step.CancelAfterMs != 0 {
-		defer time.AfterFunc(time.Duration(step.CancelAfterMs)*time.Millisecond, cancel).Stop()
+		defer time.AfterFunc(p.ms(step.CancelAfterMs), cancel).Stop()
 	}
 	if during := step.During; during != nil {
 		happened := make(chan struct{})
-		timer := time.AfterFunc(time.Duration(during.AfterMs)*time.Millisecond, func() {
+		timer := time.AfterFunc(p.ms(during.AfterMs), func() {
 			defer close(happened)
 			p.change(during.Change)
 			if during.StandStillMs != 0 {
-				p.standStill(during.StandStillMs)
+				p.standStill(p.ms(during.StandStillMs))
 			}
 		})
 		defer func() {
@@ -363,7 +378,7 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		if err == nil {
 			for rows.Next() {
 				if n == 0 {
-					time.Sleep(time.Duration(step.PauseMs) * time.Millisecond)
+					time.Sleep(p.ms(step.PauseMs))
 				}
 				if n++; n == step.LeaveAfterRows {
 					break
@@ -388,10 +403,10 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		got["outcome"], got["runs"] = p.outcome(err), numeral(runs)
 	}
 	switch took := time.Since(began); {
-	case step.WithinMs != 0 && took > time.Duration(step.WithinMs)*time.Millisecond:
-		p.Errorf("step %d took %v, more than %d ms", number, took, step.WithinMs)
-	case took < time.Duration(step.AtLeastMs)*time.Millisecond:
-		p.Errorf("step %d took %v, less than %d ms", number, took, step.AtLeastMs)
+	case step.WithinMs != 0 && took > p.ms(step.WithinMs):
+		p.Errorf("step %d took %v, more than %v", number, took, p.ms(step.WithinMs))
+	case took < p.ms(step.AtLeastMs):
+		p.Errorf("step %d took %v, less than %v", number, took, p.ms(step.AtLeastMs))
 	}
 	got["position"] = pool.Position()
 	for member, want := range step.Then {
@@ -421,9 +436,9 @@ func onLease(ctx context.Context, pool *Pool, statements []string) error {
 }
 
 // standStill holds this whole process for so long: a shell stops it and has it go on.
-func (p *groupPlayer) standStill(ms int) {
+func (p *groupPlayer) standStill(held time.Duration) {
 	pid := os.Getpid()
-	if out, err := exec.Command("sh", "-c", fmt.Sprintf("kill -STOP %d; sleep %d.%03d; kill -CONT %d", pid, ms/1000, ms%1000, pid)).CombinedOutput(); err != nil {
+	if out, err := exec.Command("sh", "-c", fmt.Sprintf("kill -STOP %d; sleep %.3f; kill -CONT %d", pid, held.Seconds(), pid)).CombinedOutput(); err != nil {
 		p.Errorf("the process was not held: %v\n%s", err, out)
 	}
 }
@@ -957,7 +972,7 @@ func (c *scriptedConn) answer() {
 			if does.Frame != "" {
 				c.write(bytes.Repeat(p.frame(does.Frame, statement.id), does.Times))
 			}
-			time.Sleep(time.Duration(does.WaitMs) * time.Millisecond)
+			time.Sleep(p.ms(does.WaitMs))
 		}
 	}
 }

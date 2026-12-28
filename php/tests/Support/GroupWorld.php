@@ -47,6 +47,8 @@ final class GroupWorld
     private readonly \SplPriorityQueue $pending;
     /** @var \SplObjectStorage<KnownServer, Watch> */
     private readonly \SplObjectStorage $watches;
+    /** @var list<array{Opened, GroupMachine}> connections of the pool that are still open, whoever is at their address now */
+    private array $connections = [];
     /** @var \SplObjectStorage<KnownServer, int> when the last check of each server began */
     private readonly \SplObjectStorage $checkBegan;
     /** @var \SplObjectStorage<GroupCall, int> the calls that have no connection yet, each with when it asked first */
@@ -141,6 +143,11 @@ final class GroupWorld
             $known = $this->rules->known->servers;
             if (!$this->settings->watches && $known !== [] && $this->chance(3)) {
                 $this->rules->unheard($this->now, $known[$this->random->getInt(0, \count($known) - 1)]);
+                $this->obey();
+            }
+            if ($this->connections !== [] && $this->chance(6)) {
+                $this->read();
+                $this->obey();
             }
             if ($this->chance(3)) {
                 $this->change();
@@ -161,7 +168,7 @@ final class GroupWorld
         foreach ($this->members() as $machine) {
             $machine->alive = true;
             $machine->group = self::OURS;
-            $machine->refusal = null;
+            $machine->refusal = $machine->declines = null;
             $machine->starting = false;
             $this->teach($machine, 'b', ['a', 'b', 'c', 'd']);
         }
@@ -249,7 +256,7 @@ final class GroupWorld
     {
         $machine = $this->members()[$this->random->getInt(0, 3)];
         $some = array_values(array_filter($this->members(), fn(GroupMachine $_): bool => !$this->chance(3)));
-        switch ($this->random->getInt(0, 11)) {
+        switch ($this->random->getInt(0, 13)) {
             case 0:
             case 1:
             case 2:
@@ -294,6 +301,12 @@ final class GroupWorld
             case 10:
                 $machine->group = [self::THEIRS, null, self::OURS][$this->random->getInt(0, 2)];
                 $this->cut($machine);
+                break;
+            case 11:
+                $machine->declines = $this->chance(2) ? Failure::ConnectRefused : Failure::ConnectBusy;
+                $this->later($this->random->getInt(1, 20_000), static function () use ($machine): void {
+                    $machine->declines = null;
+                });
                 break;
             default:
                 $this->machines['g'] = $machine;
@@ -419,8 +432,15 @@ final class GroupWorld
                 $this->rules->failed($this->now, $opened, Failure::Opening, 1.0, $call);
             } elseif ($machine->refusal !== null) {
                 $this->rules->failed($this->now, $opened, $machine->refusal, 1.0, $call);
+            } elseif ($machine->declines !== null) {
+                $before = $server->state();
+                $this->rules->failed($this->now, $opened, $machine->declines, 0.5 + $this->unit() / 2, $call);
+                self::hold($server->state() === $before, 'A Connect a server did not take said something about the server.');
             } else {
-                $owner = $this->rules->reported($this->now, $opened, $machine->tell());
+                $owner = $this->rules->reported($this->now, new Opened($server, $address, 0, $through, true), $machine->tell());
+                if ($owner !== null && !$through && $this->chance(3)) {
+                    $this->connections[] = [new Opened($owner, $address), $machine];
+                }
                 if ($owner !== null && self::isGiven($call, $owner)) {
                     $this->rules->leave($this->now, $call);
                     unset($this->calls[$call]);
@@ -455,6 +475,20 @@ final class GroupWorld
     }
 
     /** Every watch of a server that lives reads its newest report. */
+    /** Something arrives on a connection that was opened a while ago. */
+    private function read(): void
+    {
+        $place = $this->random->getInt(0, \count($this->connections) - 1);
+        [$opened, $machine] = $this->connections[$place];
+        if ($opened->server->gone || !$machine->alive || $this->chance(4)) {
+            array_splice($this->connections, $place, 1);
+            return;
+        }
+        if ($this->rules->reported($this->now, $opened, $machine->tell()) !== $opened->server) {
+            array_splice($this->connections, $place, 1);
+        }
+    }
+
     private function push(): void
     {
         foreach (iterator_to_array($this->watches, false) as $server) {
@@ -628,6 +662,12 @@ final class GroupWorld
                 $this->rules->failed($this->now, $opened, $machine->refusal);
                 return;
             }
+            if ($machine->declines !== null) {
+                $wasUp = $opened->server->isUp();
+                $this->rules->failed($this->now, $opened, $machine->declines, 0.5 + $this->unit() / 2);
+                self::hold(!$wasUp || $machine->declines !== Failure::ConnectBusy || $opened->server->isUp(), 'A server that has no place for a watch is used no more.');
+                return;
+            }
             $owner = $this->rules->reported($this->now, $opened, $machine->tell());
             if ($owner !== null && $this->settings->watches && !$this->settings->direct) {
                 $this->watches[$owner] = (object) ['machine' => $machine, 'address' => $opened->address];
@@ -658,14 +698,16 @@ final class GroupWorld
         self::hold($report->epoch === $highest, \sprintf('A call got %s of epoch %d, and another says %d.', $name, $report->epoch, $highest));
         $mayWrite = $call->reads !== Reads::ReadOnly || $call->writableDecides;
         $takesWrites = $report->has(ServerGroup::TAKES_WRITES);
+        self::hold($call->pausedUntil <= $this->now || !\in_array($server, $call->failedOn, true), \sprintf('A call asks %s again before its pause is over.', $name));
         if ($call->through) {
             self::hold(!$takesWrites && $mayWrite, \sprintf('A call is carried on by %s, which it could use itself.', $name));
             return;
         }
         if ($takesWrites) {
-            self::hold($mayWrite, 'A read for servers that only read went to the one that takes writes.');
+            self::hold($mayWrite || $call->notServedBy !== [], 'A read for servers that only read went to the one that takes writes.');
             return;
         }
+        self::hold(!\in_array($server, $call->notServedBy, true), \sprintf('A call went to %s again, which had refused it for good.', $name));
         self::hold($call->isDeclared(), \sprintf('A write went to %s, which only reads.', $name));
         self::hold($this->rules->known->listed($server) !== null, \sprintf('A read went to %s, which the list does not name.', $name));
         self::hold(

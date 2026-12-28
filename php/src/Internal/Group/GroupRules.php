@@ -80,6 +80,7 @@ final class GroupRules
         $due = [$this->epochDue(), $this->listDue()];
         foreach ($this->calls as $call) {
             $due[] = $call->deadline;
+            $due[] = $call->waits && $call->pausedUntil > 0 ? $call->pausedUntil : null;
         }
         $mayCheck = $this->mayCheck();
         foreach ($this->known->servers as $server) {
@@ -150,7 +151,14 @@ final class GroupRules
             return $server;
         }
         if ($report === null || ($this->known->group !== null && !$report->groupId->equals($this->known->group))) {
-            $this->toldOfAnother($server, $at->address, $now);
+            if ($report !== null) {
+                if ($at->check === 0 && !$at->fresh && !$server->isNewer($report)) {
+                    // The connection is of a start that is over, which tells nothing of the server.
+                    return null;
+                }
+                $server->heardOf($report->instance);
+            }
+            $this->toldOfAnother($server, $at, $now);
             $this->workOut($now);
             return null;
         }
@@ -190,11 +198,19 @@ final class GroupRules
             $this->workOut($now);
             return;
         }
-        $server->lastFailure = $failure;
-        $server->lastFailureAt = $now;
-        if ($failure->isRefusal()) {
+        if ($failure->isRefusal() || $failure->isOfConnect()) {
             $server->answeredAt = $now;
         }
+        if ($failure->isOfConnect() && $at->check === 0) {
+            // It says nothing about the server.
+            if ($call !== null) {
+                $this->notConnected($call, $server, $failure, $part, $now);
+                $this->workOut($now);
+            }
+            return;
+        }
+        $server->lastFailure = $failure;
+        $server->lastFailureAt = $now;
         if ($this->known->isAlone()) {
             if ($call !== null) {
                 $this->refuse($call, self::refusalOf($failure), $server);
@@ -217,7 +233,11 @@ final class GroupRules
                 $this->checkSoon($server, $now);
             }
         } elseif ($failure->isRefusal()) {
-            $this->cannotUse($server, $at->address, $now);
+            $this->cannotUse($server, $at, $failure, $now);
+        } elseif ($failure === Failure::ConnectBusy && $server->isUp()) {
+            // It works, and has no place for the watch now.
+            $server->step = $this->stepAfter($server->step);
+            $this->checkAt($server, $now + (int) ($server->step * $part));
         } elseif ($at->check !== 0) {
             $this->couldNotReach($server, $at->address, $part, $now);
         } else {
@@ -233,26 +253,26 @@ final class GroupRules
     }
 
     /**
-     * A server answered the Connect made for a call with an error that is neither the user's nor the certificate's, as when
-     * it lacks the database. Whether that ends the call: the server that takes writes knows best, while one that only reads
-     * may be behind, so the call goes on to the next, and last to the one that takes writes. Either way it says nothing
-     * about how well the server is.
+     * A server answered the Connect of a call with an error that says nothing about how well it is. One that passes has the
+     * call ask another server, or the same one after a pause. Any other is final when the server takes writes, while one
+     * that only reads may be behind, so a declared read goes on to the next, and last to the one that takes writes.
      */
-    public function refusedConnect(int $now, KnownServer $server, GroupCall $call): bool
+    private function notConnected(GroupCall $call, KnownServer $server, Failure $failure, float $part, int $now): void
     {
-        $this->act($now);
-        $server->answeredAt = $now;
-        if ($this->closed || $this->known->isAlone() || !\in_array($call, $this->calls, true)) {
-            return true;
-        }
-        if (!$call->isDeclared() || $server->claims($this->known->epoch)) {
-            return true;
+        $final = $this->known->isAlone() || ($failure === Failure::ConnectRefused && (!$call->isDeclared() || $server->claims($this->known->epoch)));
+        if ($final) {
+            $this->refuse($call, self::refusalOf($failure), $server);
+            return;
         }
         $call->failedOn[] = $server;
-        $call->notServedBy[] = $server;
+        if ($failure === Failure::ConnectBusy) {
+            $call->busy = $server;
+            $call->pauseMs = $call->pauseMs === 0 ? $this->timers->pauseFirstMs : min($call->pauseMs * 2, $this->timers->pauseMostMs);
+            $call->pausedUntil = $now + (int) ceil($call->pauseMs * $part);
+        } else {
+            $call->notServedBy[] = $server;
+        }
         $this->release($call, $now);
-        $this->workOut($now);
-        return false;
     }
 
     /** The watch of a server read the Pong of its Ping. */
@@ -298,7 +318,7 @@ final class GroupRules
         $call->deadline = $before === null ? $now + $this->timers->selectMs : $before->deadline;
         $call->moved = $before !== null && $before->moved;
         $this->calls[] = $call;
-        if (!$this->tryGive($call)) {
+        if (!$this->tryGive($call, $now)) {
             $this->wait($call, $now);
             if ($call->deadline <= $now) {
                 $this->refuseLate($call);
@@ -474,6 +494,10 @@ final class GroupRules
         }
         $server = $this->identify($expected, $at->address, $report, $now);
         if ($server === null) {
+            if (!$byCheck && $expected->at($at->address) === null) {
+                // It was opened before the server moved, which tells nothing of it.
+                return null;
+            }
             // The list names this address for one server and another answered there, so the one it names was not reached.
             $expected->lastFailure = Failure::Opening;
             $expected->lastFailureAt = $now;
@@ -486,6 +510,7 @@ final class GroupRules
         }
         $this->known->following = true;
         $server->answeredAt = $now;
+        $this->claimAddress($server, $at->address, $now);
         $address = $server->at($at->address);
         if ($address !== null) {
             $address->answeredForGroup = true;
@@ -550,28 +575,50 @@ final class GroupRules
         if ($given === null || !$given->given) {
             return null;
         }
-        $expected->addresses = array_values(array_filter($expected->addresses, static fn(KnownAddress $entry): bool => $entry !== $given));
-        $expected->place = 0;
-        if ($expected->addresses === []) {
-            $listed = $this->known->listed($expected);
-            if ($listed === null) {
-                $expected->addresses = [$given];
-                $this->forget($expected);
-            } else {
-                // Whoever answers there now, it is not this one, which nobody can reach until it names itself again.
-                $expected->addresses = [new KnownAddress($listed->address(), false)];
-                $this->suspect($expected, $now);
-            }
-        }
+        $this->loseAddress($expected, $given, $now);
         $known ??= $this->add($self);
         $this->giveAddress($known, $given);
         return $known;
     }
 
-    /** Whether a server would name itself in a report that names nobody: a list names it, and the report is not of the start that told last. */
+    /** A given address is of the server that answered there last, so it is taken from any other that has it. */
+    private function claimAddress(KnownServer $server, ServerAddress $address, int $now): void
+    {
+        foreach ($this->known->servers as $other) {
+            $entry = $other === $server ? null : $other->at($address);
+            if ($entry !== null && $entry->given) {
+                $this->loseAddress($other, $entry, $now);
+                $this->giveAddress($server, $entry);
+            }
+        }
+    }
+
+    /** Another server answered at one of a server's given addresses. */
+    private function loseAddress(KnownServer $server, KnownAddress $entry, int $now): void
+    {
+        $inUse = $server->addresses[$server->place];
+        $server->addresses = array_values(array_filter($server->addresses, static fn(KnownAddress $known): bool => $known !== $entry));
+        if ($server->addresses !== []) {
+            $server->useAddress($inUse);
+            return;
+        }
+        $listed = $this->known->listed($server);
+        if ($listed === null) {
+            $server->addresses = [$entry];
+            $server->place = 0;
+            $this->forget($server);
+            return;
+        }
+        // Nobody can reach it but where the list says, which may be the same address, until it names itself again.
+        $server->addresses = [new KnownAddress($listed->address(), false)];
+        $server->place = 0;
+        $this->suspect($server, $now);
+    }
+
+    /** Whether a server would name itself in a report that names nobody: a list names it, and the report is not of the start that named it last. */
     private function wouldNameItself(KnownServer $server, ServerGroup $report): bool
     {
-        if ($server->report?->instance === $report->instance) {
+        if ($server->namedBy === $report->instance) {
             return false;
         }
         return $this->known->listed($server) !== null
@@ -596,7 +643,7 @@ final class GroupRules
     }
 
     /** A server answered and is of another group than the client's, or of none. */
-    private function toldOfAnother(KnownServer $server, ServerAddress $at, int $now): void
+    private function toldOfAnother(KnownServer $server, Opened $at, int $now): void
     {
         $server->lastFailure = Failure::AnotherGroup;
         $server->lastFailureAt = $now;
@@ -606,13 +653,13 @@ final class GroupRules
             }
             return;
         }
-        $address = $server->at($at);
+        $address = $server->at($at->address);
         if ($address !== null && $address->given && !$address->answeredForGroup) {
             // A mistake in the addresses, though the list names this one too: which group the client follows depends on who
             // answered first, and the outcome must not.
             $address->answersForAnother = true;
         }
-        $this->cannotUse($server, $at, $now);
+        $this->cannotUse($server, $at, Failure::AnotherGroup, $now);
     }
 
     /** A server that worked failed: it gets no new work, and is checked at once. */
@@ -634,18 +681,27 @@ final class GroupRules
             $this->suspect($server, $now);
             return;
         }
-        $server->step = $server->state() === ServerState::Down && $server->step > 0
-            ? min($server->step * 2, $this->timers->downMostMs)
-            : $this->timers->downFirstMs;
+        $server->step = $this->stepAfter($server->state() === ServerState::Down ? $server->step : 0);
         $this->takeOutOfUse($server, ServerState::Down);
         $this->checkAt($server, $now + (int) ($server->step * $part));
     }
 
-    /** A server answered and is none the client can use. It is asked again after a longer while. */
-    private function cannotUse(KnownServer $server, ServerAddress $at, int $now): void
+    /** How long a check waits after one that failed, when that one had waited `$step` or was the first. */
+    private function stepAfter(int $step): int
     {
-        $this->turnFrom($server, $at);
+        return $step === 0 ? $this->timers->downFirstMs : min($step * 2, $this->timers->downMostMs);
+    }
+
+    /** A server answered and is none the client can use. It is asked again after a longer while. */
+    private function cannotUse(KnownServer $server, Opened $at, Failure $why, int $now): void
+    {
+        if ($at->check === 0 && $server->state() === ServerState::Refused && $server->refusedFor === $why) {
+            // Told again on another connection, it puts off no check.
+            return;
+        }
+        $this->turnFrom($server, $at->address);
         $this->takeOutOfUse($server, ServerState::Refused);
+        $server->refusedFor = $why;
         $server->step = 0;
         $server->checkDue = $now + $this->timers->refusedMs;
     }
@@ -697,6 +753,10 @@ final class GroupRules
             $server ??= $this->add($listed->id);
             $server->fingerprint = $listed->fingerprint;
             $this->tellAddress($server, $address, $now);
+            if ($server->report !== null && $server->report->writer() === null) {
+                // It told nothing of itself, so what it told may have been another server's.
+                $this->checkSoon($server, $now);
+            }
         }
         foreach ($before as $server) {
             if ($this->known->listed($server) !== null) {
@@ -918,14 +978,17 @@ final class GroupRules
             }
             $this->release($call, $now);
         }
-        if (!$this->tryGive($call) && !$call->waits) {
+        if (!$this->tryGive($call, $now) && !$call->waits) {
             $this->wait($call, $now);
         }
     }
 
     /** Gives a call a server, or refuses it when waiting is of no use; false when it has to wait. */
-    private function tryGive(GroupCall $call): bool
+    private function tryGive(GroupCall $call, int $now): bool
     {
+        if ($call->pausedUntil <= $now) {
+            $call->pausedUntil = 0;
+        }
         if ($this->known->isAfterAnother($call)) {
             $this->refuse($call, Refusal::PositionOfAnother);
             return true;
@@ -945,6 +1008,9 @@ final class GroupRules
         }
         $server = $this->choosing->pick($call);
         if ($server !== null) {
+            if ($call->isPausedAt($server)) {
+                return false;
+            }
             $this->give($call, $server, false);
             return true;
         }
@@ -1035,12 +1101,20 @@ final class GroupRules
     /** Ends a call whose time is over. */
     private function refuseLate(GroupCall $call): void
     {
+        if ($call->busy !== null) {
+            $this->refuse($call, Refusal::ConnectBusy, $call->busy);
+            return;
+        }
         if ($call->server !== null) {
             $this->refuse($call, Refusal::Opening, $call->server);
             return;
         }
         if ($call->writableDecides) {
             $this->refuse($call, Refusal::Credentials, $call->refusedBy);
+            return;
+        }
+        if ($call->notServedBy !== []) {
+            $this->refuse($call, Refusal::ConnectRefused, $call->notServedBy[0]);
             return;
         }
         foreach ($this->known->servers as $server) {
@@ -1058,6 +1132,8 @@ final class GroupRules
         return match ($failure) {
             Failure::Credentials => Refusal::Credentials,
             Failure::Certificate => Refusal::Certificate,
+            Failure::ConnectRefused => Refusal::ConnectRefused,
+            Failure::ConnectBusy => Refusal::ConnectBusy,
             null, Failure::AnotherGroup => Refusal::ServersNotOneGroup,
             default => Refusal::Opening,
         };

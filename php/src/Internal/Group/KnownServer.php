@@ -34,6 +34,10 @@ final class KnownServer
     public bool $gone = false;
     /** Its own newest report. */
     public ?ServerGroup $report = null;
+    /** The start that told the last report which named it. */
+    public ?string $namedBy = null;
+    /** What it refused the client for, while it is `Refused`. */
+    public ?Failure $refusedFor = null;
     /** The place of that report among all the client accepted. */
     public int $reportOrder = 0;
     /** The place of the report in which it first said that it takes writes in the epoch it says so for. */
@@ -55,7 +59,7 @@ final class KnownServer
     public int $answeredAt = 0;
     /** Whether connections were opened to it for it to carry on. */
     public bool $carriesOn = false;
-    /** @var list<string> the starts that told and that none replaced yet: the last that named it, and those after it that named nobody */
+    /** @var list<string> the starts that told and that none replaced yet, in the order they were heard of */
     private array $starts = [];
     /** @var list<string> the last starts of it that another replaced, the oldest first: what one of them still tells is old */
     private array $earlierStarts = [];
@@ -131,16 +135,23 @@ final class KnownServer
             $this->claimOrder = $order;
         }
         $this->reportOrder = $order;
-        if (!\in_array($report->instance, $this->starts, true)) {
-            $this->starts = \array_slice([...$this->starts, $report->instance], -self::EARLIER_STARTS);
-        }
+        $this->heardOf($report->instance);
         // A report that names nobody may be another server's, so it replaces no start of this one. One that names it
-        // replaces every other start that told before, one that named nobody among them.
+        // replaces every start heard of before its own. One heard of later may run already, and tell more soon.
         if ($report->writer() !== null) {
-            $replaced = array_diff($this->starts, [$report->instance]);
-            $this->earlierStarts = \array_slice([...$this->earlierStarts, ...$replaced], -self::EARLIER_STARTS);
-            $this->starts = [$report->instance];
+            $own = (int) array_search($report->instance, $this->starts, true);
+            $this->earlierStarts = \array_slice([...$this->earlierStarts, ...\array_slice($this->starts, 0, $own)], -self::EARLIER_STARTS);
+            $this->starts = \array_slice($this->starts, $own);
+            $this->namedBy = $report->instance;
         }
         $this->report = $report;
+    }
+
+    /** A start of it told something, of whatever group. */
+    public function heardOf(string $start): void
+    {
+        if (!\in_array($start, $this->starts, true)) {
+            $this->starts = \array_slice([...$this->starts, $start], -self::EARLIER_STARTS);
+        }
     }
 }

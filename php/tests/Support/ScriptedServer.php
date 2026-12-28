@@ -24,6 +24,8 @@ final class ScriptedServer
     public array $answers;
     /** @var array<string, mixed> the frame that answers a Connect, by `watch` and `session` */
     public array $refuses;
+    /** How many Connects with a database it answered. */
+    private int $sessions = 0;
     public readonly bool $silent;
     public readonly int $leastAgeMs;
     /** The certificate and the key it serves `tcps://` with, or null for `tcp://`. */
@@ -66,6 +68,17 @@ final class ScriptedServer
         }
         stream_set_blocking($listener, false);
         $this->listener = $listener;
+    }
+
+    /** The error that answers a Connect, the one of its turn where the script holds a list, or null for a Connect-Ok. */
+    public function refusal(bool $session): ?string
+    {
+        $refusal = $this->refuses[$session ? 'session' : 'watch'] ?? null;
+        if (\is_array($refusal)) {
+            $refusal = $refusal[min($this->sessions, \count($refusal) - 1)];
+        }
+        $this->sessions += $session ? 1 : 0;
+        return $refusal === null ? null : Kit::string($refusal);
     }
 
     /** Nothing listens at its address any more, and every connection to it ends. */

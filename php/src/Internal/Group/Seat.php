@@ -21,13 +21,29 @@ final class Seat
     public ?CancelHandle $giveUp = null;
     /** Why the last connection opened for the call did not come about. */
     public ?\Throwable $failure = null;
+    /** @var \SplObjectStorage<KnownServer, \Throwable> the last such failure at each server */
+    private readonly \SplObjectStorage $failures;
     private ?KnownServer $server = null;
     private ?ServerAddress $address = null;
     private bool $through = false;
 
     public function __construct(
         public readonly GroupCall $call,
-    ) {}
+    ) {
+        $this->failures = new \SplObjectStorage();
+    }
+
+    /** A connection to a server did not come about. */
+    public function failed(KnownServer $server, \Throwable $error): void
+    {
+        $this->failure = $this->failures[$server] = $error;
+    }
+
+    /** Why the last connection to that server did not come about, or null when none was tried. */
+    public function failureAt(?KnownServer $server): ?\Throwable
+    {
+        return $server === null ? null : $this->failures[$server] ?? null;
+    }
 
     /** The call tries the server it was given. */
     public function aim(): CancelHandle

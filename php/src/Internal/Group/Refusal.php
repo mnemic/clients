@@ -21,6 +21,10 @@ enum Refusal: string
     case Opening = 'opening';
     case Credentials = 'credentials';
     case Certificate = 'certificate';
+    /** A server that has the last word refused the Connect of the call, or none came that has it. */
+    case ConnectRefused = 'connectRefused';
+    /** A server refused the Connect of the call for now until the time to choose one was over. */
+    case ConnectBusy = 'connectBusy';
     /** The call reads after a position that is none of its group and database. */
     case PositionOfAnother = 'after';
     case Closed = 'closed';

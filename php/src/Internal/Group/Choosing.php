@@ -64,7 +64,7 @@ final readonly class Choosing
         if (!$this->mayWrite($call)) {
             return null;
         }
-        $carriers = array_values(array_filter($this->known->servers, fn(KnownServer $server): bool => !\in_array($server, $call->notCarriedBy, true) && $this->carriesOn($server)));
+        $carriers = array_values(array_filter($this->known->servers, fn(KnownServer $server): bool => !\in_array($server, $call->notCarriedBy, true) && !$call->isPausedAt($server) && $this->carriesOn($server)));
         return $carriers === [] ? null : $this->draw($carriers, $call->draw);
     }
 

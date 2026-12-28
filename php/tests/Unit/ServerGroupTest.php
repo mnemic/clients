@@ -26,7 +26,9 @@ use Mnemic\Tests\Support\GroupTrace;
 use Mnemic\Tests\Support\GroupWaiter;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\ScriptedConnection;
 use Mnemic\Tests\Support\ScriptedGroup;
+use Mnemic\Tests\Support\ScriptedServer;
 use Mnemic\TlsOptions;
 use Mnemic\Transport\Waiter;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -252,8 +254,31 @@ final class ServerGroupTest extends TestCase
             $outcome = $pool->transactionOutcome($id, age: 2.0, wait: 1.0);
             self::assertSame(['committed', '00000000-0000-4000-8000-000000000001:42:shop', null], [$outcome->state, $outcome->position, $outcome->reason]);
             self::assertSame('unknown', $pool->transactionOutcome($id, age: 2.0, wait: 1.0)->state);
-            self::assertInstanceOf(ValueException::class, self::failure(static fn() => $pool->transactionOutcome($id, age: 90_000.0)));
+            self::assertInstanceOf(ValueException::class, self::failure(static fn() => $pool->transactionOutcome($id, age: -1.0)));
             $pool->close();
+        });
+    }
+
+    /** The age is the one at the call, and an age a server does not take is worse than none. */
+    #[DataProvider('waiters')]
+    public function testATransactionGrowsOlderWhileTheQuestionWaitsForAServer(bool $loop): void
+    {
+        self::play(['b' => ['tells' => ['writable' => null] + self::READS], 'a' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $asked = [];
+            $group->decides = static function (ScriptedServer $server, ScriptedConnection $connection, string $text) use (&$asked): array {
+                $asked[] = $text;
+                return ['schema of an outcome', 'committed', 'end of rows'];
+            };
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter));
+            $group->changeAfter(300, ['a' => ['epoch' => 8] + self::WRITES]);
+            $id = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
+            $pool->transactionOutcome($id, age: 2.0, wait: 1.0);
+            $pool->transactionOutcome($id, age: 86_401.0, wait: 1.0);
+            $pool->close();
+            self::assertCount(2, $asked);
+            self::assertSame(1, preg_match("/ OPTION\\(AGE '([0-9]+)ms', WAIT '1000ms'\\)\\z/", $asked[0], $match));
+            self::assertGreaterThanOrEqual(2_250, (int) $match[1]);
+            self::assertStringEndsWith(" OPTION(WAIT '1000ms')", $asked[1]);
         });
     }
 

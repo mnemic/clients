@@ -51,6 +51,9 @@ use Mnemic\Telemetry\PoolTelemetry;
  */
 final class Pool
 {
+    /** The oldest age, in milliseconds, a server takes in a question about a transaction. */
+    private const int OLDEST_MS = 86_400_000;
+
     /** @var \SplObjectStorage<Lease, Subscription> */
     private readonly \SplObjectStorage $subscriptions;
     private bool $closed = false;
@@ -255,12 +258,16 @@ final class Pool
     public function transactionOutcome(string|Uuid $transactionId, ?float $age = null, float $wait = 5.0, ?CancelHandle $cancel = null): TransactionOutcome
     {
         $id = \is_string($transactionId) ? Uuid::parse($transactionId) : $transactionId;
-        if (($age !== null && (!($age >= 0) || $age > 86_400)) || !($wait >= 0) || $wait > 60) {
-            throw new ValueException('The age of a transaction is 0 to 86400 seconds, and the wait for its outcome 0 to 60.');
+        if (($age !== null && (!($age >= 0) || is_infinite($age))) || !($wait >= 0) || $wait > 60) {
+            throw new ValueException('The age of a transaction is a number of seconds, and the wait for its outcome is 0 to 60.');
         }
+        $waiter = $this->options->connection->waiter;
+        $asked = $waiter->now();
         [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
         try {
-            return $connection->transactionOutcome($id, $age === null ? null : (int) ceil($age * 1000), (int) floor($wait * 1000), null, $cancel);
+            // It grew older while the question waited for a server.
+            $ageMs = $age === null ? \INF : ceil(($age + $waiter->now() - $asked) * 1000);
+            return $connection->transactionOutcome($id, $ageMs > self::OLDEST_MS ? null : (int) $ageMs, (int) floor($wait * 1000), null, $cancel);
         } finally {
             $lease->release();
         }

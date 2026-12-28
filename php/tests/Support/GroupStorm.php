@@ -62,6 +62,9 @@ final class GroupStorm
             $this->group->servers[$id]->start();
         }
         $this->stopped = [];
+        foreach ($this->group->servers as $server) {
+            $server->refuses = [];
+        }
         $this->takeOver('a', false);
     }
 
@@ -87,7 +90,7 @@ final class GroupStorm
         $this->next = $now + $this->draw(5, 80) / 1000;
         $id = 'abc'[$this->draw(0, 2)];
         $server = $this->group->servers[$id];
-        switch ($this->draw(0, 5)) {
+        switch ($this->draw(0, 6)) {
             case 0:
             case 1:
                 if (!isset($this->stopped[$id])) {
@@ -116,6 +119,10 @@ final class GroupStorm
                         $connection->close();
                     }
                 }
+                return;
+            case 5:
+                // It takes no more sessions for a while, or not even a watch, and works on for those it has.
+                $server->refuses = $server->refuses !== [] ? [] : ['session' => 'Transient/BUSY'] + ($this->draw(0, 1) === 1 ? ['watch' => 'Transient/BUSY'] : []);
                 return;
             default:
                 // The one replaced learns of it.

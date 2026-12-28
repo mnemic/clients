@@ -23,6 +23,8 @@ final class ScriptedConnection
     public bool $open = true;
     /** Whether the client asked to be told of the group. */
     public bool $follows = false;
+    /** Whether the client asked for errors that say a stopping server ended a statement. */
+    private bool $drains = false;
     /** Whether the server may carry the session on to the one that takes writes. */
     public bool $through = false;
     /** Whether the connection has a database. */
@@ -204,10 +206,11 @@ final class ScriptedConnection
         }
         $features = \strlen($body) >= $at + 4 ? Binary::u32($body, $at) : 0;
         $this->follows = ($features & Feature::ServerGroup->value) !== 0;
+        $this->drains = ($features & Feature::StatementDrained->value) !== 0;
         $this->through = $this->follows && $this->session && ($features & Feature::ServedHere->value) === 0;
         $refused = $this->through && $this->server->group->carries !== null && !($this->server->group->carries)()
             ? 'Transient/BUSY'
-            : $this->server->refuses[$this->session ? 'session' : 'watch'] ?? null;
+            : $this->server->refusal($this->session);
         if ($refused !== null) {
             return [$refused];
         }
@@ -223,6 +226,8 @@ final class ScriptedConnection
                 $this->server->change(Kit::object($entry['push']));
             } elseif (isset($entry['change'])) {
                 $this->server->group->change(Kit::object($entry['change']));
+            } elseif (isset($entry['times'])) {
+                $this->send(str_repeat($this->bytes(Kit::string($entry['frame'])), Kit::int($entry['times'])));
             } else {
                 $this->waitsUntil = microtime(true) + Kit::int($entry['waitMs']) / 1000;
             }
@@ -240,8 +245,16 @@ final class ScriptedConnection
         if ($name === 'done') {
             $name = $this->inTransaction ? 'done, in the transaction' : 'done, no transaction';
         }
+        if ($this->drains || !str_contains($name, 'STATEMENT_DRAINED')) {
+            $this->send($this->bytes($name));
+        }
+    }
+
+    /** A frame the kit names, for the request that is answered. */
+    private function bytes(string $name): string
+    {
         $frame = $this->server->group->frames[$name] ?? $name;
-        $this->send(\ord($frame[4]) >= 0x80 ? substr($frame, 0, 5) . Binary::packU32($this->queue[0][2]) . substr($frame, 9) : $frame);
+        return \ord($frame[4]) >= 0x80 ? substr($frame, 0, 5) . Binary::packU32($this->queue[0][2]) . substr($frame, 9) : $frame;
     }
 
     /** Whether a question about a transaction names the one its `BEGIN` told, and gives an age and a wait it may. */

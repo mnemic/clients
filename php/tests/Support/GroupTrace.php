@@ -216,7 +216,7 @@ final class GroupTrace
     {
         $from = Kit::string($body['from']);
         $address = self::address($from);
-        $server = $this->server($from);
+        $server = $this->server(Kit::string($body['openedFor'] ?? $from));
         $over = $body['over'] ?? null;
         $checked = $over === null && $server->check !== 0 && $this->checks[$server->check]->key() === $address->key();
         return new Opened($server, $address, $checked ? $server->check : 0, $over === 'through');
@@ -230,7 +230,7 @@ final class GroupTrace
         $call = isset($body['call']) ? $this->calls[Kit::int($body['call'])] : null;
         $failure = Failure::from(Kit::string($body['by']));
         $server = $this->server(Kit::string($body['server']));
-        $check = $call === null && ($failure === Failure::Opening || $failure->isRefusal()) ? $server->check : 0;
+        $check = $call === null && ($failure === Failure::Opening || $failure->isRefusal() || $failure->isOfConnect()) ? $server->check : 0;
         $address = $check !== 0 ? $this->checks[$check] : $call->address ?? $server->address();
         $this->rules->failed($at, new Opened($server, $address, $check, $call->through ?? false), $failure, $this->part, $call);
     }
@@ -360,7 +360,9 @@ final class GroupTrace
     /** The server a letter names in what is compared: the one with that id, or else the one reached at that address. */
     private function find(string $name): ?KnownServer
     {
-        return $this->rules->known->withId($name) ?? $this->reachedAt($name);
+        // An address names its server only until that has an id.
+        $unnamed = array_filter($this->rules->known->servers, static fn(KnownServer $server): bool => $server->id === null && $server->at(self::address($name)) !== null);
+        return $this->rules->known->withId($name) ?? array_values($unnamed)[0] ?? null;
     }
 
     private function reachedAt(string $name): ?KnownServer

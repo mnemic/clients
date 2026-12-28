@@ -13,15 +13,12 @@ use Mnemic\ConnectionUrl;
 use Mnemic\ErrorClass;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\CertificateException;
-use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\ConnectionFailedException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
-use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\RequestTimeoutException;
-use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\Background;
@@ -258,7 +255,7 @@ final class Servers
      */
     public function open(ServerConnections $home, ServerAddress $address, ?float $deadline, CancelHandle $giveUp): ?Connection
     {
-        $opened = new Opened($home->server, $address, 0, $home->through);
+        $opened = new Opened($home->server, $address, 0, $home->through, true);
         $connection = Connection::open($this->url->at($address), $this->options->connection, new OpenTerms(
             through: $home->through,
             deadline: $deadline,
@@ -542,8 +539,9 @@ final class Servers
 
     /**
      * The connection a check without a loop opens is one the call that waits can use, so that no server is signed in to
-     * twice. One the server refuses for a reason of the session's own, such as a database it does not have, tells nothing
-     * of the server, so a connection without a session asks it then, which is `$usable` for nothing else.
+     * twice. One the server refuses for a reason of the session's own, such as a database it does not have or no place for
+     * another session, tells nothing of the server, so a connection without a session asks it then, which is `$usable` for
+     * nothing else.
      */
     private function openForCall(Opened $at, ?float $deadline, CancelHandle $giveUp, bool &$usable): Connection
     {
@@ -552,7 +550,7 @@ final class Servers
             try {
                 return Connection::open($this->url->at($at->address), $this->options->connection, $this->checkTerms($at, false, $deadline, $giveUp));
             } catch (\Throwable $error) {
-                if (self::failureOf($error) !== null) {
+                if (self::failureOf($error)?->isOfConnect() !== true) {
                     throw $error;
                 }
             }
@@ -653,7 +651,7 @@ final class Servers
         } catch (\Throwable $error) {
             // That the caller has no time left says nothing of the server.
             if (!$giveUp->isCancelled() && ($deadline === null || $this->waiter->now() < $deadline)) {
-                $seat->failure = $error;
+                $seat->failed($at->server, $error);
                 $this->couldNotOpen($at, $error, $call);
             }
             return null;
@@ -714,10 +712,7 @@ final class Servers
     {
         $failure = $at->through && !$error instanceof PoolExhaustedException ? Failure::Opening : self::failureOf($error);
         if ($failure === null && $call !== null) {
-            if (!$error instanceof ServerException || $this->tell(static fn(GroupRules $rules, int $now): bool => $rules->refusedConnect($now, $at->server, $call))) {
-                throw $error;
-            }
-            return;
+            throw $error;
         }
         $this->failed($at->server, $error);
         $part = 0.5 + self::unit() / 2;
@@ -730,15 +725,16 @@ final class Servers
         if ($error instanceof CertificateException) {
             return Failure::Certificate;
         }
-        $server = Failures::server($error);
-        if ($server !== null) {
-            return match (true) {
-                $server->errorCode === 'AUTHENTICATION_FAILED' => Failure::Credentials,
-                $server->errorClass === ErrorClass::Transient, $server->errorClass === ErrorClass::ResourcePressure => Failure::Opening,
-                default => null,
-            };
+        if ($error instanceof CancelledException || Failures::endedSession($error)) {
+            return Failure::Opening;
         }
-        return $error instanceof ConnectionException || $error instanceof ProtocolException || $error instanceof CancelledException ? Failure::Opening : null;
+        $server = Failures::server($error);
+        return match (true) {
+            $server === null => null,
+            $server->errorCode === 'AUTHENTICATION_FAILED' => Failure::Credentials,
+            $server->errorClass === ErrorClass::Transient, $server->errorClass === ErrorClass::ResourcePressure => Failure::ConnectBusy,
+            default => Failure::ConnectRefused,
+        };
     }
 
     private function refusal(GroupCall $call, Seat $seat, float $began, bool $nothingSent): \Throwable
@@ -749,6 +745,7 @@ final class Servers
         return match ($refusal) {
             null, Refusal::Closed => new InvalidOperationException('The pool is closed.'),
             Refusal::PositionOfAnother => new ValueException('The position to read after is of another server group or database than the one the read goes to.'),
+            Refusal::ConnectRefused, Refusal::ConnectBusy => $seat->failureAt($call->refusedBy) ?? $of ?? $seat->failure ?? new ConnectionFailedException('The servers refused the connection.'),
             Refusal::Credentials, Refusal::Certificate => $of ?? $seat->failure ?? new ConnectionFailedException('Every server refused the client.'),
             Refusal::Opening => $seat->failure ?? $of ?? new ConnectionFailedException(
                 \sprintf('The connection to %s was not open in time.', $call->refusedBy?->address() ?? Socket::authority($this->url->host, $this->url->port)),

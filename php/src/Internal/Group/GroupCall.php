@@ -36,8 +36,14 @@ final class GroupCall
     /** @var list<KnownServer> the servers that did not carry it on */
     public array $notCarriedBy = [];
 
-    /** @var list<KnownServer> the servers that only read and refused its Connect, for a reason of their own */
+    /** @var list<KnownServer> the servers that only read and refused its Connect for good, for a reason of their own */
     public array $notServedBy = [];
+    /** The pause after the last Connect a server refused for now, in milliseconds, or 0 while none did. */
+    public int $pauseMs = 0;
+    /** When it may ask a server again that it failed on. */
+    public int $pausedUntil = 0;
+    /** The last server that refused its Connect for now. */
+    public ?KnownServer $busy = null;
 
     /**
      * @param list<KnownServer>   $failedOn the servers the work already failed on
@@ -55,6 +61,15 @@ final class GroupCall
     ) {
         $this->writableDecides = $goesOnFrom !== null && $goesOnFrom->writableDecides;
         $this->notServedBy = $goesOnFrom->notServedBy ?? [];
+        $this->pauseMs = $goesOnFrom->pauseMs ?? 0;
+        $this->pausedUntil = $goesOnFrom->pausedUntil ?? 0;
+        $this->busy = $goesOnFrom?->busy;
+    }
+
+    /** Whether it has to wait before it asks this server, on which it failed, again. */
+    public function isPausedAt(KnownServer $server): bool
+    {
+        return $this->pausedUntil > 0 && \in_array($server, $this->failedOn, true);
     }
 
     /** Whether it is a declared read, which may go to another server than the one that takes writes. */

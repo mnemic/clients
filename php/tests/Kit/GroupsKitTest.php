@@ -141,7 +141,9 @@ final class GroupsKitTest extends TestCase
                 $pool->execute(Kit::string($step['execute']), options: $options === null ? null : $options(), cancel: $cancel);
             } elseif (isset($step['query'])) {
                 foreach ($pool->query(Kit::string($step['query']), options: $options === null ? null : $options(), cancel: $cancel) as $_) {
-                    $rows++;
+                    if ($rows++ === 0 && isset($step['pauseMs'])) {
+                        $waiter->wait(null, 0, $waiter->now() + Kit::int($step['pauseMs']) / 1000);
+                    }
                 }
             } elseif (isset($step['transaction'])) {
                 $pool->runTransaction(static function (Transaction $transaction) use ($step, &$runs): void {

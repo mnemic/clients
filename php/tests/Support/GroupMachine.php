@@ -19,6 +19,8 @@ final class GroupMachine
     /** The group it is of, or null when it is of none. */
     public ?int $group = 1;
     public ?Failure $refusal = null;
+    /** How it answers every Connect, though it works. */
+    public ?Failure $declines = null;
     /** Whether it has not read its own list yet, so that it names nobody. */
     public bool $starting = false;
     public int $number = 0;

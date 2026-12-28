@@ -26,9 +26,9 @@ A caller's timeout covers the choice of a server, the pauses and every repeat on
 
 The pool asks its waiter which of the two it is. `RevoltWaiter` implements the internal interface `Background`, so timers and readable streams are there: each server has a watch, a server-level connection that no fiber waits for, whose timers and streams are unreferenced and never keep the loop running. Before anything is judged by the time after the loop stood still, what arrived meanwhile is read.
 
-Every other waiter blocks, or is the application's own, and gets no watch. A check then runs inside a call that has no server to go to, one server after another. It opens a connection the call can use, with the database and the session parameters, so a healthy request signs in once to the server it works with and not a second time to look at it. A server that refuses such a session for a reason of its own, such as a database it does not have, is asked again by a server-level connection, since that refusal says nothing about its health. An idle connection that answers a Ping is as good as a new one, because a server pushes what changed before the Pong, so a worker that rested signs in nowhere again.
+Every other waiter blocks, or is the application's own, and gets no watch. A check then runs inside a call that has no server to go to, one server after another. It opens a connection the call can use, with the database and the session parameters, so a healthy request signs in once to the server it works with and not a second time to look at it. A server that refuses such a session for a reason of its own, such as a database it does not have or no place for another session, is asked again by a server-level connection, since that refusal says nothing about its health. An idle connection that answers a Ping is as good as a new one, because a server pushes what changed before the Pong, so a worker that rested signs in nowhere again.
 
-A call that waits without an event loop reads the idle connections it has every 25 ms, which is how it hears that a server takes writes again. It would otherwise learn that only by the next check, ten seconds later.
+A call that waits without an event loop reads the idle connections it has every 25 ms, which is how it hears that a server takes writes again. A server to which it has no connection left cannot tell it, so that one is checked again instead, with the usual gap between two checks of a server. Without the two, a call would wait ten seconds for the next check of servers that all said a moment ago that they only read.
 
 ### Nothing about who takes writes outlives the process
 
@@ -36,7 +36,7 @@ A process that begins knows only its addresses. It asks the first of them, and t
 
 ### Trust is per server
 
-A server's certificate is checked for the host of the address it is reached at. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A certificate that is not trusted is an error of its own inside the client, `CertificateException`, so that a server is `Refused` for it and not merely down.
+A server's certificate is checked for the host of the address it is reached at, or for the one name the application set. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A certificate that is not trusted is an error of its own inside the client, `CertificateException`, so that a server is `Refused` for it and not merely down.
 
 ### Errors
 

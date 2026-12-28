@@ -22,5 +22,7 @@ final readonly class Opened
         public int $check = 0,
         /** Whether it was opened without `ServedHere`, for the server to carry the session on to another. */
         public bool $through = false,
+        /** Whether the report is the one of its Connect-Ok, which no start that ended can have written. */
+        public bool $fresh = false,
     ) {}
 }

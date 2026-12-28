@@ -11,12 +11,8 @@ from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Final
 
 import pytest
-from opentelemetry import metrics, trace
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan
 
 import mnemic
 from mnemic import _telemetry
@@ -27,42 +23,19 @@ from mnemic.protocol.frames import frame
 from support import harness
 from support.fake_engine import FakeEngine
 from support.harness import Scenario
-
-_SPANS = InMemorySpanExporter()
-_METRICS = InMemoryMetricReader()
-
-
-def _install() -> None:
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(_SPANS))
-    trace.set_tracer_provider(provider)
-    metrics.set_meter_provider(MeterProvider(metric_readers=[_METRICS]))
-
-
-_install()
+from support.otel import METRICS, SPANS, points
 
 
 @pytest.fixture
 def engine() -> Iterator[FakeEngine]:
     with FakeEngine() as running:
-        _SPANS.clear()
-        _METRICS.collect()
+        SPANS.clear()
+        METRICS.collect()
         yield running
 
 
 def _spans() -> list[ReadableSpan]:
-    return [span for span in _SPANS.get_finished_spans() if span.attributes and "db.system.name" in span.attributes]
-
-
-def _points(name: str) -> list[Any]:
-    data = _METRICS.get_metrics_data()
-    found: list[Any] = []
-    for resource in data.resource_metrics if data else []:
-        for scope in resource.scope_metrics:
-            for metric in scope.metrics:
-                if metric.name == name:
-                    found.extend(metric.data.data_points)
-    return found
+    return [span for span in SPANS.get_finished_spans() if span.attributes and "db.system.name" in span.attributes]
 
 
 def test_a_statement_is_a_client_span_with_the_database_attributes(engine: FakeEngine) -> None:
@@ -170,13 +143,13 @@ def test_the_batch_size_is_on_the_span_only(engine: FakeEngine) -> None:
     with mnemic.connect(engine.url, heartbeat_interval=None) as connection:
         connection.batch(["INSERT A", "INSERT B"])
         connection.batch([])
-    points = [
+    found = [
         point
-        for point in _points("db.client.operation.duration")
+        for point in points("db.client.operation.duration")
         if str(point.attributes.get("db.operation.name")).startswith("BATCH")
     ]
-    assert {"BATCH INSERT", "BATCH"} <= {point.attributes["db.operation.name"] for point in points}
-    assert all("db.operation.batch.size" not in point.attributes for point in points)
+    assert {"BATCH INSERT", "BATCH"} <= {point.attributes["db.operation.name"] for point in found}
+    assert all("db.operation.batch.size" not in point.attributes for point in found)
 
 
 def test_a_server_level_connection_names_its_spans_by_the_server(engine: FakeEngine) -> None:
@@ -190,7 +163,7 @@ def test_a_server_level_connection_names_its_spans_by_the_server(engine: FakeEng
 
 
 def test_a_server_level_span_writes_an_ipv6_server_in_brackets() -> None:
-    _SPANS.clear()
+    SPANS.clear()
     instrumentation = _telemetry.Instrumentation(parse_url("tcp://sa:pw@[::1]:5150/"), capture_text=False)
     instrumentation.start("LIST DATABASE").end()
     (span,) = _spans()
@@ -983,8 +956,8 @@ def test_operation_duration_is_recorded_with_its_attributes(engine: FakeEngine) 
         connection.execute("INSERT A")
         with pytest.raises(mnemic.ConflictError):
             connection.execute("FAIL CONFLICT TX_CONFLICT_FWW")
-    points = _points("db.client.operation.duration")
-    by_error = {point.attributes.get("error.type"): point for point in points}
+    found = points("db.client.operation.duration")
+    by_error = {point.attributes.get("error.type"): point for point in found}
     assert by_error[None].count >= 1
     assert by_error["Conflict/TX_CONFLICT_FWW"].attributes["db.response.status_code"] == "TX_CONFLICT_FWW"
     assert by_error[None].attributes["db.system.name"] == "mnemic"
@@ -995,7 +968,7 @@ def test_pool_records_its_connection_metrics(engine: FakeEngine) -> None:
         with pool.connection():
             counts = {
                 point.attributes["db.client.connection.state"]: point.value
-                for point in _points("db.client.connection.count")
+                for point in points("db.client.connection.count")
                 if point.attributes["db.client.connection.pool.name"] == pool.name
             }
             assert counts == {"used": 1, "idle": 0}
@@ -1003,7 +976,7 @@ def test_pool_records_its_connection_metrics(engine: FakeEngine) -> None:
                 pool.acquire()
 
         def mine(name: str) -> list[Any]:
-            return [point for point in _points(name) if point.attributes["db.client.connection.pool.name"] == pool.name]
+            return [point for point in points(name) if point.attributes["db.client.connection.pool.name"] == pool.name]
 
         assert [point.value for point in mine("db.client.connection.timeouts")] == [1]
         assert [point.count for point in mine("db.client.connection.create_time")] == [1]

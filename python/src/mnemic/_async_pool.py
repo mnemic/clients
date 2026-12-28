@@ -446,7 +446,7 @@ class AsyncConnectionPool:
             try:
                 lease = AsyncLease(self, await servers.acquire(repeats, cancel=cancel))
             except BaseException as error:
-                if self._telemetry is not None:
+                if self._telemetry is not None and error is not repeats.failure:
                     failed(error)
                 raise
             keeps = False
@@ -460,6 +460,7 @@ class AsyncConnectionPool:
             except MnemicError as error:
                 work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
                 if not servers.follows(repeats, work, lease._connection._latest, error):
+                    servers.failed(error)
                     raise
             finally:
                 if not keeps:
@@ -500,9 +501,10 @@ class AsyncConnectionPool:
             await rows._hold(lease.release)
             return rows
 
-        async def again(answer: PendingAnswer, error: BaseException) -> AsyncRows | None:
+        async def again(answer: PendingAnswer, error: BaseException, count: int) -> AsyncRows | None:
             work = Work.DECLARED_READ if answer.only_reads else Work.STATEMENT
-            if not servers.follows(repeats, work, answer, error):
+            if count or not servers.follows(repeats, work, answer, error):
+                servers.failed(error)
                 return None
             return await self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)
 
@@ -556,8 +558,12 @@ class AsyncConnectionPool:
     @contextlib.asynccontextmanager
     async def transaction(self, isolation: Isolation | None = None) -> AsyncIterator[AsyncTransaction]:
         """A transaction on a lease held for the `async with` block; see `ConnectionPool.transaction`."""
-        async with await self._begins(isolation) as lease, lease.transaction(isolation) as transaction:
-            yield transaction
+        try:
+            async with await self._begins(isolation) as lease, lease.transaction(isolation) as transaction:
+                yield transaction
+        except MnemicError as error:
+            self._servers.failed(error)
+            raise
 
     async def run_transaction(
         self,
@@ -571,7 +577,15 @@ class AsyncConnectionPool:
         On a server group a task cancelled once the `COMMIT` was sent, and before anybody said what became of it,
         raises `TransactionOutcomeUnknownError` from its `CancelledError`, which alone would say that nothing happened.
         """
-        policy = retry or NO_RETRY
+        try:
+            return await self._run(work, isolation, retry or NO_RETRY)
+        except MnemicError as error:
+            self._servers.failed(error)
+            raise
+
+    async def _run(
+        self, work: Callable[[AsyncTransaction], Awaitable[T]], isolation: Isolation | None, policy: RetryPolicy
+    ) -> T:
         servers = self._servers
         repeats = servers.repeats(self._reading(None, None, None))
         repeats.most = policy.attempts

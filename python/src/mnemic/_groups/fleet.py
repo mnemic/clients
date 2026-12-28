@@ -168,6 +168,8 @@ class Ticket(Generic[C]):
         "began",
         "call",
         "ended",
+        "fits",
+        "fitted_at",
         "full_until",
         "gave_up",
         "held",
@@ -195,6 +197,9 @@ class Ticket(Generic[C]):
         """When the caller's own time is over."""
         self.gave_up = False
         """Whether the caller waits no longer."""
+        self.fits: Given | None = None
+        """The server it was given last, and when, in milliseconds."""
+        self.fitted_at = began
         self.full_until: float | None = None
         self.queued: Place[C] | None = None
         """The pool in whose queue it stands."""
@@ -489,6 +494,8 @@ class Fleet(Generic[C]):
         if answer is None:
             self._unqueue(ticket)
             return None
+        if answer != ticket.fits:
+            ticket.fits, ticket.fitted_at = answer, now
         place = self._place(answer.server.now)
         if ticket.queued is not place:
             self._unqueue(ticket)

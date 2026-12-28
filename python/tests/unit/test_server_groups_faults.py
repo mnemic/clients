@@ -398,9 +398,10 @@ def test_a_call_in_a_full_pool_fails_at_once_when_the_addresses_lead_to_two_grou
 
 
 @both
-def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: str) -> None:
-    """The server takes no writes for a moment, which ends the opening of a call, and takes them again before the call
-    noticed. The call then has the same server as before, and opens anew."""
+@pytest.mark.parametrize("way", ["takes no writes", "is suspected"])
+def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: str, way: str) -> None:
+    """The server takes no writes for a moment, or is suspected, which ends the opening of a call, and is well again
+    before the call noticed. The call then has the same server as before, and opens anew."""
     states: list[mnemic.ServerState] = []
 
     def seen(known: tuple[mnemic.ServerInfo, ...]) -> None:
@@ -427,8 +428,12 @@ def test_an_opening_that_was_ended_harms_neither_its_call_nor_its_server(kind: s
             with servers._fleet() as fleet:
                 (held,) = fleet.used.values()
                 watch, now = fleet.watches[held.place.server.now], time.monotonic() * 1000
-                without = report.flags & ~GroupFlags.TAKES_WRITES
-                fleet.watch_told(watch, replace(report, number=report.number + 1, flags=without), now)
+                if way == "is suspected":
+                    fleet.ended(held.connection, mnemic.ConnectionClosedError("It ended."), now)
+                    assert held.place.server.state is mnemic.ServerState.SUSPECT
+                else:
+                    without = report.flags & ~GroupFlags.TAKES_WRITES
+                    fleet.watch_told(watch, replace(report, number=report.number + 1, flags=without), now)
                 fleet.watch_told(watch, replace(report, number=report.number + 2), now)
 
         if kind == "blocking":
@@ -724,6 +729,25 @@ def test_a_streamed_write_whose_answer_is_lost_is_in_doubt(kind: str, rows: int)
             list(pool.query("RETURNING", reads="writable"))
         assert raised.value.tx_id is not None
         assert _words(group, "a") == ["RETURNING"]
+
+
+@both
+@pytest.mark.parametrize("transaction", [False, True])
+def test_a_call_that_finds_no_server_any_more_names_what_its_attempt_failed_with(kind: str, transaction: bool) -> None:
+    leaves: Json = {"change": {"a": {"epoch": 8, "flags": ["reads"]}}}
+    answers = {"WORK": [leaves, "Transient/BUSY, nothing in doubt"]}
+    with (
+        _servers(answers) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=0.4) as pool,
+        pytest.raises(mnemic.NoServerError) as raised,
+    ):
+        if transaction:
+            pool.run_transaction(lambda transaction: transaction.execute("WORK"))
+        else:
+            pool.execute("WORK")
+    assert isinstance(raised.value.__cause__, mnemic.TransientError)
+    assert raised.value.__cause__.code == "BUSY"
+    assert "Nothing was sent." not in str(raised.value)
 
 
 # A healthy connection that is cut

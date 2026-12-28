@@ -208,8 +208,8 @@ class AsyncRows:
         self._finalizer: weakref.finalize[..., AsyncRows] | None = None
         self._finished = False
         self._release: Callable[[], Awaitable[None]] | None = None
-        self._again: Callable[[PendingAnswer, BaseException], Awaitable[AsyncRows | None]] | None = None
-        """Runs the statement once more after a failure before its first row, when a pool may."""
+        self._again: Callable[[PendingAnswer, BaseException, int], Awaitable[AsyncRows | None]] | None = None
+        """Runs the statement once more after a failure, when a pool may, given the number of rows read before it."""
         if isinstance(first, MqlOk):
             self.schema: ResultSchema | None = None
             self.outcome = connection._positioned(answer, Outcome.of_mql_ok(first))
@@ -262,8 +262,8 @@ class AsyncRows:
                 self._finish(error)
                 await self._hand_back()
                 rows = None
-                if self._again is not None and not self._count and isinstance(error, MnemicError):
-                    rows = await self._again(answer, error)
+                if self._again is not None and isinstance(error, MnemicError):
+                    rows = await self._again(answer, error, self._count)
                 if rows is None:
                     raise
             self._go_on_as(rows)

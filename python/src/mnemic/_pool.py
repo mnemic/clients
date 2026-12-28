@@ -481,7 +481,7 @@ class ConnectionPool:
             try:
                 lease = Lease(self, servers.acquire(repeats, cancel=cancel))
             except BaseException as error:
-                if self._telemetry is not None:
+                if self._telemetry is not None and error is not repeats.failure:
                     failed(error)
                 raise
             keeps = False
@@ -495,6 +495,7 @@ class ConnectionPool:
             except MnemicError as error:
                 work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
                 if not servers.follows(repeats, work, lease._connection._latest, error):
+                    servers.failed(error)
                     raise
             finally:
                 if not keeps:
@@ -539,9 +540,10 @@ class ConnectionPool:
             rows._hold(lease.release)
             return rows
 
-        def again(answer: PendingAnswer, error: BaseException) -> Rows | None:
+        def again(answer: PendingAnswer, error: BaseException, count: int) -> Rows | None:
             work = Work.DECLARED_READ if answer.only_reads else Work.STATEMENT
-            if not servers.follows(repeats, work, answer, error):
+            if count or not servers.follows(repeats, work, answer, error):
+                servers.failed(error)
                 return None
             return self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)
 
@@ -605,8 +607,12 @@ class ConnectionPool:
 
         When no lease comes, the transaction's operation is its `BEGIN TRANSACTION`, which it never sent.
         """
-        with self._begins(isolation) as lease, lease.transaction(isolation) as transaction:
-            yield transaction
+        try:
+            with self._begins(isolation) as lease, lease.transaction(isolation) as transaction:
+                yield transaction
+        except MnemicError as error:
+            self._servers.failed(error)
+            raise
 
     def run_transaction(
         self,
@@ -626,7 +632,13 @@ class ConnectionPool:
         it committed, runs it again when it did not, and raises `TransactionOutcomeUnknownError` when no server can
         tell, also when the program is interrupted meanwhile.
         """
-        policy = retry or NO_RETRY
+        try:
+            return self._run(work, isolation, retry or NO_RETRY)
+        except MnemicError as error:
+            self._servers.failed(error)
+            raise
+
+    def _run(self, work: Callable[[Transaction], T], isolation: Isolation | None, policy: RetryPolicy) -> T:
         servers = self._servers
         repeats = servers.repeats(self._reading(None, None, None))
         repeats.most = policy.attempts

@@ -1155,10 +1155,14 @@ class GroupRules:
             return server in self._fitting(call)
         return self._serves(server, call.ask)
 
+    def _paused(self, call: GroupCall) -> set[GroupServer]:
+        """The servers a call asks again only after a pause that still runs, also to have it carried on."""
+        return {server for server, until in call.paused_on.items() if until > self._now}
+
     def _fitting(self, call: GroupCall, after_pauses: bool = False) -> list[GroupServer]:
         """The servers a call may be given now, or `after_pauses`, of which it draws one: none of them one it is to ask
         again only after a pause."""
-        paused = {server for server, until in call.paused_on.items() if until > self._now and not after_pauses}
+        paused = set() if after_pauses else self._paused(call)
         writable = self._writable
         failed_on = call.failed_on
         if call.only_writable:
@@ -1193,10 +1197,11 @@ class GroupRules:
         named = self._named_writable() if self._writable is None and call.may_write else None
         if named is None or named.state not in (ServerState.DOWN, ServerState.REFUSED):
             return []
+        out = call.did_not_carry | self._paused(call)
         return [
             server
             for server, report in self._speaking()
-            if report.epoch == self._epoch and self.lists(server) and server not in call.did_not_carry
+            if report.epoch == self._epoch and self.lists(server) and server not in out
         ]
 
     def _draw(self, servers: Sequence[GroupServer], draw: tuple[float, float]) -> GroupServer:

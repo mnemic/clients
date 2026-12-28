@@ -368,8 +368,8 @@ class Rows:
         """How the answer ended: set when the rows ran out, or at once for a statement answered without rows."""
         self._finalizer: weakref.finalize[[deque[int], int, deque[str] | None, str], Rows] | None = None
         self._release: Callable[[], None] | None = None
-        self._again: Callable[[PendingAnswer, BaseException], Rows | None] | None = None
-        """Runs the statement once more after a failure before its first row, when a pool may."""
+        self._again: Callable[[PendingAnswer, BaseException, int], Rows | None] | None = None
+        """Runs the statement once more after a failure, when a pool may, given the number of rows read before it."""
         if isinstance(first, MqlOk):
             self.schema: ResultSchema | None = None
             self.outcome = connection._positioned(answer, Outcome.of_mql_ok(first))
@@ -428,8 +428,8 @@ class Rows:
             except BaseException as error:
                 self._finish(error)
                 rows = None
-                if self._again is not None and not self._count and isinstance(error, MnemicError):
-                    rows = self._again(answer, error)
+                if self._again is not None and isinstance(error, MnemicError):
+                    rows = self._again(answer, error, self._count)
                 if rows is None:
                     raise
             self._go_on_as(rows)

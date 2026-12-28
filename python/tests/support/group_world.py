@@ -277,7 +277,7 @@ class World:
                 assert caller.failed_on, "a call that failed nowhere fails with what it failed with there"
         elif told.answer is not None:
             assert told.answer.server not in self.forgotten, "a call is given a forgotten server"
-            if told.answer.server in {server.now for server in caller.failed_on} and not told.answer.through:
+            if told.answer.server in {server.now for server in caller.failed_on}:
                 assert self.now >= caller.held_back, "a server a call failed on is asked before the pause is over"
             self.opens(Route(told.answer.server, told.answer.address, None, told.answer.through), caller)
 

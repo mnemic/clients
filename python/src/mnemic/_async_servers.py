@@ -30,7 +30,7 @@ from mnemic._groups.view import ServerInfo
 from mnemic._options import ConnectOptions, PoolOptions
 from mnemic._servers import ENDS_WITHIN, OUT_OF_TIME, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
 from mnemic._telemetry import PoolInstrumentation
-from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
+from mnemic.errors import InterfaceError, MnemicError
 from mnemic.protocol.group import ServerGroup
 
 __all__ = ["AsyncServers", "connect_one"]
@@ -248,19 +248,17 @@ class AsyncServers(ServersBase[AsyncConnection]):
                         fleet.not_ready(ticket)
                     continue
                 with self._fleet() as fleet:
-                    repeats.server = fleet.ready(ticket, clock())
+                    server = fleet.ready(ticket, clock())
                     now = time.monotonic()
                     fleet.used[id(got)].leased_at = now
                 follows = self.follows_group
                 got._session.reports_unknown(follows or self.options.report_unknown_commit_outcomes)
                 if follows:
                     got._show_sending()
-                if self._metrics is not None:
-                    self._metrics.waited(now - started)
+                self._leased(repeats, ticket, server, now - started)
                 return got
         except BaseException as error:
-            if self._metrics is not None and isinstance(error, PoolExhaustedError):
-                self._metrics.timed_out()
+            self._not_leased(repeats, error)
             if ticket is not None:
                 with self._fleet() as fleet:
                     fleet.leave(ticket, clock())

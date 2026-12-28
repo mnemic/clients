@@ -18,7 +18,7 @@ from mnemic._groups.again import Ending, Question, Repeats, TransactionOutcome, 
 from mnemic._groups.fleet import UNANSWERED, Fleet, Judge, Place, Pooled, Ticket, Watch
 from mnemic._groups.repeats import AfterAsking, Work, after_asking
 from mnemic._groups.rules import Route
-from mnemic._groups.servers import Ask
+from mnemic._groups.servers import Ask, GroupServer
 from mnemic._options import ConnectOptions, PoolOptions
 from mnemic._telemetry import PoolInstrumentation
 from mnemic._transaction import RetryPolicy
@@ -105,7 +105,8 @@ def what_told(told: Told) -> tuple[AfterAsking, str]:
         return AfterAsking.UNKNOWN, "the server that takes writes cannot say what became of it"
     if isinstance(told, BaseException):
         refused = told.error_class if isinstance(told, ServerError) and told.answered else None
-        return after_asking(refused=refused, lost=refused is None), f"asking what became of it failed with {told}"
+        said = str(told).rstrip(".")
+        return after_asking(refused=refused, lost=refused is None), f"asking what became of it failed with {said}"
     word, _, reason = told
     return after_asking(word), "it still ran" if word == "running" else f"no server can tell ({reason or word})"
 
@@ -142,6 +143,8 @@ class ServersBase(ABC, Generic[C]):
         if self._closed:
             self.fleet.close(clock())
         self._published = (0, 0, 0)
+        self._writable: GroupServer | None = None
+        """The server that took writes last, as far as anybody told."""
 
     @abstractmethod
     def _fleet(self) -> contextlib.AbstractContextManager[Fleet[C]]:
@@ -156,7 +159,8 @@ class ServersBase(ABC, Generic[C]):
         """Nobody holds the pool any more. A finalizer calls this wherever it runs, so it takes no lock."""
 
     def _publish(self) -> None:
-        """Bring the connection-count metrics to the pool's state."""
+        """Bring the connection-count metrics to the pool's state, and count a change of the server that takes
+        writes."""
         metrics = self._metrics
         if metrics is None:
             return
@@ -169,11 +173,42 @@ class ServersBase(ABC, Generic[C]):
         if pending != old_pending:
             metrics.pending(pending - old_pending)
         self._published = now
+        writable = self.fleet.rules.writable
+        if writable is not None:
+            if self._writable is not None and self._writable.now is not writable:
+                metrics.writable_changed()
+            self._writable = writable
 
     def _publish_closed(self) -> None:
         if self._metrics is not None and not self._closed_metrics:
             self._closed_metrics = True
             self._metrics.closed(self.pool.max_size)
+
+    def _leased(self, repeats: Repeats, ticket: Ticket[C], server: GroupServer, seconds: float) -> None:
+        """An attempt of a call has its connection to a server, after so many seconds."""
+        before, repeats.server = repeats.server, server
+        metrics = self._metrics
+        if metrics is None:
+            return
+        metrics.waited(seconds)
+        metrics.chose((ticket.fitted_at - ticket.began) / 1000, repeats.ask.reads != "writable")
+        if before is not None and before.now is not server:
+            metrics.moved()
+
+    def _not_leased(self, repeats: Repeats, error: BaseException) -> None:
+        """An attempt of a call failed with `error` before it had a connection."""
+        metrics = self._metrics
+        if metrics is None:
+            return
+        if isinstance(error, PoolExhaustedError):
+            metrics.timed_out()
+        elif isinstance(error, NoServerError):
+            metrics.chose(error.waited or 0, repeats.ask.reads != "writable", error)
+
+    def failed(self, error: BaseException) -> None:
+        """A call of the pool failed for good."""
+        if self._metrics is not None:
+            self._metrics.failed(error)
 
     def _toward(self, fleet: Fleet[C], route: Route, watch: bool = False) -> ConnectOptions:
         return self.options.toward(

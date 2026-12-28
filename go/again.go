@@ -677,6 +677,7 @@ func (p *Pool) learn(ctx context.Context, tx UUID, put inquiry, settles bool) (i
 	var server *group.Server
 	for number := 1; ; number++ {
 		is.next = group.Ask
+		before := is.err
 		l, err := p.f.lease(settling, p.f.newCall(asked{reads: ReadsWritable}))
 		if is.err = err; err != nil {
 			if settling.Err() == nil && !errors.Is(err, ErrPoolClosed) && !settles && !is.asked {
@@ -708,6 +709,10 @@ func (p *Pool) learn(ctx context.Context, tx UUID, put inquiry, settles bool) (i
 			if !follows {
 				return is
 			}
+		}
+		if before != nil && settling.Err() != nil && ctx.Err() == nil && errors.As(is.err, new(*CanceledError)) {
+			// The time to ask ended this question or its wait for a server. What ended the one before says more.
+			is.err = before
 		}
 		if is.next != group.Ask || settling.Err() != nil || p.f.ending.Err() != nil || p.f.sleep(settling, limits.Pause(number, rand.Float64())) != nil {
 			return is

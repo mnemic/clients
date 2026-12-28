@@ -157,8 +157,9 @@ func TestAFailureFromElsewhereWritesNothingTwice(t *testing.T) {
 			[]string{"BEGIN", "WORK", "COMMIT"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p, pool := following(t, "{a}/shop", outer, nil)
-			_, second := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.elsewhere+`}}`, nil)
+			p := scripted(t, "{a}/shop", outer).hurried()
+			pool := p.follow(nil)
+			second := scripted(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.elsewhere+`}}`).hurried().follow(nil)
 			ctx, runs := context.Background(), 0
 			err := pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error {
 				runs++
@@ -323,7 +324,7 @@ func TestAnAddressThatLeadsElsewhere(t *testing.T) {
 		leads := atomic.Pointer[string]{}
 		leads.Store(new("a"))
 		r := newRelay(t)
-		p := scripted(t, r.address().String()+"/shop", servers)
+		p := scripted(t, r.address().String()+"/shop", servers).hurried()
 		pool := p.follow(func(*PoolConfig) { r.leadsTo(func(int) ServerAddress { return p.servers[*leads.Load()].address }) })
 		work(t, pool, 1)
 		soon(t, "both servers", func() bool {
@@ -340,7 +341,7 @@ func TestAnAddressThatLeadsElsewhere(t *testing.T) {
 	})
 	t.Run("to each in turn", func(t *testing.T) {
 		r := newRelay(t)
-		p := scripted(t, r.address().String()+"/shop", servers)
+		p := scripted(t, r.address().String()+"/shop", servers).hurried()
 		pool := p.follow(func(cfg *PoolConfig) {
 			cfg.MaxConnections = 4
 			r.leadsTo(func(n int) ServerAddress { return p.servers[string(rune('a'+n%2))].address })
@@ -355,7 +356,7 @@ func TestAnAddressThatLeadsElsewhere(t *testing.T) {
 	})
 	t.Run("to each in turn, and each names itself by it", func(t *testing.T) {
 		r := newRelay(t)
-		p := scripted(t, r.address().String()+"/shop", servers)
+		p := scripted(t, r.address().String()+"/shop", servers).hurried()
 		p.prepare = func(s *scriptedServer) { s.named = new(r.address()) }
 		pool := p.follow(func(cfg *PoolConfig) {
 			cfg.MaxConnections = 4
@@ -373,7 +374,7 @@ func TestAnAddressThatLeadsElsewhere(t *testing.T) {
 
 // A server may accept a session and end it at once. The calls that wait for one that lives do not storm it.
 func TestAServerThatEndsEachSessionIsNotStormed(t *testing.T) {
-	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`)
+	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`).hurried()
 	p.prepare = func(s *scriptedServer) { s.hangsUp = true }
 	pool := p.follow(func(cfg *PoolConfig) { cfg.SelectTimeout = time.Second })
 	began := time.Now()
@@ -559,22 +560,28 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 	for name, c := range map[string]struct {
 		send     func(ctx context.Context, pool *Pool, big []byte) error
 		received []string
+		// takeover has another server take over the writes as the statement leaves, which then has the short time.
+		takeover bool
 	}{
-		"a statement": {func(ctx context.Context, pool *Pool, big []byte) error {
+		"a statement": {send: func(ctx context.Context, pool *Pool, big []byte) error {
 			_, err := pool.Exec(ctx, "WORK", Named("Big", big))
 			return err
-		}, []string{"WORK", "WORK"}},
-		"a batch": {func(ctx context.Context, pool *Pool, big []byte) error {
+		}, received: []string{"WORK", "WORK"}},
+		"a statement as another server takes over": {send: func(ctx context.Context, pool *Pool, big []byte) error {
+			_, err := pool.Exec(ctx, "WORK", Named("Big", big))
+			return err
+		}, received: []string{"WORK", "WORK"}, takeover: true},
+		"a batch": {send: func(ctx context.Context, pool *Pool, big []byte) error {
 			third := BatchStatement{MQL: "WORK", Args: []any{Named("Big", big[:len(big)/3])}}
 			_, err := pool.Batch(ctx, []BatchStatement{third, third, third}, BatchOptions{})
 			return err
-		}, []string{"WORK", "BEGIN", "WORK", "WORK", "WORK", "COMMIT"}},
+		}, received: []string{"WORK", "BEGIN", "WORK", "WORK", "WORK", "COMMIT"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := newRelay(t)
-			p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`)
-			p.timers.pong = 1800 * time.Millisecond
+			p := scripted(t, "{a},{b}/shop", `"a": {`+takesWrites+`}, "b": {"tells": {"epoch": 7, "flags": ["reads"], "writable": "a"}}`).hurried()
+			p.timers.pong, p.timers.shortPong = 1800*time.Millisecond, 1200*time.Millisecond
 			pool := p.follow(func(cfg *PoolConfig) { r.through(cfg, p.servers["a"]) })
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -583,6 +590,10 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 			}
 			r.slow.Store(384 << 10)
 			began := time.Now()
+			if c.takeover {
+				soon(t, "the watch of b", func() bool { return pool.Servers()[1].State == ServerUp })
+				defer time.AfterFunc(500*time.Millisecond, func() { p.change(map[string]*groupTells{"b": {Epoch: 8, Flags: []string{"writes", "reads"}}}) }).Stop()
+			}
 			if err := c.send(ctx, pool, make([]byte, 5<<19)); err != nil {
 				t.Errorf("after %v: %v", time.Since(began), err)
 			}
@@ -599,7 +610,7 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 // A server that takes no byte any more is found out while a statement is being sent.
 func TestAServerThatTakesNoByteIsFoundOut(t *testing.T) {
 	r := newRelay(t)
-	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`)
+	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`}`).hurried()
 	pool := p.follow(func(cfg *PoolConfig) { r.through(cfg, p.servers["a"]) })
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, "WORK"); err != nil {
@@ -616,7 +627,8 @@ func TestAServerThatTakesNoByteIsFoundOut(t *testing.T) {
 // A server that answers nothing any more is found out though the application goes on sending: only what waits in front of
 // the Ping shows that the connection lives.
 func TestStatementsSentToASilentServerDoNotKeepItAlive(t *testing.T) {
-	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["(deaf)"], "MORE": []}}`, nil)
+	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["(deaf)"], "MORE": []}}`).hurried()
+	pool := p.follow(nil)
 	ctx := context.Background()
 	lease, err := pool.Acquire(ctx)
 	if err != nil {
@@ -650,17 +662,23 @@ func TestAQuestionWhoseAnswerIsLost(t *testing.T) {
 	id := UUID{0x01, 0x93, 0xf2, 0xa1, 0x7b, 0x5c, 0x7d, 0x11, 0x8e, 0x2a, 0x91, 0xb7, 0xc4, 0xd0, 0x5f, 0x13}
 	lost := strings.Repeat(`["(close)"], `, 7)
 	for name, c := range map[string]struct{ url, answers, outcome string }{
-		"several times":   {"{a}/shop", lost + `["schema of an outcome", "committed", "end of rows"]`, "success"},
-		"for good":        {"{a}/shop", `["(close)"]`, "unknown"},
-		"after its row":   {"{a}/shop", `["schema of an outcome", "committed", "(close)"]`, "unknown"},
-		"busy for good":   {"{a}/shop", `["Transient/BUSY, nothing in doubt"]`, "unknown"},
-		"on one, direct":  {"{a}/shop?direct=true", `["(close)"]`, "unknown"},
-		"and then no one": {"{a}/shop", lost + `["User/INVALID_STATEMENT, nothing in doubt"]`, "User/INVALID_STATEMENT"},
+		"several times":      {"{a}/shop", lost + `["schema of an outcome", "committed", "end of rows"]`, "success"},
+		"for good":           {"{a}/shop", `["(close)"]`, "unknown"},
+		"after its row":      {"{a}/shop", `["schema of an outcome", "committed", "(close)"]`, "unknown"},
+		"busy for good":      {"{a}/shop", `["Transient/BUSY, nothing in doubt"]`, "unknown"},
+		"on one, direct":     {"{a}/shop?direct=true", `["(close)"]`, "unknown"},
+		"and then no server": {"{a}/shop", `["(close)"]`, "unknown"},
+		"and then silence":   {"{a}/shop", `["(close)"], []`, "unknown"},
+		"and then no one":    {"{a}/shop", lost + `["User/INVALID_STATEMENT, nothing in doubt"]`, "User/INVALID_STATEMENT"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			p := scripted(t, c.url, `"a": {`+takesWrites+`, "answers": {"KNOWN": ["position 7, current", "done"], "SHOW": [`+c.answers+`]}}`)
 			p.asksAtOnce = true
+			if name == "and then no server" {
+				// The server is not checked again, so the time to ask ends as the next question waits for one.
+				p.timers.CheckGap = 20 * time.Second
+			}
 			pool := p.follow(func(cfg *PoolConfig) {
 				cfg.SettleTimeout = 20 * time.Second
 				if c.outcome == "unknown" {
@@ -853,6 +871,7 @@ func TestAConnectionGivenBackGoesToACallThatWaitsToOpenOne(t *testing.T) {
 	if took := time.Since(began); took > time.Second {
 		t.Errorf("the three waited %v", took)
 	}
+	_ = pool.Close()
 	calls.Wait()
 }
 
@@ -863,7 +882,8 @@ func TestContextsThatEndAtAnyMoment(t *testing.T) {
 	for round := range 8 {
 		closes := round%2 == 1
 		t.Run(fmt.Sprint(round), func(t *testing.T) {
-			p, pool := following(t, "{a},{b}/shop", `"a": {`+takesWrites+`, "answers": {`+answers+`}}, "b": {`+onlyReads+`, "answers": {`+answers+`}}`, func(cfg *PoolConfig) {
+			p := scripted(t, "{a},{b}/shop", `"a": {`+takesWrites+`, "answers": {`+answers+`}}, "b": {`+onlyReads+`, "answers": {`+answers+`}}`).hurried()
+			pool := p.follow(func(cfg *PoolConfig) {
 				cfg.MaxConnections, cfg.AcquireTimeout, cfg.CancelGrace = 3, 200*time.Millisecond, 20*time.Millisecond
 			})
 			stop := make(chan struct{})

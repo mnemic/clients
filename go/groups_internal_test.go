@@ -194,7 +194,9 @@ type groupPlayer struct {
 	answers  map[string][]any
 	frames   map[string]string
 	timers   groupTimes
-	servers  map[string]*scriptedServer
+	// short are the times of the kit where timers are an application's.
+	short   groupTimes
+	servers map[string]*scriptedServer
 	// relays are the addresses that lead to a server.
 	relays   map[string]*relay
 	mu       sync.Mutex
@@ -617,6 +619,26 @@ func (s *scriptedServer) serve() {
 }
 
 // push takes a report as the server's own and writes it on every connection that asked for reports.
+// followed waits until the client follows s, so that a change that belongs to an answer reaches it as it happens, and
+// not once a connection that was still opening tells of it.
+func (s *scriptedServer) followed() {
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		follows := false
+		for c := range s.conns {
+			follows = follows || c.reads && c.watch
+		}
+		s.mu.Unlock()
+		if follows {
+			return
+		}
+		if time.Now().After(end) {
+			s.p.Errorf("the client never followed %s", s.name)
+			return
+		}
+	}
+}
+
 func (s *scriptedServer) push(report *protocol.GroupReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -927,6 +949,9 @@ func (c *scriptedConn) answer() {
 			}
 			if does.Push != nil {
 				c.s.push(p.report(c.s.name, does.Push))
+			}
+			for name := range does.Change {
+				p.servers[name].followed()
 			}
 			p.change(does.Change)
 			if does.Frame != "" {

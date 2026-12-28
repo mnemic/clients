@@ -52,6 +52,7 @@ func scripted(t *testing.T, url, servers string) *groupPlayer {
 		t.Fatal(err)
 	}
 	p := readGroups(t).player(t, s)
+	p.short, p.timers = p.timers, defaultGroupTimes()
 	p.frames["subscribed"] = hex.EncodeToString(kit.SubscribeOk(0, "sub_1", protocol.SubscriptionChange))
 	p.frames["no such database"] = hex.EncodeToString(kit.Error(0, 0, protocol.ClassUser, "UNKNOWN_DATABASE", "Unknown."))
 	if busy, err := hex.DecodeString(p.frames["Transient/BUSY, nothing in doubt"]); err != nil {
@@ -74,6 +75,13 @@ func scripted(t *testing.T, url, servers string) *groupPlayer {
 			}
 		}
 	}
+	return p
+}
+
+// hurried is p with the short times of the kit, for a test of what comes about once one of them is over. Every other
+// test runs with the times of an application, so a busy machine ends none of its waits.
+func (p *groupPlayer) hurried() *groupPlayer {
+	p.timers = p.short
 	return p
 }
 
@@ -190,8 +198,9 @@ func TestAClosedPoolLeavesNoGoroutineAndNoConnection(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p, pool := following(t, "{a},{b},{c}/shop", `"a": {`+takesWrites+`, "answers": {"COMMIT": ["(close)"], "SHOW": [], "SUBSCRIBE": ["subscribed"]}},
-				"b": {`+onlyReads+`}, "c": {"silent": true}`, nil)
+			p := scripted(t, "{a},{b},{c}/shop", `"a": {`+takesWrites+`, "answers": {"COMMIT": ["(close)"], "SHOW": [], "SUBSCRIBE": ["subscribed"]}},
+				"b": {`+onlyReads+`}, "c": {"silent": true}`).hurried()
+			pool := p.follow(nil)
 			_ = pool.Close()
 			p.asksAtOnce = true
 			var open atomic.Int32
@@ -352,7 +361,8 @@ func TestALostCommitOlderThanADayIsNotAskedAbout(t *testing.T) {
 }
 
 func TestAServerThatFallsSilentUnderAStatementIsFoundOut(t *testing.T) {
-	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["(deaf)"]}}`, nil)
+	p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["(deaf)"]}}`).hurried()
+	pool := p.follow(nil)
 	began := time.Now()
 	_, err := pool.Exec(context.Background(), "WORK")
 	if !errors.As(err, new(*TxOutcomeUnknownError)) || !errors.Is(err, ErrTimeout) {
@@ -845,7 +855,8 @@ func TestAFullPoolAndAtMostTwoOpenings(t *testing.T) {
 }
 
 func TestOneServerWithoutAGroupIsLeftAlone(t *testing.T) {
-	p, pool := following(t, "{a}/shop", `"a": {"answers": {"WORK": [["Transient/BUSY"], ["done"]]}}`, nil)
+	p := scripted(t, "{a}/shop", `"a": {"answers": {"WORK": [["Transient/BUSY"], ["done"]]}}`).hurried()
+	pool := p.follow(nil)
 	if _, err := pool.Exec(context.Background(), "WORK"); outcomeOf(err) != "Transient/BUSY" {
 		t.Errorf("Exec returned %v", err)
 	}

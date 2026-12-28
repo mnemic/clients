@@ -154,6 +154,24 @@ func TestABatchSentAgainAfterItsROLLBACK(t *testing.T) {
 	}
 }
 
+// An attempt that ends as the pool closes is followed by no other, and the call says that the pool is closed.
+func TestAnAttemptThatEndsAsThePoolCloses(t *testing.T) {
+	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)
+	closed, runs := make(chan error, 1), 0
+	err := pool.RunTx(t.Context(), TxOptions{}, func(*Tx) error {
+		runs++
+		go func() { closed <- pool.Close() }()
+		soon(t, "the end of the pool", func() bool { return pool.f.ending.Err() != nil })
+		return &Error{Class: ClassTransient, Code: "BUSY"}
+	})
+	if !errors.Is(err, ErrPoolClosed) || runs != 1 {
+		t.Errorf("RunTx returned %v after %d runs", err, runs)
+	}
+	if err := <-closed; err != nil {
+		t.Error(err)
+	}
+}
+
 // The settling time alone bounds what asks about a transaction, also while an answer is on its way, and a server that
 // answers no cancellation either does not make it longer.
 func TestTheSettlingTimeEndsAQuestionUnderWay(t *testing.T) {
@@ -175,7 +193,7 @@ func TestTheSettlingTimeEndsAQuestionUnderWay(t *testing.T) {
 		} {
 			t.Run(name+" "+state, func(t *testing.T) {
 				t.Parallel()
-				p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+answers+`}}`)
+				p := scripted(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+answers+`}}`).hurried()
 				p.asksAtOnce, p.timers.pong, p.timers.shortPong = true, 20*time.Second, 20*time.Second
 				pool := p.follow(func(cfg *PoolConfig) {
 					cfg.SettleTimeout, cfg.SelectTimeout, cfg.CancelGrace = settle, 20*time.Second, 20*time.Second

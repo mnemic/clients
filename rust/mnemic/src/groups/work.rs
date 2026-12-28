@@ -193,7 +193,7 @@ impl<E: From<Error>> Tries<E> {
     }
 
     /// Waits before the next attempt after one that `next` follows, which ran on this server. Fails with what ended it when
-    /// there is no other.
+    /// there is no other, and as a call whose time is over when that ended meanwhile.
     pub(crate) async fn again<T: Runner>(
         &mut self,
         hub: &Hub<T>,
@@ -207,7 +207,7 @@ impl<E: From<Error>> Tries<E> {
         };
         self.last = Some(error);
         hub.rest(pause, &self.want).await;
-        Ok(())
+        self.want.timed_out().map_or(Ok(()), |late| Err(E::from(late)))
     }
 }
 

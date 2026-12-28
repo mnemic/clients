@@ -91,6 +91,8 @@ in_both! {
     a_call_that_finds_no_server_names_what_ended_its_attempt
     a_function_fails_with_the_error_it_made_itself
     a_transaction_function_ends_with_its_time
+    a_time_that_ends_between_two_runs_begins_no_other
+    a_long_write_goes_through_though_another_server_took_over
     a_function_that_may_run_once_never_runs_again
     a_pool_tells_what_its_calls_meet
 }
@@ -956,6 +958,55 @@ fn a_transaction_function_ends_with_its_time<C: Client>() {
         assert!(given.runs >= 1 && took > Duration::from_millis(1_400), "{answers}: {} runs in {took:?}", given.runs);
         client.close();
     }
+}
+
+/// The time ends in the pause after a run that failed: the caller is told that, and not of the failure, and nothing more is
+/// sent. A server alone, whose connection the next run would keep, and one of a group.
+fn a_time_that_ends_between_two_runs_begins_no_other<C: Client>() {
+    for (server, answer) in
+        [(json!({}), "Transient/BUSY"), (json!({"tells": writes()}), "Conflict/WRITE_CONFLICT, nothing in doubt")]
+    {
+        let mut server = server;
+        server["answers"] = json!({"WORK": [answer]});
+        let play = started(&json!({"url": "tcp://app:secret@{a}/shop", "servers": {"a": server}}));
+        let client = C::open(play.config());
+        let minute = Duration::from_secs(60);
+        let pauses = RetryPolicy::default().with_initial_delay(minute).with_max_delay(minute);
+        let options = TransactionOptions::default().with_retry(pauses).with_timeout(Duration::from_millis(1_500));
+        let given = client.transaction_with(options, &["WORK".to_owned()], None);
+        assert_eq!(outcome(given.error.as_ref()), "cancelled", "{answer}");
+        client.close();
+        assert_eq!(play.received("a"), ["BEGIN", "WORK"].repeat(given.runs), "{answer}");
+    }
+}
+
+/// What a long statement still needs to reach the server before a takeover is no silence of that server, whatever it says
+/// meanwhile: the Ping that asks for a sign of life within the short time waits behind the statement.
+fn a_long_write_goes_through_though_another_server_took_over<C: Client>() {
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "times": {"shortPongMs": 1000},
+        "servers": {"a": {"tells": writes(), "readsBytesPerSecond": 2 * MIB}, "b": {"tells": only_reads()}}
+    }));
+    let client = C::open(play.config());
+    assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
+    let began = Instant::now();
+    let given = std::thread::scope(|scope| {
+        let long = Statement::new("WORK").bind("long", &vec![0u8; 8 * MIB]);
+        let call = scope.spawn(|| client.execute(long, None));
+        until("the call opens a connection", || play.sessions("a") == 1);
+        std::thread::sleep(Duration::from_millis(500));
+        play.change(&json!({"b": {"epoch": 8, "flags": ["writes", "reads", "staleReads"]}}));
+        until("the client follows the next server", || client.writable().as_deref() == Some("b"));
+        std::thread::sleep(Duration::from_millis(200));
+        play.change(&json!({"a": {"epoch": 8, "flags": ["reads", "staleReads"], "writable": "b"}}));
+        call.join().unwrap()
+    });
+    let took = began.elapsed();
+    assert_eq!(outcome(given.error.as_ref()), "success", "after {took:?}: {}", play.seen());
+    assert!(took > Duration::from_secs(3), "the server reads too fast to show anything: {took:?}");
+    client.close();
+    assert_eq!(play.received("a"), ["WORK"]);
 }
 
 /// With a number of attempts of 1, a function that ran never runs again, whatever ended it.

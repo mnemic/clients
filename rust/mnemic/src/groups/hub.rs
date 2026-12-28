@@ -520,7 +520,7 @@ impl Want {
         (self.attempts, self.failed_on, self.writable_decides) = (left.attempts, left.failed_on, left.writable_decides);
     }
 
-    fn timed_out(&self) -> Option<Error> {
+    pub(crate) fn timed_out(&self) -> Option<Error> {
         let (until, given) = self.until?;
         (until <= Instant::now()).then(|| {
             Error::Cancelled(Cancelled {

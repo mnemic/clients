@@ -223,6 +223,8 @@ func ErrorType(err error) (errorType, statusCode string) {
 		return ErrorType(unknown.Cause)
 	}
 	switch {
+	case errors.As(err, new(*NoServerError)):
+		return "NoServer", ""
 	case errors.As(err, &batch):
 		return ErrorType(batch.Err)
 	case errors.As(err, &canceled):

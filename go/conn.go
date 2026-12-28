@@ -23,11 +23,23 @@ import (
 // program that wants statements to run in parallel opens more connections. A Conn sends a Ping after
 // HeartbeatInterval without sending anything, so an idle connection stays open. Close it when done.
 type Conn struct {
-	cfg       *Config
-	nc        net.Conn
-	started   time.Time
-	lastSend  atomic.Int64
-	lastRecv  atomic.Int64
+	cfg      *Config
+	nc       net.Conn
+	started  time.Time
+	lastSend atomic.Int64
+	lastRecv atomic.Int64
+	// reading is since when the reader waits for the server, and notReading while it waits for the application instead.
+	reading atomic.Int64
+	// link is the connection's tie to the pool whose it is, and asks what the queries sent on it alone ask of their data.
+	link *link
+	asks asked
+	// origin is the configuration the application gave, which names every address; cfg names the one connected to.
+	origin *Config
+	// followed is set while a pool that follows a server group has the connection in use, and alive once its liveness is
+	// looked after, which prove has done at once.
+	followed  atomic.Bool
+	alive     atomic.Bool
+	prove     chan struct{}
 	mu        sync.Mutex
 	core      *protocol.Conn
 	reqs      map[uint32]*request
@@ -50,7 +62,9 @@ type Conn struct {
 
 // Connect opens a connection to the server a URL names (see ParseConfig), with TLS for tcps://, and returns once the
 // server accepted its Connect: the TCP connection within DefaultConnectTimeout, the TLS handshake within
-// DefaultTLSHandshakeTimeout and the answer within DefaultConnectAnswerTimeout, and all of it within ctx.
+// DefaultTLSHandshakeTimeout and the answer within DefaultConnectAnswerTimeout, and all of it within ctx. Where the
+// address is one of several servers, it chooses the one that takes writes, or the one the URL's reads ask for, within
+// DefaultSelectTimeout, and stays on it.
 func Connect(ctx context.Context, url string) (*Conn, error) {
 	cfg, err := ParseConfig(url)
 	if err != nil {
@@ -64,7 +78,18 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
-	cfg = cfg.held()
+	return connectOne(ctx, cfg.held())
+}
+
+// open opens the connection of l to the address of cfg, which is checked, with connect as its Connect. When written is
+// not 0, it bounds the time until the Connect is written.
+func open(ctx context.Context, cfg *Config, connect protocol.ConnectRequest, l *link, written time.Duration) (*Conn, error) {
+	answered := ctx
+	if written > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, written)
+		defer cancel()
+	}
 	var tlsCfg *tls.Config
 	if cfg.TLS {
 		var err error
@@ -97,9 +122,10 @@ func ConnectConfig(ctx context.Context, cfg *Config) (*Conn, error) {
 		}
 		nc = tc
 	}
-	c := newConn(*cfg, nc)
+	ctx = answered
+	c := newConn(*cfg, nc, l)
 	c.mu.Lock()
-	id, err := c.core.ConnectWith(cfg.connectRequest())
+	id, err := c.core.ConnectWith(connect)
 	var r *request
 	if err == nil {
 		r = c.track(id, protocol.RequestConnect, false)
@@ -277,7 +303,7 @@ func interleave(addrs []net.IPAddr) []net.IPAddr {
 	return ordered
 }
 
-func newConn(cfg Config, nc net.Conn) *Conn {
+func newConn(cfg Config, nc net.Conn, l *link) *Conn {
 	c := &Conn{
 		cfg:     &cfg,
 		nc:      nc,
@@ -289,7 +315,10 @@ func newConn(cfg Config, nc net.Conn) *Conn {
 		// requested is notified as each request is tracked.
 		requested: make(chan struct{}, 1),
 		done:      make(chan struct{}),
+		prove:     make(chan struct{}, 1),
+		link:      l,
 	}
+	l.c = c
 	c.wg.Add(2)
 	go c.readLoop()
 	go c.writeLoop()
@@ -338,7 +367,9 @@ func (c *Conn) readLoop() {
 	defer c.wg.Done()
 	buf := make([]byte, 64<<10)
 	for {
+		c.reading.Store(c.now())
 		n, err := c.nc.Read(buf)
+		c.reading.Store(notReading)
 		if n > 0 {
 			c.lastRecv.Store(c.now())
 			c.mu.Lock()
@@ -347,8 +378,12 @@ func (c *Conn) readLoop() {
 			c.flushLocked()
 			phase := c.core.Phase()
 			c.mu.Unlock()
+			over := phase == protocol.PhaseFaulted || phase == protocol.PhaseTerminated || phase == protocol.PhaseClosed
+			if over {
+				c.link.ended(c.coreErr())
+			}
 			c.dispatch(events)
-			if phase == protocol.PhaseFaulted || phase == protocol.PhaseTerminated || phase == protocol.PhaseClosed {
+			if over {
 				// A client that faulted, read the notice that ended the session or saw its reset fail reads nothing more and closes its side.
 				c.shutdown(c.coreErr())
 				return
@@ -363,6 +398,7 @@ func (c *Conn) readLoop() {
 			}
 			events := c.core.TakeEvents()
 			c.mu.Unlock()
+			c.link.ended(c.coreErr())
 			c.dispatch(events)
 			c.shutdown(c.coreErr())
 			return
@@ -382,6 +418,7 @@ func (c *Conn) lost(err error) {
 	c.core.ConnectionLost(err)
 	events := c.core.TakeEvents()
 	c.mu.Unlock()
+	c.link.ended(c.coreErr())
 	c.dispatch(events)
 	c.shutdown(c.coreErr())
 }
@@ -418,6 +455,7 @@ func (c *Conn) closeWith(reason error) error {
 	c.core.Close(reason)
 	events := c.core.TakeEvents()
 	c.mu.Unlock()
+	c.link.ended(c.coreErr())
 	c.dispatch(events)
 	c.shutdown(c.coreErr())
 	return nil
@@ -467,9 +505,18 @@ func (c *Conn) SessionState() SessionState {
 	return c.core.SessionState()
 }
 
-// Config is a copy of the configuration the connection was opened with.
+// Config is a copy of the configuration the connection was opened with. Where that names several servers, Server is the
+// one the connection leads to.
 func (c *Conn) Config() Config {
+	if c.origin != nil {
+		return *c.origin.given()
+	}
 	return *c.cfg.given()
+}
+
+// Server is the address the connection was opened to.
+func (c *Conn) Server() ServerAddress {
+	return ServerAddress{c.cfg.Host, c.cfg.Port}
 }
 
 // Reset returns the session to the state a successful Connect leaves (connection.md#resetsession): it rolls back the
@@ -582,20 +629,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 // ping is Ping, made through the lease via when it is not nil, which refuses it with ErrLeaseReleased once via no
 // longer holds the connection.
 func (c *Conn) ping(ctx context.Context, via *Lease) error {
-	ch := make(chan error, 1)
-	var payload [8]byte
-	binary.LittleEndian.PutUint64(payload[:], uint64(c.now()))
-	c.mu.Lock()
-	if err := c.admitLocked(via); err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	err := c.core.Ping(payload[:])
-	if err == nil {
-		c.pings = append(c.pings, ch)
-		c.flushLocked()
-	}
-	c.mu.Unlock()
+	ch, err := c.sendPing(via)
 	if err != nil {
 		return err
 	}
@@ -605,6 +639,85 @@ func (c *Conn) ping(ctx context.Context, via *Lease) error {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
+}
+
+// sendPing sends a Ping, whose Pong or failure arrives on the channel it returns.
+func (c *Conn) sendPing(via *Lease) (<-chan error, error) {
+	ch := make(chan error, 1)
+	var payload [8]byte
+	binary.LittleEndian.PutUint64(payload[:], uint64(c.now()))
+	c.mu.Lock()
+	if err := c.admitLocked(via); err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	err := c.core.Ping(payload[:])
+	if err == nil {
+		c.pings = append(c.pings, ch)
+		c.flushLocked()
+	}
+	c.mu.Unlock()
+	return ch, err
+}
+
+// notReading is the time the reader waits since while it waits for the application, or hands on what it read.
+const notReading = -1
+
+// proveAlive sends a Ping and returns how long its Pong took, or an ErrTimeout once the server sent nothing for within.
+// Only the time the client waits for the server counts: a reader that waits for the application to take rows reads no
+// Pong either, and neither the time that takes nor the bytes of an answer in front of the Pong say that the server is gone.
+func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
+	sent := c.now()
+	pong, err := c.sendPing(nil)
+	if err != nil {
+		return 0, err
+	}
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-pong:
+			return time.Duration(c.now() - sent), err
+		case <-timer.C:
+		}
+		left := within
+		if since := c.reading.Load(); since != notReading {
+			left -= time.Duration(c.now() - max(sent, since))
+		}
+		if left <= 0 {
+			return 0, &ConnectionError{Message: fmt.Sprintf("the server answered no Ping within %s", within), Err: ErrTimeout}
+		}
+		timer.Reset(left)
+	}
+}
+
+// lookAfter has the connection send a Ping every interval, and when prove says so, while a request on it awaits its
+// answer, and closes it when the server is silent for within.
+func (c *Conn) lookAfter(interval, within time.Duration) {
+	if c.alive.Swap(true) {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-c.done:
+				return
+			case <-c.prove:
+			case <-timer.C:
+			}
+			if c.busy() {
+				if _, err := c.proveAlive(within); errors.Is(err, ErrTimeout) {
+					_ = c.closeWith(err)
+					return
+				}
+			}
+			timer.Reset(interval)
+		}
+	}()
 }
 
 func (c *Conn) heartbeatLoop(interval time.Duration) {
@@ -671,9 +784,12 @@ func (c *Conn) dispatch(events []protocol.Event) {
 	for _, event := range events {
 		switch e := event.(type) {
 		case protocol.ConnectOk:
+			c.link.connected(e.ServerGroup)
 			if r := lookup(e.RequestID); r != nil {
 				r.finish(func() { r.connectOk = &e })
 			}
+		case protocol.ServerGroup:
+			c.link.pushed(&e.Report)
 		case protocol.ConnectRepeated:
 			c.mu.Lock()
 			if r := c.reqs[e.RequestID]; r != nil {
@@ -718,7 +834,7 @@ func (c *Conn) dispatch(events []protocol.Event) {
 			}
 		case protocol.ErrorReceived:
 			if r := lookup(e.Frame.RequestID); r != nil {
-				r.finish(func() { r.serverErr = e.Frame.Err() })
+				r.finish(func() { r.serverErr, r.saysOutcome = e.Frame.Err(), e.Frame.HasOutcome })
 			}
 		case protocol.RequestFailed:
 			if r := lookup(e.RequestID); r != nil {
@@ -817,6 +933,15 @@ type request struct {
 	// named is the transaction a statement named for its own commit, whose outcome is unknown once the statement was
 	// written and never answered; nil for a statement that named none or whose client did not ask for unknown outcomes.
 	named *UUID
+	// sentAt is when the statement was handed over, by the pool's clock. declared is set for a declared read, question for
+	// the client's own question about a transaction, settles for a COMMIT whose lost answer the pool settles, and inside
+	// for a statement sent inside a transaction or a migration. saysOutcome is set when the server's error said whether a
+	// commit is in doubt.
+	sentAt                              time.Duration
+	declared, question, settles, inside bool
+	saysOutcome                         bool
+	// positionText is the position the answer told, as text, or empty.
+	positionText string
 	// measured ends the request's telemetry operation; onFinish run once it settled.
 	measured func(error)
 	onFinish []func()
@@ -897,6 +1022,9 @@ func (r *request) finish(set func()) {
 	if r.grace != nil {
 		r.grace.Stop()
 	}
+	r.mu.Unlock()
+	r.c.link.answered(r)
+	r.mu.Lock()
 	measured, hooks := r.measured, r.onFinish
 	r.onFinish = nil
 	var outcome error

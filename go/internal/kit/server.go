@@ -23,6 +23,28 @@ func ConnectOk(id uint32, level int32, version string) []byte {
 	return protocol.AppendFrame(nil, protocol.OpOk, append(body, text16(version)...))
 }
 
+// Report is a report of a server group as the end of a Connect-Ok and the body of a ServerGroup carry it.
+func Report(g *protocol.GroupReport) []byte {
+	b := append(append([]byte{}, g.GroupID[:]...), g.Instance[:]...)
+	b = binary.LittleEndian.AppendUint64(b, uint64(g.Number))
+	b = binary.LittleEndian.AppendUint64(b, uint64(g.Epoch))
+	b = append(append(b, g.Revision[:]...), byte(g.Flags))
+	b = append(b, u32(g.StalenessMs)...)
+	b = append(append(b, byte(len(g.Reason))), g.Reason...)
+	b = append(b, byte(g.Self), byte(g.Writable), byte(len(g.Servers)))
+	for _, s := range g.Servers {
+		b = append(append(b, byte(len(s.ID))), s.ID...)
+		b = append(append(b, byte(len(s.Host))), s.Host...)
+		b = binary.LittleEndian.AppendUint16(b, s.Port)
+		if !s.HasFingerprint {
+			b = append(b, 0)
+			continue
+		}
+		b = append(append(b, 1), s.Fingerprint[:]...)
+	}
+	return b
+}
+
 // ResetOk is a Reset-Ok frame.
 func ResetOk(id uint32, level int32) []byte {
 	return protocol.AppendFrame(nil, protocol.OpOk, append(u32(id), u32(uint32(level))...))

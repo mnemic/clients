@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package mnemic
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mnemic.io/go/internal/kit"
+	"mnemic.io/go/protocol"
+)
+
+// TestGroupScenarios plays the kit's scenarios of several servers (conformance.md#groupsjson): scripted servers on
+// loopback, a pool that follows them, and what the application got and every server received.
+func TestGroupScenarios(t *testing.T) {
+	file := readGroups(t)
+	for _, s := range file.Scenarios {
+		t.Run(s.Name, func(t *testing.T) {
+			t.Parallel()
+			file.player(t, s).play()
+		})
+	}
+}
+
+type groupsFile struct {
+	Times     map[string]int      `json:"times"`
+	Answers   map[string][]any    `json:"answers"`
+	Frames    map[string]string   `json:"frames"`
+	Scenarios []*scenarioOfGroups `json:"scenarios"`
+}
+
+func readGroups(t *testing.T) *groupsFile {
+	t.Helper()
+	var file groupsFile
+	kit.Read(t, "groups.json", &file)
+	return &file
+}
+
+func (file *groupsFile) player(t *testing.T, s *scenarioOfGroups) *groupPlayer {
+	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, arrivals: map[string]int{}}
+	p.times(file.Times)
+	return p
+}
+
+type scenarioOfGroups struct {
+	Name    string                  `json:"name"`
+	URL     string                  `json:"url"`
+	Own     *bool                   `json:"ownWrites"`
+	Across  []string                `json:"countsAnswersAcross"`
+	Servers map[string]*groupServer `json:"servers"`
+	Run     []*groupStep            `json:"run"`
+	Then    struct {
+		Received map[string][]string `json:"received"`
+		Declared map[string][]any    `json:"declared"`
+	} `json:"then"`
+}
+
+type groupServer struct {
+	Tells      *groupTells       `json:"tells"`
+	Answers    map[string][]any  `json:"answers"`
+	Dead       bool              `json:"dead"`
+	Silent     bool              `json:"silent"`
+	Refuses    map[string]string `json:"refuses"`
+	LeastAgeMs int               `json:"leastAgeMs"`
+}
+
+type groupTells struct {
+	Group       *int      `json:"group"`
+	Revision    *int      `json:"revision"`
+	Epoch       int64     `json:"epoch"`
+	Flags       []string  `json:"flags"`
+	StalenessMs *uint32   `json:"stalenessMs"`
+	Reason      string    `json:"reason"`
+	Servers     *[]string `json:"servers"`
+	Writable    string    `json:"writable"`
+}
+
+type groupStep struct {
+	Execute     string                 `json:"execute"`
+	Query       string                 `json:"query"`
+	Transaction []string               `json:"transaction"`
+	Change      map[string]*groupTells `json:"change"`
+	Read        *struct {
+		Reads       string `json:"reads"`
+		StalenessMs int    `json:"stalenessMs"`
+		After       string `json:"after"`
+	} `json:"read"`
+	During *struct {
+		AfterMs int                    `json:"afterMs"`
+		Change  map[string]*groupTells `json:"change"`
+	} `json:"during"`
+	CancelAfterMs int            `json:"cancelAfterMs"`
+	WithinMs      int            `json:"withinMs"`
+	Then          map[string]any `json:"then"`
+}
+
+type groupPlayer struct {
+	*testing.T
+	scenario *scenarioOfGroups
+	answers  map[string][]any
+	frames   map[string]string
+	timers   groupTimes
+	servers  map[string]*scriptedServer
+	mu       sync.Mutex
+	arrivals map[string]int
+	// asksAtOnce is set where the application asks about a transaction itself, with no time to wait and any age.
+	asksAtOnce bool
+	// prepare changes a server before it starts, unless it is nil.
+	prepare func(*scriptedServer)
+}
+
+func (p *groupPlayer) times(given map[string]int) {
+	of := func(name string) time.Duration {
+		ms, there := given[name]
+		if !there {
+			p.Fatalf("the scenarios give no %s", name)
+		}
+		return time.Duration(ms) * time.Millisecond
+	}
+	p.timers = defaultGroupTimes()
+	p.timers.Heartbeat, p.timers.pong, p.timers.check, p.timers.signIn = of("heartbeatMs"), of("pongMs"), of("checkMs"), of("signInMs")
+	p.timers.CheckGap, p.timers.DownFirst, p.timers.DownMost, p.timers.Refused = of("checkGapMs"), of("downFirstMs"), of("downMostMs"), of("refusedMs")
+	p.timers.Select, p.timers.settle = of("selectMs"), of("settleMs")
+}
+
+// start starts the servers and returns the configuration of a pool for them.
+func (p *groupPlayer) start() *PoolConfig {
+	p.Helper()
+	url := p.scenario.URL
+	for name, about := range p.scenario.Servers {
+		s := p.listen(name, about)
+		p.servers[name] = s
+		if p.prepare != nil {
+			p.prepare(s)
+		}
+		url = strings.ReplaceAll(url, "{"+name+"}", s.address.String())
+	}
+	for _, s := range p.servers {
+		if s.about.Tells != nil {
+			s.report = p.report(s.name, s.about.Tells)
+		}
+		s.serve()
+	}
+	cfg, err := ParsePoolConfig(url)
+	if err != nil {
+		p.Fatal(err)
+	}
+	cfg.times, cfg.IgnoreOwnWrites = &p.timers, p.scenario.Own != nil && !*p.scenario.Own
+	return cfg
+}
+
+func (p *groupPlayer) play() {
+	pool, err := NewPoolConfig(p.start())
+	if err != nil {
+		p.Fatal(err)
+	}
+	for i, step := range p.scenario.Run {
+		p.step(pool, i+1, step)
+	}
+	if err := pool.Close(); err != nil {
+		p.Error(err)
+	}
+	received, declared := map[string][]string{}, map[string][]any{}
+	for name, s := range p.servers {
+		if open := s.openAfter(2 * time.Second); open != 0 {
+			p.Errorf("the closed pool left %d connections to %s open", open, name)
+		}
+		received[name], declared[name] = s.received, s.declared
+	}
+	for names, want := range p.scenario.Then.Received {
+		got := []string{}
+		for _, name := range strings.Split(names, " or ") {
+			got = append(got, received[name]...)
+		}
+		if !reflect.DeepEqual(got, want) {
+			p.Errorf("%s received %v, want %v", names, got, want)
+		}
+	}
+	for name, want := range p.scenario.Then.Declared {
+		if got := declared[name]; !reflect.DeepEqual(got, want) {
+			p.Errorf("%s read with %v, want %v", name, got, want)
+		}
+	}
+}
+
+// step does one thing the application does, and compares what it got.
+func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
+	if step.Change != nil {
+		p.change(step.Change)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if step.CancelAfterMs != 0 {
+		defer time.AfterFunc(time.Duration(step.CancelAfterMs)*time.Millisecond, cancel).Stop()
+	}
+	if step.During != nil {
+		defer time.AfterFunc(time.Duration(step.During.AfterMs)*time.Millisecond, func() { p.change(step.During.Change) }).Stop()
+	}
+	began, got := time.Now(), map[string]any{}
+	switch {
+	case step.Execute != "":
+		_, err := pool.Exec(ctx, step.Execute)
+		got["outcome"] = outcomeOf(err)
+	case step.Query != "":
+		var args []any
+		if r := step.Read; r != nil {
+			args = append(args, RequestOptions{Reads: Reads(r.Reads), Staleness: time.Duration(r.StalenessMs) * time.Millisecond, After: r.After})
+		}
+		n := 0
+		rows, err := pool.Query(ctx, step.Query, args...)
+		if err == nil {
+			for rows.Next() {
+				n++
+			}
+			err = rows.Err()
+		}
+		got["outcome"], got["rows"] = outcomeOf(err), numeral(n)
+	case step.Transaction != nil:
+		runs := 0
+		err := pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error {
+			runs++
+			for _, mql := range step.Transaction {
+				if _, err := tx.Exec(ctx, mql); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		got["outcome"], got["runs"] = outcomeOf(err), numeral(runs)
+	}
+	if took := time.Since(began); step.WithinMs != 0 && took > time.Duration(step.WithinMs)*time.Millisecond {
+		p.Errorf("step %d took %v, more than %d ms", number, took, step.WithinMs)
+	}
+	got["position"] = pool.Position()
+	for member, want := range step.Then {
+		if member == "writable" {
+			p.writable(pool, number, want)
+			continue
+		}
+		if !reflect.DeepEqual(got[member], want) {
+			p.Errorf("step %d: %s is %v, want %v; the servers are %v", number, member, got[member], want, pool.Servers())
+		}
+	}
+}
+
+func (p *groupPlayer) writable(pool *Pool, number int, want any) {
+	var got any
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+		got = nil
+		for _, s := range pool.Servers() {
+			if s.TakesWrites {
+				got = s.ID
+			}
+		}
+		if got == want {
+			return
+		}
+	}
+	p.Errorf("step %d: %v takes writes, want %v", number, got, want)
+}
+
+func outcomeOf(err error) string {
+	var (
+		none       *NoServerError
+		unknown    *TxOutcomeUnknownError
+		canceled   *CanceledError
+		connection *ConnectionError
+		server     *Error
+	)
+	kind, _ := ErrorType(err)
+	switch {
+	case err == nil:
+		return "success"
+	case errors.As(err, &none):
+		return none.Code
+	case errors.As(err, &unknown):
+		return "unknown"
+	case errors.As(err, &canceled):
+		return "cancelled"
+	case kind == "Refused":
+		return "refused"
+	case errors.As(err, &server):
+		return server.Class.String() + "/" + server.Code
+	case errors.As(err, &connection):
+		return "connection"
+	}
+	return err.Error()
+}
+
+func (p *groupPlayer) change(reports map[string]*groupTells) {
+	for name, tells := range reports {
+		p.servers[name].push(p.report(name, tells))
+	}
+}
+
+// report is a report of a server in the members of group-rules.json.
+func (p *groupPlayer) report(name string, tells *groupTells) *protocol.GroupReport {
+	or := func(n *int) byte {
+		if n == nil {
+			return 1
+		}
+		return byte(*n)
+	}
+	r := &protocol.GroupReport{
+		GroupID:  protocol.UUID{6: 0x40, 8: 0x80, 15: or(tells.Group)},
+		Instance: [8]byte{name[0], 1}, Epoch: tells.Epoch, Revision: [16]byte{15: or(tells.Revision)}, Reason: tells.Reason, Self: -1, Writable: -1,
+	}
+	if tells.StalenessMs != nil {
+		r.StalenessMs = *tells.StalenessMs
+	}
+	writable := tells.Writable
+	for _, flag := range tells.Flags {
+		switch flag {
+		case "writes":
+			r.Flags |= protocol.GroupTakesWrites
+			writable = name
+		case "reads":
+			r.Flags |= protocol.GroupServesCurrentReads
+		case "staleReads":
+			r.Flags |= protocol.GroupServesStaleReads
+		case "outcomes":
+			r.Flags |= protocol.GroupAnswersOutcomes
+		}
+	}
+	listed := []string{"a", "b", "c"}
+	if tells.Servers != nil {
+		listed = *tells.Servers
+	}
+	for _, id := range listed {
+		s := p.servers[id]
+		if s == nil {
+			continue
+		}
+		switch id {
+		case name:
+			r.Self = len(r.Servers)
+		}
+		if id == writable {
+			r.Writable = len(r.Servers)
+		}
+		listed := protocol.GroupServer{ID: id, Host: s.address.Host, Port: uint16(s.address.Port)}
+		if s.fingerprint != nil {
+			listed.HasFingerprint, listed.Fingerprint = true, *s.fingerprint
+		}
+		r.Servers = append(r.Servers, listed)
+	}
+	return r
+}
+
+// scriptedServer answers as a scenario says.
+type scriptedServer struct {
+	p       *groupPlayer
+	name    string
+	about   *groupServer
+	address ServerAddress
+	ln      net.Listener
+	// fingerprint is the one the reports name for the server, nil for none.
+	fingerprint *[32]byte
+
+	mu       sync.Mutex
+	report   *protocol.GroupReport
+	number   int64
+	conns    map[*scriptedConn]struct{}
+	received []string
+	declared []any
+	// question is the last question about a transaction.
+	question string
+	// asked are the features each session asked for, and signIns how many Connects there were, those of watches too.
+	asked   []protocol.Features
+	signIns int
+}
+
+func (p *groupPlayer) listen(name string, about *groupServer) *scriptedServer {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		p.Fatal(err)
+	}
+	address := ln.Addr().(*net.TCPAddr)
+	return &scriptedServer{p: p, name: name, about: about, address: ServerAddress{"127.0.0.1", address.Port}, ln: ln, conns: map[*scriptedConn]struct{}{}}
+}
+
+func (s *scriptedServer) serve() {
+	if s.about.Dead {
+		_ = s.ln.Close()
+		return
+	}
+	s.p.Cleanup(func() {
+		_ = s.ln.Close()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for c := range s.conns {
+			_ = c.nc.Close()
+		}
+	})
+	go func() {
+		for {
+			nc, err := s.ln.Accept()
+			if err != nil {
+				return
+			}
+			c := &scriptedConn{s: s, nc: nc, statements: make(chan statementRead, 256)}
+			s.mu.Lock()
+			s.conns[c] = struct{}{}
+			s.mu.Unlock()
+			go c.read()
+			go c.answer()
+		}
+	}()
+}
+
+// push takes a report as the server's own and writes it on every connection that asked for reports.
+func (s *scriptedServer) push(report *protocol.GroupReport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.number++
+	report.Number = s.number
+	s.report = report
+	for c := range s.conns {
+		if c.reads {
+			c.write(protocol.AppendFrame(nil, protocol.OpServerGroup, kit.Report(report)))
+		}
+	}
+}
+
+func (s *scriptedServer) openAfter(within time.Duration) int {
+	for end := time.Now().Add(within); ; time.Sleep(2 * time.Millisecond) {
+		s.mu.Lock()
+		n := len(s.conns)
+		s.mu.Unlock()
+		if n == 0 || time.Now().After(end) {
+			return n
+		}
+	}
+}
+
+type statementRead struct {
+	id  uint32
+	mql string
+}
+
+type scriptedConn struct {
+	s          *scriptedServer
+	nc         net.Conn
+	writeMu    sync.Mutex
+	statements chan statementRead
+	// reads is set once the Connect asked for reports, and deaf once the connection answers no Ping; s.mu guards both.
+	reads, deaf bool
+	inside      bool
+}
+
+func (c *scriptedConn) write(frames ...[]byte) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	for _, frame := range frames {
+		_, _ = c.nc.Write(frame)
+	}
+}
+
+func (c *scriptedConn) read() {
+	defer func() {
+		close(c.statements)
+		_ = c.nc.Close()
+		c.s.mu.Lock()
+		delete(c.s.conns, c)
+		c.s.mu.Unlock()
+	}()
+	var reader protocol.FrameReader
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := c.nc.Read(buf)
+		if err != nil {
+			return
+		}
+		if c.s.about.Silent {
+			continue
+		}
+		reader.Feed(buf[:n])
+		for {
+			frame, ok, err := reader.Next()
+			if err != nil {
+				c.s.p.Errorf("%s read a frame it cannot: %v", c.s.name, err)
+				return
+			}
+			if !ok {
+				break
+			}
+			c.take(frame.Opcode, frame.Body)
+		}
+	}
+}
+
+func (c *scriptedConn) take(op protocol.Opcode, body []byte) {
+	switch op {
+	case protocol.OpPing:
+		c.s.mu.Lock()
+		deaf := c.deaf
+		c.s.mu.Unlock()
+		if !deaf {
+			c.write(kit.Pong(append([]byte{}, body...)))
+		}
+	case protocol.OpConnect:
+		c.connect(body)
+	case protocol.OpResetSession:
+		c.write(c.s.p.frame("reset", binary.LittleEndian.Uint32(body)))
+	case protocol.OpExecuteMql:
+		c.execute(body)
+	}
+}
+
+func (c *scriptedConn) connect(body []byte) {
+	id, at := binary.LittleEndian.Uint32(body), 6
+	var texts [3]string
+	for i := range texts {
+		n := int(binary.LittleEndian.Uint16(body[at:]))
+		texts[i] = string(body[at+2 : at+2+n])
+		at += 2 + n
+	}
+	features := protocol.Features(binary.LittleEndian.Uint32(body[at:]))
+	if texts[1] != "app" || texts[2] != "secret" {
+		c.s.p.Errorf("%s was asked in by %q", c.s.name, texts[1])
+	}
+	kind := "session"
+	if texts[0] == "" {
+		kind = "watch"
+	}
+	c.s.mu.Lock()
+	c.s.signIns++
+	c.s.mu.Unlock()
+	if refusal := c.s.about.Refuses[kind]; refusal != "" {
+		c.write(c.s.p.frame(refusal, id))
+		return
+	}
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if kind == "session" {
+		c.s.asked = append(c.s.asked, features)
+	}
+	ok := kit.ConnectOk(id, 0, "1.1.0")
+	if features&protocol.FeatureServerGroup != 0 && c.s.report != nil {
+		c.reads = true
+		if c.s.report.Number == 0 {
+			c.s.number++
+			c.s.report.Number = c.s.number
+		}
+		ok = protocol.AppendFrame(nil, protocol.OpOk, append(append([]byte{}, ok[5:]...), kit.Report(c.s.report)...))
+	}
+	c.write(ok)
+}
+
+func (c *scriptedConn) execute(body []byte) {
+	id, flags, at := binary.LittleEndian.Uint32(body), body[4], 5
+	if flags&0x04 != 0 {
+		at += 8
+	}
+	if flags&0x10 != 0 {
+		at += 16
+	}
+	var bounds any
+	if flags&0x20 != 0 {
+		read := map[string]any{"maxStalenessMs": numeral(binary.LittleEndian.Uint32(body[at:])), "minPosition": nil}
+		if least := int64(binary.LittleEndian.Uint64(body[at+4:])); least >= 0 {
+			read["minPosition"] = numeral(least)
+		}
+		bounds = read
+		at += 12
+	}
+	n := int(binary.LittleEndian.Uint32(body[at:]))
+	mql := string(body[at+4 : at+4+n])
+	if word := firstWord(mql); word != "ROLLBACK" {
+		c.s.mu.Lock()
+		c.s.received = append(c.s.received, word)
+		c.s.declared = append(c.s.declared, bounds)
+		c.s.mu.Unlock()
+	}
+	c.statements <- statementRead{id, mql}
+}
+
+// numeral is a number as the kit is read.
+func numeral[N ~int | ~int64 | ~uint32](n N) json.Number {
+	return json.Number(strconv.FormatInt(int64(n), 10))
+}
+
+func firstWord(mql string) string {
+	word, _, _ := strings.Cut(mql, " ")
+	return word
+}
+
+// frame is a frame of the kit with a request's identifier in it.
+func (p *groupPlayer) frame(name string, id uint32) []byte {
+	text, there := p.frames[name]
+	if !there {
+		p.Errorf("the kit has no frame %q", name)
+		return nil
+	}
+	frame := kit.FromHex(p, text)
+	if frame[4] >= 0x80 {
+		binary.LittleEndian.PutUint32(frame[5:], id)
+	}
+	return frame
+}
+
+// answerTo is what the server sends for a statement, by how often it arrived before.
+func (p *groupPlayer) answerTo(s *scriptedServer, word string) []any {
+	answer, own := s.about.Answers[word]
+	if !own {
+		answer = p.answers[word]
+	}
+	if len(answer) == 0 {
+		return nil
+	}
+	if _, several := answer[0].([]any); !several {
+		return answer
+	}
+	key := s.name + " " + word
+	for _, across := range p.scenario.Across {
+		if across == s.name {
+			key = "across " + word
+		}
+	}
+	p.mu.Lock()
+	n := p.arrivals[key]
+	p.arrivals[key]++
+	p.mu.Unlock()
+	return answer[min(n, len(answer)-1)].([]any)
+}
+
+func (c *scriptedConn) answer() {
+	p := c.s.p
+	for statement := range c.statements {
+		word := firstWord(statement.mql)
+		switch word {
+		case "BEGIN":
+			c.inside = true
+		case "COMMIT", "ROLLBACK":
+			c.inside = false
+		case "SHOW":
+			if refusal := c.mayAsk(statement.mql); refusal != "" {
+				p.Logf("%s refuses %s: %s", c.s.name, statement.mql, refusal)
+				c.write(p.frame("User/INVALID_STATEMENT, nothing in doubt", statement.id))
+				continue
+			}
+		}
+		for _, entry := range p.answerTo(c.s, word) {
+			if name, frame := entry.(string); frame {
+				switch name {
+				case "(close)":
+					_ = c.nc.Close()
+				case "(deaf)":
+					c.s.mu.Lock()
+					c.deaf = true
+					c.s.mu.Unlock()
+				case "done":
+					name = "done, no transaction"
+					if c.inside {
+						name = "done, in the transaction"
+					}
+					c.write(p.frame(name, statement.id))
+				default:
+					c.write(p.frame(name, statement.id))
+				}
+				continue
+			}
+			var does struct {
+				Push   *groupTells            `json:"push"`
+				Change map[string]*groupTells `json:"change"`
+				WaitMs int                    `json:"waitMs"`
+			}
+			text, _ := json.Marshal(entry)
+			if err := json.Unmarshal(text, &does); err != nil {
+				p.Error(err)
+			}
+			if does.Push != nil {
+				c.s.push(p.report(c.s.name, does.Push))
+			}
+			p.change(does.Change)
+			time.Sleep(time.Duration(does.WaitMs) * time.Millisecond)
+		}
+	}
+}
+
+var question = regexp.MustCompile(`^SHOW TRANSACTION OUTCOME '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13'(?: OPTION\(AGE '(\d+)(ms|s)'(?:, WAIT '(\d+)(ms|s)')?\))?$`)
+
+// mayAsk says what is wrong with a question about a transaction, or nothing.
+func (c *scriptedConn) mayAsk(mql string) string {
+	c.s.mu.Lock()
+	c.s.question = mql
+	c.s.mu.Unlock()
+	asked := question.FindStringSubmatch(mql)
+	if asked == nil {
+		return "it is not the question"
+	}
+	ms := func(number, unit string) int {
+		n, _ := strconv.Atoi(number)
+		if unit == "s" {
+			n *= 1000
+		}
+		return n
+	}
+	if c.s.p.asksAtOnce {
+		return ""
+	}
+	if asked[4] == "" {
+		return "it says no time to wait"
+	}
+	least := max(1, c.s.about.LeastAgeMs)
+	if age := ms(asked[1], asked[2]); age < least {
+		return fmt.Sprintf("its age is %d ms, less than %d", age, least)
+	}
+	if wait := time.Duration(ms(asked[3], asked[4])) * time.Millisecond; wait > 5*time.Second || wait > c.s.p.timers.settle {
+		return fmt.Sprintf("it waits %v", wait)
+	}
+	return ""
+}

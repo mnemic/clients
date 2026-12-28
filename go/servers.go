@@ -223,6 +223,14 @@ func (c *Config) addresses() []ServerAddress {
 	return []ServerAddress{{c.Host, c.Port}}
 }
 
+// at is the configuration for one of the servers: its address alone, and the fingerprints it is trusted by.
+func (c *Config) at(address ServerAddress, fingerprints []string) *Config {
+	copied := *c
+	copied.Host, copied.Port, copied.Addresses, copied.url = address.Host, address.Port, nil, urlSettings{}
+	copied.CertificateFingerprint, copied.CertificateFingerprints = "", fingerprints
+	return &copied
+}
+
 func (c *Config) reads() Reads {
 	switch {
 	case c.Reads != ReadsDefault:

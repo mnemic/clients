@@ -538,8 +538,5 @@ func (c *Config) check() error {
 			return errors.New("mnemic: the TLS configuration skips verifying the server without verifying it another way; trust it by its certificate's fingerprint instead")
 		}
 	}
-	if len(c.addresses()) > 1 || c.reads() != ReadsWritable || c.staleness() != 0 || c.group() != (UUID{}) {
-		return errors.New("mnemic: this release of the client connects to one server and follows no server group; give one address, and no reads, staleness or group")
-	}
 	return nil
 }

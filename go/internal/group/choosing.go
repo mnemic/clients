@@ -374,13 +374,21 @@ func (r *Rules) draw(servers []*Server, numbers [2]float64) *Server {
 // Pause is how long work waits before it is sent again after its attempt numbered attempt, counted from 1. The call is
 // that of the next attempt, and unit a number drawn from 0 up to 1.
 func (r *Rules) Pause(now time.Duration, next *Call, attempt int, unit float64) time.Duration {
-	r.Advance(now)
-	if attempt == 1 && !r.single() {
-		if s := r.pick(next); s != nil && !slices.Contains(next.FailedOn, s) {
-			return 0
-		}
+	if r.GoesOnAtOnce(now, next, attempt) {
+		return 0
 	}
 	return r.timers.pause(attempt, unit)
+}
+
+// GoesOnAtOnce reports whether the attempt after the one numbered attempt, whose call is next, needs no pause: it is the
+// second, and another server that fits is known.
+func (r *Rules) GoesOnAtOnce(now time.Duration, next *Call, attempt int) bool {
+	r.Advance(now)
+	if attempt != 1 || r.single() {
+		return false
+	}
+	s := r.pick(next)
+	return s != nil && !slices.Contains(next.FailedOn, s)
 }
 
 func (t *Timers) pause(attempt int, unit float64) time.Duration {

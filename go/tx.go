@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"mnemic.io/go/internal/group"
 	"mnemic.io/go/protocol"
 )
 
@@ -120,6 +121,8 @@ type Tx struct {
 	// (conventions.md#retrying-transactions).
 	failure   error
 	failureID uint32
+	// tried is what the failure says for a pool that follows a server group.
+	tried group.Attempt
 	// final is set once nothing may run the attempt again: the caller had cancelled the statement whose failure is
 	// failure, whatever answered it, or nothing at all; or that statement is a COMMIT of the work's own, written and
 	// never answered, which may have committed; or a ROLLBACK the work sent failed.
@@ -140,15 +143,21 @@ func (c *Conn) Begin(ctx context.Context, isolation Isolation) (*Tx, error) {
 
 // begin is Begin through the lease via when it is not nil, whose release ends the transaction it returns.
 func (c *Conn) begin(ctx context.Context, isolation Isolation, via *Lease) (*Tx, error) {
+	tx, _, err := c.beginRequest(ctx, isolation, via)
+	return tx, err
+}
+
+// beginRequest is begin, which returns the BEGIN's request too, nil when none was handed to the connection.
+func (c *Conn) beginRequest(ctx context.Context, isolation Isolation, via *Lease) (*Tx, *request, error) {
 	text, err := beginText(isolation)
 	if err != nil {
-		return nil, c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), err)
+		return nil, nil, c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), err)
 	}
-	result, _, err := c.exec(ctx, text, nil, via, true)
+	result, r, err := c.exec(ctx, text, nil, via, true)
 	if err != nil {
-		return nil, err
+		return nil, r, err
 	}
-	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID}, nil
+	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID}, r, nil
 }
 
 // ID is the transaction's identity, which JOIN TRANSACTION names.
@@ -192,7 +201,7 @@ func (tx *Tx) record(err error, r *request) {
 		}
 	case errors.As(err, &canceled) && canceled.Server == nil:
 	case tx.failure == nil || r.id < tx.failureID:
-		tx.failure, tx.failureID, tx.final = err, r.id, final
+		tx.failure, tx.failureID, tx.final, tx.tried = err, r.id, final, attemptOf(r, err)
 	}
 }
 
@@ -440,6 +449,36 @@ type attemptFailure struct {
 	retryable        bool
 	sessionEnded     bool
 	final            bool
+	// tried is what the failure says for a pool that follows a server group, and tx the transaction, once there was one.
+	tried group.Attempt
+	tx    UUID
+	hasID bool
+}
+
+// inDoubt reports whether the attempt's COMMIT may have taken effect.
+func (f *attemptFailure) inDoubt() bool {
+	return f.tried.CommitWritten && (f.tried.End == group.Lost || f.tried.Outcome == group.InDoubt)
+}
+
+// begun is how an attempt ended whose BEGIN was written: nothing of it counts as not written then, and the end of the
+// connection before its COMMIT was written took everything back (server-groups.md#what-is-sent-again).
+func begun(tried group.Attempt) group.Attempt {
+	if tried.End == group.NotWritten || tried.End == group.Lost {
+		tried.End = group.NotRun
+	}
+	return tried
+}
+
+// triedByWork is how an attempt ended that failed with an error of the work's own; ended says that this reports the end
+// of the connection.
+func triedByWork(err error, ended bool) group.Attempt {
+	if ended {
+		return group.Attempt{End: group.NotRun}
+	}
+	if server := answered(err); server != nil && server.Retryable() {
+		return group.Attempt{End: group.Answered, Class: server.Class, Outcome: group.NothingWritten}
+	}
+	return group.Attempt{End: group.Answered, Class: ClassUser}
 }
 
 // retryable reports whether a failure is of a class a retry may cure, and never the caller's cancellation, whatever
@@ -546,13 +585,17 @@ func mayHaveCommitted(err error, sent bool) bool {
 // because the connection had ended reports when the work returns it. On a lease's connection, the lease's release
 // ends the attempt's transaction (conventions.md#connection-pools): its BEGIN and COMMIT are refused then, and no
 // ROLLBACK is sent. Work that ended the transaction itself gets no COMMIT and no ROLLBACK, and never runs again.
-func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, work func(*Tx) error) *attemptFailure {
+//
+// settles says that the pool settles a COMMIT whose answer is lost.
+func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, work func(*Tx) error, settles bool) *attemptFailure {
 	if lease != nil && lease.isReleased() {
 		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.beginOperation(isolation), ErrLeaseReleased), committedNothing: true, final: true}
 	}
-	tx, err := c.begin(ctx, isolation, lease)
+	tx, r, err := c.beginRequest(ctx, isolation, lease)
 	if err != nil {
-		return ended(err, err, endedSession(err), nil, true, false)
+		failed := ended(err, err, endedSession(err), nil, true, false)
+		failed.tried = attemptOf(r, err)
+		return failed
 	}
 	worked := runWork(tx, work)
 	statement := tx.settle()
@@ -571,11 +614,13 @@ func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, wo
 		return &attemptFailure{err: failure, final: true}
 	}
 	if failure != nil {
-		decisive, sessionEnded := statement, endedSession(statement)
+		decisive, sessionEnded, tried := statement, endedSession(statement), begun(tx.tried)
 		if statement == nil {
 			decisive, sessionEnded = failure, tx.endReported(failure)
+			tried = triedByWork(failure, sessionEnded)
 		}
 		attempted := ended(failure, decisive, sessionEnded, tx.rollback(), true, tx.cleanupFailed())
+		attempted.tried = tried
 		attempted.final = attempted.final || tx.stopped()
 		return attempted
 	}
@@ -583,9 +628,17 @@ func attempt(ctx context.Context, c *Conn, lease *Lease, isolation Isolation, wo
 		// The work released the lease: the pool's reset rolled the transaction back.
 		return &attemptFailure{err: c.cfg.refuse(ctx, c.cfg.operation("COMMIT", "COMMIT"), ErrLeaseReleased), committedNothing: true, final: true}
 	}
-	if _, r, err := c.exec(ctx, "COMMIT", nil, lease, true); err != nil {
+	r, err = c.submit(ctx, "COMMIT", nil, submitOptions{discard: true, traced: true, inTx: true, via: lease, settles: settles})
+	if _, r, err := executed(r, err); err != nil {
+		tried, sent := attemptOf(r, err), r.wasSent()
+		if !sent {
+			tried = begun(tried)
+		}
 		err = c.commitFailure(err, r, tx.id, tx.hasID)
-		return ended(err, err, endedSession(err), tx.rollback(), !mayHaveCommitted(err, r.wasSent()), false)
+		failed := ended(err, err, endedSession(err), tx.rollback(), !mayHaveCommitted(err, sent), false)
+		failed.tried, failed.tx, failed.hasID = tried, tx.id, tx.hasID
+		failed.tried.CommitWritten = sent
+		return failed
 	}
 	return nil
 }
@@ -630,7 +683,7 @@ func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, op
 	defer func() { release() }()
 	policy := opts.Retry.resolved()
 	for number := 1; ; number++ {
-		failure := attempt(ctx, c, lease, opts.Isolation, work)
+		failure := attempt(ctx, c, lease, opts.Isolation, work, false)
 		if failure == nil {
 			return nil
 		}
@@ -708,35 +761,40 @@ var errBatchStopped = errors.New("mnemic: the batch stopped at an earlier statem
 // transaction and returns a *BatchError. Every statement is checked before anything is sent. A batch does not retry,
 // and is one operation for telemetry, BATCH, its own statements none.
 func (c *Conn) Batch(ctx context.Context, statements []BatchStatement, opts BatchOptions) ([]Result, error) {
-	return c.runBatch(ctx, statements, opts, nil)
+	results, _, err := c.runBatch(ctx, statements, opts, nil)
+	return results, err
 }
 
 // runBatch is Batch, on the connection of lease when it is not nil, whose release refuses the statement or the COMMIT
 // the batch would send next and leaves its ROLLBACK to the pool's reset (conventions.md#connection-pools).
-func (c *Conn) runBatch(ctx context.Context, statements []BatchStatement, opts BatchOptions, lease *Lease) ([]Result, error) {
+// It says too how the batch ended, for a pool that follows a server group.
+func (c *Conn) runBatch(ctx context.Context, statements []BatchStatement, opts BatchOptions, lease *Lease) ([]Result, group.Attempt, error) {
 	measured := c.cfg.startOperation(ctx, c.cfg.batchOperation(statements))
-	end := func(results []Result, err error) ([]Result, error) {
+	end := func(results []Result, tried group.Attempt, err error) ([]Result, group.Attempt, error) {
 		if measured != nil {
 			measured(err)
 		}
-		return results, err
+		return results, tried, err
 	}
 	begin, err := beginText(opts.Isolation)
 	if err != nil {
-		return end(nil, refused(err))
+		return end(nil, attemptOf(nil, nil), refused(err))
 	}
 	// An empty batch sends nothing, not even its BEGIN TRANSACTION (conventions.md#batches).
 	if len(statements) == 0 {
-		return end([]Result{}, nil)
+		return end([]Result{}, group.Attempt{}, nil)
 	}
 	compiled := make([]protocol.ExecuteMql, len(statements))
 	for i, st := range statements {
-		req, err := compile(st.MQL, st.Args)
+		req, asked, err := compile(st.MQL, st.Args)
+		if err == nil {
+			err = asked.inTransaction()
+		}
 		if err == nil {
 			err = protocol.CheckExecute(req)
 		}
 		if err != nil {
-			return end(nil, &BatchError{Index: i, Err: refused(err)})
+			return end(nil, attemptOf(nil, nil), &BatchError{Index: i, Err: refused(err)})
 		}
 		compiled[i] = req
 	}
@@ -760,35 +818,37 @@ type BatchOptions struct {
 	Isolation Isolation
 }
 
-func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.ExecuteMql, lease *Lease) ([]Result, error) {
+func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.ExecuteMql, lease *Lease) ([]Result, group.Attempt, error) {
+	fails := attemptOf(nil, nil)
 	released := func() bool { return lease != nil && lease.isReleased() }
 	if released() {
-		return nil, &BatchError{Index: -1, Err: ErrLeaseReleased}
+		return nil, fails, &BatchError{Index: -1, Err: ErrLeaseReleased}
 	}
-	begun, _, err := c.untraced(ctx, begin, lease)
+	opened, beginning, err := c.untraced(ctx, begin, lease)
 	if err != nil {
-		return nil, &BatchError{Index: -1, Err: err}
+		return nil, attemptOf(beginning, err), &BatchError{Index: -1, Err: err}
 	}
 	// Every statement is queued at once: the core writes each as the pending window has room.
 	requests := make([]*request, 0, len(statements))
 	failedAt := -1
 	var failure error
+	tried := fails
 	if released() {
 		failedAt, failure, statements = 0, ErrLeaseReleased, nil
 	}
 	c.mu.Lock()
 	if err := c.admitLocked(lease); err != nil && len(statements) > 0 {
-		failedAt, failure, statements = 0, err, nil
+		failedAt, failure, statements, tried = 0, err, nil, begun(attemptOf(nil, err))
 	}
 	for i, req := range statements {
-		c.askOutcomeLocked(&req, true)
+		c.askOutcomeLocked(&req, true, false)
 		id, err := c.core.Execute(req)
 		if err != nil {
-			failedAt, failure = i, err
+			failedAt, failure, tried = i, err, begun(attemptOf(nil, err))
 			break
 		}
 		r := c.track(id, protocol.RequestExecute, true)
-		r.mql = req.MQL
+		r.mql, r.inside = req.MQL, true
 		requests = append(requests, r)
 	}
 	c.flushLocked()
@@ -805,7 +865,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		result, err := r.outcome()
 		r.mu.Unlock()
 		if err != nil {
-			failedAt, failure = i, err
+			failedAt, failure, tried = i, err, begun(attemptOf(r, err))
 			break
 		}
 		results = append(results, result)
@@ -823,25 +883,29 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		if !released() {
 			_ = rollback(c, lease)
 		}
-		return nil, &BatchError{Index: failedAt, Results: results, Err: failure}
+		return nil, tried, &BatchError{Index: failedAt, Results: results, Err: failure}
 	}
 	if released() {
-		return nil, &BatchError{Index: len(statements), Results: results, Err: ErrLeaseReleased}
+		return nil, fails, &BatchError{Index: len(statements), Results: results, Err: ErrLeaseReleased}
 	}
 	if _, r, err := c.untraced(ctx, "COMMIT", lease); err != nil {
+		tried := attemptOf(r, err)
+		if !r.wasSent() {
+			tried = begun(tried)
+		}
 		if !released() {
 			_ = rollback(c, lease)
 		}
 		// A batch's error says that nothing of it committed, which an unknown outcome does not.
-		if err = c.commitFailure(err, r, begun.TxID, begun.HasTxID); errors.As(err, new(*TxOutcomeUnknownError)) {
-			return nil, err
+		if err = c.commitFailure(err, r, opened.TxID, opened.HasTxID); errors.As(err, new(*TxOutcomeUnknownError)) {
+			return nil, tried, err
 		}
 		if mayHaveCommitted(err, r.wasSent()) {
-			return nil, batchInDoubt(err)
+			return nil, tried, batchInDoubt(err)
 		}
-		return nil, &BatchError{Index: len(statements), Results: results, Err: err}
+		return nil, tried, &BatchError{Index: len(statements), Results: results, Err: err}
 	}
-	return results, nil
+	return results, group.Attempt{}, nil
 }
 
 // batchInDoubt is the connection's failure under a batch's COMMIT, written and never answered, where the Config does not

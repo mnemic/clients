@@ -5,6 +5,7 @@ package mnemic
 import (
 	"crypto/rand"
 	"errors"
+	"strings"
 
 	"mnemic.io/go/protocol"
 )
@@ -83,7 +84,11 @@ func (c *Conn) commitFailure(err error, r *request, tx UUID, hasTx bool) error {
 			return answeredUnknown(server, tx)
 		}
 		return err
-	case c.cfg.ReportUnknownCommitOutcomes && mayHaveCommitted(err, r.wasSent()):
+	case c.asksOutcomes() && mayHaveCommitted(err, r.wasSent()):
+		if cause := r.gaveUpFor(); cause != nil {
+			// The caller stopped waiting, which is why the connection ended.
+			err = errors.Join(err, &CanceledError{Cause: cause, Outcome: OutcomeUnknown})
+		}
 		return unanswered(tx, "the COMMIT", err)
 	}
 	return err
@@ -95,21 +100,83 @@ func (c *Conn) commitFailure(err error, r *request, tx UUID, hasTx bool) error {
 // and no request awaits its answer, since one could change what the session holds before the statement runs, and a named
 // statement inside a transaction is refused and ends it. It returns the transaction the statement names, nil for none; a
 // statement's text never decides. The caller holds c.mu and hands req to the core under that hold.
-func (c *Conn) askOutcomeLocked(req *protocol.ExecuteMql, inTx bool) *UUID {
-	if !c.cfg.ReportUnknownCommitOutcomes {
+func (c *Conn) askOutcomeLocked(req *protocol.ExecuteMql, inTx, question bool) *UUID {
+	if !c.asksOutcomes() {
 		return nil
 	}
 	req.Options.ReportCommitOutcome = true
 	if req.Options.TxID != nil {
 		return req.Options.TxID
 	}
-	holds := c.core.SessionState()&(SessionTransaction|SessionJoinedTransaction|SessionMigration) != 0
-	if inTx || holds || c.core.InFlight()+c.core.Queued() > 0 {
+	holds := c.core.SessionState()&insideTransaction != 0
+	if inTx || question || req.Options.Read != nil || holds || c.core.InFlight()+c.core.Queued() > 0 {
 		return nil
 	}
 	fresh := newUUID()
 	req.Options.TxID = &fresh
 	return &fresh
+}
+
+// asksOutcomes reports whether a statement's error is to say what it leaves of a commit: when the configuration asks
+// for it, and while a pool that follows a server group has the connection in use.
+func (c *Conn) asksOutcomes() bool {
+	return c.cfg.ReportUnknownCommitOutcomes || c.followed.Load()
+}
+
+// insideTransaction is what a session holds that a statement of its own would run inside of.
+const insideTransaction = SessionTransaction | SessionJoinedTransaction | SessionMigration
+
+// gaveUpFor is why the request's caller cancelled it, or nil.
+func (r *request) gaveUpFor() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.cancelling {
+		return nil
+	}
+	return r.cause
+}
+
+// position is what the answer told of positions: that of the write or of the data read, or protocol.NoPosition, and
+// whether it covers every write before it. Only the goroutine that dispatches the connection's events calls it.
+func (r *request) position() (value int64, current bool) {
+	value = protocol.NoPosition
+	for _, a := range r.annotations {
+		switch v := a.Value.(type) {
+		case int64:
+			if a.Name == "mnemic.position" && v >= 0 {
+				value = v
+			}
+		case bool:
+			current = current || a.Name == "mnemic.current" && v
+		}
+	}
+	return value, current
+}
+
+// losesPosition reports whether the statement, which settled and whose answer told a position when known is set, may
+// have written something whose position nobody knows (server-groups.md#own-writes).
+func (r *request) losesPosition(known bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.declared || r.question {
+		return false
+	}
+	commits := strings.EqualFold(leadingWord(r.mql), "COMMIT")
+	var state SessionState
+	switch {
+	case r.ok != nil:
+		state = r.ok.SessionState
+	case r.end != nil:
+		state = r.end.SessionState
+	case r.settles:
+		return false
+	case r.serverErr != nil:
+		return r.serverErr.OutcomeUnknown
+	default:
+		return r.written && endNotice(r.failure) == nil && (commits || !r.inside)
+	}
+	// Inside a transaction only its COMMIT writes.
+	return !known && state&insideTransaction == 0 && (commits || !r.inside)
 }
 
 // newUUID is a random UUID of version 4.

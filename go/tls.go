@@ -5,6 +5,7 @@ package mnemic
 import (
 	"crypto/subtle"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -87,4 +88,9 @@ func checkFingerprint(given [][32]byte, state tls.ConnectionState, now time.Time
 		return &FingerprintError{Reason: fmt.Sprintf("it is valid from %s to %s, not now", leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))}
 	}
 	return nil
+}
+
+// untrusted reports whether a connection failed because the server's certificate is not trusted.
+func untrusted(err error) bool {
+	return errors.As(err, new(*FingerprintError)) || errors.As(err, new(*tls.CertificateVerificationError))
 }

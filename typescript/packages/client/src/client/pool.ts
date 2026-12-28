@@ -638,7 +638,7 @@ export class Client implements AsyncDisposable {
       try {
         lease = await this.#leaseFor('SHOW TRANSACTION OUTCOME', until, () => this.#host.lease(this.#writes, until, { sentBefore }));
       } catch (error) {
-        failure = error;
+        failure = until.aborted ? failure : error;
         if (this.#servers.rules.state === 'Following' && waitsForServer(error)) {
           return null;
         }
@@ -650,7 +650,8 @@ export class Client implements AsyncDisposable {
         const age = ageMs === undefined ? null : Math.ceil(ageMs) + since.ms;
         return this.#outcomeOf(await askOutcome(lease.connection, txId, age === null || age > DAY_MS ? null : age, null, until, sent));
       } catch (error) {
-        failure = error;
+        // The end of the time is no failure of its own: what a server said last tells more.
+        failure = until.aborted ? failure : error;
         const ending = endingOf(error, sent);
         const unanswered = ending !== null && (ending.end !== 'answered' || ending.errorClass === 'Transient');
         if (unanswered && this.#servers.rules.state === 'Following') {

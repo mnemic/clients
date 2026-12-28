@@ -772,6 +772,20 @@ describe('the outcome of a transaction', () => {
     }
   });
 
+  it('tells the last failure as its cause when the time ends in the middle of a question, and else that none answered', async () => {
+    for (const [answers, reason] of [
+      [[{ kind: 'close' }, { kind: 'hold' }], 'closed'],
+      [[{ kind: 'hold' }], 'timeout'],
+    ] as const) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network, undefined, {}, { settleMs: 500, pauseFirstMs: 1, pauseMostMs: 1 });
+      script(network, { SHOW: answers });
+      const error = await failed(client.transactionOutcome(groupId(9), 1_500));
+      expect(error).toMatchObject({ txId: groupId(9), cause: { name: 'MnemicConnectionError', reason } });
+      expect(sent(network, 'SHOW')).toHaveLength(answers.length);
+    }
+  });
+
   it('fails with what the caller or a refusal says, and as unknown when the client closes', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network, undefined, {}, { settleMs: 60_000, pauseFirstMs: 60_000, pauseMostMs: 60_000 });

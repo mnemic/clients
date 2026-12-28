@@ -148,7 +148,7 @@ final class TransactionRunner
                 /** @var T */
                 return $attempt->value;
             }
-            $next = $attempt->end === null || $cancel?->isCancelled() === true ? Next::Fail : $attempts->after($attempt->end, $attempt->error);
+            $next = $attempt->end === null ? Next::Fail : $attempts->after($attempt->end, $attempt->error);
             if ($next->isAnother()) {
                 continue;
             }

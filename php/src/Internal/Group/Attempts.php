@@ -8,7 +8,6 @@ namespace Mnemic\Internal\Group;
 
 use Mnemic\CancelHandle;
 use Mnemic\Connection;
-use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ValueException;
 use Mnemic\RetryPolicy;
 use Mnemic\Transport\Waiter;
@@ -104,7 +103,10 @@ final class Attempts
         return $this->pause($next === Next::Again ? $this->retry?->delay($this->call->attempts->counted) ?? $pause / 1000 : 0.0);
     }
 
-    /** Wait, unless the caller's time ends before; false when it did, or the caller cancelled. */
+    /**
+     * Wait, unless the caller's time ends before; false when it did. A caller that cancelled ends the pause, and is told so by
+     * the next attempt as it asks for a connection, and not of what the last one failed with.
+     */
     private function pause(float $seconds): bool
     {
         $until = $this->waiter->now() + $seconds;
@@ -114,15 +116,7 @@ final class Attempts
         if ($seconds > 0) {
             $this->servers->pause($until, $this->cancel);
         }
-        return $this->cancel?->isCancelled() !== true;
-    }
-
-    /** @throws CancelledException */
-    public function checkNotCancelled(string $message): void
-    {
-        if ($this->cancel?->isCancelled() === true) {
-            throw new CancelledException($message, false);
-        }
+        return true;
     }
 
     private function newCall(?GroupCall $goesOnFrom = null): GroupCall

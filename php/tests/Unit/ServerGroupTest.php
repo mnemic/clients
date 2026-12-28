@@ -18,6 +18,7 @@ use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\UrlException;
 use Mnemic\Exception\UserException;
 use Mnemic\Exception\ValueException;
@@ -26,6 +27,7 @@ use Mnemic\PoolOptions;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\ServerInfo;
 use Mnemic\ServerState;
+use Mnemic\StatementAnswer;
 use Mnemic\Tests\Support\Certificates;
 use Mnemic\Tests\Support\GroupTrace;
 use Mnemic\Tests\Support\GroupWaiter;
@@ -37,6 +39,7 @@ use Mnemic\Tests\Support\ScriptedConnection;
 use Mnemic\Tests\Support\ScriptedGroup;
 use Mnemic\Tests\Support\ScriptedServer;
 use Mnemic\TlsOptions;
+use Mnemic\Transaction;
 use Mnemic\Transport\Waiter;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -168,6 +171,58 @@ final class ServerGroupTest extends TestCase
             $began = $waiter->now();
             self::assertInstanceOf(CancelledException::class, self::failure(static fn() => $pool->execute('WORK', cancel: $cancel)));
             self::assertLessThan(1.0, $waiter->now() - $began);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testACallerThatCancelsBetweenTwoAttemptsIsToldSoAndNotOfTheFailureBefore(bool $loop): void
+    {
+        foreach (['Transient/BUSY, nothing in doubt', 'Conflict/WRITE_CONFLICT, in the transaction'] as $answer) {
+            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => [$answer]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($answer): void {
+                /** @var ?CancelHandle $cancel */
+                $cancel = null;
+                $options = new ConnectionOptions(heartbeatInterval: 0.0, waiter: $waiter, onStatementAnswered: static function (StatementAnswer $answered) use (&$cancel): void {
+                    if ($answered->mql === 'WORK') {
+                        $cancel?->cancel();
+                    }
+                });
+                $pool = new Pool(self::url($group, 'a'), new PoolOptions($options, timers: ScriptedGroup::timers()));
+                $ways = [
+                    'a transaction' => static fn(CancelHandle $cancel) => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK'), cancel: $cancel),
+                ];
+                if (\str_starts_with($answer, 'Transient')) {
+                    $ways += [
+                        'a statement' => static fn(CancelHandle $cancel) => $pool->execute('WORK', cancel: $cancel),
+                        'a query' => static fn(CancelHandle $cancel) => $pool->query('WORK', cancel: $cancel)->toList(),
+                        'a batch' => static fn(CancelHandle $cancel) => $pool->batch(['WORK'], cancel: $cancel),
+                    ];
+                }
+                foreach ($ways as $way => $call) {
+                    $cancel = new CancelHandle();
+                    $before = \count(\array_keys($group->servers['a']->received, 'WORK', true));
+                    self::assertInstanceOf(CancelledException::class, self::failure(static fn() => $call($cancel)), $way);
+                    self::assertCount($before + 1, \array_keys($group->servers['a']->received, 'WORK', true), $way);
+                }
+                $pool->close();
+            });
+        }
+    }
+
+    #[DataProvider('waiters')]
+    public function testACommitInDoubtStaysInDoubtWhenTheCallerCancelsAsItsAnswerComes(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['COMMIT' => ['Transient/BUSY, in doubt']]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $cancel = new CancelHandle();
+            $options = new ConnectionOptions(heartbeatInterval: 0.0, waiter: $waiter, onStatementAnswered: static function (StatementAnswer $answered) use ($cancel): void {
+                if ($answered->mql === 'COMMIT') {
+                    $cancel->cancel();
+                }
+            });
+            $pool = new Pool(self::url($group, 'a'), new PoolOptions($options, timers: ScriptedGroup::timers()));
+            $work = static fn(Transaction $transaction) => $transaction->execute('WORK');
+            self::assertInstanceOf(TransactionOutcomeUnknownException::class, self::failure(static fn() => $pool->runTransaction($work, cancel: $cancel)));
+            self::assertTrue($cancel->isCancelled());
             $pool->close();
         });
     }

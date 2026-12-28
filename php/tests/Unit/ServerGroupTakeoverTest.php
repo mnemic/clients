@@ -88,6 +88,22 @@ final class ServerGroupTakeoverTest extends TestCase
         });
     }
 
+    /** What it says meanwhile does not take from it the time a long statement needs that the system still holds. */
+    public function testAServerThatAnotherTookOverFromHasTheTimeItNeedsToReadALongStatement(): void
+    {
+        self::play(['a' => ['tells' => self::WRITES, 'readsBytesPerSecond' => 2_000_000], 'b' => ['tells' => self::READS]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter, timers: ScriptedGroup::timers(others: ['heartbeatMs' => 10_000, 'pongMs' => 5_000, 'shortPongMs' => 300])));
+            $pool->execute('WORK');
+            $group->changeAfter(200, ['b' => ['epoch' => 8] + self::WRITES]);
+            foreach ([1_000, 1_500, 2_000, 2_500] as $milliseconds) {
+                $group->changeAfter($milliseconds, ['a' => ['epoch' => 8, 'writable' => 'b'] + self::READS]);
+            }
+            $pool->execute('WORK @p', ['p' => str_repeat('x', 7_000_000)]);
+            self::assertSame(['WORK', 'WORK'], $group->servers['a']->received);
+            $pool->close();
+        });
+    }
+
     /** The list that tells who took over may be the first without the server before, whose leased connections still await answers. */
     public function testAServerThatAnotherTookOverFromIsGivenUpSoonThoughTheGroupNamesItNoMore(): void
     {

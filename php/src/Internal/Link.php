@@ -696,7 +696,7 @@ final class Link
             // since what it sent may have been on its way for a while.
             $this->probed = $this->probed && $this->patience < $this->pongWithin && $this->asked?->answeredAt === null;
             $this->countedAt = $this->lastReceive;
-            $this->silence = 0.0;
+            $this->silence = min(0.0, $this->lastReceive - $this->leavesUntil);
             $this->dispatch($this->core->receiveData($data));
             if ($this->core->state() !== ConnectionState::Open) {
                 // A client that faulted, read the notice of its session's end or saw its reset fail reads nothing more.

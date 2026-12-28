@@ -90,7 +90,7 @@ final class ScriptedConnection
             }
             if ($slowly) {
                 $this->server->slowly -= \strlen($data);
-                $this->readsAt = ($this->readsAt ?? microtime(true)) + \strlen($data) / ScriptedServer::SLOW;
+                $this->readsAt = ($this->readsAt ?? microtime(true)) + \strlen($data) / $this->server->readsPerSecond;
             }
         }
     }
@@ -276,11 +276,11 @@ final class ScriptedConnection
     /** Whether a question about a transaction names the one its `BEGIN` told, and gives an age and a wait it may. */
     private function asksRightly(string $text): bool
     {
-        if (preg_match("/\\ASHOW TRANSACTION OUTCOME '" . self::TRANSACTION . "' OPTION\\(AGE '([0-9]+)(ms|s)', WAIT '([0-9]+)(ms|s)'\\)\\z/", $text, $match) !== 1) {
+        if (preg_match("/\\ASHOW TRANSACTION OUTCOME '" . self::TRANSACTION . "' OPTION\\(AGE '([0-9]+)(ms|s)'(?:, WAIT '([0-9]+)(ms|s)')?\\)\\z/", $text, $match) !== 1 || (!isset($match[3]) && !$this->server->needsNoWait)) {
             return false;
         }
         $age = (int) $match[1] * ($match[2] === 's' ? 1000 : 1);
-        $wait = (int) $match[3] * ($match[4] === 's' ? 1000 : 1);
+        $wait = (int) ($match[3] ?? 0) * (($match[4] ?? 's') === 's' ? 1000 : 1);
         return $age >= $this->server->leastAgeMs && $wait <= min(5_000, $this->server->group->settleMs);
     }
 }

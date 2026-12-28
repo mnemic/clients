@@ -108,9 +108,10 @@ final class Attempts
         if (!$uncounted) {
             $this->number++;
             $this->unwritten = 0;
-        } elseif (++$this->unwritten > 1) {
-            // The connection had ended each time, so the server may end every one as it begins.
-            $seconds = ($this->retry ?? new RetryPolicy())->delay($this->unwritten - 1);
+        } else {
+            // Its connection had ended. When the next one has, too, the server may end every one as it begins.
+            $this->unwritten++;
+            $seconds = $this->unwritten === 1 ? 0.0 : ($this->retry ?? new RetryPolicy())->delay($this->unwritten - 1);
         }
         $this->used = false;
         return $this->pause(max(0.0, min($seconds, $within - $this->waiter->now())));

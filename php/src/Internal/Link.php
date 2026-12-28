@@ -62,8 +62,10 @@ use Mnemic\Uuid;
  */
 final class Link
 {
-    /** How long after its time a decision about a silent server may come before it tells of a process that stood still, in seconds. */
-    private const float LATE = 0.5;
+    /** In how many steps the time for a Pong is counted, so that a process that stood still counts one of them and no more. */
+    private const int STEPS = 10;
+    /** How many times the time for a Pong what the system still holds of the output may add to it at most. */
+    private const int MOST_WAITS = 6;
     private const int READ_STEP = 1_048_576;
     private const int WRITE_CHUNK = 1_048_576;
 
@@ -103,8 +105,19 @@ final class Link
     /** Whether a request that awaits its answer finds out whether the server still answers, and by which times, in seconds. */
     private float $pingEvery = 0.0;
     private float $pongWithin = 0.0;
-    /** When the Ping that nothing answered yet was sent, or null while none is out. */
-    private ?float $probedAt = null;
+    /** Whether a silent server was asked by a Ping that nothing answered yet. */
+    private bool $probed = false;
+    /** How much of the time for its Pong has passed in silence, and until when that is counted, in seconds. */
+    private float $silence = 0.0;
+    private float $countedAt = 0.0;
+    /**
+     * What the system took of the output at once, when it took no more, what it took after that, and until when some of it
+     * is likely to wait there: megabytes, on a line that may be slow.
+     */
+    private int $swallowed = 0;
+    private ?float $fullAt = null;
+    private int $drained = 0;
+    private float $leavesUntil = 0.0;
     /** When the connection last began to await an answer. */
     private float $awaitsSince = 0.0;
     /** The bytes the stream took, and how many of them it takes until the Ping a silent server is asked with has left. */
@@ -243,14 +256,16 @@ final class Link
     {
         $this->reports = $this->options->reportUnknownCommitOutcomes;
         $this->pingEvery = $this->pongWithin = 0.0;
-        $this->probedAt = null;
+        $this->probed = false;
     }
 
     /** Ask now whether the server still answers, when something awaits an answer of it. */
     public function probe(): void
     {
-        if ($this->open && $this->pongWithin > 0.0 && $this->probedAt === null && $this->isBusy() && $this->core->state() === ConnectionState::Open) {
-            $this->probedAt = $this->waiter->now();
+        if ($this->open && $this->pongWithin > 0.0 && !$this->probed && $this->isBusy() && $this->core->state() === ConnectionState::Open) {
+            $this->probed = true;
+            $this->countedAt = $this->waiter->now();
+            $this->silence = min(0.0, $this->countedAt - $this->leavesUntil);
             $this->probeLeaves = \PHP_INT_MAX;
             $this->ping();
             $this->probeLeaves = $this->taken + \strlen($this->out) - $this->outOffset;
@@ -614,17 +629,29 @@ final class Link
                 return;
             }
             if ($written <= 0) {
+                $this->fullAt ??= $this->waiter->now();
                 return;
             }
+            $this->fullAt === null ? $this->swallowed += $written : $this->drained += $written;
             $this->outOffset += $written;
             $this->lastSend = $this->waiter->now();
-            if ($this->probedAt !== null && $this->taken < $this->probeLeaves) {
+            if ($this->probed && $this->taken < $this->probeLeaves) {
                 // The time for its Pong runs from when the last of the Ping left.
-                $this->probedAt = $this->lastSend;
+                $this->countedAt = $this->lastSend;
+                $this->silence = 0.0;
             }
             $this->taken += $written;
         }
         if (!$this->hasOutput()) {
+            if ($this->fullAt !== null) {
+                // What the system took at first goes as fast as the rest went, by an estimate that is doubled to be safe,
+                // and bounded, so that a server that died meanwhile is found out all the same.
+                $waits = 2 * $this->swallowed * ($this->lastSend - $this->fullAt) / max(1, $this->drained);
+                $this->leavesUntil = $this->lastSend + min($waits, self::MOST_WAITS * $this->pongWithin);
+                $this->silence = $this->probed ? min($this->silence, $this->lastSend - $this->leavesUntil) : 0.0;
+                $this->fullAt = null;
+            }
+            $this->swallowed = $this->drained = 0;
             $this->out = '';
             $this->outOffset = 0;
         }
@@ -651,7 +678,7 @@ final class Link
             $read += \strlen($data);
             $this->lastReceive = $this->waiter->now();
             // Whatever it sent shows that the server answers.
-            $this->probedAt = null;
+            $this->probed = false;
             $this->dispatch($this->core->receiveData($data));
             if ($this->core->state() !== ConnectionState::Open) {
                 // A client that faulted, read the notice of its session's end or saw its reset fail reads nothing more.
@@ -699,11 +726,19 @@ final class Link
         if ($this->pongWithin <= 0.0 || !$this->isBusy()) {
             return null;
         }
-        if ($this->probedAt === null) {
+        if (!$this->probed) {
             return max($this->awaitsSince, $this->lastReceive) + $this->pingEvery;
         }
-        // While the Ping waits behind a statement that is being sent, bytes that leave show as much as bytes that arrive.
-        return max($this->probedAt, $this->lastReceive) + $this->pongWithin + ($this->taken < $this->probeLeaves ? $this->pingEvery : 0.0);
+        return $this->countedAt + max(0.0, min($this->pongWithin / self::STEPS, $this->mostSilence() - $this->silence));
+    }
+
+    /**
+     * How long the server may be silent once it was asked: longer while the Ping waits behind a statement that is being
+     * sent, which the stream takes in lumps.
+     */
+    private function mostSilence(): float
+    {
+        return $this->pongWithin + ($this->taken < $this->probeLeaves ? $this->pingEvery : 0.0);
     }
 
     private function askWhetherItAnswers(): void
@@ -713,13 +748,14 @@ final class Link
         if (!$this->open || $silent === null || $this->waiter->now() < $silent) {
             return;
         }
-        if ($this->probedAt === null) {
+        if (!$this->probed) {
             $this->probe();
             return;
         }
-        if ($this->waiter->now() - $silent > self::LATE) {
-            // The process stood still, and with it whatever would have read the Pong: it gets its time once more.
-            $this->probedAt = $this->waiter->now();
+        $now = $this->waiter->now();
+        $this->silence += min($now - $this->countedAt, $this->pongWithin / self::STEPS);
+        $this->countedAt = $now;
+        if ($this->silence < $this->mostSilence() - 1e-6) {
             return;
         }
         $this->close(new ConnectionLostException(\sprintf('The server answered no Ping within %.3F s while a request awaited its answer, so the connection is closed.', $this->pongWithin)));

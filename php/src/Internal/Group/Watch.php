@@ -23,8 +23,8 @@ use Mnemic\ServerAddress;
  */
 final class Watch implements Observer
 {
-    /** How long after its time a timer may run before it tells of a loop that stood still, in milliseconds. */
-    private const int LATE_MS = 500;
+    /** In how many steps the time for a Pong is counted, so that a loop that stood still counts one of them and no more. */
+    private const int STEPS = 10;
 
     private ?string $reading;
     private ?string $timer = null;
@@ -119,18 +119,16 @@ final class Watch implements Observer
         });
     }
 
-    private function expect(): void
+    private function expect(int $steps = self::STEPS): void
     {
-        $due = $this->servers->now() + $this->pongWithin * 1000;
-        $this->timer = $this->loop->delay($this->pongWithin, function () use ($due): void {
+        $this->timer = $this->loop->delay($this->pongWithin / self::STEPS, function () use ($steps): void {
             $this->timer = null;
             $this->read();
             if ($this->closed || $this->ping === null) {
                 return;
             }
-            if ($this->servers->now() - $due > self::LATE_MS) {
-                // The loop stood still, and with it whatever would have read the Pong: it gets its time once more.
-                $this->expect();
+            if ($steps > 1) {
+                $this->expect($steps - 1);
                 return;
             }
             $this->servers->failed($this->server, new \RuntimeException(\sprintf('no Pong within %.3F s', $this->pongWithin)));

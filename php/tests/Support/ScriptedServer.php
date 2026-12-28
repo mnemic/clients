@@ -15,9 +15,6 @@ use Mnemic\Protocol\ServerGroup;
  */
 final class ScriptedServer
 {
-    /** How many bytes a second it reads then: the sockets, which take a megabyte at a time, do so several times a second. */
-    public const int SLOW = 6_000_000;
-
     /** @var resource|null */
     public mixed $listener = null;
     public readonly int $port;
@@ -46,8 +43,11 @@ final class ScriptedServer
     public ?\Closure $onPing = null;
     /** The server its address leads to, as a balancer's does, or null for itself. */
     public ?self $leadsTo = null;
-    /** How many of the bytes to come it reads slowly. */
+    /** How many of the bytes to come it reads slowly, and how many a second then. */
     public int $slowly = 0;
+    public int $readsPerSecond = 6_000_000;
+    /** Whether a question about a transaction may leave out how long it waits. */
+    public readonly bool $needsNoWait;
     /** Whether it reads nothing any more. */
     public bool $stands = false;
     /** Whether it ends each session as soon as it began. */
@@ -68,6 +68,7 @@ final class ScriptedServer
         $this->answers = Kit::object($script['answers'] ?? []);
         $this->refuses = Kit::object($script['refuses'] ?? []);
         $this->silent = ($script['silent'] ?? false) === true;
+        $this->needsNoWait = ($script['needsNoWait'] ?? false) === true;
         $this->leastAgeMs = Kit::int($script['leastAgeMs'] ?? 1);
         // What is pushed arrives before what is written next elsewhere, as from a server that does not batch.
         $tls = Kit::object($script['tls'] ?? []);
@@ -82,6 +83,11 @@ final class ScriptedServer
             return;
         }
         stream_set_blocking($listener, false);
+        if (isset($script['readsBytesPerSecond'])) {
+            [$this->slowly, $this->readsPerSecond] = [\PHP_INT_MAX, Kit::int($script['readsBytesPerSecond'])];
+            $socket = \extension_loaded('sockets') ? socket_import_stream($listener) : false;
+            \assert($socket !== false && socket_set_option($socket, \SOL_SOCKET, \SO_RCVBUF, 65_536));
+        }
         $this->listener = $listener;
     }
 

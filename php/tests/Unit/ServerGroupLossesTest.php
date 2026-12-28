@@ -519,6 +519,22 @@ final class ServerGroupLossesTest extends TestCase
         });
     }
 
+    /** A server that takes a long statement and then says nothing is given up within a bound, however slowly it took it. */
+    #[DataProvider('waiters')]
+    public function testAServerThatFallsSilentAfterALongStatementIsFoundOut(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => [['done'], ['(deaf)', ['waitMs' => 60_000]]]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $pool->execute('WORK');
+            $group->servers['a']->slowly = 4_000_000;
+            $began = $waiter->now();
+            $error = self::failure(static fn() => $pool->execute('WORK @p', ['p' => str_repeat('x', 6_000_000)]));
+            self::assertInstanceOf(TransactionOutcomeUnknownException::class, $error);
+            self::assertLessThan(6.0, $waiter->now() - $began);
+            $pool->close();
+        });
+    }
+
     private static function leave(Rows $rows): void
     {
         unset($rows);

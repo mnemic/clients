@@ -33,8 +33,10 @@ use Revolt\EventLoop;
  */
 final class GroupsKitTest extends TestCase
 {
-    /** Without an event loop a client checks one server at a time, so a silent one takes the time of its check. */
-    private const string NEEDS_LOOP = 'a dead and a silent address delay nothing';
+    /** Without an event loop a client checks one server at a time, so a silent one takes the time of its check, and runs one call at a time. */
+    private const array NEED_LOOP = ['a dead and a silent address delay nothing', 'an address that leads to another server'];
+
+    private ?\Throwable $last = null;
 
     /**
      * @return iterable<string, array{array<string, mixed>, bool}>
@@ -44,8 +46,12 @@ final class GroupsKitTest extends TestCase
         foreach (Kit::list(Kit::load('groups.json')['scenarios']) as $scenario) {
             $scenario = Kit::object($scenario);
             $name = Kit::string($scenario['name']);
+            if (\in_array('function', array_merge(...array_map(static fn(mixed $step): array => array_keys(Kit::object($step)), Kit::list($scenario['run']))), true)) {
+                // The client offers no function whose statements commit one by one.
+                continue;
+            }
             yield $name . ', on an event loop' => [$scenario, true];
-            if ($name !== self::NEEDS_LOOP) {
+            if (!\in_array($name, self::NEED_LOOP, true)) {
                 yield $name . ', blocking' => [$scenario, false];
             }
         }
@@ -111,7 +117,16 @@ final class GroupsKitTest extends TestCase
         }
         if (isset($step['during'])) {
             $during = Kit::object($step['during']);
-            $group->changeAfter(Kit::int($during['afterMs']), Kit::object($during['change']));
+            isset($during['standStillMs'])
+                ? $group->standStillAfter(Kit::int($during['afterMs']), Kit::int($during['standStillMs']))
+                : $group->changeAfter(Kit::int($during['afterMs']), Kit::object($during['change']));
+        }
+        foreach (Kit::object($step['leads'] ?? []) as $address => $to) {
+            $group->servers[$address]->leadsTo = $group->servers[Kit::string($to)];
+        }
+        if (isset($step['together'])) {
+            $this->together($group, $pool, $waiter, Kit::list($step['together']), $where);
+            return;
         }
         $cancel = new CancelHandle();
         $began = $waiter->now();
@@ -136,13 +151,17 @@ final class GroupsKitTest extends TestCase
         $rows = 0;
         $runs = 0;
         $error = null;
+        $answer = null;
         try {
             if (isset($step['execute'])) {
-                $pool->execute(Kit::string($step['execute']), options: $options === null ? null : $options(), cancel: $cancel);
+                $pool->execute(Kit::string($step['execute']), isset($step['parameterBytes']) ? ['Big' => str_repeat('x', Kit::int($step['parameterBytes']))] : [], options: $options === null ? null : $options(), cancel: $cancel);
             } elseif (isset($step['query'])) {
                 foreach ($pool->query(Kit::string($step['query']), options: $options === null ? null : $options(), cancel: $cancel) as $_) {
                     if ($rows++ === 0 && isset($step['pauseMs'])) {
                         $waiter->wait(null, 0, $waiter->now() + Kit::int($step['pauseMs']) / 1000);
+                    }
+                    if ($rows === ($step['leaveAfterRows'] ?? null)) {
+                        break;
                     }
                 }
             } elseif (isset($step['transaction'])) {
@@ -152,17 +171,33 @@ final class GroupsKitTest extends TestCase
                         $transaction->execute(Kit::string($statement));
                     }
                 }, cancel: $cancel);
+            } elseif (isset($step['lease'])) {
+                $lease = $pool->acquire();
+                try {
+                    foreach (Kit::list($step['lease']) as $statement) {
+                        $lease->execute(Kit::string($statement));
+                    }
+                } finally {
+                    $lease->release();
+                }
+            } elseif (isset($step['transactionOutcome'])) {
+                self::assertInstanceOf(TransactionOutcomeUnknownException::class, $this->last, $where);
+                $answer = $pool->transactionOutcome($this->last->transactionId, Kit::int(Kit::object($step['transactionOutcome'])['ageMs']) / 1000, 1.0)->state;
             }
         } catch (\Throwable $thrown) {
             $error = $thrown;
         }
         $took = $waiter->now() - $began;
+        $this->last = $error;
         if ($waiter instanceof GroupWaiter) {
             $waiter->onWait = null;
         }
         $told = $where . ($error === null ? '' : ': ' . $error::class . ': ' . $error->getMessage());
         if (isset($then['outcome'])) {
             self::assertSame($then['outcome'], self::outcome($error), $told);
+        }
+        if (isset($then['answer'])) {
+            self::assertSame($then['answer'], $answer, $told);
         }
         if (isset($then['runs'])) {
             self::assertSame($then['runs'], $runs, $told);
@@ -182,6 +217,30 @@ final class GroupsKitTest extends TestCase
         }
         if (isset($step['withinMs'])) {
             self::assertLessThanOrEqual(Kit::int($step['withinMs']), (int) ($took * 1000), $told . ' took too long');
+        }
+    }
+
+    /** @param list<mixed> $steps */
+    private function together(ScriptedGroup $group, Pool $pool, Waiter $waiter, array $steps, string $where): void
+    {
+        [$ended, $failure] = [0, null];
+        foreach ($steps as $step) {
+            EventLoop::queue(function () use ($group, $pool, $waiter, $step, $where, &$ended, &$failure): void {
+                try {
+                    $this->step($group, $pool, $waiter, Kit::object($step), $where);
+                } catch (\Throwable $error) {
+                    $failure ??= $error;
+                }
+                $ended++;
+            });
+        }
+        $until = $waiter->now() + 10.0;
+        while ($ended < \count($steps) && $waiter->now() < $until) {
+            $waiter->wait(null, 0, $waiter->now() + 0.005);
+        }
+        self::assertCount($ended, $steps, $where);
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 

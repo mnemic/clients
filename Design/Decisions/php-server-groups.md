@@ -48,7 +48,10 @@ A server's certificate is checked for the host of the address it is reached at, 
 
 `TransactionOutcomeUnknownException` keeps its class and now also reports any statement whose answer says that its outcome is in doubt. `transactionOutcome` throws it too when the answer to its question stays lost until `settleTimeout` ends, with the id that was asked about.
 
-A connection whose call waits for a silent server is closed after a Ping without a Pong. Two things are no silence. A statement that takes long to send holds the Ping back, so bytes that leave count like bytes that arrive until the Ping left. And a process that stood still decides too late: a decision more than half a second after its time gives the Pong its time once more.
+A connection whose call waits for a silent server is closed after a Ping without a Pong. Two things are no silence.
+
+- **A process that stood still.** The time for the Pong is counted in ten steps, and a step counts for no more than its length however late it ends.
+- **A statement that takes long to send,** behind which the Ping waits. Until the Ping has left, each byte that leaves begins the silence anew. On Linux the system may take megabytes at once, so a Ping that has left the client may still wait there. PHP cannot ask how much that is. It has seen how fast the rest of the statement went, and gives the Pong twice the time that what the system took at first needs at that speed, at most 30 s more. A statement the system took whole gives no such measure and gets no more time.
 
 A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
 

@@ -38,7 +38,7 @@ final class ScriptedGroup
     private readonly array $across;
     /** @var array<string, int> */
     private array $arrived = [];
-    /** @var array<int, array{float, array<string, mixed>}> the changes to come */
+    /** @var array<int, array{float, \Closure(): void}> what is to be done, and when */
     private array $changes = [];
     /** @var array<int, string> */
     private array $watchers = [];
@@ -59,6 +59,10 @@ final class ScriptedGroup
         $this->across = array_map(Kit::string(...), Kit::list($scenario['countsAnswersAcross'] ?? []));
         foreach (Kit::object($scenario['servers']) as $id => $script) {
             $this->servers[$id] = new ScriptedServer($this, $id, Kit::object($script));
+        }
+        foreach (Kit::object($scenario['servers']) as $id => $script) {
+            $leadsTo = Kit::object($script)['leadsTo'] ?? null;
+            $this->servers[$id]->leadsTo = $leadsTo === null ? null : $this->servers[Kit::string($leadsTo)];
         }
     }
 
@@ -140,7 +144,19 @@ final class ScriptedGroup
     /** @param array<string, mixed> $reports */
     public function changeAfter(int $milliseconds, array $reports): void
     {
-        $this->changes[] = [microtime(true) + $milliseconds / 1000, $reports];
+        $this->after($milliseconds, fn() => $this->change($reports));
+    }
+
+    /** The whole process stands still for so long, the client and the servers alike. */
+    public function standStillAfter(int $milliseconds, int $for): void
+    {
+        $this->after($milliseconds, static fn() => usleep($for * 1000));
+    }
+
+    /** @param \Closure(): void $task */
+    private function after(int $milliseconds, \Closure $task): void
+    {
+        $this->changes[] = [microtime(true) + $milliseconds / 1000, $task];
     }
 
     /** Do what is due, and go on with every answer. */
@@ -149,10 +165,10 @@ final class ScriptedGroup
         if ($this->onTick !== null) {
             ($this->onTick)();
         }
-        foreach ($this->changes as $place => [$at, $reports]) {
+        foreach ($this->changes as $place => [$at, $task]) {
             if (microtime(true) >= $at) {
                 unset($this->changes[$place]);
-                $this->change($reports);
+                $task();
             }
         }
         foreach ($this->servers as $server) {

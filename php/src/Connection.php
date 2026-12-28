@@ -31,6 +31,7 @@ use Mnemic\Internal\Link;
 use Mnemic\Internal\OpenTerms;
 use Mnemic\Internal\Pending;
 use Mnemic\Internal\Socket;
+use Mnemic\Internal\StreamWait;
 use Mnemic\Internal\TransactionRunner;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\RequestOptions;
@@ -102,23 +103,40 @@ final class Connection implements Session
      */
     public static function open(#[\SensitiveParameter] ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms): self
     {
+        return StreamWait::run(self::opening($url, $options, $terms), $options->waiter, $terms->cancel);
+    }
+
+    /**
+     * Open such a connection step by step, so that others open beside it: it never waits itself, but yields what for. One
+     * that is given up closes what it opened when an exception is thrown into it.
+     *
+     * @internal
+     *
+     * @return \Generator<int, StreamWait, void, self>
+     */
+    public static function opening(#[\SensitiveParameter] ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms): \Generator
+    {
         $plan = ConnectPlan::resolve($url, $options);
         if ($plan->user === null) {
             throw new ValueException('The connection names no user: give one in the URL or the options.');
         }
         $database = $terms->serverLevel ? '' : $plan->database;
-        $link = new Link(Socket::open($url, $options, $terms), $options);
+        $link = new Link(yield from Socket::opening($url, $options, $terms), $options);
         try {
             $pending = $link->connect($database, $plan->user, $plan->password, $terms->serverLevel ? [] : $plan->sessionParameters, $terms->through);
+            $until = $terms->until($link->waiter->now(), $options->connectAnswerTimeout, true);
+            while (!$pending->isSettled() && $link->isOpen() && $link->waiter->now() < $until) {
+                yield $link->waitsFor($until);
+                $terms->check();
+                $link->flush();
+            }
         } catch (\Throwable $error) {
+            // A Connect cannot be cancelled: one given up on closes its connection.
             $link->close();
             throw $error;
         }
-        $answered = $link->await(static fn(): bool => $pending->isSettled(), $terms->until($link->waiter->now(), $options->connectAnswerTimeout, true), $terms->cancel);
-        if (!$answered) {
-            // A Connect cannot be cancelled: one given up on closes its connection.
+        if (!$pending->isSettled()) {
             $link->close();
-            $terms->check();
             throw new ConnectionFailedException(
                 \sprintf('The server at %s did not answer the Connect in time.', $link->address()),
                 0,

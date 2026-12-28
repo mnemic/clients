@@ -55,6 +55,8 @@ final class GroupWorld
     private readonly \SplObjectStorage $calls;
     /** @var \WeakMap<GroupCall, int> how often each call was answered */
     private readonly \WeakMap $answers;
+    /** Whether a call asks that is not among `$calls`. */
+    private bool $isAnyCallHidden = false;
     private int $now = 0;
     private int $order = 0;
     private int $starts = 0;
@@ -169,8 +171,15 @@ final class GroupWorld
             $machine->alive = true;
             $machine->group = self::OURS;
             $machine->refusal = $machine->declines = null;
-            $machine->starting = false;
+            $machine->starting = $machine->silent = false;
             $this->teach($machine, 'b', ['a', 'b', 'c', 'd']);
+        }
+        if (!$this->settings->watches && !$this->settings->direct) {
+            // One that takes no writes may stay silent for ever, unless it is the only one the client was given: it holds a
+            // call back for its second and no longer.
+            $silent = $this->machines[['a', 'c', 'd'][$this->random->getInt(0, 2)]];
+            $others = array_filter($this->settings->given, fn(ServerAddress $address): bool => $this->machineAt($address) !== $silent);
+            $silent->silent = $others !== [] && $this->chance(2);
         }
         $this->push();
         $this->runUntil($this->now + 120_000);
@@ -184,7 +193,7 @@ final class GroupWorld
             return;
         }
         $call = $this->ask(Reads::Writable, null, reaches: true);
-        $this->runUntil($this->now + 14_000);
+        $this->runUntil($this->now + ($this->settings->watches ? 14_000 : 3_000));
         self::hold($call->refusal === null && $call->server !== null, \sprintf('A write got %s from servers that all behave.', $call->refusal->value ?? 'nothing'));
         if ($this->settings->direct) {
             return;
@@ -256,7 +265,7 @@ final class GroupWorld
     {
         $machine = $this->members()[$this->random->getInt(0, 3)];
         $some = array_values(array_filter($this->members(), fn(GroupMachine $_): bool => !$this->chance(3)));
-        switch ($this->random->getInt(0, 13)) {
+        switch ($this->random->getInt(0, $this->settings->watches ? 13 : 15)) {
             case 0:
             case 1:
             case 2:
@@ -306,6 +315,13 @@ final class GroupWorld
                 $machine->declines = $this->chance(2) ? Failure::ConnectRefused : Failure::ConnectBusy;
                 $this->later($this->random->getInt(1, 20_000), static function () use ($machine): void {
                     $machine->declines = null;
+                });
+                break;
+            case 14:
+            case 15:
+                $machine->silent = true;
+                $this->later($this->random->getInt(1, 40_000), static function () use ($machine): void {
+                    $machine->silent = false;
                 });
                 break;
             default:
@@ -409,6 +425,7 @@ final class GroupWorld
         if (!$reaches) {
             $this->calls[$call] = $this->now;
         }
+        $this->isAnyCallHidden = $reaches;
         $this->rules->choose($this->now, $call);
         if (!$this->settings->watches && !$this->rules->known->isAlone() && $call->server !== null) {
             self::hold($this->now - $call->server->answeredAt < 10_000, 'A call went to a server that said nothing for a heartbeat.');
@@ -421,14 +438,30 @@ final class GroupWorld
     {
         [$server, $address, $through] = [$call->server, $call->address, $call->through];
         \assert($server !== null && $address !== null);
-        $this->later($this->random->getInt(1, 40), function () use ($call, $server, $address, $through): void {
+        $after = $this->settings->watches || $through || $this->rules->known->isAlone() ? $this->random->getInt(1, 40) : $this->answersAfter($this->machineAt($address));
+        if ($after > 1_000) {
+            $this->later(1_000, function () use ($call, $server, $address, $after): void {
+                if (!self::isGiven($call, $server) || $call->address !== $address || !isset($this->calls[$call])) {
+                    return;
+                }
+                $answers = $this->answers[$call];
+                $check = $this->rules->silent($this->now, new Opened($server, $address), $call);
+                self::hold($check !== 0 && $check === $server->check, 'An opening that takes long is nobody\'s.');
+                $this->checkBegan[$server] = $this->now - 1_000;
+                $this->answer(new Opened($server, $address, $check), $after - 1_000);
+                $this->obey();
+                self::hold($this->answers[$call] > $answers && $call->server !== $server, 'A call still waits for a server that is silent.');
+            });
+            return;
+        }
+        $this->later($after, function () use ($call, $server, $address, $through): void {
             if (!self::isGiven($call, $server) || $call->address !== $address || !isset($this->calls[$call])) {
                 return;
             }
             $machine = $this->machineAt($address);
             $opened = new Opened($server, $address, 0, $through);
             $answers = $this->answers[$call];
-            if (!$machine->alive || ($through && $this->chance(2))) {
+            if (!$machine->alive || $machine->silent || ($through && $this->chance(2))) {
                 $this->rules->failed($this->now, $opened, Failure::Opening, 1.0, $call);
             } elseif ($machine->refusal !== null) {
                 $this->rules->failed($this->now, $opened, $machine->refusal, 1.0, $call);
@@ -585,13 +618,18 @@ final class GroupWorld
                     \assert($server !== null && $decision->address !== null);
                     self::hold(!isset($this->checkBegan[$server]) || $this->now - $this->checkBegan[$server] >= 500, \sprintf('%s was checked twice within half a second.', $server->id ?? $decision->address));
                     if (!$this->settings->watches) {
-                        $running = array_filter($this->rules->known->servers, static fn(KnownServer $known): bool => $known->check !== 0);
-                        self::hold(\count($running) <= 1, 'Without watches, two checks run at once.');
-                        self::hold($this->isAnyCallWaiting(), 'Without watches, a check began while no call waits.');
+                        $running = array_filter($this->rules->known->servers, fn(KnownServer $known): bool => $known !== $server && $known->check !== 0 && $this->now - $this->checkBegan[$known] < 1_000);
+                        self::hold($running === [], 'Without watches, a check began beside one that has run for less than a second.');
+                        self::hold($this->isAnyCallWaiting() || $server === $this->rules->known->named(), 'Without watches, a check began while no call waits.');
                     }
                     $this->checkBegan[$server] = $this->now;
                     unset($this->watches[$server]);
                     $this->check(new Opened($server, $decision->address, $decision->check));
+                    break;
+                case Action::CloseCheck:
+                    \assert($server !== null);
+                    self::hold(!$this->settings->watches && $server->check === 0, 'A check was closed that is to go on.');
+                    self::hold(array_filter(iterator_to_array($this->calls, false), static fn(GroupCall $call): bool => $call->refusal === null) === [], 'A check was closed while a call has no connection.');
                     break;
                 case Action::Ping:
                     \assert($server !== null);
@@ -647,14 +685,28 @@ final class GroupWorld
 
     private function check(Opened $opened): void
     {
-        $after = match (true) {
-            $this->machineAt($opened->address)->alive => $this->random->getInt(1, 30),
+        $this->answer($opened, $this->answersAfter($this->machineAt($opened->address)));
+    }
+
+    /** How long an opening takes until it ends in some way, when nobody gives it up before. */
+    private function answersAfter(GroupMachine $machine): int
+    {
+        return match (true) {
+            $machine->silent => 30_000,
+            // Many clients sign in to it at once.
+            $machine->alive && !$this->settings->watches && $this->chance(8) => $this->random->getInt(500, 3_000),
+            $machine->alive => $this->random->getInt(1, 30),
             $this->chance(2) => 1,
             default => 5_000,
         };
+    }
+
+    /** The check that opened `$opened` ends `$after` milliseconds from now. */
+    private function answer(Opened $opened, int $after): void
+    {
         $this->later($after, function () use ($opened): void {
             $machine = $this->machineAt($opened->address);
-            if (!$machine->alive) {
+            if (!$machine->alive || $machine->silent) {
                 $this->rules->failed($this->now, $opened, Failure::Opening, 0.5 + $this->unit() / 2);
                 return;
             }
@@ -744,6 +796,9 @@ final class GroupWorld
                 self::hold($this->rules->known->state() !== GroupState::Split, 'A call waits for a group that is split.');
                 self::hold($due !== null || $this->isAnyChecked(), 'A call waits, and nothing will ever happen.');
             }
+        }
+        if (!$this->settings->watches && $this->calls->count() === 0) {
+            self::hold($this->isAnyCallHidden || !$this->isAnyChecked(), 'A check runs, and no call needs it.');
         }
         if (!$this->settings->watches || $due === null) {
             return;

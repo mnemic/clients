@@ -168,7 +168,9 @@ final class TransactionRunner
                     break;
                 default:
                     $settling->nobodyKnows();
-                    throw self::inDoubt($attempt->error, $attempt->transaction);
+                    throw $settling->isClosed()
+                        ? TransactionOutcomeUnknownException::closing($attempt->transaction, self::ofNoEffect($attempt->error))
+                        : self::inDoubt($attempt->error, $attempt->transaction);
             }
         }
     }

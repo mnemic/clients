@@ -16,6 +16,8 @@ use Mnemic\Protocol\ServerGroup;
 final class GroupMachine
 {
     public bool $alive = true;
+    /** Whether it accepts connections and never answers on one, as a process that was stopped. */
+    public bool $silent = false;
     /** The group it is of, or null when it is of none. */
     public ?int $group = 1;
     public ?Failure $refusal = null;

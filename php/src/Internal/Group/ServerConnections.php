@@ -67,8 +67,8 @@ final class ServerConnections
     }
 
     /**
-     * A connection leased to the caller, an idle one or a new one to `$address`, or null when a new one turned out to be of
-     * another server, whose pool has it then. An acquire that finds every connection leased waits, in arrival order, until
+     * A connection leased to the caller, an idle one or a new one to `$address`, or null when the caller is to look again: a
+     * new one turned out to be of another server, whose pool has it then, or the server is silent. An acquire that finds every connection leased waits, in arrival order, until
      * `$until`, and one that waits for its turn to open a connection until `$deadline`. One given up while it waits for a
      * place fails as one whose wait ended, which the caller may make its own failure.
      */
@@ -89,7 +89,8 @@ final class ServerConnections
             }
             [$connection, $fresh] = $taken;
             $first = false;
-            if ($fresh || $this->healthy($connection)) {
+            $healthy = $fresh ? true : $this->healthy($connection);
+            if ($healthy === true) {
                 $this->leased[$connection] = $this->waiter->now();
                 return $connection;
             }
@@ -97,6 +98,10 @@ final class ServerConnections
             $this->counted();
             $connection->close();
             $this->serve();
+            if ($healthy === null) {
+                $this->servers->silent($this->server, $address);
+                return null;
+            }
         }
     }
 
@@ -240,16 +245,25 @@ final class ServerConnections
         }
     }
 
-    /** Read the answers of the resets on return still pending, so that no lease meets one. */
-    public function readResets(): void
+    /**
+     * Read the answers of the resets on return still pending, so that no lease meets one; false when the server is silent,
+     * which closes the connection.
+     */
+    private function readResets(): bool
     {
+        $silentAfter = $this->servers->silentAfter();
         foreach ($this->returning() as [$connection, $pending]) {
             try {
-                $connection->link()->await(static fn(): bool => $pending->isSettled());
+                $connection->link()->await(static fn(): bool => $pending->isSettled(), $silentAfter === null ? null : $this->waiter->now() + $silentAfter);
+                if (!$pending->isSettled()) {
+                    $connection->close();
+                    return false;
+                }
             } catch (\Throwable) {
                 $connection->close();
             }
         }
+        return true;
     }
 
     /** Hand idle connections, or room for new ones, to the acquires waiting, in the order they came. */
@@ -278,11 +292,14 @@ final class ServerConnections
      * A reserved connection, an idle one or room to open one, or a place in the queue: acquires queued earlier come
      * first, so a new one takes no idle connection, and opens none, ahead of them.
      *
-     * @return ?array{Connection, bool} the connection, and whether it was opened for this acquire
+     * @return ?array{Connection, bool} the connection, and whether it was opened for this acquire, or null as `acquire` has it
      */
     private function take(ServerAddress $address, float $started, float $until, ?float $deadline, CancelHandle $giveUp, bool $first): ?array
     {
-        $this->readResets();
+        if (!$this->readResets()) {
+            $this->servers->silent($this->server, $address);
+            return null;
+        }
         $this->checkNotGivenUp($giveUp);
         if ($this->waiters === [] || !$first) {
             $idle = array_pop($this->idle);
@@ -355,8 +372,11 @@ final class ServerConnections
         return $connection === null ? null : [$connection, true];
     }
 
-    /** Whether an idle connection may be leased: it is reusable, and it answers a Ping unless the server spoke within the bypass. */
-    private function healthy(Connection $connection): bool
+    /**
+     * Whether an idle connection may be leased: it is reusable, and it answers a Ping unless the server spoke within the
+     * bypass. Null when it kept the call waiting for so long that the server is silent.
+     */
+    private function healthy(Connection $connection): ?bool
     {
         if ($this->servers->follows()) {
             // What the server told of its group since the connection was used last counts before the call is sent.
@@ -369,9 +389,13 @@ final class ServerConnections
         if (!$this->options->healthCheck || ($bypass > 0 && $connection->link()->quietFor() < $bypass)) {
             return true;
         }
+        $silentAfter = $this->servers->silentAfter();
+        $isLess = $silentAfter !== null && $silentAfter <= $this->options->healthCheckTimeout;
         try {
-            $connection->ping($this->options->healthCheckTimeout);
+            $connection->ping($isLess ? $silentAfter : $this->options->healthCheckTimeout);
             return true;
+        } catch (TimeoutException) {
+            return $isLess ? null : false;
         } catch (\Throwable) {
             return false;
         }

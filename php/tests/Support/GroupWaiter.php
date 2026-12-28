@@ -8,13 +8,15 @@ namespace Mnemic\Tests\Support;
 
 use Mnemic\CancelHandle;
 use Mnemic\Exception\InvalidOperationException;
+use Mnemic\Internal\SeveralStreams;
+use Mnemic\Internal\StreamWait;
 use Mnemic\Transport\Waiter;
 
 /**
  * A blocking waiter, as a PHP program without an event loop has, which has the scripted servers answer while the client
  * waits. `$onWait` runs in each wait, as a signal handler would.
  */
-final class GroupWaiter implements Waiter
+final class GroupWaiter implements Waiter, SeveralStreams
 {
     private const float BOUND = 20.0;
     private const float SLICE = 0.002;
@@ -66,6 +68,26 @@ final class GroupWaiter implements Waiter
             }
             if ($deadline !== null && $this->now() >= $deadline) {
                 return 0;
+            }
+        }
+    }
+
+    public function waitForAny(array $waits, float $deadline, ?CancelHandle $cancel = null): array
+    {
+        while (true) {
+            if ($this->onWait !== null) {
+                ($this->onWait)();
+            }
+            if ($cancel?->isCancelled() === true) {
+                return [];
+            }
+            $this->group->tick();
+            $servers = $this->group->streams();
+            $left = min($deadline - $this->now(), self::SLICE);
+            $ready = StreamWait::select($servers === [] ? $waits : $waits + [-1 => new StreamWait($servers, self::READ, 0.0)], $left) ?? [];
+            $ready = array_values(array_filter($ready, static fn(int $key): bool => $key !== -1));
+            if ($ready !== [] || $this->now() >= $deadline) {
+                return $ready;
             }
         }
     }

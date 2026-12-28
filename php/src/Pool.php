@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
@@ -268,8 +269,13 @@ final class Pool
         $asked = $waiter->now();
         $until = $asked + $this->servers->settings->timers->settleMs / 1000;
         $retry = new RetryPolicy();
+        $wasClosed = $this->servers->isClosed();
         for ($number = 1;; $number++) {
-            [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+            try {
+                [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+            } catch (InvalidOperationException $error) {
+                throw $this->servers->isClosed() && !$wasClosed ? TransactionOutcomeUnknownException::closing($id, $error) : $error;
+            }
             try {
                 // It grew older while the question waited for a server.
                 $ageMs = $age === null ? \INF : ceil(($age + $waiter->now() - $asked) * 1000);

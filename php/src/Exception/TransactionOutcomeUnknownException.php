@@ -52,6 +52,23 @@ final class TransactionOutcomeUnknownException extends ServerException
         );
     }
 
+    /**
+     * The unknown outcome of a commit that somebody asked after when the pool closed, which says nothing of the commit.
+     *
+     * @internal
+     */
+    public static function closing(Uuid $transactionId, \Throwable $failure): self
+    {
+        return new self(
+            'The pool was closed before anybody said what became of the transaction, which may have committed.',
+            ErrorClass::Cancellation,
+            self::COMMIT_OUTCOME_UNKNOWN,
+            $transactionId,
+            null,
+            $failure,
+        );
+    }
+
     public function isRetryable(): bool
     {
         return false;

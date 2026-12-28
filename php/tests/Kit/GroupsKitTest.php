@@ -33,8 +33,8 @@ use Revolt\EventLoop;
  */
 final class GroupsKitTest extends TestCase
 {
-    /** Without an event loop a client checks one server at a time, so a silent one takes the time of its check, and runs one call at a time. */
-    private const array NEED_LOOP = ['a dead and a silent address delay nothing', 'an address that leads to another server'];
+    /** Without an event loop a client runs one call at a time. */
+    private const array NEED_LOOP = ['an address that leads to another server'];
 
     private ?\Throwable $last = null;
 

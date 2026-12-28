@@ -15,6 +15,8 @@ enum Action
 {
     /** Open a connection to the server's address, whose Connect-Ok, or failure, ends its check. */
     case Check;
+    /** Close what the server's check has opened: no call needs it any more. */
+    case CloseCheck;
     /** Send a Ping on the server's watch. */
     case Ping;
     /** Send a Ping on every connection of the server that awaits an answer. */

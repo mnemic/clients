@@ -19,8 +19,9 @@ use Mnemic\ServerState;
  * anew who takes writes, what each call is given and which checks begin, so that no order of events leaves a server
  * nobody asks or a call nobody serves. Whoever runs it calls `act` at the latest when something is `due`.
  *
- * A client with background work has a watch to each server. One without has none: it checks one server at a time, only
- * while a call waits, and what a server said counts for one heartbeat after its last answer.
+ * A client with background work has a watch to each server. One without has none: it checks one server after another, and
+ * the next beside one that is silent, only while a call waits, and what a server said counts for one heartbeat after its
+ * last answer.
  *
  * @internal
  */
@@ -82,12 +83,11 @@ final class GroupRules
             $due[] = $call->deadline;
             $due[] = $call->waits && $call->pausedUntil > 0 ? $call->pausedUntil : null;
         }
-        $mayCheck = $this->mayCheck();
         foreach ($this->known->servers as $server) {
             $due[] = $server->pingDue;
-            if ($mayCheck && $server->check === 0) {
-                $due[] = $server->checkDue;
-            }
+        }
+        foreach ($this->toCheck() as $server) {
+            $due[] = max($server->checkDue, $this->mayCheckFrom());
         }
         $due = array_filter($due, static fn(?int $at): bool => $at !== null);
         return $due === [] ? null : min($due);
@@ -110,12 +110,13 @@ final class GroupRules
                     $this->refuseLate($call);
                 }
             }
+            $this->startChecks($due);
         }
     }
 
     /**
      * The application makes its first call: with several addresses given, all are to be checked, the one at `$first` before
-     * the others where they are checked one at a time.
+     * the others where they are checked one after another.
      */
     public function start(int $now, ?ServerAddress $first = null): void
     {
@@ -150,7 +151,7 @@ final class GroupRules
         if ($at->check !== 0 && $server->check !== $at->check) {
             return null;
         }
-        $server->answeredAt = $now;
+        $server->answered($now);
         if ($report === null && !$this->known->following && $this->settings->group === null && \count($this->settings->given) === 1) {
             $server->become(ServerState::Up);
             $this->workOut($now);
@@ -205,7 +206,7 @@ final class GroupRules
             return;
         }
         if ($failure->isRefusal() || $failure->isOfConnect()) {
-            $server->answeredAt = $now;
+            $server->answered($now);
         }
         if ($failure->isOfConnect() && $at->check === 0) {
             // It says nothing about the server.
@@ -225,7 +226,7 @@ final class GroupRules
         }
         $tookWrites = $server === $this->known->writable;
         if ($at->check !== 0) {
-            $server->check = 0;
+            $this->endCheck($server, $now, $failure->isRefusal() || $failure->isOfConnect());
         }
         $address = $server->at($at->address);
         if ($address !== null) {
@@ -259,6 +260,31 @@ final class GroupRules
     }
 
     /**
+     * Without watches, a server kept a call waiting for as long as the next check waits: the connection opened for `$call`
+     * is not open yet, or, without a call, an idle one answered no Ping. The server may only be slow, so an opening goes on,
+     * as the server's check, whose number is returned. It is 0 when nobody needs the opening any more.
+     */
+    public function silent(int $now, Opened $at, ?GroupCall $call = null): int
+    {
+        $this->act($now);
+        $server = $at->server;
+        if ($this->closed || $server->gone || $this->settings->watches || $this->known->isAlone() || !$server->isUp()) {
+            return 0;
+        }
+        $server->silent = true;
+        if ($call !== null && $server->check === 0) {
+            $server->check = ++$this->lastCheck;
+            $server->checkBegan = $now - $this->timers->nextCheckMs;
+            $server->checkedAt = $at->address;
+            $server->checkDue = null;
+        }
+        $check = $call === null ? 0 : $server->check;
+        $this->suspect($server, $now);
+        $this->workOut($now);
+        return $check;
+    }
+
+    /**
      * A server answered the Connect of a call with an error that says nothing about how well it is. One that passes has the
      * call ask another server, or the same one after a pause. Any other is final when the server takes writes, while one
      * that only reads may be behind, so a declared read goes on to the next, and last to the one that takes writes.
@@ -285,7 +311,7 @@ final class GroupRules
     public function ponged(int $now, KnownServer $server, float $roundTripMs): void
     {
         $this->act($now);
-        $server->answeredAt = $now;
+        $server->answered($now);
         $server->roundTripMs = $server->roundTripMs === null ? $roundTripMs : $server->roundTripMs * 0.8 + $roundTripMs * 0.2;
     }
 
@@ -293,7 +319,7 @@ final class GroupRules
     public function heard(int $now, KnownServer $server): void
     {
         $this->act($now);
-        $server->answeredAt = $now;
+        $server->answered($now);
     }
 
     /**
@@ -339,6 +365,7 @@ final class GroupRules
         // Its time to choose ends no call that has what it asked for.
         $this->drop($call);
         $this->act($now);
+        $this->startChecks($now);
     }
 
     /** The pool closes: every connection does, every call fails, and no later event changes anything. */
@@ -440,41 +467,88 @@ final class GroupRules
         $this->decisions[] = new Decision($action, $server, $server?->address(), $server->check ?? 0, $call);
     }
 
-    /** Whether a check may begin: at any time with watches, and one at a time while a call waits without. */
-    private function mayCheck(): bool
+    /**
+     * The servers whose check is to begin once its time has come: with watches all. Without, all while a call waits, and
+     * only the one named as taking writes while another carries a call on, which could go there directly.
+     *
+     * @return list<KnownServer>
+     */
+    private function toCheck(): array
     {
-        if ($this->settings->watches) {
-            return true;
-        }
-        foreach ($this->known->servers as $server) {
-            if ($server->check !== 0) {
-                return false;
-            }
-        }
+        $waits = $this->settings->watches;
+        $carried = false;
         foreach ($this->calls as $call) {
-            if ($call->server === null) {
-                return true;
-            }
+            $waits = $waits || $call->server === null;
+            $carried = $carried || $call->through;
         }
-        return false;
+        $named = $waits || !$carried ? null : $this->known->named();
+        return array_values(array_filter($this->known->servers, static fn(KnownServer $server): bool => ($waits || $server === $named) && $server->check === 0 && $server->checkDue !== null));
     }
 
+    /** From when on a check may begin: at any time with watches, and without once each check that runs has had its time alone. */
+    private function mayCheckFrom(): int
+    {
+        $from = 0;
+        foreach ($this->settings->watches ? [] : $this->known->servers as $server) {
+            $from = $server->check === 0 ? $from : max($from, (int) $server->checkBegan + $this->timers->nextCheckMs);
+        }
+        return $from;
+    }
+
+    /** Begins the checks that are due. Without watches it is one, in their order, and those that run end with the last call that needs a server. */
     private function startChecks(int $now): void
     {
-        if ($this->closed || $this->known->isAlone() || !$this->mayCheck()) {
+        if ($this->closed) {
             return;
         }
-        $due = array_values(array_filter($this->known->servers, static fn(KnownServer $server): bool => $server->check === 0 && $server->checkDue !== null && $server->checkDue <= $now));
+        if (!$this->settings->watches && $this->calls === []) {
+            $this->closeChecks($now);
+            return;
+        }
+        if ($this->known->isAlone() || $this->mayCheckFrom() > $now) {
+            return;
+        }
+        $due = array_values(array_filter($this->toCheck(), static fn(KnownServer $server): bool => $server->checkDue <= $now));
         if (!$this->settings->watches && $due !== []) {
             $named = $this->known->named();
-            $due = [$named !== null && \in_array($named, $due, true) ? $named : $due[0]];
+            // The silent ones last, and of the others the one named as taking writes first.
+            usort($due, static fn(KnownServer $a, KnownServer $b): int => [$a->silent, $a !== $named] <=> [$b->silent, $b !== $named]);
+            $due = [$due[0]];
         }
         foreach ($due as $server) {
             $server->check = ++$this->lastCheck;
             $server->checkBegan = $now;
+            $server->checkedAt = $server->address();
             $server->checkDue = null;
             $server->pingDue = null;
             $this->decide(Action::Check, $server);
+        }
+    }
+
+    /** Without watches: no call needs a server any more, so nothing runs on. A check closed here says nothing of its server. */
+    private function closeChecks(int $now): void
+    {
+        foreach ($this->known->servers as $server) {
+            if ($server->check !== 0) {
+                $this->decide(Action::CloseCheck, $server);
+                $this->endCheck($server, $now);
+                if (!$server->isUp()) {
+                    $this->checkSoon($server, $now);
+                }
+            }
+        }
+    }
+
+    /**
+     * The check of a server ended without a report. Without watches, one that had its time alone and no answer at all leaves
+     * the server silent, and the next asks it at another of its addresses, where it has one.
+     */
+    private function endCheck(KnownServer $server, int $now, bool $answered = false): void
+    {
+        $server->check = 0;
+        if (!$answered && !$this->settings->watches && $server->checkedAt !== null && $now - (int) $server->checkBegan >= $this->timers->nextCheckMs) {
+            $server->silent = true;
+            $this->turnFrom($server, $server->checkedAt);
         }
     }
 
@@ -515,7 +589,7 @@ final class GroupRules
             return null;
         }
         $this->known->following = true;
-        $server->answeredAt = $now;
+        $server->answered($now);
         $this->claimAddress($server, $at->address, $now);
         $address = $server->at($at->address);
         if ($address !== null) {

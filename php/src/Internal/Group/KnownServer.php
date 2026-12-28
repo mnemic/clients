@@ -50,6 +50,8 @@ final class KnownServer
     /** The number of the check that runs, or 0. */
     public int $check = 0;
     public ?int $checkBegan = null;
+    /** Where that check asks it, or where the last one did. */
+    public ?ServerAddress $checkedAt = null;
     public ?int $checkDue = null;
     /** The wait before the check after its last failure, or 0 before the first. */
     public int $step = 0;
@@ -57,6 +59,8 @@ final class KnownServer
     public ?int $pingDue = null;
     /** When it answered last. */
     public int $answeredAt = 0;
+    /** Without watches: whether it kept a check or a call waiting for longer than the next check waits, and answered nothing since. */
+    public bool $silent = false;
     /** Whether connections were opened to it for it to carry on. */
     public bool $carriesOn = false;
     /** @var list<string> the starts that told and that none replaced yet, in the order they were heard of */
@@ -105,6 +109,13 @@ final class KnownServer
     public function hasGivenAddress(): bool
     {
         return array_filter($this->addresses, static fn(KnownAddress $known): bool => $known->given) !== [];
+    }
+
+    /** It answered something at `$now`. */
+    public function answered(int $now): void
+    {
+        $this->answeredAt = $now;
+        $this->silent = false;
     }
 
     /** Whether it is up and says itself that it takes writes in `$epoch`. */

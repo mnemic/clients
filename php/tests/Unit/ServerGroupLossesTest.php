@@ -412,6 +412,7 @@ final class ServerGroupLossesTest extends TestCase
             'a read' => [['ROWS' => $busy], static fn(Pool $pool) => $pool->query('ROWS', options: new RequestOptions(reads: 'nearest'))->toList()],
             'a function' => [['WORK' => $busy], static fn(Pool $pool) => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK'), $retry)],
             'a COMMIT that is asked after' => [['COMMIT' => ['(close)']], static fn(Pool $pool) => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK'), $retry)],
+            'a question of the application' => [['SHOW' => ['(close)']], static fn(Pool $pool) => $pool->transactionOutcome(self::ID, 1.0, 1.0)],
             'a function on a server alone' => [['WORK' => ['Transient/BUSY']], static fn(Pool $pool) => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK'), $retry)],
         ] as $what => [$answers, $call]) {
             self::play(['a' => ($what === 'a function on a server alone' ? [] : ['tells' => self::WRITES]) + ['answers' => $answers]], true, static function (ScriptedGroup $group, Waiter $waiter) use ($what, $call, $long): void {
@@ -427,8 +428,13 @@ final class ServerGroupLossesTest extends TestCase
                 self::until($waiter, static function () use (&$ended): bool {
                     return $ended;
                 }, $what . ': it ends');
-                $expected = $what === 'a COMMIT that is asked after' ? TransactionOutcomeUnknownException::class : InvalidOperationException::class;
-                self::assertInstanceOf($expected, $error, $what);
+                // Of a transaction that may have committed it never says only that the pool is closed.
+                $isInDoubt = \in_array($what, ['a COMMIT that is asked after', 'a question of the application'], true);
+                self::assertInstanceOf($isInDoubt ? TransactionOutcomeUnknownException::class : InvalidOperationException::class, $error, $what);
+                self::assertStringContainsString('pool', $error->getMessage(), $what);
+                if ($error instanceof TransactionOutcomeUnknownException) {
+                    self::assertSame(self::ID, $error->transactionId->toString());
+                }
             });
         }
     }

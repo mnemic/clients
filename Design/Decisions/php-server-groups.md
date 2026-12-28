@@ -26,15 +26,25 @@ A caller's timeout covers the choice of a server, the pauses and every repeat on
 
 The pool asks its waiter which of the two it is. `RevoltWaiter` implements the internal interface `Background`, so timers and readable streams are there: each server has a watch, a server-level connection that no fiber waits for, whose timers and streams are unreferenced and never keep the loop running. Before anything is judged by the time after the loop stood still, what arrived meanwhile is read.
 
-Every other waiter blocks, or is the application's own, and gets no watch. A check then runs inside a call that has no server to go to, one server after another. It opens a connection the call can use, with the database and the session parameters, so a healthy request signs in once to the server it works with and not a second time to look at it. A server that refuses such a session for a reason of its own, such as a database it does not have or no place for another session, is asked again by a server-level connection, since that refusal says nothing about its health. An idle connection that answers a Ping is as good as a new one, because a server pushes what changed before the Pong, so a worker that rested signs in nowhere again.
+Every other waiter blocks, or is the application's own, and gets no watch. The checks then run inside a call that has no server to go to, and begin one after another. Each opens a connection the call can use, with the database and the session parameters, so a healthy request signs in once to the server it works with and not a second time to look at it. A server that refuses such a session for a reason of its own, such as a database it does not have or no place for another session, is asked again by a server-level connection, since that refusal says nothing about its health. An idle connection that answers a Ping is as good as a new one, because a server pushes what changed before the Pong, so a worker that rested signs in nowhere again.
 
 A call that waits without an event loop reads the idle connections it has every 25 ms, which is how it hears that a server takes writes again. A server to which it has no connection left cannot tell it, so that one is checked again instead, with the usual gap between two checks of a server. Without the two, a call would wait ten seconds for the next check of servers that all said a moment ago that they only read.
+
+### A silent server costs one call a second
+
+A process that was stopped, or a machine that hangs, still has its kernel accept connections, and nobody ever answers on one. Without an event loop such a server once used up the whole time of a call, and every request failed although the others were well. So a check that has run for 1 s stays open, since the server may only be slow, and the next begins beside it. The first answer that serves the call wins, and the checks that still run then close. The same second holds for the connection a call opens to a server that answered a moment ago, which then goes on as that server's check, and for an idle connection that is asked before it is leased.
+
+Opening a connection is therefore a generator, `Connection::opening`: TCP to the addresses of a name, the TLS handshake and the sign-in, each yielding the streams it waits for as a `StreamWait` in place of waiting. One alone runs over the waiter as before. `Internal\Group\Openings` runs several over one `stream_select`, within the calls that wait and never between two calls. Fibers would have hidden the steps, but on PHP 8.3 none can switch in a destructor, where an application may use a pool. `SelectWaiter` waits for all of them at once through the internal interface `SeveralStreams`. Under an application's own waiter, which takes one stream, they are looked at every 20 ms.
+
+What is given up closes at once: an exception thrown into the generator closes whatever it opened. After each round of decisions, every opening that is no server's check any more is closed, so nothing is left open when a call ends, whichever way it ends.
+
+One thing blocks all of them: PHP resolves a host name only by a call that waits for the resolver.
 
 ### Nothing about who takes writes outlives the process
 
 A process that begins knows only its addresses. It asks the first of them, and that server names the one that takes writes. So a request costs one sign-in when the first address is the right one, and two otherwise.
 
-What a process does leave for the next is an order: which of the addresses given to ask first. It is the one of the server that served its first call. When no server answered in the time of a call, it is the next address the process did not come to ask, since one server that takes connections and says nothing may have used up all of that time. Without this, each request would find out again that the first server is gone, and with it one request does.
+What a process does leave for the next is an order: which of the addresses given to ask first. It is the one of the server that served its first call. When no server answered in the time of a call, it is the next address the process did not come to ask. Without this, each request would find out again that the first server is gone or silent, and with it one request does.
 
 `ServerMemory` is the interface, `Internal\Group\ApcuMemory` its use of the APCu extension, which is on by default where PHP has it on, since it needs no setup and costs microseconds. An application gives its own cache instead, or `false`. What comes out of a cache is not trusted: a value that is none of the addresses given is passed over, so whoever can write to it can change the order and never where a password goes. For the same reason an address that only a server told is never remembered. The key is a hash of the addresses, the scheme and the `reads` of the pool, and holds neither the user nor the password. On an event loop every address is asked at once, so there is no order to remember.
 
@@ -55,14 +65,14 @@ A connection whose call waits for a silent server is closed after a Ping without
 
 A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
 
-A pause before another attempt ends when the pool closes, and the call then says that it is closed. When nothing was written of two attempts in a row, the next one waits longer each time, since a server may end every session as it begins.
+A pause before another attempt ends when the pool closes, and the call then says that it is closed. Of a `COMMIT` in doubt that would hide what may have taken effect, so the call, or the application's own question, fails with `TransactionOutcomeUnknownException`, the id and the closed pool in its text. When nothing was written of two attempts in a row, the next one waits longer each time, since a server may end every session as it begins.
 
 A transaction function runs again for an error of a retryable class it throws itself, whoever answered with it, as the [retry rule](../../spec/Clients/conventions.md#retrying-transactions) says. The transaction was rolled back, so no write of it happens twice. The end of another connection, or an unknown commit elsewhere, runs nothing again.
 
 ## Consequences
 
 - A PHP process without an event loop finds out that a server is gone by failing on it. The call that does so goes on to another server when the table allows it, and waits for one within `selectTimeout`.
-- Where nothing is remembered, every request begins at the first address given. A host there that swallows packets, rather than refusing them, costs up to 5 s before the next address is asked. A server there that takes the connection and never answers has the 30 s of any sign-in, longer than a call waits for a server, so the call fails.
+- Where nothing is remembered, every request begins at the first address given. A server there that takes the connection and never answers, or a host that swallows packets, costs each request 1 s, and one request where something is remembered. A pool that lives on pays it once, and again for each server that freezes later. While a server that many clients sign in to at once takes longer than 1 s to answer, a request signs in to another one too.
 - A blocking `Pool` of several servers holds up to `maxConnections` to each.
 - An application that brings its own `Waiter` gets the behaviour without a loop, even when it runs fibers, since `Waiter` has no way to watch a stream beside a call.
 - A callback in `onServersChanged` runs on the loop as things change. Without a loop it runs as a call of the pool ends.
@@ -71,6 +81,8 @@ A transaction function runs again for an error of a retryable class it throws it
 
 - **New methods on `Waiter`** for timers and streams. It is a public interface that applications implement, and each new method would break them.
 - **A watch without an event loop**, read at the start of each call. It would cost a second connection to every server for a process that may live for 50 ms, and nobody would answer its Pings between two calls.
+- **A shorter time for a check without an event loop**, after which it fails. A server that many clients sign in to at once is slow, and one given up early only gets another sign-in at the end of its queue.
+- **All addresses at once without an event loop**, as on one. Every request would sign in to every server, and a sign-in is deliberately slow.
 - **A check as a connection of its own without an event loop**, as the watch is on one. Each request would sign in twice to the server it works with, and a sign-in is deliberately slow.
 - **Persistent sockets between requests** (`STREAM_CLIENT_PERSISTENT`). A later request could not know what session its connection holds, and PHP gives the socket to whatever asks for the same address.
 - **Remembering between requests which server takes writes.** The knowledge is wrong exactly when it matters, after another server took over, and a write sent by it is refused or, worse, waits.
@@ -81,6 +93,7 @@ A transaction function runs again for an error of a retryable class it throws it
 - `Pool`: the public calls, and the repeats of a statement and a batch. `Internal\TransactionRunner::follow` repeats a transaction function.
 - `Internal\Group\GroupRules` with `Knowledge`, `KnownServer`, `Choosing`, `OwnWrites`, `SentAgain` and `Timers`: the rules.
 - `Internal\Group\Servers`, `ServerConnections`, `Watch` and `Member`: the rules at work, the connections of one server, a watch, and what a pool's connection tells the rules.
+- `Internal\StreamWait` and `SeveralStreams`, `Internal\Group\Opening` and `Openings`: connections opened beside each other without an event loop. `tests/Unit/FrozenServerTest.php` stops the process of a real server by a signal.
 - `ServerMemory`, with `Internal\Group\FirstAsked` and `ApcuMemory`: what a process leaves for the next.
 - `Internal\Group\Attempts` and `Settling`: the attempts of one call, and the question about a lost `COMMIT`.
 - `tests/Kit/GroupRulesKitTest.php` and `tests/Kit/GroupsKitTest.php`: the kit's traces and scenarios. `tests/Support/GroupWorld.php` and `tests/Support/GroupStorm.php`: the random worlds, of the rules and of the whole pool.

@@ -50,6 +50,8 @@ final class ScriptedServer
     public readonly bool $needsNoWait;
     /** Whether it reads nothing any more. */
     public bool $stands = false;
+    /** Whether its whole process stands still, for which the system still accepts connections. */
+    public bool $frozen = false;
     /** Whether it ends each session as soon as it began. */
     public bool $hangsUp = false;
     /** Whether it ends each connection without a session as soon as it answered its Connect. */

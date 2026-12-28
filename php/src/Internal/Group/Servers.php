@@ -24,6 +24,7 @@ use Mnemic\Internal\Background;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\OpenTerms;
 use Mnemic\Internal\Socket;
+use Mnemic\Internal\StreamWait;
 use Mnemic\Internal\TlsTrust;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\ServerGroup;
@@ -37,8 +38,9 @@ use Mnemic\Transport\Waiter;
  * The servers of a pool: it tells `GroupRules` what happens, with the time, and does what they decide, with a pool of
  * connections and, on an event loop, a watch for each server.
  *
- * On an event loop the checks run beside the calls. Without one nothing runs between two calls, so a check runs inside a
- * call that waits, in that call's time, and the connection it opens is the one the call then uses.
+ * On an event loop the checks run beside the calls. Without one nothing runs between two calls, so the checks go on inside
+ * a call that waits, all over one wait and beside the connection the call opens, and the connection of the first one that
+ * serves the call is the one it then uses.
  *
  * A server alone, one address of no group, is a pool of its own and nothing else: no watch, no check and no timer.
  *
@@ -68,10 +70,12 @@ final class Servers
     private array $retired = [];
     /** @var \SplObjectStorage<KnownServer, Watch> */
     private readonly \SplObjectStorage $watches;
-    /** @var array<int, CancelHandle> what gives up each check that runs, by its number */
+    /** @var array<int, CancelHandle> what gives up each check that runs on the loop, by its number */
     private array $checks = [];
-    /** @var list<Decision> the checks that begin once a call that waits runs them */
-    private array $toCheck = [];
+    /** @var array<int, Opening> each check that runs without a loop, by its number */
+    private array $checking = [];
+    /** What is being opened without a loop, for checks and for calls. */
+    private readonly Openings $openings;
     /** @var \SplObjectStorage<GroupCall, Seat> */
     private readonly \SplObjectStorage $seats;
     /** @var \SplObjectStorage<KnownServer, array{\Throwable, float}> why each server failed last, and when */
@@ -115,6 +119,7 @@ final class Servers
         $this->firstAsked = $memory === null ? null : new FirstAsked($memory, $this->settings->given, $url->tls, $connection->readsOf($url));
         $this->watching = $connection->forWatch($this->settings->timers->signInMs / 1000);
         $this->onChanged = $options->onServersChanged;
+        $this->openings = new Openings($this->waiter);
         $this->pools = new \SplObjectStorage();
         $this->through = new \SplObjectStorage();
         $this->watches = new \SplObjectStorage();
@@ -264,23 +269,87 @@ final class Servers
     /**
      * Open a connection for the pool `$home`, whose server is at `$address`, or null when what answered there is another
      * server, whose pool has the connection then.
+     *
+     * @throws SilentOpening when the opening goes on, and the call is to look for another server
      */
     public function open(ServerConnections $home, ServerAddress $address, ?float $deadline, CancelHandle $giveUp): ?Connection
     {
         $opened = new Opened($home->server, $address, 0, $home->through, true);
-        $connection = Connection::open($this->url->at($address), $this->options->connection, new OpenTerms(
-            through: $home->through,
-            deadline: $deadline,
-            cancel: $giveUp,
-            tls: $this->tls,
-            fingerprint: $this->rules->toldFingerprint($home->server),
-        ));
+        $fingerprint = $this->rules->toldFingerprint($home->server);
+        $connection = $this->loop === null && $this->follows()
+            ? $this->openBeside($opened, new OpenTerms(through: $home->through, tls: $this->tls, fingerprint: $fingerprint), $deadline, $giveUp)
+            : Connection::open($this->url->at($address), $this->options->connection, new OpenTerms(
+                through: $home->through,
+                deadline: $deadline,
+                cancel: $giveUp,
+                tls: $this->tls,
+                fingerprint: $fingerprint,
+            ));
         $kept = $this->joined($opened, $connection, true);
         if ($kept === $home->server) {
             return $connection;
         }
         $kept === null ? $connection->close() : $this->poolOf($kept)->keep($connection);
         return null;
+    }
+
+    /**
+     * Open a connection for a call without a loop, beside the checks that run. A server that keeps the call waiting for as
+     * long as the next check waits is silent, unless it is to carry the call on, which needs two servers to answer.
+     */
+    private function openBeside(Opened $at, OpenTerms $terms, ?float $deadline, CancelHandle $giveUp): Connection
+    {
+        $began = $this->waiter->now();
+        $silentFrom = $at->through ? \INF : $began + $this->settings->timers->nextCheckMs / 1000;
+        $opening = new Opening($at, (fn(): \Generator => [yield from Connection::opening($this->url->at($at->address), $this->options->connection, $terms), true])());
+        $this->openings->add($opening);
+        $goesOn = false;
+        try {
+            while (!$opening->isOver()) {
+                $now = $this->waiter->now();
+                if ($giveUp->isCancelled()) {
+                    throw new CancelledException('The connection was given up before it was open.', false);
+                }
+                if ($deadline !== null && $now >= $deadline) {
+                    throw self::notInTime($at->address, $now - $began);
+                }
+                if ($now >= $silentFrom) {
+                    $goesOn = true;
+                    throw new SilentOpening($opening);
+                }
+                $this->goOn(min($deadline ?? \INF, $silentFrom, $now + self::LISTEN), $giveUp, $opening);
+            }
+            return $opening->take()[0];
+        } finally {
+            if (!$goesOn) {
+                $this->openings->close($opening);
+            }
+        }
+    }
+
+    /**
+     * How long a server may keep a call waiting for one answer until the call looks for another server, in seconds, or null
+     * where nothing says so: on a loop, whose watches find a silent server out, and for a server alone.
+     */
+    public function silentAfter(): ?float
+    {
+        return $this->loop === null && $this->follows() ? $this->settings->timers->nextCheckMs / 1000 : null;
+    }
+
+    /** An idle connection to a server had no answer for that long, and is closed. */
+    public function silent(KnownServer $server, ServerAddress $address): void
+    {
+        $this->failed($server, self::notInTime($address, $this->settings->timers->nextCheckMs / 1000));
+        $this->tell(static fn(GroupRules $rules, int $now) => $rules->silent($now, new Opened($server, $address)));
+    }
+
+    private static function notInTime(ServerAddress $address, float $waited): ConnectionFailedException
+    {
+        return new ConnectionFailedException(
+            \sprintf('The server at %s did not answer in time.', $address),
+            0,
+            new TimeoutException(\sprintf('The wait took %.3F s.', $waited)),
+        );
     }
 
     /** Take a leased connection back. */
@@ -389,11 +458,11 @@ final class Servers
             return false;
         }
         $this->closed = true;
-        $this->toCheck = [];
         foreach ($this->checks as $check) {
             $check->cancel();
         }
         $this->tell(static fn(GroupRules $rules, int $now) => $rules->close($now));
+        $this->closeChecks();
         $this->waiter->notify($this->ending);
         return true;
     }
@@ -448,6 +517,7 @@ final class Servers
         } finally {
             $this->carrying = false;
         }
+        $this->closeChecks();
         $this->arm();
         if ($this->changed && $this->loop !== null) {
             $this->waiter->defer($this->tellApplication(...));
@@ -479,6 +549,11 @@ final class Servers
         switch ($decision->action) {
             case Action::Ping:
                 ($this->watches[$server] ?? null)?->ping();
+                return;
+            case Action::CloseCheck:
+                if ($server->silent) {
+                    $this->failed($server, self::notInTime($server->address(), $this->settings->timers->nextCheckMs / 1000));
+                }
                 return;
             case Action::Probe:
                 foreach ([$this->pools, $this->through] as $pools) {
@@ -526,75 +601,119 @@ final class Servers
         }
     }
 
-    /** Has a check begin: beside the calls on an event loop, and otherwise as soon as a call that waits runs it. */
+    /** Has a check begin: beside the calls on an event loop, and otherwise as soon as a call that waits has it go on. */
     private function begin(Decision $check): void
     {
-        $this->checks[$check->check] = $giveUp = new CancelHandle();
+        \assert($check->server !== null && $check->address !== null);
+        $at = new Opened($check->server, $check->address, $check->check);
         if ($this->loop === null) {
-            $this->toCheck[] = $check;
+            $this->goesOnAsCheck(new Opening($at, $this->askingForCall($at)));
             foreach ($this->seats as $call) {
                 $this->waiter->notify($this->seats[$call]);
             }
             return;
         }
-        $this->waiter->defer(function () use ($check, $giveUp): void {
-            $this->check($check, $giveUp, null);
+        $this->checks[$check->check] = $giveUp = new CancelHandle();
+        $this->waiter->defer(function () use ($at, $giveUp): void {
+            $this->check($at, $giveUp);
         });
     }
 
-    private function check(Decision $check, CancelHandle $giveUp, ?float $deadline): void
+    /** An opening is the check its number says, from now on. */
+    private function goesOnAsCheck(Opening $opening): void
     {
-        \assert($check->server !== null && $check->address !== null);
-        $opened = new Opened($check->server, $check->address, $check->check);
-        try {
-            if ($this->loop !== null) {
-                $this->watched($opened, $this->openWatch($opened, $deadline, $giveUp));
-            } else {
-                $usable = true;
-                $connection = $this->askIdle($opened, $deadline) ?? $this->openForCall($opened, $deadline, $giveUp, $usable);
-                $kept = $this->joined($opened, $connection, $usable);
-                $kept === null || !$usable ? $connection->close() : $this->poolOf($kept)->keep($connection);
+        $number = $opening->at->check;
+        if (isset($this->checking[$number])) {
+            $this->openings->close($this->checking[$number]);
+        }
+        $this->checking[$number] = $opening;
+        $this->openings->add($opening);
+    }
+
+    /** Without a loop, close every check that the rules know no more. */
+    private function closeChecks(): void
+    {
+        foreach ($this->checking as $number => $opening) {
+            if ($this->closed || $opening->at->server->gone || $opening->at->server->check !== $number) {
+                unset($this->checking[$number]);
+                $this->openings->close($opening);
             }
+        }
+    }
+
+    /**
+     * Without a loop, what is being opened goes on until something of it is over, and until `$until` at most. What the servers
+     * push meanwhile is read, and the rules do what is due.
+     */
+    private function goOn(float $until, ?CancelHandle $cancel, object $key): void
+    {
+        foreach ($this->openings->goOn($until, $cancel, $key) as $over) {
+            if (($this->checking[$over->at->check] ?? null) === $over) {
+                $this->checked($over);
+            }
+        }
+        $this->catchUp();
+        $this->tell(static fn(GroupRules $rules, int $now) => $rules->act($now));
+    }
+
+    /** A check without a loop is over. */
+    private function checked(Opening $check): void
+    {
+        try {
+            [$connection, $usable] = $check->take();
+            $kept = $this->joined($check->at, $connection, $usable);
+            $kept === null || !$usable ? $connection->close() : $this->poolOf($kept)->keep($connection);
         } catch (\Throwable $error) {
-            $this->couldNotOpen($opened, $error, null);
+            $this->couldNotOpen($check->at, $error, null);
         } finally {
-            unset($this->checks[$check->check]);
+            unset($this->checking[$check->at->check]);
         }
         $this->carryOut();
     }
 
-    private function openWatch(Opened $at, ?float $deadline, CancelHandle $giveUp): Connection
+    private function check(Opened $at, CancelHandle $giveUp): void
     {
-        return Connection::open($this->url->at($at->address), $this->watching, $this->checkTerms($at, true, $deadline, $giveUp));
+        try {
+            $this->watched($at, Connection::open($this->url->at($at->address), $this->watching, $this->checkTerms($at, true, $giveUp)));
+        } catch (\Throwable $error) {
+            $this->couldNotOpen($at, $error, null);
+        } finally {
+            unset($this->checks[$at->check]);
+        }
+        $this->carryOut();
     }
 
     /**
      * The connection a check without a loop opens is one the call that waits can use, so that no server is signed in to
      * twice. One the server refuses for a reason of the session's own, such as a database it does not have or no place for
-     * another session, tells nothing of the server, so a connection without a session asks it then, which is `$usable` for
+     * another session, tells nothing of the server, so a connection without a session asks it then, which is of use for
      * nothing else.
+     *
+     * @return \Generator<int, StreamWait, void, array{Connection, bool}> the connection, and whether calls can use it
      */
-    private function openForCall(Opened $at, ?float $deadline, CancelHandle $giveUp, bool &$usable): Connection
+    private function askingForCall(Opened $at): \Generator
     {
+        $idle = yield from $this->askingIdle($at);
+        if ($idle !== null) {
+            return [$idle, true];
+        }
         $pool = $this->pools[$at->server] ?? null;
         if ($pool === null || $pool->hasRoom()) {
             try {
-                return Connection::open($this->url->at($at->address), $this->options->connection, $this->checkTerms($at, false, $deadline, $giveUp));
+                return [yield from Connection::opening($this->url->at($at->address), $this->options->connection, $this->checkTerms($at, false)), true];
             } catch (\Throwable $error) {
                 if (self::failureOf($error)?->isOfConnect() !== true) {
                     throw $error;
                 }
             }
         }
-        $usable = false;
-        return $this->openWatch($at, $deadline, $giveUp);
+        return [yield from Connection::opening($this->url->at($at->address), $this->watching, $this->checkTerms($at, true)), false];
     }
 
-    private function checkTerms(Opened $at, bool $serverLevel, ?float $deadline, CancelHandle $giveUp): OpenTerms
+    private function checkTerms(Opened $at, bool $serverLevel, ?CancelHandle $giveUp = null): OpenTerms
     {
         return new OpenTerms(
             serverLevel: $serverLevel,
-            deadline: $deadline,
             writeBy: $this->waiter->now() + $this->settings->timers->checkMs / 1000,
             cancel: $giveUp,
             tls: $this->tls,
@@ -605,21 +724,34 @@ final class Servers
     /**
      * An idle connection that answers a Ping tells what a new one would, since the server pushed what changed before the
      * Pong: a worker that rested signs in to nothing again. Null when there is none, or it is over.
+     *
+     * @return \Generator<int, StreamWait, void, ?Connection>
      */
-    private function askIdle(Opened $at, ?float $deadline): ?Connection
+    private function askingIdle(Opened $at): \Generator
     {
         $connection = ($this->pools[$at->server] ?? null)?->takeIdle($at->address);
         if ($connection === null) {
             return null;
         }
+        $link = $connection->link();
+        $until = $this->waiter->now() + $this->options->healthCheckTimeout;
         try {
-            $connection->link()->readNow();
-            $connection->ping(max(0.001, min($this->options->healthCheckTimeout, ($deadline ?? \INF) - $this->waiter->now())));
-            return $connection;
-        } catch (\Throwable) {
+            $ping = $link->ping();
+            while ($ping->answeredAt === null && $link->isOpen() && $this->waiter->now() < $until) {
+                yield $link->waitsFor($until);
+                $link->flush();
+            }
+            if ($ping->answeredAt !== null) {
+                return $connection;
+            }
+        } catch (CancelledException $error) {
             $connection->close();
-            return null;
+            throw $error;
+        } catch (\Throwable) {
+            // It ended before it could be asked.
         }
+        $connection->close();
+        return null;
     }
 
     /** The connection of a check is the watch of the server that answered, unless that one has a watch. */
@@ -686,6 +818,17 @@ final class Servers
         $until = $this->follows() ? min($deadline ?? \INF, $this->zero + $call->deadline / 1000) : $deadline;
         try {
             $connection = $this->poolOf($at->server, $at->through)->acquire($at->address, $began, $began + $acquire, $until, $giveUp);
+        } catch (SilentOpening $silent) {
+            $this->failed($at->server, self::notInTime($at->address, $this->settings->timers->nextCheckMs / 1000));
+            $check = $this->note(static fn(GroupRules $rules, int $now): int => $rules->silent($now, $at, $call));
+            if ($check === 0) {
+                $this->openings->close($silent->opening);
+            } else {
+                $silent->opening->at = new Opened($at->server, $at->address, $check);
+                $this->goesOnAsCheck($silent->opening);
+            }
+            $this->carryOut();
+            return null;
         } catch (\Throwable $error) {
             // That the caller has no time left says nothing of the server.
             if (!$giveUp->isCancelled() && ($deadline === null || $this->waiter->now() < $deadline)) {
@@ -712,33 +855,21 @@ final class Servers
         return $connection;
     }
 
-    /** A call that has no server waits: for the checks that run beside it, or by running them itself, one at a time. */
+    /** A call that has no server waits: for the checks that run beside it, which go on inside it where there is no loop. */
     private function await(Seat $seat, ?float $deadline, ?CancelHandle $cancel): null
     {
-        $check = array_shift($this->toCheck);
-        if ($check !== null) {
-            $giveUp = $this->checks[$check->check] ?? new CancelHandle();
-            $listener = $cancel?->subscribe($giveUp->cancel(...));
-            try {
-                $this->check($check, $giveUp, min($deadline ?? \INF, $this->zero + $seat->call->deadline / 1000));
-            } finally {
-                if ($listener !== null) {
-                    $cancel?->unsubscribe($listener);
-                }
-            }
-            return null;
-        }
         $due = $this->rules->due();
         $until = min($deadline ?? \INF, $due === null ? \INF : $this->zero + $due / 1000 + 0.0005);
-        if ($this->loop === null) {
-            // Nothing else reads what the servers push meanwhile, such as which one takes writes from now on.
-            $until = min($until, $this->waiter->now() + self::LISTEN);
+        if ($this->loop !== null) {
+            $this->waiter->wait(null, 0, $until === \INF ? null : $until, $cancel, $seat);
+            $this->catchUp();
+            $this->tell(static fn(GroupRules $rules, int $now) => $rules->act($now));
+            return null;
         }
-        $this->waiter->wait(null, 0, $until === \INF ? null : $until, $cancel, $seat);
-        $this->catchUp();
+        // Nothing else reads what the servers push meanwhile, such as which one takes writes from now on.
+        $this->goOn(min($until, $this->waiter->now() + self::LISTEN), $cancel, $seat);
         $this->tell(function (GroupRules $rules, int $now): void {
-            $rules->act($now);
-            foreach ($this->loop === null ? $rules->known->servers : [] as $server) {
+            foreach ($rules->known->servers as $server) {
                 if (!isset($this->pools[$server]) || !$this->pools[$server]->hears()) {
                     $rules->unheard($now, $server);
                 }

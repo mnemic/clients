@@ -482,6 +482,12 @@ final class Link
         $this->runAfter();
     }
 
+    /** What a connection nothing runs waits for, until `$until`, before `flush` has it go on. */
+    public function waitsFor(float $until): StreamWait
+    {
+        return new StreamWait([$this->socket->stream()], Waiter::READ | ($this->hasOutput() ? Waiter::WRITE : 0), $until);
+    }
+
     /** Hand the core's queued frames to the stream, after reading what already arrived, which may be its end. */
     public function flush(): void
     {

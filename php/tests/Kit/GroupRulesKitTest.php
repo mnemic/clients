@@ -47,7 +47,8 @@ final class GroupRulesKitTest extends TestCase
 
     public function testTheTimesTheTracesRunByAreTheClients(): void
     {
-        self::assertSame(Kit::load(self::FILE)['timers'], get_object_vars(new Timers()));
+        $kit = Kit::load(self::FILE);
+        self::assertSame([...Kit::object($kit['timers']), ...Kit::object($kit['timersWithoutWatches'])], get_object_vars(new Timers()));
     }
 
     public function testEachPositionIsReadOrRefused(): void

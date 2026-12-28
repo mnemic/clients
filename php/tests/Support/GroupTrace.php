@@ -165,6 +165,7 @@ final class GroupTrace
                 'states' => self::each($expected, fn(string $name): ?string => $this->find($name)?->state()->value),
                 'writable' => $this->rules->known->writable === null ? null : self::name($this->rules->known->writable),
                 'check' => self::sorted($decisions, Action::Check, static fn(Decision $decision): string => self::place($decision->server, $decision->address)),
+                'closeCheck' => self::sorted($decisions, Action::CloseCheck),
                 'ping' => self::sorted($decisions, Action::Ping),
                 'probe' => self::sorted($decisions, Action::Probe),
                 'close' => self::sorted($decisions, Action::Close),
@@ -228,8 +229,15 @@ final class GroupTrace
     private function fail(int $at, array $body): void
     {
         $call = isset($body['call']) ? $this->calls[Kit::int($body['call'])] : null;
-        $failure = Failure::from(Kit::string($body['by']));
         $server = $this->server(Kit::string($body['server']));
+        if ($body['by'] === 'silent') {
+            $address = $call->address ?? $server->address();
+            $check = $this->rules->silent($at, new Opened($server, $address), $call);
+            Assert::assertSame($call !== null, $check !== 0);
+            $this->checks[$check] = $address;
+            return;
+        }
+        $failure = Failure::from(Kit::string($body['by']));
         $check = $call === null && ($failure === Failure::Opening || $failure->isRefusal() || $failure->isOfConnect()) ? $server->check : 0;
         $address = $check !== 0 ? $this->checks[$check] : $call->address ?? $server->address();
         $this->rules->failed($at, new Opened($server, $address, $check, $call->through ?? false), $failure, $this->part, $call);

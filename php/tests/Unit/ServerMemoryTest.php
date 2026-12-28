@@ -7,7 +7,6 @@ declare(strict_types=1);
 namespace Mnemic\Tests\Unit;
 
 use Mnemic\ConnectionOptions;
-use Mnemic\Exception\NoServerException;
 use Mnemic\Internal\Group\ApcuMemory;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
@@ -33,19 +32,13 @@ final class ServerMemoryTest extends TestCase
         self::play(['c' => ['silent' => true], 'b' => self::READS, 'a' => self::WRITES], false, static function (ScriptedGroup $group, Waiter $waiter): void {
             $address = static fn(string $id): string => '127.0.0.1:' . $group->servers[$id]->port;
             $memory = new ArrayMemory();
-            // The first server takes the connection and says nothing, for all the time of the call.
-            try {
-                self::process($group, $waiter, $memory);
-                self::fail('The silent server answered.');
-            } catch (NoServerException) {
-            }
-            self::assertSame([$address('b')], array_values($memory->holds));
+            // The first server takes the connection and says nothing, so the others are asked beside it, and only this once.
             self::process($group, $waiter, $memory);
             self::assertSame([1, 1], [$group->servers['b']->connects, $group->servers['a']->connects]);
             self::assertSame([$address('a')], array_values($memory->holds));
             self::process($group, $waiter, $memory);
             self::assertSame([1, 2], [$group->servers['b']->connects, $group->servers['a']->connects]);
-            self::assertSame(2, $memory->writes, 'it holds what it is to hold already');
+            self::assertSame(1, $memory->writes, 'it holds what it is to hold already');
         });
     }
 

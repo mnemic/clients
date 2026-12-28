@@ -31,6 +31,8 @@ final readonly class Timers
         public int $pauseFirstMs = 20,
         public int $pauseMostMs = 1_000,
         public int $attempts = 5,
+        /** Without watches: after how long the next check begins beside one that runs. */
+        public int $nextCheckMs = 1_000,
     ) {}
 
     /** These, with the times an application gives, in seconds. */
@@ -52,6 +54,7 @@ final readonly class Timers
             pauseFirstMs: $this->pauseFirstMs,
             pauseMostMs: $this->pauseMostMs,
             attempts: $this->attempts,
+            nextCheckMs: $this->nextCheckMs,
         );
     }
 }

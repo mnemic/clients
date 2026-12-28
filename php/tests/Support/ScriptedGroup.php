@@ -66,12 +66,12 @@ final class ScriptedGroup
         }
     }
 
-    /** The times the kit plays its scenarios by. */
+    /** The times the kit plays its scenarios by, and 100 ms for the next check of a client without background work. */
     public static function timers(int $pauseFirstMs = 20, int $pauseMostMs = 1_000): Timers
     {
         /** @var array<string, int> $times */
         $times = array_map(Kit::int(...), Kit::object(Kit::load('groups.json')['times']));
-        return new Timers(...['pauseFirstMs' => $pauseFirstMs, 'pauseMostMs' => $pauseMostMs] + $times);
+        return new Timers(...['pauseFirstMs' => $pauseFirstMs, 'pauseMostMs' => $pauseMostMs, 'nextCheckMs' => 100] + $times);
     }
 
     /**
@@ -172,6 +172,9 @@ final class ScriptedGroup
             }
         }
         foreach ($this->servers as $server) {
+            if ($server->frozen) {
+                continue;
+            }
             $server->accept();
             foreach ($server->connections as $connection) {
                 $connection->readable();
@@ -185,6 +188,9 @@ final class ScriptedGroup
     {
         $streams = [];
         foreach ($this->servers as $server) {
+            if ($server->frozen) {
+                continue;
+            }
             if (\is_resource($server->listener)) {
                 $streams[] = $server->listener;
             }

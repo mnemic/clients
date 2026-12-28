@@ -11,7 +11,7 @@ use Random\Randomizer;
 
 /**
  * Three servers that hold the same data while everything goes wrong at random: another takes over, the one replaced learns
- * of it late, a server stops, answers are lost before and after their effect. It keeps the truth of what took effect, for a
+ * of it late, a server stops or stands still, answers are lost before and after their effect. It keeps the truth of what took effect, for a
  * test to hold what the client says against.
  */
 final class GroupStorm
@@ -32,6 +32,8 @@ final class GroupStorm
     private array $ended = [];
     /** @var array<string, float> when each stopped server starts again */
     private array $stopped = [];
+    /** @var array<string, float> when each server that stands still goes on */
+    private array $frozen = [];
     private readonly Randomizer $random;
 
     public function __construct(int $seed)
@@ -61,8 +63,9 @@ final class GroupStorm
         foreach (array_keys($this->stopped) as $id) {
             $this->group->servers[$id]->start();
         }
-        $this->stopped = [];
+        $this->stopped = $this->frozen = [];
         foreach ($this->group->servers as $server) {
+            $server->frozen = false;
             $server->refuses = [];
         }
         $this->takeOver('a', false);
@@ -84,13 +87,19 @@ final class GroupStorm
                 $this->group->servers[$id]->change($this->tells($id));
             }
         }
+        foreach ($this->frozen as $id => $until) {
+            if ($now >= $until) {
+                unset($this->frozen[$id]);
+                $this->group->servers[$id]->frozen = false;
+            }
+        }
         if ($this->calm || $now < $this->next) {
             return;
         }
         $this->next = $now + $this->draw(5, 80) / 1000;
         $id = 'abc'[$this->draw(0, 2)];
         $server = $this->group->servers[$id];
-        switch ($this->draw(0, 6)) {
+        switch ($this->draw(0, 7)) {
             case 0:
             case 1:
                 if (!isset($this->stopped[$id])) {
@@ -123,6 +132,10 @@ final class GroupStorm
             case 5:
                 // It takes no more sessions for a while, or not even a watch, and works on for those it has.
                 $server->refuses = $server->refuses !== [] ? [] : ['session' => 'Transient/BUSY'] + ($this->draw(0, 1) === 1 ? ['watch' => 'Transient/BUSY'] : []);
+                return;
+            case 6:
+                $this->frozen[$id] = $now + $this->draw(20, 400) / 1000;
+                $server->frozen = true;
                 return;
             default:
                 // The one replaced learns of it.

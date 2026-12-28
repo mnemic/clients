@@ -47,17 +47,14 @@ final class Socket
 
     /**
      * The addresses a host resolves to in place of the resolver's, which a test sets to race an address that never
-     * answers, and restores.
+     * answers, and restores; null for those of a PHP without ext-sockets.
      *
-     * @var ?\Closure(string): list<string>
+     * @var ?\Closure(string): ?list<string>
      */
     public static ?\Closure $resolveForTests = null;
 
     /** How long an attempt that has neither connected nor failed holds the next one back (RFC 8305, section 5). */
     private const ATTEMPT_DELAY = 0.25;
-
-    /** How long one wait lasts while several attempts are under way, so each of them is checked this often. */
-    private const RACE_SLICE = 0.02;
 
     /**
      * @param resource $stream
@@ -72,8 +69,10 @@ final class Socket
      * Open the TCP connection the URL names within the connect timeout, and run TLS over it within the handshake
      * timeout for `tcps://`, checking a fingerprint, from the options or the URL, the validity period and an IP address
      * host's certificate before anything is sent.
+     *
+     * @return \Generator<int, StreamWait, void, self>
      */
-    public static function open(ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms = new OpenTerms()): self
+    public static function opening(ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms = new OpenTerms()): \Generator
     {
         $tls = TlsTrust::resolve($url, $terms->tls ?? $options->tls, $terms->fingerprint);
         if ($tls !== null && !\extension_loaded('openssl')) {
@@ -85,11 +84,11 @@ final class Socket
             'ssl' => $tls !== null ? self::sslOptions($url->host, $tls) : [],
         ]);
         $terms->check();
-        $stream = self::connect($url->host, $url->port, $context, $waiter, $terms->until($waiter->now(), $options->connectTimeout, false), $terms);
+        $stream = yield from self::connect($url->host, $url->port, $context, $waiter, $terms->until($waiter->now(), $options->connectTimeout, false), $terms);
         $socket = new self($stream, self::authority($url->host, $url->port));
         if ($tls !== null) {
             try {
-                $socket->handshake($url->host, $tls, $waiter, $terms->until($waiter->now(), $options->tlsHandshakeTimeout, false), $terms);
+                yield from $socket->handshake($url->host, $tls, $waiter, $terms->until($waiter->now(), $options->tlsHandshakeTimeout, false), $terms);
             } catch (\Throwable $error) {
                 $socket->close();
                 throw $error;
@@ -293,30 +292,13 @@ final class Socket
     /**
      * @param resource $context
      *
-     * @return resource
+     * @return \Generator<int, StreamWait, void, resource>
      */
-    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, OpenTerms $terms): mixed
+    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, OpenTerms $terms): \Generator
     {
         $timeout = max(0.001, $deadline - $waiter->now());
         $addresses = self::addresses($host);
         $failures = [];
-        if ($addresses === null) {
-            // Without ext-sockets PHP resolves the name itself and tries each of its addresses in turn, blocking.
-            [$stream, $message] = Io::call(static function () use ($host, $port, $timeout, $context): mixed {
-                $errorCode = 0;
-                $errorText = '';
-                return stream_socket_client('tcp://' . $host . ':' . $port, $errorCode, $errorText, $timeout, \STREAM_CLIENT_CONNECT, $context);
-            });
-            if (\is_resource($stream)) {
-                return self::prepare($stream);
-            }
-            $timedOut = $waiter->now() >= $deadline;
-            throw new ConnectionFailedException(
-                \sprintf('The connection to %s failed: %s', self::authority($host, $port), $message ?? 'it was refused.'),
-                0,
-                $timedOut ? new TimeoutException(\sprintf('Opening the TCP connection took longer than %.3F s.', $timeout)) : null,
-            );
-        }
         if ($addresses === []) {
             throw new ConnectionFailedException(\sprintf('The host %s resolves to no address.', $host));
         }
@@ -350,7 +332,7 @@ final class Socket
                 if ($pending === []) {
                     break;
                 }
-                // Every attempt under way is checked at once; the newest is waited on for the slice that is left.
+                // Every attempt under way is checked at once.
                 foreach ($pending as $at => [$address, $stream]) {
                     $read = [];
                     $write = [$stream];
@@ -369,11 +351,7 @@ final class Socket
                     $nextStart = $waiter->now();
                     continue 2;
                 }
-                $until = $next < $count ? min($deadline, $nextStart) : $deadline;
-                if (\count($pending) > 1) {
-                    $until = min($until, $now + self::RACE_SLICE);
-                }
-                $waiter->wait($pending[\count($pending) - 1][1], Waiter::WRITE, $until, $terms->cancel);
+                yield new StreamWait(array_column($pending, 1), Waiter::WRITE, $next < $count ? min($deadline, $nextStart) : $deadline);
                 $terms->check();
             }
         } finally {
@@ -393,21 +371,26 @@ final class Socket
     }
 
     /**
-     * The addresses a host names, in the resolver's order: the host itself when it is an address, every IPv6 and IPv4
-     * address of a name through ext-sockets' `getaddrinfo`, or null when only PHP's own connect can resolve it.
+     * The addresses a host names, in the resolver's order: the host itself when it is an address, and otherwise every IPv6
+     * and IPv4 address of the name through ext-sockets' `getaddrinfo`. Without that extension it is the name, whose first
+     * address PHP's own connect takes, and then its IPv4 addresses, all that PHP itself lists.
      *
-     * @return list<string>|null
+     * PHP resolves a name only by calls that block the process.
+     *
+     * @return list<string>
      */
-    private static function addresses(string $host): ?array
+    private static function addresses(string $host): array
     {
-        if (self::$resolveForTests !== null) {
-            return (self::$resolveForTests)($host);
+        $given = self::$resolveForTests === null ? null : (self::$resolveForTests)($host);
+        if ($given !== null) {
+            return $given;
         }
         if (self::isAddress($host)) {
             return [$host];
         }
-        if (!\function_exists('socket_addrinfo_lookup')) {
-            return null;
+        if (self::$resolveForTests !== null || !\function_exists('socket_addrinfo_lookup')) {
+            [$listed] = Io::call(static fn(): array|false => gethostbynamel($host));
+            return [$host, ...array_values(array_filter($listed === false ? [] : $listed, \is_string(...)))];
         }
         [$infos] = Io::call(static fn(): array|false => socket_addrinfo_lookup($host, null, ['ai_socktype' => \SOCK_STREAM]));
         if ($infos === false) {
@@ -439,7 +422,8 @@ final class Socket
         return $stream;
     }
 
-    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $deadline, OpenTerms $terms): void
+    /** @return \Generator<int, StreamWait, void, void> */
+    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $deadline, OpenTerms $terms): \Generator
     {
         $timeout = max(0.001, $deadline - $waiter->now());
         $method = \STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | \STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
@@ -451,15 +435,15 @@ final class Socket
             if ($done === false) {
                 throw new ConnectionFailedException('The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message));
             }
-            $ready = $waiter->wait($this->stream, Waiter::READ, $deadline, $terms->cancel);
-            $terms->check();
-            if ($ready === 0) {
+            if ($waiter->now() >= $deadline) {
                 throw new ConnectionFailedException(
                     'The TLS handshake with ' . $this->address . ' did not complete in time.',
                     0,
                     new TimeoutException(\sprintf('The TLS handshake took longer than %.3F s.', $timeout)),
                 );
             }
+            yield new StreamWait([$this->stream], Waiter::READ, $deadline);
+            $terms->check();
         }
         $meta = stream_get_meta_data($this->stream);
         $protocol = $meta['crypto']['protocol'] ?? null;

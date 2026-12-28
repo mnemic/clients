@@ -35,7 +35,7 @@
     "suggest": {
         "ext-apcu": "Lets each PHP process ask the server first that served the one before, among several servers.",
         "ext-openssl": "Needed for tcps:// connections, the TLS a Mnemic server uses by default.",
-        "ext-sockets": "Resolves a host name to every IPv6 and IPv4 address in the resolver's order and tries each without blocking an event loop; the lookup itself still waits for the resolver.",
+        "ext-sockets": "Resolves a host name to every IPv6 and IPv4 address in the resolver's order, where PHP itself lists only the IPv4 ones; the lookup itself still waits for the resolver.",
         "open-telemetry/api": "Spans and metrics of every statement and pool through Mnemic\\Telemetry\\OpenTelemetry.",
         "revolt/event-loop": "Runs statements on fibers of an event loop, as AMPHP and ReactPHP do, through Mnemic\\Transport\\RevoltWaiter."
     },

@@ -81,6 +81,12 @@ final readonly class Settling
         $this->servers->note(static fn(GroupRules $rules, int $now) => $rules->ownWrites->lost($now, $database));
     }
 
+    /** Whether the pool closed, which ends every question. */
+    public function isClosed(): bool
+    {
+        return $this->servers->isClosed();
+    }
+
     /** Ask once; null when the server does not answer such questions. */
     private function ask(Uuid $transaction, Since $since, float $until): ?TransactionOutcome
     {

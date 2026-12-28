@@ -828,7 +828,9 @@ export class Connection implements AsyncDisposable {
 
   /**
    * @internal Calls `silent` once nothing has arrived for `withinMs` after a `Ping` just sent, unless what it returns is stopped first,
-   * which also shortens the time, from then on. Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
+   * which can also shorten the time, from then on.
+   *
+   * Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
    * since that waits behind the statement being sent; what leaves behind it says nothing of the server. What has left may lie in the
    * system for longer, megabytes of it, so the time is longer by what those need that the server is not known to have read. Time in
    * which a slow reader keeps the connection from reading does not count. It counts in steps, each one step however long it took: a
@@ -838,11 +840,13 @@ export class Connection implements AsyncDisposable {
     let quiet = 0;
     let heard = this.#lastReceived;
     const pinged = this.#given;
+    // The time what the server had not read as the Ping left may need, whatever it reads afterwards.
+    const heldMs = Math.min(pinged - this.#readByServer, MOST_HELD) / LEAST_PER_MS;
     let patience = withinMs;
     let left = this.#transport.sent ?? pinged;
     const step = (): void => {
       const stepMs = patience / SILENCE_STEPS;
-      const steps = SILENCE_STEPS + Math.floor(Math.min(pinged - this.#readByServer, MOST_HELD) / LEAST_PER_MS / stepMs);
+      const steps = SILENCE_STEPS + Math.floor(heldMs / stepMs);
       const sent = this.#transport.sent ?? pinged;
       const moves = left < pinged && sent > left;
       quiet = this.#resume === null && this.#lastReceived === heard && !moves ? quiet + 1 : 0;

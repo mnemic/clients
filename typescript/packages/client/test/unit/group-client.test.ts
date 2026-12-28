@@ -1859,6 +1859,35 @@ describe('a client that follows a group', () => {
     }
   });
 
+  it('gives a server its whole time for a Pong from the last thing it sent, whatever was sent behind the Ping', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] });
+    try {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network, undefined, {}, GROUP_TIMERS);
+      const opening = client.acquire();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const lease = await opening;
+      script(network, { SELECT: { kind: 'hold' } });
+      const held = failed(lease.execute('SELECT 1'));
+      await vi.advanceTimersByTimeAsync(0);
+      const asked = network.machine('a').engines.find((one) => one.held.size > 0);
+      network.machine('a').deaf = true;
+      await vi.advanceTimersByTimeAsync(10_200);
+      const [requestId] = [...(asked?.held.keys() ?? [])];
+      asked?.release(requestId ?? 0, { kind: 'error', errorClass: 'User', code: 'TYPE_MISMATCH', outcome: 0 });
+      await held;
+      const long = lease.execute('INSERT @text', { text: 'x'.repeat(3_000_000) });
+      await vi.advanceTimersByTimeAsync(400);
+      await long;
+      await vi.advanceTimersByTimeAsync(2_000);
+      const { closed } = lease;
+      await lease.release();
+      expect(closed).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('finds out a server that answers nothing though more is being sent to it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] });
     try {

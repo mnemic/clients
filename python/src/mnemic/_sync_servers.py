@@ -422,6 +422,7 @@ class Servers(ServersBase[Connection]):
             raise
         except MnemicError as error:
             return error
+        question.reached = True
         try:
             assert repeats.server is not None
             with self.lock:
@@ -445,12 +446,12 @@ class Servers(ServersBase[Connection]):
         attempt = 1
         while True:
             told = self._ask(question, database, until)
-            pause = self._asks_again(told, attempt, until)
+            pause = self._asks_again(question, told, attempt, until)
             if pause is not None:
                 self.sleep(pause)
                 attempt += 1
             if pause is None or time.monotonic() >= until:
-                return self._outcome(told, tx_id, database)
+                return self._outcome(question, told, database)
 
     # Eviction and the end
 

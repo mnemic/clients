@@ -38,6 +38,9 @@ One table, `mnemic._groups.repeats`, says for each kind of work and each way an 
 - A `COMMIT` the application wrote as text is told by its first word, in either case. One without an answer runs nothing again, and leaves the position of what it wrote unknown.
 - A write whose rows are collected unread counts as one of unknown position. The finalizer may run anywhere, so it appends to a deque, which the next read empties.
 - A pause between two attempts ends when the pool closes. The next attempt then finds the pool closed.
+- An attempt of which nothing was written counts as none, and `Repeats.unwritten` counts those in a row for their pauses. The first has none, and they grow from the second, since a server may end each session as it begins.
+- `transaction_outcome` asks again until the settling time ends when its answer is lost or the server refuses for now. It then fails with `TransactionOutcomeUnknownError`, the id it was asked about and the class `CANCELLATION`: the class of the refusal would look like one to run the transaction again for. A question that never found a server fails with the `NoServerError` of any call.
+- No method of the pool takes a function and gives it a connection without a transaction. A block on `connection()` is the application's own and never runs again. So the kit's scenario of such a function that runs twice is left out, and the one that runs once is played on a lease.
 
 ### A cancelled opening closes its socket
 

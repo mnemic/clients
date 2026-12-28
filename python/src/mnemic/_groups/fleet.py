@@ -18,7 +18,7 @@ from typing import Final, Generic, Protocol, TypeAlias, TypeVar
 from mnemic._client import HOLDS, PendingAnswer
 from mnemic._groups.again import Ending, Repeats, attempt_of
 from mnemic._groups.position import Position
-from mnemic._groups.repeats import End, Work
+from mnemic._groups.repeats import Work
 from mnemic._groups.rules import (
     Answered,
     Changed,
@@ -713,20 +713,22 @@ class Fleet(Generic[C]):
         attempt = attempt_of(work, answer, error, rows=rows, only_reads=only_reads)
         if attempt is None:
             return None
-        last = repeats.attempt if attempt.end is not End.NOT_WRITTEN else repeats.tries
+        last = repeats.attempt
         if not repeats.again(attempt, error):
             return None
+        if repeats.unwritten:
+            return self.rules.pause_unwritten_ms(repeats.unwritten)
         return self.rules.pause_ms(last, repeats.ask, repeats.failed_on, repeats.refused_user is not None)
 
     def after_transaction(
         self, repeats: Repeats, ending: Ending, error: BaseException, policy: RetryPolicy
     ) -> float | None:
         """The seconds to wait before a transaction function runs again after an attempt, `None` when it does not."""
-        attempt, tries = repeats.attempt, repeats.tries
+        attempt = repeats.attempt
         if self.closed or not repeats.runs_again(ending, error):
             return None
         if ending.unwritten:
-            return self.rules.pause_ms(tries, repeats.ask, repeats.failed_on) / 1000
+            return self.rules.pause_unwritten_ms(repeats.unwritten) / 1000
         at_once = attempt == 1 and not self.rules.pause_ms(1, repeats.ask, repeats.failed_on)
         return 0 if at_once else policy.delay(attempt)
 

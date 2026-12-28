@@ -66,8 +66,8 @@ class Repeats:
         "most",
         "refused_user",
         "server",
-        "tries",
         "until",
+        "unwritten",
         "written",
     )
 
@@ -79,8 +79,8 @@ class Repeats:
         """When the caller's own time is over, on the monotonic clock in seconds."""
         self.attempt = 1
         """The attempt that runs, those of which nothing was written left out."""
-        self.tries = 1
-        """The attempt that runs, all counted."""
+        self.unwritten = 0
+        """The last attempts in a row of which nothing was written."""
         self.failed_on: set[GroupServer] = set()
         self.call: GroupCall | None = None
         """The question for a server whose time the next attempt shares, after one of which nothing was written."""
@@ -102,12 +102,13 @@ class Repeats:
         self.written = self.written or attempt.end is not End.NOT_WRITTEN
         if self.asked_writable or follows not in (Next.AGAIN, Next.UNCOUNTED, Next.ON_WRITABLE):
             return False
-        if follows is not Next.UNCOUNTED:
-            if self.attempt >= self.most:
-                return False
-            self.attempt += 1
-            self.call = None
-        self._goes_on(error)
+        if follows is Next.UNCOUNTED:
+            self.unwritten += 1
+        elif self.attempt >= self.most:
+            return False
+        else:
+            self._count()
+        self.failure = error
         if follows is Next.ON_WRITABLE:
             self.refused_user = error
             self.asked_writable = True
@@ -115,21 +116,21 @@ class Repeats:
             self.failed_on.add(self.server)
         return True
 
-    def _goes_on(self, error: BaseException) -> None:
-        self.tries += 1
-        self.failure = error
+    def _count(self) -> None:
+        self.attempt += 1
+        self.unwritten = 0
+        self.call = None
 
     def runs_again(self, ending: Ending, error: BaseException) -> bool:
         """Whether a transaction function runs once more after the attempt with this `ending`."""
         if ending.unwritten:
-            self._goes_on(error)
+            self.unwritten += 1
         elif not (ending.runs_again or ending.in_doubt) or self.attempt >= self.most:
             return False
         else:
-            self.attempt += 1
-            self.call = None
+            self._count()
             self.written = True
-            self._goes_on(error)
+        self.failure = error
         deciding = ending.inside or error
         if self.server is not None and not isinstance(deciding, (ConflictError, ResourcePressureError)):
             self.failed_on.add(self.server)
@@ -233,6 +234,8 @@ class Question:
         self._given_ms = given_ms
         """The age the application gave at `began`, `None` when it gave none."""
         self._settles = settles
+        self.reached = False
+        """Whether a server was found that it could be sent to."""
 
     def text(self, wait_ms: float) -> str | None:
         """The statement that asks now, and waits up to `wait_ms` for a transaction that still runs. `None` when the

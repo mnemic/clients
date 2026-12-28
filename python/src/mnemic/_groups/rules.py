@@ -500,7 +500,17 @@ class GroupRules:
         call = GroupCall(ask, (0, 0), failed_on, self._now, LookupError() if only_writable else None)
         if attempt == 1 and any(server not in call.failed_on for server in self._fitting(call)):
             return 0
-        return self._random() * min(self.timers.pause_most_ms, self.timers.pause_first_ms * 2.0 ** (attempt - 1))
+        return self._backoff(attempt)
+
+    def pause_unwritten_ms(self, in_a_row: int) -> float:
+        """How long to wait after so many attempts in a row of which nothing was written: nothing after the first, and
+        then longer each time, since a server may end each session as it begins."""
+        return 0 if in_a_row < 2 else self._backoff(in_a_row - 1)
+
+    def _backoff(self, attempt: int) -> float:
+        # The power is bounded, since attempts of which nothing was written have no limit but the time.
+        grown = self.timers.pause_first_ms * 2.0 ** min(attempt - 1, 30)
+        return self._random() * min(self.timers.pause_most_ms, grown)
 
     def close(self, now: float) -> None:
         """The application closes the pool."""

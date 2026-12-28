@@ -19,11 +19,11 @@ import pytest
 
 import mnemic
 from mnemic._groups import servers as group_servers
+from mnemic._groups.repeats import Work
 from mnemic._groups.servers import Failed
-from mnemic.errors import COMMIT_OUTCOME_UNKNOWN, ErrorClass, server_error
+from mnemic.errors import ErrorClass, server_error
 from support.both import KINDS, eventually, pool_of
 from support.group_traces import timers_of
-from support.harness import error
 from support.kit import load
 from support.relay import Relay
 from support.scripted_group import TRANSACTION, ScriptedGroup
@@ -31,9 +31,6 @@ from support.scripted_group import TRANSACTION, ScriptedGroup
 Json = dict[str, Any]
 
 KIT = load("groups.json")
-UNKNOWN = error(0, COMMIT_OUTCOME_UNKNOWN, error_class=ErrorClass.CANCELLATION)
-KIT["frames"]["Cancellation/COMMIT_OUTCOME_UNKNOWN"] = UNKNOWN.hex()
-"""The kit has no answer of a server that does not know what became of a commit."""
 WRITES: Json = {"epoch": 7, "flags": ["writes", "reads", "staleReads", "outcomes"]}
 READS: Json = {"epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}
 
@@ -255,9 +252,34 @@ def test_a_server_that_ends_each_session_is_not_stormed(kind: str, transaction: 
         _servers(hangsUp=True) as group,
         pool_of(kind, url=_url(group.servers["a"].port), select_timeout=1) as pool,
     ):
+        # Each pause at its full length: at most 64 sessions were seen so, and from 150 without any pause.
+        getattr(pool, "_target", pool)._servers.fleet.rules._random = lambda: 1.0
         for each in [threads.submit(call, pool) for _ in range(4)]:
             assert isinstance(each.exception(10), mnemic.MnemicError)
-        assert len(group.servers["a"].connects) < 100
+        assert group.servers["a"].sessions < 100
+
+
+def test_the_pauses_after_attempts_of_which_nothing_was_written() -> None:
+    """None after the first in a row, then one that grows; an attempt that was written begins the row anew."""
+    ended = mnemic.ConnectionClosedError("It ended.")
+    busy = {"BUSY": ["Transient/BUSY, nothing in doubt"]}
+    with _servers(busy) as group, mnemic.ConnectionPool(_url(group.servers["a"].port)) as pool:
+        pool.execute("WORK")
+        servers = pool._servers
+        servers.fleet.rules._random = lambda: 1.0
+        first = servers.fleet.rules.timers.pause_first_ms / 1000
+        repeats = servers.repeats(pool._reading(None, None, None))
+        # The only server that takes writes failed, which makes no pause after the first either.
+        servers.release(servers.acquire(repeats))
+        pauses = [servers.follows(repeats, Work.STATEMENT, None, ended) for _ in range(4)]
+        assert pauses == pytest.approx([0, first, 2 * first, 4 * first])
+        with pool.connection() as lease:
+            with pytest.raises(mnemic.TransientError) as refused:
+                lease.execute("BUSY")
+            answer = lease._connection._latest
+        assert answer is not None
+        assert servers.follows(repeats, Work.STATEMENT, answer, refused.value) == pytest.approx(first)
+        assert servers.follows(repeats, Work.STATEMENT, None, ended) == 0
 
 
 @both
@@ -527,15 +549,39 @@ def test_a_question_whose_answer_is_lost_is_asked_again(kind: str) -> None:
 
 
 @both
-def test_a_question_nobody_answers_names_the_transaction_asked_about(kind: str) -> None:
+def test_a_question_that_finds_no_server_says_so_unless_an_answer_was_lost(kind: str) -> None:
+    """Once a question reached a server, only the settling time ends the asking, and what stays is the doubt."""
+    reads: Json = {"tells": {"epoch": 7, "flags": ["reads"]}}
     with (
-        _servers({"SHOW": ["(close)"]}) as group,
+        _servers(**reads) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=0.3, settle_timeout=2) as pool,
+    ):
+        began = time.monotonic()
+        with pytest.raises(mnemic.NoServerError):
+            pool.transaction_outcome(TRANSACTION, 3)
+        assert time.monotonic() - began < 1
+    change: Json = {"change": {"a": {"epoch": 7, "flags": ["reads"]}}}
+    with (
+        _servers({"SHOW": [change, "(close)"]}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=0.3, settle_timeout=2) as pool,
+    ):
+        with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
+            pool.transaction_outcome(TRANSACTION, 3)
+        assert raised.value.tx_id == TRANSACTION
+
+
+@both
+@pytest.mark.parametrize("answer", ["(close)", "Transient/BUSY, nothing in doubt"])
+def test_a_question_nobody_answers_names_the_transaction_asked_about(kind: str, answer: str) -> None:
+    with (
+        _servers({"SHOW": [answer]}) as group,
         pool_of(kind, url=_url(group.servers["a"].port), settle_timeout=0.5) as pool,
     ):
         began = time.monotonic()
         with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
             pool.transaction_outcome(TRANSACTION, 3)
         assert raised.value.tx_id == TRANSACTION
+        assert raised.value.error_class is ErrorClass.CANCELLATION
         assert 0.3 < time.monotonic() - began < 3
         assert _words(group, "a").count("SHOW") > 1
 

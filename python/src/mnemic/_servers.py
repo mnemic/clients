@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any, Final, Generic, Protocol, TypeAlias, TypeVar
 
 from mnemic._client import PendingAnswer
-from mnemic._groups.again import Ending, Repeats, TransactionOutcome, in_doubt
+from mnemic._groups.again import Ending, Question, Repeats, TransactionOutcome, in_doubt
 from mnemic._groups.fleet import UNANSWERED, Fleet, Judge, Place, Pooled, Ticket, Watch
 from mnemic._groups.repeats import AfterAsking, Work, after_asking
 from mnemic._groups.rules import Route
@@ -324,19 +324,25 @@ class ServersBase(ABC, Generic[C]):
         cancellation would say that nothing happened."""
         return self.in_doubt(tx_id, database, "the caller stopped waiting for it", None)
 
-    def _asks_again(self, told: Told, attempt: int, until: float) -> float | None:
+    def _asks_again(self, question: Question, told: Told, attempt: int, until: float) -> float | None:
         """The seconds before the question of an application is asked once more, whose answer was lost or refused for
-        now, `None` when it is not: that the transaction still runs is an answer."""
+        now, `None` when it is not: that the transaction still runs is an answer, and that no server took the question
+        at all fails it as any call."""
+        if isinstance(told, NoServerError) and not question.reached:
+            return None
         if not isinstance(told, BaseException) or what_told(told)[0] is not AfterAsking.ASK:
             return None
         return self._settle_pause(attempt, until) if time.monotonic() < until else None
 
-    def _outcome(self, told: Told, tx_id: uuid.UUID, database: str) -> TransactionOutcome:
+    def _outcome(self, question: Question, told: Told, database: str) -> TransactionOutcome:
         """What the application gets that asked what became of a transaction."""
         if isinstance(told, BaseException):
-            if isinstance(told, NoServerError) or (isinstance(told, ServerError) and told.answered):
+            follows, why = what_told(told)
+            unheard = isinstance(told, NoServerError) and not question.reached
+            if unheard or follows is not AfterAsking.ASK:
                 raise told
-            raise in_doubt(tx_id, what_told(told)[1], told)
+            # Its class is not that of the refusal, which would look like one to run the transaction again for.
+            raise in_doubt(question.tx_id, why, None) from told
         if told is None:
             return TransactionOutcome("unknown")
         word, position, reason = told

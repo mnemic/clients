@@ -45,11 +45,12 @@ class Relay:
             if self.holds:
                 self._held.append(client)
                 continue
-            server = socket.create_connection(("127.0.0.1", self.target))
-            self._sockets.append(server)
-            for source, sink, up in ((client, server, True), (server, client, False)):
-                source.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                threading.Thread(target=self._carry, args=(source, sink, up), name="relay", daemon=True).start()
+            with contextlib.suppress(OSError):  # the relay may be closed meanwhile
+                server = socket.create_connection(("127.0.0.1", self.target))
+                self._sockets.append(server)
+                for source, sink, up in ((client, server, True), (server, client, False)):
+                    source.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    threading.Thread(target=self._carry, args=(source, sink, up), name="relay", daemon=True).start()
 
     def let_go(self) -> None:
         """Close the connections that are carried nowhere, and lead the next ones to the server."""
@@ -69,12 +70,7 @@ class Relay:
             with contextlib.suppress(OSError):
                 end.shutdown(socket.SHUT_RDWR)
 
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
-    ) -> None:
+    def close(self) -> None:
         self.stalls = False
         with contextlib.suppress(OSError):
             self._listener.shutdown(socket.SHUT_RDWR)
@@ -83,3 +79,11 @@ class Relay:
             with contextlib.suppress(OSError):
                 end.shutdown(socket.SHUT_RDWR)
             end.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self.close()

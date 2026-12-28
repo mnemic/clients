@@ -21,13 +21,14 @@ from mnemic.protocol.connect import Features
 from mnemic.protocol.group import ServerGroup
 from support.group_traces import report_of
 from support.harness import server_frame
+from support.relay import Relay
 
 Json = dict[str, Any]
 
 TRANSACTION = uuid.UUID("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13")
 """The transaction the kit's `BEGIN` names."""
 _QUESTION = re.compile(
-    rf"SHOW TRANSACTION OUTCOME '{TRANSACTION}' OPTION\((?:(?:AGE|WAIT) '\d+(?:ms|s)'(?:, )?){{2}}\)"
+    rf"SHOW TRANSACTION OUTCOME '{TRANSACTION}' OPTION\((?:(?:AGE|WAIT) '\d+(?:ms|s)'(?:, )?){{1,2}}\)"
 )
 _BOUND = re.compile(r"(AGE|WAIT) '(\d+)(ms|s)'")
 
@@ -70,8 +71,9 @@ def encode_report(report: ServerGroup) -> bytes:
 class Session:
     """The server's end of one connection."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, bytes_per_second: int = 0) -> None:
         self.sock = sock
+        self._pace = bytes_per_second
         self.features = Features(0)
         self.follows = False
         """Whether it is told of the group."""
@@ -87,6 +89,8 @@ class Session:
             if not data:
                 raise EOFError
             self._buffer += data
+            if self._pace:
+                time.sleep(len(data) / self._pace)
         data, self._buffer = self._buffer[:count], self._buffer[count:]
         return data
 
@@ -129,9 +133,13 @@ class ScriptedServer:
         self._group = group
         self._lock = threading.Lock()
         self._sessions: list[Session] = []
-        self._databases = 0
+        self.sessions = 0
+        """How often it was asked for a connection to a database, the checks of a pool left out."""
         self._number = 1
         self._listener = socket.create_server(("127.0.0.1", 0))
+        self._pace = int(script.get("readsBytesPerSecond", 0))
+        if self._pace:
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
         self.port: int = self._listener.getsockname()[1]
         if script.get("dead"):
             self._listener.close()
@@ -179,7 +187,7 @@ class ScriptedServer:
             except OSError:
                 return
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            session = Session(sock)
+            session = Session(sock, self._pace)
             with self._lock:
                 self.accepted += 1
                 self._sessions.append(session)
@@ -236,9 +244,9 @@ class ScriptedServer:
             session.watches = not texts[0]
             refusal = self._script.get("refuses", {}).get("watch" if session.watches else "session")
             if not session.watches:
-                self._databases += 1
+                self.sessions += 1
             if isinstance(refusal, list):
-                refusal = refusal[min(self._databases, len(refusal)) - 1]
+                refusal = refusal[min(self.sessions, len(refusal)) - 1]
             session.follows = (
                 refusal is None and self._tells is not None and bool(session.features & Features.SERVER_GROUP)
             )
@@ -276,7 +284,8 @@ class ScriptedServer:
         bounds = {name: int(count) * (1 if unit == "ms" else 1000) for name, count, unit in _BOUND.findall(text)}
         most = min(5000, int(self._kit["times"]["settleMs"]))
         least = int(self._script.get("leastAgeMs", 1))
-        return bounds.get("AGE", 0) >= least and 0 < bounds.get("WAIT", 0) <= most
+        waits = bounds.get("WAIT", 1 if self._script.get("needsNoWait") else 0)
+        return bounds.get("AGE", 0) >= least and 0 < waits <= most
 
     def _answers(self, word: str) -> list[Any]:
         """The answer to a statement, the next one of a list of lists."""
@@ -342,15 +351,28 @@ class ScriptedGroup:
         self._across = set(scenario.get("countsAnswersAcross", ()))
         self._arrivals: dict[tuple[str, str], int] = {}
         self._lock = threading.Lock()
-        self.servers = {name: ScriptedServer(name, script, kit, self) for name, script in scenario["servers"].items()}
+        scripts = scenario["servers"]
+        self.servers = {
+            name: ScriptedServer(name, script, kit, self) for name, script in scripts.items() if "leadsTo" not in script
+        }
+        self.addresses = {
+            name: Relay(self.servers[script["leadsTo"]].port) for name, script in scripts.items() if "leadsTo" in script
+        }
+        """The addresses that lead to a server and are none."""
         for server in self.servers.values():
             server.serve()
 
     def addressed(self, text: str) -> str:
         """A text with `{a}` replaced by the address of server `a`."""
-        for name, server in self.servers.items():
-            text = text.replace(f"{{{name}}}", f"127.0.0.1:{server.port}")
+        ports = {name: server.port for name, server in self.servers.items()}
+        ports |= {name: relay.port for name, relay in self.addresses.items()}
+        for name, port in ports.items():
+            text = text.replace(f"{{{name}}}", f"127.0.0.1:{port}")
         return text
+
+    def lead(self, name: str, to: str) -> None:
+        """Have an address lead to another server from now on; the connections it has stay as they are."""
+        self.addresses[name].target = self.servers[to].port
 
     def report(self, name: str, tells: Json, number: int) -> ServerGroup:
         return report_of(
@@ -393,6 +415,8 @@ class ScriptedGroup:
     def __exit__(
         self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
     ) -> None:
+        for relay in self.addresses.values():
+            relay.close()
         for server in self.servers.values():
             server.close()
         for server in self.servers.values():

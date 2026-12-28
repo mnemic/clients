@@ -12,6 +12,8 @@ use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
+use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\ConnectPlan;
@@ -286,17 +288,31 @@ final class Pool
         $until = $asked + $this->servers->settings->timers->settleMs / 1000;
         $retry = new RetryPolicy();
         $wasClosed = $this->servers->isClosed();
+        $failure = null;
         for ($number = 1;; $number++) {
             try {
-                [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+                [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, $until, $cancel));
             } catch (InvalidOperationException $error) {
                 throw $this->servers->isClosed() && !$wasClosed ? TransactionOutcomeUnknownException::closing($id, $error) : $error;
-            } catch (NoServerException|ConnectionException|PoolExhaustedException $error) {
-                if ($number === 1 || $waiter->now() >= $until) {
-                    throw $number === 1 ? $error : TransactionOutcomeUnknownException::unanswered($id, $error);
+            } catch (RequestTimeoutException $error) {
+                // The time for the question ended while it waited. What failed before that says more.
+                throw $cancel?->isCancelled() === true ? $error : TransactionOutcomeUnknownException::unanswered($id, $failure ?? $error);
+            } catch (NoServerException|ConnectionException|PoolExhaustedException|ServerException $error) {
+                // While no server takes writes, or the one that does has its places taken, the question waits for one.
+                $mends = match (true) {
+                    $error instanceof NoServerException => $error->isRetryable(),
+                    $error instanceof ServerException => \in_array($error->errorClass, [ErrorClass::Transient, ErrorClass::ResourcePressure], true),
+                    default => true,
+                };
+                if (!$mends || !$this->servers->follows()) {
+                    throw $error;
                 }
-                // An answer was lost before, and there is time left to ask for it again.
-                $this->servers->pause(min($until, $waiter->now() + $retry->delay($number)), $cancel);
+                $next = $waiter->now() + $retry->delay($number);
+                if ($next >= $until) {
+                    throw TransactionOutcomeUnknownException::unanswered($id, $error);
+                }
+                $failure = $error;
+                $this->servers->pause($next, $cancel);
                 continue;
             }
             // Of several servers the time for the question ends it, also while an answer is on its way.
@@ -314,6 +330,7 @@ final class Pool
             } finally {
                 $lease->release();
             }
+            $failure = $error;
             // The question changes nothing, so it is asked again.
             $next = $waiter->now() + $retry->delay($number);
             if ($next >= $until) {

@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Tests\Unit;
 
 use Mnemic\ConnectionOptions;
+use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
@@ -121,6 +122,29 @@ final class ServerGroupTakeoverTest extends TestCase
                 $pool->close();
             });
         }
+    }
+
+    /** The question waits for a server that takes writes for as long as it has, and not only for as long as a call does. */
+    #[DataProvider('waiters')]
+    public function testAQuestionWaitsForAServerUntilItsOwnTimeEnds(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::NOBODY, 'answers' => ['SHOW' => ['schema of an outcome', 'committed', 'end of rows']]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $options = static fn(float $settle): PoolOptions => new PoolOptions(new ConnectionOptions(heartbeatInterval: 0.0, waiter: $waiter, selectTimeout: 0.2), settleTimeout: $settle, timers: ScriptedGroup::timers());
+            $pool = new Pool(self::url($group, 'a'), $options(0.7));
+            $began = $waiter->now();
+            $error = self::failure(static fn() => $pool->transactionOutcome(self::ID, 1.0, 1.0));
+            self::assertInstanceOf(TransactionOutcomeUnknownException::class, $error);
+            self::assertSame(self::ID, $error->transactionId->toString());
+            self::assertInstanceOf(NoServerException::class, $error->getPrevious());
+            // More than twice the time of a call. No question begins whose pause would outlast the time.
+            self::assertGreaterThan(0.45, $waiter->now() - $began);
+            self::assertLessThan(3.0, $waiter->now() - $began);
+            $pool->close();
+            $pool = new Pool(self::url($group, 'a'), $options(20.0));
+            $group->changeAfter(600, ['a' => ['epoch' => 8] + self::WRITES]);
+            self::assertSame('committed', $pool->transactionOutcome(self::ID, 1.0, 1.0)->state);
+            $pool->close();
+        });
     }
 
     #[DataProvider('waiters')]

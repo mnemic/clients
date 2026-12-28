@@ -67,7 +67,9 @@ When another server takes over, the one before is asked at once, on its watch an
 
 A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
 
-The application's own question about a transaction ends as unknown with the time to settle, whatever the last answer was. So it asks the server to wait no longer than the time that is left.
+The application's own question about a transaction waits for a server that takes writes until the time to settle ends, which is longer than a call waits, and then ends as unknown, whatever the last answer was. So it asks the server to wait no longer than the time that is left.
+
+A pool measures how long calls wait for a server, how often they move, how often another server takes the writes and how many outcomes stay unknown. None of these names a server, since a group's servers come and go and each address would be a series of its own. An unknown outcome counts once for each call, also when rows break off that the application was reading.
 
 `GroupRules::attemptEnded` keeps what the attempts of a call came to: five for conflicts, the time for choosing a server for a row of them whose server changed or went away. `Attempts` sleeps only after a conflict. After any other end the next call asks at once, and the rules hold the pause against the servers the work failed on, so it goes on in the moment another server takes over. When the time is over, the call throws what failed last, or a `NoServerException` with that as its previous exception. A batch whose `ROLLBACK` was answered with an error is not sent again, as no function is.
 

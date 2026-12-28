@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Tests\Support;
 
 use Mnemic\ConnectionOptions;
+use Mnemic\Internal\Group\Timers;
 use Mnemic\PoolOptions;
 use Mnemic\ServerInfo;
 use Mnemic\TlsOptions;
@@ -46,16 +47,16 @@ trait PlaysServers
     }
 
     /** @param ?\Closure(list<ServerInfo>): void $onServersChanged */
-    private static function poolOptions(Waiter $waiter, int $maxConnections = 16, float $acquireTimeout = 5.0, float $selectTimeout = 2.0, ?TlsOptions $tls = null, ?\Closure $onServersChanged = null, float $cancelGrace = ConnectionOptions::DEFAULT_CANCEL_GRACE, float $closeTimeout = 30.0): PoolOptions
+    private static function poolOptions(Waiter $waiter, int $maxConnections = 16, float $acquireTimeout = 5.0, float $selectTimeout = 2.0, ?TlsOptions $tls = null, ?\Closure $onServersChanged = null, float $cancelGrace = ConnectionOptions::DEFAULT_CANCEL_GRACE, float $closeTimeout = 30.0, float $settleTimeout = 1.0, ?Timers $timers = null): PoolOptions
     {
         return new PoolOptions(
             self::options($waiter, $selectTimeout, $tls, $cancelGrace),
             maxConnections: $maxConnections,
             acquireTimeout: $acquireTimeout,
             closeTimeout: $closeTimeout,
-            settleTimeout: 1.0,
+            settleTimeout: $settleTimeout,
             onServersChanged: $onServersChanged,
-            timers: ScriptedGroup::timers(),
+            timers: $timers ?? ScriptedGroup::timers(),
         );
     }
 

@@ -126,7 +126,7 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            $outcome = $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending, own: true);
+            $outcome = $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending, own: $this->endedId === \PHP_INT_MAX);
             $this->succeeded($pending);
             return $outcome;
         } catch (\Throwable $error) {
@@ -147,7 +147,7 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending, own: true);
+            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending, own: $this->endedId === \PHP_INT_MAX);
         } catch (\Throwable $error) {
             $this->record($error, $pending);
             throw $error;

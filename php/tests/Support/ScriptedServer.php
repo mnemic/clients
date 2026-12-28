@@ -15,6 +15,9 @@ use Mnemic\Protocol\ServerGroup;
  */
 final class ScriptedServer
 {
+    /** How many bytes a second it reads then: the sockets, which take a megabyte at a time, do so several times a second. */
+    public const int SLOW = 6_000_000;
+
     /** @var resource|null */
     public mixed $listener = null;
     public readonly int $port;
@@ -43,8 +46,12 @@ final class ScriptedServer
     public ?\Closure $onPing = null;
     /** The server its address leads to, as a balancer's does, or null for itself. */
     public ?self $leadsTo = null;
-    /** How many of the bytes to come it reads slowly, 32 KiB each 5 ms. */
+    /** How many of the bytes to come it reads slowly. */
     public int $slowly = 0;
+    /** Whether it reads nothing any more. */
+    public bool $stands = false;
+    /** Whether it ends each session as soon as it began. */
+    public bool $hangsUp = false;
     private int $number = 0;
 
     /**

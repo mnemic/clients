@@ -50,6 +50,10 @@ A server's certificate is checked for the host of the address it is reached at, 
 
 A connection whose call waits for a silent server is closed after a Ping without a Pong. Two things are no silence. A statement that takes long to send holds the Ping back, so bytes that leave count like bytes that arrive until the Ping left. And a process that stood still decides too late: a decision more than half a second after its time gives the Pong its time once more.
 
+A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
+
+A pause before another attempt ends when the pool closes, and the call then says that it is closed. When nothing was written of two attempts in a row, the next one waits longer each time, since a server may end every session as it begins.
+
 A transaction function runs again for an error of a retryable class it throws itself, whoever answered with it, as the [retry rule](../../spec/Clients/conventions.md#retrying-transactions) says. The transaction was rolled back, so no write of it happens twice. The end of another connection, or an unknown commit elsewhere, runs nothing again.
 
 ## Consequences

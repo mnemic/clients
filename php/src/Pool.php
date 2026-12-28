@@ -247,7 +247,7 @@ final class Pool
                 return TransactionRunner::follow($options, $attempts, $open, $work, $cancel, $waiter, $unbegun, $settling);
             }
         }
-        return TransactionRunner::run($options, true, $open, $work, $cancel, $waiter, $unbegun);
+        return TransactionRunner::run($options, true, $open, $work, $cancel, $waiter, $unbegun, pause: $this->servers->pause(...));
     }
 
     /**
@@ -287,7 +287,7 @@ final class Pool
             if ($next >= $until) {
                 throw $lost ? TransactionOutcomeUnknownException::unanswered($id, $error) : $error;
             }
-            $waiter->wait(null, 0, $next, $cancel);
+            $this->servers->pause($next, $cancel);
         }
     }
 

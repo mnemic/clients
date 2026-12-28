@@ -64,7 +64,7 @@ final class ScriptedConnection
             }
             $this->handshaking = false;
         }
-        while ($this->open) {
+        while ($this->open && !$this->server->stands) {
             $slowly = $this->server->slowly > 0;
             if ($slowly) {
                 // By the clock, so that it reads no slower when the machine has other things to do.
@@ -72,9 +72,8 @@ final class ScriptedConnection
                 if (microtime(true) < $this->readsAt) {
                     return;
                 }
-                $this->readsAt += 0.005;
             }
-            $data = @fread($this->stream, $slowly ? 32_768 : 65_536);
+            $data = @fread($this->stream, 65_536);
             if ($data === false || ($data === '' && feof($this->stream))) {
                 $this->close();
                 return;
@@ -91,6 +90,7 @@ final class ScriptedConnection
             }
             if ($slowly) {
                 $this->server->slowly -= \strlen($data);
+                $this->readsAt = ($this->readsAt ?? microtime(true)) + \strlen($data) / ScriptedServer::SLOW;
             }
         }
     }
@@ -231,7 +231,7 @@ final class ScriptedConnection
             return [$refused];
         }
         $report = $this->follows ? $this->server->report() : null;
-        return [ClientFrames::frame(Opcode::Ok->value, pack('VVvv', 0, 0, 1, 5) . '1.2.0' . ($report ?? ''))];
+        return [ClientFrames::frame(Opcode::Ok->value, pack('VVvv', 0, 0, 1, 5) . '1.2.0' . ($report ?? '')), ...($this->server->hangsUp && $this->session ? ['(close)'] : [])];
     }
 
     private function entry(mixed $entry): void

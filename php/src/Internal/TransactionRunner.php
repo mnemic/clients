@@ -52,10 +52,11 @@ final class TransactionRunner
      * @param callable(\Mnemic\Transaction): T                  $work
      * @param \Closure(\Throwable): \Throwable                  $unbegun records an attempt that sent no BEGIN as that BEGIN
      * @param ?Lease                                            $lease   the application's lease the attempts run on
+     * @param ?\Closure(float, ?CancelHandle): bool             $pause   waits until a time, or less when the pool closes, which it answers with false
      *
      * @return T
      */
-    public static function run(TransactionOptions $options, bool $reconnects, \Closure $open, callable $work, ?CancelHandle $cancel, Waiter $waiter, \Closure $unbegun, ?Lease $lease = null): mixed
+    public static function run(TransactionOptions $options, bool $reconnects, \Closure $open, callable $work, ?CancelHandle $cancel, Waiter $waiter, \Closure $unbegun, ?Lease $lease = null, ?\Closure $pause = null): mixed
     {
         if ($cancel?->isCancelled() === true) {
             throw $unbegun(new CancelledException('The transaction was cancelled before it began.', false));
@@ -89,7 +90,15 @@ final class TransactionRunner
                     $release();
                     $release = static function (): void {};
                 }
-                $waiter->wait(null, 0, $waiter->now() + $options->retry->delay($number), $cancel);
+                $until = $waiter->now() + $options->retry->delay($number);
+                if ($pause === null) {
+                    $waiter->wait(null, 0, $until, $cancel);
+                } elseif (!$pause($until, $cancel)) {
+                    // The pool closed, as opening another connection says.
+                    $release();
+                    $release = static function (): void {};
+                    $elsewhere = true;
+                }
                 // @phpstan-ignore identical.alwaysFalse (another fiber, a timer or a signal handler cancels the handle while a call waits)
                 if ($cancel?->isCancelled() === true) {
                     throw $attempt->error;

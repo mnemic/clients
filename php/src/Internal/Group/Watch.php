@@ -96,6 +96,8 @@ final class Watch implements Observer
 
     public function settled(Pending $statement): void {}
 
+    public function givenUp(Pending $statement): void {}
+
     public function ended(): void
     {
         $end = $this->connection->link()->end();

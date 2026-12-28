@@ -89,6 +89,13 @@ final class Member implements Observer
         $this->carryOut();
     }
 
+    public function givenUp(Pending $statement): void
+    {
+        if (!$statement->declared && !$statement->followedUp && $statement->wasSent() && ($statement->lasts || self::endedByHand($statement))) {
+            $this->servers->note(static fn(GroupRules $rules, int $now) => $rules->ownWrites->lost($now, $statement->database));
+        }
+    }
+
     public function ended(): void
     {
         // A server closes a connection nobody uses for reasons of its own, unless it says that it ends the session.
@@ -112,7 +119,7 @@ final class Member implements Observer
             return false;
         }
         if ($terminal instanceof ErrorFrame) {
-            return $terminal->outcome === 1;
+            return $terminal->outcome === 1 || $terminal->code === ServerException::COMMIT_OUTCOME_UNKNOWN;
         }
         // The notice that ends a session fails only what never ran.
         return $statement->wasSent() && $statement->failure !== null && !$statement->failure instanceof ServerException;

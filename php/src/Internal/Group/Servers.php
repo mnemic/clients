@@ -88,6 +88,7 @@ final class Servers
     private ?string $timer = null;
     private ?int $timerDue = null;
     private readonly object $drained;
+    private readonly object $ending;
 
     public function __construct(
         private readonly ConnectionUrl $url,
@@ -120,6 +121,7 @@ final class Servers
         $this->seats = new \SplObjectStorage();
         $this->failures = new \SplObjectStorage();
         $this->drained = new \stdClass();
+        $this->ending = new \stdClass();
     }
 
     /** Where the measurements of the connections go. */
@@ -392,12 +394,31 @@ final class Servers
             $check->cancel();
         }
         $this->tell(static fn(GroupRules $rules, int $now) => $rules->close($now));
+        $this->waiter->notify($this->ending);
         return true;
     }
 
     public function isClosed(): bool
     {
         return $this->closed;
+    }
+
+    /**
+     * Wait until `$until`, unless the caller cancels or the pool closes before, which the next call for a connection says;
+     * false when the pool is closed.
+     */
+    public function pause(float $until, ?CancelHandle $cancel): bool
+    {
+        while (!$this->closed && $cancel?->isCancelled() !== true && $this->waiter->now() < $until) {
+            $this->waiter->wait(null, 0, $until, $cancel, $this->ending);
+        }
+        return !$this->closed;
+    }
+
+    /** When the time of a call to choose a server ends, on the waiter's clock. */
+    public function choosesUntil(GroupCall $call): float
+    {
+        return $this->zero + $call->deadline / 1000;
     }
 
     /** Somebody who waits for the last lease is to look again. */

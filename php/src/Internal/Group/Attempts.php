@@ -27,6 +27,8 @@ final class Attempts
     private ?Member $member = null;
     private bool $sent = false;
     private bool $used = false;
+    /** How many attempts in a row nothing was written of. */
+    private int $unwritten = 0;
     private readonly ?Position $after;
 
     /**
@@ -97,15 +99,21 @@ final class Attempts
         if ($this->member !== null && SentAgain::failedOn($end) && !\in_array($this->member->server, $failedOn, true)) {
             $failedOn[] = $this->member->server;
         }
+        // What nobody counts shares the time to choose a server with what follows it.
+        $within = $uncounted ? $this->servers->choosesUntil($this->call) : \INF;
         $this->call = $this->newCall($failedOn, $uncounted ? $this->call : null);
         $this->call->writableDecides = $this->call->writableDecides || $onWritable;
         $pause = $this->servers->note(fn(GroupRules $rules): int => $rules->pauseMs($this->call, $this->number, Servers::unit()));
         $seconds = $pause === 0 || $this->retry === null ? $pause / 1000 : $this->retry->delay($this->number);
         if (!$uncounted) {
             $this->number++;
+            $this->unwritten = 0;
+        } elseif (++$this->unwritten > 1) {
+            // The connection had ended each time, so the server may end every one as it begins.
+            $seconds = ($this->retry ?? new RetryPolicy())->delay($this->unwritten - 1);
         }
         $this->used = false;
-        return $this->pause($seconds);
+        return $this->pause(max(0.0, min($seconds, $within - $this->waiter->now())));
     }
 
     /** Wait, unless the caller's time ends before; false when it did, or the caller cancelled. */
@@ -116,7 +124,7 @@ final class Attempts
             return false;
         }
         if ($seconds > 0) {
-            $this->waiter->wait(null, 0, $until, $this->cancel);
+            $this->servers->pause($until, $this->cancel);
         }
         return $this->cancel?->isCancelled() !== true;
     }

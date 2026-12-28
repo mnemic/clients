@@ -47,7 +47,7 @@ final readonly class Settling
             if ($next >= $until || $this->isOver()) {
                 return Settled::Unknown;
             }
-            $this->waiter->wait(null, 0, $next, $this->cancel);
+            $this->servers->pause($next, $this->cancel);
             if ($this->isOver() || $since->milliseconds() > self::MOST_AGE_MS) {
                 return Settled::Unknown;
             }

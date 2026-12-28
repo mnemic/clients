@@ -63,11 +63,11 @@ final class ScriptedGroup
     }
 
     /** The times the kit plays its scenarios by. */
-    public static function timers(): Timers
+    public static function timers(int $pauseFirstMs = 20, int $pauseMostMs = 1_000): Timers
     {
         /** @var array<string, int> $times */
         $times = array_map(Kit::int(...), Kit::object(Kit::load('groups.json')['times']));
-        return new Timers(...$times);
+        return new Timers(...['pauseFirstMs' => $pauseFirstMs, 'pauseMostMs' => $pauseMostMs] + $times);
     }
 
     /**

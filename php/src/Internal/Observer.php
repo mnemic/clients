@@ -25,6 +25,9 @@ interface Observer
     /** A statement settled, by its answer or by the failure that ended it. */
     public function settled(Pending $statement): void;
 
+    /** Nobody waits for the answer of a statement any more, which is still to come: its caller left it, or cancelled it. */
+    public function givenUp(Pending $statement): void;
+
     /** The connection ended by a failure or by the server, never by the application. */
     public function ended(): void;
 }

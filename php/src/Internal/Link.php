@@ -328,12 +328,21 @@ final class Link
     public function leave(Pending $pending, ?string $why, ?float $within = null): void
     {
         $pending->discard = true;
+        $this->givenUp($pending);
         if ($why !== null) {
             $this->cancel($pending, $why, false);
         }
         if (!$pending->isSettled()) {
             $pending->leftFor = $within ?? $this->options->cancelGrace;
             $pending->graceDeadline = null;
+        }
+    }
+
+    /** The caller waits for the answer no more, whatever it will say. */
+    public function givenUp(Pending $pending): void
+    {
+        if (!$pending->isSettled()) {
+            $this->observer?->givenUp($pending);
         }
     }
 

@@ -10,8 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,14 +27,44 @@ import (
 )
 
 // TestGroupScenarios plays the kit's scenarios of several servers (conformance.md#groupsjson): scripted servers on
-// loopback, a pool that follows them, and what the application got and every server received.
+// loopback, a pool that follows them, and what the application got and every server received. A pool of this client gives
+// no function a connection without a transaction, so it passes over the scenarios of one.
 func TestGroupScenarios(t *testing.T) {
 	file := readGroups(t)
 	for _, s := range file.Scenarios {
 		t.Run(s.Name, func(t *testing.T) {
 			t.Parallel()
-			file.player(t, s).play()
+			switch {
+			case s.has(func(step *groupStep) bool { return step.Function != nil }):
+				t.Skip("the pool has no function on a connection without a transaction")
+			case s.has(func(step *groupStep) bool { return step.During != nil && step.During.StandStillMs != 0 }) && !alone():
+				playAlone(t)
+			default:
+				file.player(t, s).play()
+			}
 		})
+	}
+}
+
+// playsAlone is set in the environment of a process that plays one scenario and nothing beside it.
+const playsAlone = "MNEMIC_TEST_PLAYS_ALONE"
+
+func alone() bool { return os.Getenv(playsAlone) != "" }
+
+// playAlone plays the scenario of t in a process of its own, which stands still without holding the others.
+func playAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("nothing holds a process here")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	test, name, _ := strings.Cut(t.Name(), "/")
+	cmd := exec.Command(self, "-test.v", "-test.run=^"+test+"$/^"+regexp.QuoteMeta(name)+"$")
+	cmd.Env = append(os.Environ(), playsAlone+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 
@@ -42,21 +75,31 @@ type groupsFile struct {
 	Scenarios []*scenarioOfGroups `json:"scenarios"`
 }
 
+// readGroups reads the scenarios, and fails for a word it does not know, which would leave something out unseen.
 func readGroups(t *testing.T) *groupsFile {
 	t.Helper()
+	var text json.RawMessage
+	kit.Read(t, "groups.json", &text)
+	decoder := json.NewDecoder(bytes.NewReader(text))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
 	var file groupsFile
-	kit.Read(t, "groups.json", &file)
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
 	return &file
 }
 
 func (file *groupsFile) player(t *testing.T, s *scenarioOfGroups) *groupPlayer {
-	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, arrivals: map[string]int{}, written: map[string]int{}}
+	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, relays: map[string]*relay{}, arrivals: map[string]int{}, written: map[string]int{}}
 	p.times(file.Times)
 	return p
 }
 
 type scenarioOfGroups struct {
 	Name    string                  `json:"name"`
+	About   string                  `json:"about"`
+	Section string                  `json:"section"`
 	URL     string                  `json:"url"`
 	Own     *bool                   `json:"ownWrites"`
 	Across  []string                `json:"countsAnswersAcross"`
@@ -68,13 +111,22 @@ type scenarioOfGroups struct {
 	} `json:"then"`
 }
 
+func (s *scenarioOfGroups) has(what func(*groupStep) bool) bool {
+	return slices.ContainsFunc(s.Run, what)
+}
+
 type groupServer struct {
-	Tells      *groupTells         `json:"tells"`
-	Answers    map[string][]any    `json:"answers"`
-	Dead       bool                `json:"dead"`
-	Silent     bool                `json:"silent"`
-	Refuses    map[string]refusals `json:"refuses"`
-	LeastAgeMs int                 `json:"leastAgeMs"`
+	Tells       *groupTells         `json:"tells"`
+	Answers     map[string][]any    `json:"answers"`
+	Dead        bool                `json:"dead"`
+	Silent      bool                `json:"silent"`
+	Refuses     map[string]refusals `json:"refuses"`
+	LeastAgeMs  int                 `json:"leastAgeMs"`
+	NeedsNoWait bool                `json:"needsNoWait"`
+	// ReadsPerSecond bounds the bytes read from each connection, 0 for no bound.
+	ReadsPerSecond int `json:"readsBytesPerSecond"`
+	// LeadsTo makes it an address alone, which leads to the server named.
+	LeadsTo string `json:"leadsTo"`
 }
 
 // refusals are the frames that answer one Connect after another, the last of them each later one too; an empty one stands
@@ -102,23 +154,31 @@ type groupTells struct {
 }
 
 type groupStep struct {
-	Execute     string                 `json:"execute"`
-	Query       string                 `json:"query"`
-	Transaction []string               `json:"transaction"`
-	Change      map[string]*groupTells `json:"change"`
-	Read        *struct {
+	Execute            string                 `json:"execute"`
+	ParameterBytes     int                    `json:"parameterBytes"`
+	Query              string                 `json:"query"`
+	Transaction        []string               `json:"transaction"`
+	Function           []any                  `json:"function"`
+	Lease              []string               `json:"lease"`
+	TransactionOutcome *struct{ AgeMs int }   `json:"transactionOutcome"`
+	Change             map[string]*groupTells `json:"change"`
+	Leads              map[string]string      `json:"leads"`
+	Together           []*groupStep           `json:"together"`
+	Read               *struct {
 		Reads       string `json:"reads"`
 		StalenessMs int    `json:"stalenessMs"`
 		After       string `json:"after"`
 	} `json:"read"`
 	During *struct {
-		AfterMs int                    `json:"afterMs"`
-		Change  map[string]*groupTells `json:"change"`
+		AfterMs      int                    `json:"afterMs"`
+		Change       map[string]*groupTells `json:"change"`
+		StandStillMs int                    `json:"standStillMs"`
 	} `json:"during"`
-	CancelAfterMs int            `json:"cancelAfterMs"`
-	PauseMs       int            `json:"pauseMs"`
-	WithinMs      int            `json:"withinMs"`
-	Then          map[string]any `json:"then"`
+	CancelAfterMs  int            `json:"cancelAfterMs"`
+	PauseMs        int            `json:"pauseMs"`
+	LeaveAfterRows int            `json:"leaveAfterRows"`
+	WithinMs       int            `json:"withinMs"`
+	Then           map[string]any `json:"then"`
 }
 
 type groupPlayer struct {
@@ -128,8 +188,12 @@ type groupPlayer struct {
 	frames   map[string]string
 	timers   groupTimes
 	servers  map[string]*scriptedServer
+	// relays are the addresses that lead to a server.
+	relays   map[string]*relay
 	mu       sync.Mutex
 	arrivals map[string]int
+	// unknown is the transaction whose outcome a step left unknown last.
+	unknown UUID
 	// written counts how often each WORK took effect, by its whole text.
 	written map[string]int
 	// asksAtOnce is set where the application asks about a transaction itself, with no time to wait and any age.
@@ -157,6 +221,11 @@ func (p *groupPlayer) start() *PoolConfig {
 	p.Helper()
 	url := p.scenario.URL
 	for name, about := range p.scenario.Servers {
+		if about.LeadsTo != "" {
+			p.relays[name] = newRelay(p.T)
+			url = strings.ReplaceAll(url, "{"+name+"}", p.relays[name].address().String())
+			continue
+		}
 		s := p.listen(name, about)
 		p.servers[name] = s
 		if p.prepare != nil {
@@ -170,12 +239,21 @@ func (p *groupPlayer) start() *PoolConfig {
 		}
 		s.serve()
 	}
+	for name := range p.relays {
+		p.leads(name, p.scenario.Servers[name].LeadsTo)
+	}
 	cfg, err := ParsePoolConfig(url)
 	if err != nil {
 		p.Fatal(err)
 	}
 	cfg.times, cfg.IgnoreOwnWrites = &p.timers, p.scenario.Own != nil && !*p.scenario.Own
 	return cfg
+}
+
+// leads has the address named lead each new connection to another server.
+func (p *groupPlayer) leads(name, to string) {
+	address := p.servers[to].address
+	p.relays[name].leadsTo(func(int) ServerAddress { return address })
 }
 
 func (p *groupPlayer) play() {
@@ -214,22 +292,52 @@ func (p *groupPlayer) play() {
 
 // step does one thing the application does, and compares what it got.
 func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
-	if step.Change != nil {
-		p.change(step.Change)
+	p.change(step.Change)
+	for name, to := range step.Leads {
+		p.leads(name, to)
 	}
+	var together sync.WaitGroup
+	for _, one := range step.Together {
+		together.Go(func() { p.step(pool, number, one) })
+	}
+	together.Wait()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if step.CancelAfterMs != 0 {
 		defer time.AfterFunc(time.Duration(step.CancelAfterMs)*time.Millisecond, cancel).Stop()
 	}
-	if step.During != nil {
-		defer time.AfterFunc(time.Duration(step.During.AfterMs)*time.Millisecond, func() { p.change(step.During.Change) }).Stop()
+	if during := step.During; during != nil {
+		happened := make(chan struct{})
+		timer := time.AfterFunc(time.Duration(during.AfterMs)*time.Millisecond, func() {
+			defer close(happened)
+			p.change(during.Change)
+			if during.StandStillMs != 0 {
+				p.standStill(during.StandStillMs)
+			}
+		})
+		defer func() {
+			if !timer.Stop() {
+				<-happened
+			}
+		}()
 	}
 	began, got := time.Now(), map[string]any{}
 	switch {
 	case step.Execute != "":
-		_, err := pool.Exec(ctx, step.Execute)
-		got["outcome"] = outcomeOf(err)
+		var args []any
+		if step.ParameterBytes != 0 {
+			args = append(args, Named("Big", make([]byte, step.ParameterBytes)))
+		}
+		_, err := pool.Exec(ctx, step.Execute, args...)
+		got["outcome"] = p.outcome(err)
+	case step.Lease != nil:
+		got["outcome"] = p.outcome(onLease(ctx, pool, step.Lease))
+	case step.TransactionOutcome != nil:
+		p.mu.Lock()
+		id := p.unknown
+		p.mu.Unlock()
+		answer, err := pool.TransactionOutcome(ctx, id, time.Duration(step.TransactionOutcome.AgeMs)*time.Millisecond)
+		got["outcome"], got["answer"] = p.outcome(err), string(answer.Outcome)
 	case step.Query != "":
 		var args []any
 		if r := step.Read; r != nil {
@@ -242,11 +350,15 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 				if n == 0 {
 					time.Sleep(time.Duration(step.PauseMs) * time.Millisecond)
 				}
-				n++
+				if n++; n == step.LeaveAfterRows {
+					break
+				}
 			}
-			err = rows.Err()
+			if err = rows.Err(); err == nil {
+				err = rows.Close()
+			}
 		}
-		got["outcome"], got["rows"] = outcomeOf(err), numeral(n)
+		got["outcome"], got["rows"] = p.outcome(err), numeral(n)
 	case step.Transaction != nil:
 		runs := 0
 		err := pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error {
@@ -258,7 +370,7 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 			}
 			return nil
 		})
-		got["outcome"], got["runs"] = outcomeOf(err), numeral(runs)
+		got["outcome"], got["runs"] = p.outcome(err), numeral(runs)
 	}
 	if took := time.Since(began); step.WithinMs != 0 && took > time.Duration(step.WithinMs)*time.Millisecond {
 		p.Errorf("step %d took %v, more than %d ms", number, took, step.WithinMs)
@@ -273,6 +385,40 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 			p.Errorf("step %d: %s is %v, want %v; the servers are %v", number, member, got[member], want, pool.Servers())
 		}
 	}
+}
+
+// onLease executes statements on a connection taken from the pool, up to the first that fails.
+func onLease(ctx context.Context, pool *Pool, statements []string) error {
+	lease, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	for _, mql := range statements {
+		if _, err := lease.Exec(ctx, mql); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// standStill holds this whole process for so long: a shell stops it and has it go on.
+func (p *groupPlayer) standStill(ms int) {
+	pid := os.Getpid()
+	if out, err := exec.Command("sh", "-c", fmt.Sprintf("kill -STOP %d; sleep %d.%03d; kill -CONT %d", pid, ms/1000, ms%1000, pid)).CombinedOutput(); err != nil {
+		p.Errorf("the process was not held: %v\n%s", err, out)
+	}
+}
+
+// outcome is what a call gave, and keeps the transaction whose outcome it left unknown.
+func (p *groupPlayer) outcome(err error) string {
+	var unknown *TxOutcomeUnknownError
+	if errors.As(err, &unknown) {
+		p.mu.Lock()
+		p.unknown = unknown.TxID
+		p.mu.Unlock()
+	}
+	return outcomeOf(err)
 }
 
 func (p *groupPlayer) writable(pool *Pool, number int, want any) {
@@ -514,12 +660,19 @@ func (c *scriptedConn) read() {
 		delete(c.s.conns, c)
 		c.s.mu.Unlock()
 	}()
+	rate := c.s.about.ReadsPerSecond
+	if rate != 0 {
+		_ = c.nc.(*net.TCPConn).SetReadBuffer(64 << 10)
+	}
 	var reader protocol.FrameReader
 	buf := make([]byte, 64<<10)
 	for {
 		n, err := c.nc.Read(buf)
 		if err != nil {
 			return
+		}
+		if rate != 0 {
+			time.Sleep(time.Duration(n) * time.Second / time.Duration(rate))
 		}
 		if c.s.about.Silent {
 			continue
@@ -805,7 +958,7 @@ func (c *scriptedConn) mayAsk(mql string) string {
 	if c.s.p.asksAtOnce {
 		return ""
 	}
-	if asked[4] == "" {
+	if asked[4] == "" && !c.s.about.NeedsNoWait {
 		return "it says no time to wait"
 	}
 	least := max(1, c.s.about.LeastAgeMs)

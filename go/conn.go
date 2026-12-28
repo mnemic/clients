@@ -743,6 +743,7 @@ func (c *Conn) lookAfter(interval, within time.Duration) {
 	if c.alive.Swap(true) {
 		return
 	}
+	boundUnsent(c.nc)
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()

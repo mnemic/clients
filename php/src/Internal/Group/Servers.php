@@ -12,7 +12,6 @@ use Mnemic\ConnectionOptions;
 use Mnemic\ConnectionUrl;
 use Mnemic\ErrorClass;
 use Mnemic\Exception\CancelledException;
-use Mnemic\Exception\CertificateException;
 use Mnemic\Exception\ConnectionFailedException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
@@ -735,7 +734,7 @@ final class Servers
     /** What an error of opening a connection says of the server, or null when it says nothing of it. */
     private static function failureOf(\Throwable $error): ?Failure
     {
-        if ($error instanceof CertificateException) {
+        if (Failures::untrusted($error)) {
             return Failure::Certificate;
         }
         if ($error instanceof CancelledException || Failures::endedSession($error)) {
@@ -867,7 +866,7 @@ final class Servers
         $server = Failures::server($error);
         return match (true) {
             $server !== null => $server->errorCode,
-            $error instanceof CertificateException => 'its certificate is not trusted',
+            Failures::untrusted($error) => 'its certificate is not trusted',
             $error->getPrevious() instanceof TimeoutException => 'no answer in time',
             $error instanceof ConnectionFailedException && str_ends_with($error->getMessage(), ': refused.') => 'connection refused',
             default => rtrim($error->getMessage(), '.'),

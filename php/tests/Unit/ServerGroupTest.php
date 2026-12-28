@@ -7,9 +7,13 @@ declare(strict_types=1);
 namespace Mnemic\Tests\Unit;
 
 use Mnemic\CancelHandle;
+use Mnemic\Codegen\CodegenException;
+use Mnemic\Codegen\Command;
 use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
+use Mnemic\ConnectionUrl;
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
@@ -27,12 +31,14 @@ use Mnemic\Tests\Support\GroupTrace;
 use Mnemic\Tests\Support\GroupWaiter;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\RecordingTelemetry;
 use Mnemic\Tests\Support\ScriptedConnection;
 use Mnemic\Tests\Support\ScriptedGroup;
 use Mnemic\Tests\Support\ScriptedServer;
 use Mnemic\TlsOptions;
 use Mnemic\Transport\Waiter;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 
@@ -187,6 +193,49 @@ final class ServerGroupTest extends TestCase
             $lease->release();
             self::assertSame([['b', 'ROWS', ['maxStalenessMs' => 0, 'minPosition' => null]], ['b', 'WORK', null], ['a', 'ROWS', null]], $group->order);
             $pool->close();
+        });
+    }
+
+    /** What changed while no server delivered it would be lost without a word, so nobody subscribes again but the application. */
+    #[DataProvider('waiters')]
+    public function testASubscriptionStaysOnItsServerAndEndsWithIt(bool $loop): void
+    {
+        $subscribed = [Harness::mqlOk(0, 0x04, subscriptionId: 'sub_1', subscriptionKind: 1)];
+        self::play(['b' => ['tells' => self::READS], 'a' => ['tells' => self::WRITES, 'answers' => ['SUBSCRIBE' => [...$subscribed, Harness::changeNotification('sub_1', 1)]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'b'), self::poolOptions($waiter));
+            $subscription = $pool->subscribe('SUBSCRIBE TO [Shop].[Orders]');
+            $heard = 0;
+            $error = self::failure(static function () use ($subscription, $group, &$heard): void {
+                foreach ($subscription as $_) {
+                    $heard++;
+                    $group->servers['a']->stop();
+                    $group->change(['b' => ['epoch' => 8, 'flags' => ['writes', 'reads']]]);
+                }
+            });
+            self::assertInstanceOf(ConnectionException::class, $error);
+            self::assertSame(1, $heard);
+            $pool->execute('WORK');
+            self::assertSame([['SUBSCRIBE'], ['WORK']], [$group->servers['a']->received, $group->servers['b']->received]);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testTelemetryNamesTheServerThatWasUsedAndNoneWhenThereWasNone(bool $loop): void
+    {
+        self::play(['b' => ['tells' => self::READS], 'a' => ['tells' => self::WRITES, 'answers' => ['WORK' => [['Transient/BUSY, nothing in doubt'], ['done']]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $telemetry = new RecordingTelemetry();
+            $pool = new Pool(self::url($group, 'b'), new PoolOptions(new ConnectionOptions(heartbeatInterval: 0.0, waiter: $waiter, telemetry: $telemetry, selectTimeout: 0.3), timers: ScriptedGroup::timers()));
+            $pool->execute('WORK');
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only'))->toList());
+            $group->change(['a' => self::NOBODY, 'b' => self::NOBODY]);
+            self::failure(static fn() => $pool->execute('WORK'));
+            $pool->close();
+            [$a, $b] = [$group->servers['a']->port, $group->servers['b']->port];
+            self::assertSame(
+                [[$a, 'Transient/BUSY'], [$a, null], [$b, null], ['NoServer']],
+                array_map(static fn(array $ended): array => $ended[1] === 'NoServer' ? [$ended[1]] : [$ended[0]->port, $ended[1]], $telemetry->ended),
+            );
         });
     }
 
@@ -420,6 +469,33 @@ final class ServerGroupTest extends TestCase
             self::assertSame(['WORK'], $group->servers['b']->received);
             self::assertSame(0, $group->servers['a']->connects, 'the password was sent');
             $pool->close();
+        });
+    }
+
+    /** The platform's authorities are asked first, and refuse every server's certificate. */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheCodeGeneratorAsksItsCaFileOfSeveralServers(bool $oneIsDown): void
+    {
+        $certificates = Certificates::get();
+        $tls = ['local_cert' => $certificates->server, 'local_pk' => $certificates->serverKey];
+        self::play(['a' => ['tells' => self::WRITES, 'tls' => $tls], 'b' => ['tells' => self::READS, 'tls' => $tls]], false, static function (ScriptedGroup $group, Waiter $waiter) use ($certificates, $oneIsDown): void {
+            if ($oneIsDown) {
+                $group->servers['b']->stop();
+            }
+            $asked = [];
+            $read = static function (ConnectionUrl $url, string $database, ?TlsOptions $tls) use ($waiter, &$asked): never {
+                $asked[] = $tls?->caFile !== null;
+                Connection::connect($url, self::options($waiter, 0.5, $tls))->close();
+                throw new CodegenException('Connected.');
+            };
+            [$stdout, $stderr] = [fopen('php://memory', 'w+'), fopen('php://memory', 'w+')];
+            self::assertIsResource($stdout);
+            self::assertIsResource($stderr);
+            $url = str_replace('tcp:', 'tcps:', self::url($group, 'a', 'b'));
+            Command::main(['--url', $url, '--out', sys_get_temp_dir() . '/mnemic-none', '--php-namespace', 'App', '--ca-file', $certificates->authority], static fn(): ?string => null, $stdout, $stderr, $read);
+            rewind($stderr);
+            self::assertSame([[false, true], "mnemic-codegen: Connected.\n"], [$asked, stream_get_contents($stderr)]);
         });
     }
 

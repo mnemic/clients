@@ -40,7 +40,7 @@ What a process does leave for the next is an order: which of the addresses given
 
 ### Trust is per server
 
-A server's certificate is checked for the host of the address it is reached at, or for the one name the application set. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A certificate that is not trusted is an error of its own inside the client, `CertificateException`, so that a server is `Refused` for it and not merely down.
+A server's certificate is checked for the host of the address it is reached at, or for the one name the application set. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A server whose certificate is not trusted is `Refused` and not merely down. PHP tells of a certificate refused in the handshake by its message alone, so `Failures::untrusted` reads it there, and the exception stays the `ConnectionFailedException` it is with one server.
 
 ### Errors
 

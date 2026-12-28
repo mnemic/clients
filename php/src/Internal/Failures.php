@@ -8,7 +8,9 @@ namespace Mnemic\Internal;
 
 use Mnemic\ErrorClass;
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\CertificateException;
 use Mnemic\Exception\ConnectionException;
+use Mnemic\Exception\ConnectionFailedException;
 use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\SessionEndedException;
@@ -81,6 +83,16 @@ final class Failures
     public static function cleanupFailed(\Throwable $error): bool
     {
         return self::server($error)?->errorCode === 'ROLLBACK_CLEANUP_FAILED';
+    }
+
+    /**
+     * Whether a server's certificate was refused: by the client's own checks, or in the handshake, where no authority vouches
+     * for it or it names another host. PHP hands on nothing of the handshake but OpenSSL's words and its own.
+     */
+    public static function untrusted(\Throwable $error): bool
+    {
+        return $error instanceof CertificateException || ($error instanceof ConnectionFailedException
+            && (str_contains($error->getMessage(), 'certificate verify failed') || str_contains($error->getMessage(), 'did not match expected ')));
     }
 
     public static function server(\Throwable $error): ?ServerException

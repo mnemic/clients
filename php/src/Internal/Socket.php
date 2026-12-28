@@ -449,11 +449,7 @@ final class Socket
                 break;
             }
             if ($done === false) {
-                $why = 'The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message);
-                // OpenSSL's own word for a certificate no authority vouches for, or one for another name, is all PHP hands on.
-                throw str_contains($why, 'certificate verify failed') || str_contains($why, 'did not match expected CN')
-                    ? new CertificateException($why)
-                    : new ConnectionFailedException($why);
+                throw new ConnectionFailedException('The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message));
             }
             $ready = $waiter->wait($this->stream, Waiter::READ, $deadline, $terms->cancel);
             $terms->check();

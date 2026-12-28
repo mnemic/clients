@@ -11,6 +11,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\Exception\CertificateException;
 use Mnemic\Exception\ConnectionFailedException;
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\Failures;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\Tests\Support\Certificates;
@@ -200,15 +201,26 @@ final class TlsTest extends TestCase
         $engine = self::engine(Certificates::get()->server);
         $connection = self::connect($engine, new TlsOptions(caFile: Certificates::get()->authority, serverName: 'localhost'));
         $connection->close();
-        $this->expectException(ConnectionFailedException::class);
-        self::connect($engine, new TlsOptions(caFile: Certificates::get()->authority, serverName: 'other.example'));
+        self::assertRefusedInTheHandshake($engine, new TlsOptions(caFile: Certificates::get()->authority, serverName: 'other.example'));
     }
 
     public function testACertificateNoTrustedAuthorityIssuedIsRefused(): void
     {
-        $engine = self::engine(Certificates::get()->server);
-        $this->expectException(ConnectionFailedException::class);
-        self::connect($engine, new TlsOptions());
+        self::assertRefusedInTheHandshake(self::engine(Certificates::get()->server), new TlsOptions());
+    }
+
+    /** What the platform refuses in the handshake is no `CertificateException`: the code generator asks its CA file next. */
+    private static function assertRefusedInTheHandshake(Engine $engine, TlsOptions $tls): void
+    {
+        $connects = $engine->connects;
+        try {
+            self::connect($engine, $tls);
+            self::fail('The certificate was trusted.');
+        } catch (ConnectionFailedException $error) {
+            self::assertSame(ConnectionFailedException::class, $error::class);
+            self::assertTrue(Failures::untrusted($error), $error->getMessage());
+        }
+        self::assertSame($connects, $engine->connects, 'the password was sent');
     }
 
     public function testAClientCertificateServesMutualTls(): void

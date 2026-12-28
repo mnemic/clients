@@ -135,8 +135,6 @@ export class GroupWorld {
   }
 
   #report(machine: Machine): ServerReport {
-    // Whoever asks for it has the client read it.
-    this.#heard.add(String(machine.instance));
     if (machine.told !== null) {
       return machine.told;
     }
@@ -229,6 +227,10 @@ export class GroupWorld {
       return;
     }
     const server = this.#rules.report(this.#now, route, machine.group === 0 ? null : this.#report(machine));
+    if (server !== null && !route.through) {
+      // Over a connection that is carried on the client takes no report, so it does not hear of the start there.
+      this.#heard.add(String(machine.instance));
+    }
     if (route.check !== null) {
       if (server !== null && this.#watches) {
         this.#watchesOpen.set(server, machine);
@@ -353,6 +355,7 @@ export class GroupWorld {
     }
     for (const [server, watched] of [...this.#watchesOpen]) {
       if (watched === machine && machine.alive && machine.group !== 0) {
+        this.#heard.add(String(machine.instance));
         this.#rules.report(this.#now, { server, address: server.address, check: null, through: false }, this.#report(machine));
       }
     }

@@ -2,6 +2,7 @@
 // The Connect a client sends: the features it asks for, the session parameters it gives and what goes in its place where a server
 // predates them; the answers it gets only when it asked for them; and what the client reads in an answer to a cancelled request.
 import { describe, expect, it } from 'vitest';
+import { connect, createClient } from '../../src/index.ts';
 import { FEATURES_READ, Feature, orderSessionParameters, type SessionParameter } from '../../src/protocol/connect.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import type { ConnectRequest, ProtocolEvent } from '../../src/protocol/connection.ts';
@@ -121,5 +122,19 @@ describe('the transaction a statement names', () => {
     const session = connectedSession();
     expect(() => session.connection.execute({ mql: 'INSERT', txId })).toThrow(/transaction/u);
     expect(session.written()).toHaveLength(0);
+  });
+});
+
+describe('a URL of several servers', () => {
+  it.each([
+    'a,b/kit',
+    'a/kit?reads=read-only',
+    'a/kit?staleness=5s',
+    'a/kit?direct=true',
+    'a/kit?group=0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13',
+  ])('is refused while the client cannot follow it: %s', async (rest) => {
+    const transport = (): Promise<never> => Promise.reject(new Error('opened'));
+    expect(() => createClient(`tcp://sa:secret@${rest}`, { transport })).toThrow(/follow/u);
+    await expect(connect(`tcp://sa:secret@${rest}`, { transport })).rejects.toThrow(/follow/u);
   });
 });

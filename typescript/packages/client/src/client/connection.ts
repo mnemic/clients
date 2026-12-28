@@ -252,6 +252,11 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     throw new TypeError('TLS options were given for a tcp:// URL; use tcps:// to connect over TLS.');
   }
   const sessionParameters = joinParameters(target, options.sessionParameters ?? []);
+  const { addresses, reads, stalenessMs, direct, group } = target;
+  if (addresses.length > 1 || reads !== null || stalenessMs !== null || direct !== null || group !== null) {
+    // Passing over them would send writes to a server the caller did not choose.
+    throw new TypeError('The connection URL names several servers, or how to choose among them, which this client does not follow yet.');
+  }
   checkConnect({ dbName: target.database, user, password, features: FEATURES_READ, parameters: sessionParameters });
   return {
     target,

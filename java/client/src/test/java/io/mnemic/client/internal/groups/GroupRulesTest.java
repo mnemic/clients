@@ -110,6 +110,40 @@ class GroupRulesTest {
     }
 
     @Test
+    void aServerThatCarriesACallOnIsNotAskedBeforeThePauseIsOver() {
+        plays("""
+                {"given": ["a", "b"], "servers": ["a", "b"], "steps": [
+                  {"at": 0, "start": true},
+                  {"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads"]}, "then": {"writable": "a"}},
+                  {"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads"], "writable": "a"}},
+                  {"at": 900, "failed": {"server": "a", "by": "ended"}, "then": {"check": ["a"]}},
+                  {"at": 901, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}}},
+                  {"at": 902, "choose": {"call": 1}, "then": {"chosen": {"1": {"through": "b"}}}},
+                  {"at": 903, "left": {"call": 1}},
+                  {"at": 904, "ended": {"call": 1, "next": "changed", "unit": 0.5}, "then": {"pauseMs": 10}},
+                  {"at": 904, "choose": {"call": 2, "goesOnFrom": 1}, "then": {"chosen": {"2": "wait"}}},
+                  {"at": 913, "wait": true, "then": {"chosen": {}}},
+                  {"at": 914, "wait": true, "then": {"chosen": {"2": {"through": "b"}}}}]}""");
+    }
+
+    @Test
+    void anotherServerCarriesTheCallOnWhileThePauseHoldsForTheFirst() {
+        plays("""
+                {"given": ["a", "b"], "servers": ["a", "b", "c"], "steps": [
+                  {"at": 0, "start": true},
+                  {"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads"]}, "then": {"writable": "a"}},
+                  {"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads"], "writable": "a"}},
+                  {"at": 900, "failed": {"server": "a", "by": "ended"}, "then": {"check": ["a"]}},
+                  {"at": 901, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}}},
+                  {"at": 902, "choose": {"call": 1}, "then": {"chosen": {"1": {"through": "b"}}}},
+                  {"at": 903, "left": {"call": 1}},
+                  {"at": 904, "ended": {"call": 1, "next": "changed", "unit": 0.5}, "then": {"pauseMs": 10}},
+                  {"at": 904, "choose": {"call": 2, "goesOnFrom": 1}, "then": {"chosen": {"2": "wait"}}},
+                  {"at": 905, "report": {"from": "c", "epoch": 7, "flags": ["reads"], "writable": "a"},
+                   "then": {"chosen": {"2": {"through": "c"}}}}]}""");
+    }
+
+    @Test
     void aPauseGrowsAndIsNeverLongerThanASecond() {
         assertEquals(0, GroupTimers.pauseMs(1, 0));
         assertEquals(19, GroupTimers.pauseMs(1, 0.99));

@@ -1569,12 +1569,16 @@ public final class GroupRules {
     /** Another server that may take the call on to a server that takes writes and that the client cannot reach. */
     private @Nullable GroupServer carrier(GroupCall call) {
         List<GroupServer> carriers = new ArrayList<>();
+        List<GroupServer> fresh = new ArrayList<>();
         for (GroupServer server : servers) {
             if (mayCarry(call, server)) {
                 carriers.add(server);
+                if (!call.failedOn.contains(server)) {
+                    fresh.add(server);
+                }
             }
         }
-        return carriers.isEmpty() ? null : draw(call, carriers);
+        return carriers.isEmpty() ? null : draw(call, fresh.isEmpty() ? carriers : fresh);
     }
 
     private boolean mayCarry(GroupCall call, GroupServer server) {

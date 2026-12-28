@@ -93,12 +93,15 @@ struct World {
     pool: Vec<Conn>,
     calls: BTreeMap<CallKey, (Answer, u64)>,
     left: Option<Left>,
-    /// The servers asked for a sign of life within the short time, with the epoch of the takeover.
-    asked_shortly: HashSet<(ServerKey, i64)>,
+    /// The servers asked for a sign of life within the short time, with the epoch of the takeover and when the group started
+    /// again last, from where the epochs may come a second time.
+    asked_shortly: HashSet<(ServerKey, i64, Option<u64>)>,
     last_call: CallKey,
     began: HashMap<ServerKey, u64>,
     checks_begun: usize,
     changes: usize,
+    /// The check answered last, which the rules may end as well when its answer made them forget the server.
+    answered: Option<u64>,
 }
 
 fn name(i: usize) -> String {
@@ -167,6 +170,7 @@ impl World {
             began: HashMap::new(),
             checks_begun: 0,
             changes: 0,
+            answered: None,
         }
     }
 
@@ -221,7 +225,8 @@ impl World {
                 }
                 Decision::Unwatch { watch } => {
                     let check = self.checks.remove(&watch);
-                    assert!(check.is_some() || self.watches.remove(&watch).is_some(), "{watch} is no watch");
+                    let known = check.is_some() || self.watches.remove(&watch).is_some();
+                    assert!(known || self.answered.take() == Some(watch), "{watch} is no watch");
                     self.given_up.extend(check.map(|link| (watch, link)));
                 }
                 Decision::Ping { watch, .. } => {
@@ -238,7 +243,8 @@ impl World {
                 Decision::Changed => self.changes += 1,
                 Decision::ProbeShort { server, watch } => {
                     assert_ne!(self.rules.writable, Some(server), "the server that took over is asked");
-                    assert!(self.asked_shortly.insert((server, self.rules.highest_epoch)), "a server is asked twice");
+                    let takeover = (server, self.rules.highest_epoch, self.rules.forgot_at);
+                    assert!(self.asked_shortly.insert(takeover), "a server is asked twice");
                     let of = watch.and_then(|watch| self.watches.get(&watch)).map(|conn| conn.link.server);
                     assert!(of.is_none_or(|of| of == server), "the watch of another server is asked");
                 }
@@ -254,6 +260,7 @@ impl World {
     /// The answer to a check: its Connect-Ok, or that nothing answers.
     fn answer_check(&mut self, watch: u64, link: &Link) {
         self.checks.remove(&watch);
+        self.answered = Some(watch);
         let part = 0.5 + self.random.unit() / 2.0;
         let Some(to) = self.reached(&link.address) else {
             self.rules.failed(self.now, link, Failure::Opening, part, None);

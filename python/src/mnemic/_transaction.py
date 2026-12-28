@@ -95,6 +95,10 @@ class RetryPolicy:
     its class alone. Anything else is never retried, and neither is a `COMMIT` whose outcome is unknown, since it may
     have committed. The wait before attempt n is drawn uniformly from zero to
     `min(max_delay, initial_delay * multiplier ** (n - 2))`, full jitter.
+
+    A pool that follows several servers counts only the attempts that ended in a conflict or for a lack of resources,
+    and waits by the policy after those alone. An attempt whose server changed or went away has the `select_timeout` of
+    the pool instead, unless the policy makes a single attempt.
     """
 
     attempts: int = 5

@@ -627,10 +627,11 @@ class ConnectionPool:
         back with its session, and the work runs again on a fresh lease, within the policy's attempts. An attempt that
         gets no lease is an operation of its `BEGIN TRANSACTION`, which it never sent.
 
-        On a server group every attempt runs on the server that takes writes by then. When nobody said what became of a
-        `COMMIT`, the pool asks that server for up to `settle_timeout`: the function returns what its work returned when
-        it committed, runs it again when it did not, and raises `TransactionOutcomeUnknownError` when no server can
-        tell, also when the program is interrupted meanwhile.
+        On a server group every attempt runs on the server that takes writes by then, and a change of the servers runs
+        the work again for up to `select_timeout`, as `RetryPolicy` says. When nobody said what became of a `COMMIT`,
+        the pool asks that server for up to `settle_timeout`: the function returns what its work returned when it
+        committed, runs it again when it did not, and raises `TransactionOutcomeUnknownError` when no server can tell,
+        also when the program is interrupted meanwhile.
         """
         try:
             return self._run(work, isolation, retry or NO_RETRY)

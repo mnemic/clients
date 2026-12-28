@@ -51,7 +51,7 @@ class SeveralServersTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> object(String json) {
+    static Map<String, Object> object(String json) {
         return (Map<String, Object>) Json.parse(json.replace('\'', '"'));
     }
 
@@ -60,7 +60,9 @@ class SeveralServersTest {
     }
 
     static ConnectionPool pool(ScriptedServer.Scenario servers, String url, PoolOptions.Builder options) {
-        return Mnemic.pool(servers.url(url), options.build());
+        PoolOptions built = options.build();
+        servers.settleMs = built.settleTimeout().toMillis();
+        return Mnemic.pool(servers.url(url), built);
     }
 
     static void eventually(String what, BooleanSupplier holds) throws InterruptedException {
@@ -558,7 +560,7 @@ class SeveralServersTest {
     }
 
     /** An instrumentation that observes nothing. */
-    private static class Quiet implements Instrumentation {
+    static class Quiet implements Instrumentation {
         @Override
         public Operation startOperation(OperationInfo operation) {
             return failure -> {};

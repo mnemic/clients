@@ -6,12 +6,14 @@ import static io.mnemic.client.SeveralServersTest.READS;
 import static io.mnemic.client.SeveralServersTest.URL;
 import static io.mnemic.client.SeveralServersTest.WRITES;
 import static io.mnemic.client.SeveralServersTest.eventually;
+import static io.mnemic.client.SeveralServersTest.object;
 import static io.mnemic.client.SeveralServersTest.options;
 import static io.mnemic.client.SeveralServersTest.pool;
 import static io.mnemic.client.SeveralServersTest.received;
 import static io.mnemic.client.SeveralServersTest.servers;
 import static io.mnemic.client.SeveralServersTest.two;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -439,6 +441,129 @@ class SeveralServersLossTest {
             assertTrue(Thread.interrupted(), "the interrupt flag is kept");
             assertEquals("BUSY", ((ServerException) cancelled.getSuppressed()[0]).code());
             assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
+        }
+    }
+
+    /** The caller gives up in the instant between two attempts: as it hears that the first one failed. */
+    @ParameterizedTest
+    @CsvSource({"statement, false", "statement, true", "batch, false", "batch, true", "function, false"})
+    void aCallerThatGivesUpBetweenTwoAttemptsGetsItsCancellation(String work, boolean byHandle) throws Exception {
+        CancelHandle handle = new CancelHandle();
+        Runnable givesUp = byHandle ? handle::cancel : Thread.currentThread()::interrupt;
+        String busy =
+                work.equals("statement") ? "Transient/BUSY, nothing in doubt" : "Transient/BUSY, in the transaction";
+        try (ScriptedServer.Scenario servers = two("{'WORK': [['" + busy + "'], ['done']]}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000).connection(whenItFails(givesUp)))) {
+            CancelledException cancelled = assertThrows(CancelledException.class, () -> {
+                switch (work) {
+                    case "statement" ->
+                        pool.execute(
+                                Statement.of("WORK"),
+                                RequestOptions.builder().cancelHandle(handle).build());
+                    case "batch" ->
+                        pool.batch(
+                                List.of(Statement.of("WORK")),
+                                BatchOptions.none().cancelHandle(handle));
+                    default -> pool.runTransaction(transaction -> transaction.execute("WORK"));
+                }
+            });
+            assertEquals(!byHandle, Thread.interrupted(), "the interrupt flag is kept");
+            Throwable before = cancelled.getSuppressed()[0];
+            assertEquals(
+                    "BUSY",
+                    ((ServerException) (before instanceof BatchException stopped ? stopped.failure() : before)).code());
+            assertEquals(1, Collections.frequency(received(servers, "a"), "WORK"));
+        }
+    }
+
+    /** Giving up before the question about a lost COMMIT is asked says nothing of the COMMIT. */
+    @Test
+    void aCommitInDoubtStaysInDoubtWhenItsCallerGivesUpBeforeItIsAskedAbout() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'COMMIT': ['(close)']}", "{}");
+                ConnectionPool pool = pool(
+                        servers,
+                        URL,
+                        options(10_000, 10_000).connection(whenItFails(Thread.currentThread()::interrupt)))) {
+            TransactionOutcomeUnknownException unknown = assertThrows(
+                    TransactionOutcomeUnknownException.class,
+                    () -> pool.runTransaction(transaction -> transaction.execute("WORK")));
+            assertTrue(Thread.interrupted(), "the interrupt flag is kept");
+            assertNotEquals(new UUID(0, 0), unknown.transactionId());
+            assertEquals(List.of("BEGIN", "WORK", "COMMIT"), received(servers, "a"));
+        }
+    }
+
+    private static ConnectionOptions whenItFails(Runnable then) {
+        return ConnectionOptions.builder()
+                .instrumentation(new SeveralServersTest.Quiet() {
+                    @Override
+                    public Operation startOperation(OperationInfo operation) {
+                        return failure -> {
+                            if (failure != null) {
+                                then.run();
+                            }
+                        };
+                    }
+                })
+                .build();
+    }
+
+    /**
+     * Another server takes over while a long statement is on its way to the one before, which says something once. Its short
+     * time for a Pong begins when the Ping behind the statement has left, so the write goes through.
+     */
+    @Test
+    void aLongWriteReachesTheServerAnotherTookOverFromAlsoWhenThatOneSpoke() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                Relay relay = new Relay(servers.servers.get("a").port());
+                ConnectionPool pool =
+                        pool(servers, "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop", impatient());
+                Connection lease = pool.acquire()) {
+            relay.upBytesPerSecond = 5 * 1024 * 1024;
+            eventually("the pool follows", () -> pool.servers().size() == 2);
+            CompletableFuture<Outcome> work = CompletableFuture.supplyAsync(
+                    () -> lease.execute("WORK", Map.of("big", new byte[14 * 1024 * 1024])));
+            Thread.sleep(200);
+            servers.change(object("{'b': {'epoch': 8, 'flags': ['writes', 'reads']}}"));
+            eventually(
+                    "the pool sees the change",
+                    () -> pool.servers().stream()
+                            .anyMatch(server -> server.takesWrites()
+                                    && server.address()
+                                            .endsWith(":"
+                                                    + servers.servers.get("b").port())));
+            assertFalse(work.isDone(), "the statement is still on its way");
+            // One word, and then nothing before the Pong, which comes long after the short time.
+            servers.change(object("{'a': " + WRITES + "}"));
+            work.get(30, TimeUnit.SECONDS);
+            assertTrue(lease.isOpen(), "the connection is kept");
+        }
+    }
+
+    /** What waits unread because the application takes its rows slowly is neither silence nor, step by step, a sign of life. */
+    @Test
+    void rowsNobodyTakesYetOutliveTheServersShortTimeAfterAnotherTookOver() throws Exception {
+        try (ScriptedServer.Scenario servers = two(
+                        "{'ROWS': ['schema', 'row', {'waitMs': 200}, 'row', 'row', 'row', 'row', 'row', 'end of rows']}",
+                        "{}");
+                ConnectionPool pool = pool(
+                        servers,
+                        BOTH,
+                        impatient()
+                                .connection(ConnectionOptions.builder()
+                                        .rowBuffer(1, 1)
+                                        .build()));
+                Connection lease = pool.acquire()) {
+            eventually("the pool follows", () -> pool.servers().size() == 2);
+            Rows rows = lease.query("ROWS");
+            servers.change(object("{'b': {'epoch': 8, 'flags': ['writes', 'reads']}}"));
+            for (int push = 0; push < 30; push++) {
+                servers.change(object("{'a': " + WRITES + "}"));
+                Thread.sleep(50);
+            }
+            assertTrue(lease.isOpen(), "the connection is kept while nobody reads");
+            assertEquals(6, rows.toList().size());
+            lease.execute("WORK");
         }
     }
 

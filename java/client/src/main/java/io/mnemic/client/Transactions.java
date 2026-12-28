@@ -433,7 +433,7 @@ final class Transactions {
     }
 
     private static void backoff(Duration delay, @Nullable RuntimeException last) {
-        if (delay.isZero()) {
+        if (delay.isZero() && !Thread.currentThread().isInterrupted()) {
             return;
         }
         try {

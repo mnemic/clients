@@ -56,9 +56,16 @@ public final class ScriptedServer implements AutoCloseable {
         /** When the last {@code BEGIN} was read. */
         private volatile long began = System.nanoTime();
 
+        /** When the last {@code COMMIT} or question was read. The next question is asked after that. */
+        private volatile long before = began;
+
+        /** The time a pool has to settle a lost {@code COMMIT}, the kit's unless the pool was given another. */
+        public volatile long settleMs;
+
         /** The servers of a scenario of the file, listening. */
         public Scenario(Map<String, Object> file, Map<String, Object> scenario) throws IOException {
             this.file = file;
+            this.settleMs = Kit.integer(Kit.object(file, "times"), "settleMs");
             this.across = scenario.containsKey("countsAnswersAcross")
                     ? Set.copyOf((List<?>) scenario.get("countsAnswersAcross"))
                     : Set.of();
@@ -326,15 +333,13 @@ public final class ScriptedServer implements AutoCloseable {
         long age = Long.parseLong(asked.group(2)) * (asked.group(3).equals("s") ? 1_000 : 1);
         long wait = Long.parseLong(asked.group(4)) * (asked.group(5).equals("s") ? 1_000 : 1);
         long least = script.containsKey("leastAgeMs") ? Kit.integer(script, "leastAgeMs") : 1;
-        long since = Duration.ofNanos(System.nanoTime() - scenario.began).toMillis();
-        long settle = Kit.integer(Kit.object(scenario.file, "times"), "settleMs");
+        long since = Duration.ofNanos(scenario.before - scenario.began).toMillis();
         byte[] began = scenario.frame("began");
         String id = Kit.hex(Arrays.copyOfRange(began, began.length - 17, began.length - 1));
-        // The question left the client a moment ago, which is no fault of the age it gave.
         return asked.group(1).replace("-", "").equals(id)
                 && age >= least
-                && age >= since - 500
-                && wait <= Math.min(5_000, settle);
+                && age >= since - 1
+                && wait <= Math.min(5_000, scenario.settleMs);
     }
 
     /** One connection the server accepted. */
@@ -509,6 +514,9 @@ public final class ScriptedServer implements AutoCloseable {
             List<?> answer = word.equals("SHOW") && !asksWell(text)
                     ? List.of("User/INVALID_STATEMENT, nothing in doubt")
                     : scripted(word);
+            if (word.equals("COMMIT") || word.equals("SHOW")) {
+                scenario.before = System.nanoTime();
+            }
             answering.execute(() -> answer(body, word, answer));
         }
 

@@ -38,6 +38,7 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -352,6 +353,33 @@ class CoroutinesTest {
                     job.cancelAndJoin()
                     assertTrue(thrown is TransactionOutcomeUnknownException, "$thrown")
                     assertFalse(servers.servers.getValue("a").received.contains("SHOW"))
+                }
+            }
+        }
+
+    @Test
+    fun `a coroutine cancelled between two attempts gets its cancellation and not the failure before it`(): Unit =
+        runBlocking {
+            twoServers("""{"WORK": [["Transient/BUSY, in the transaction"], ["done"]]}""").use { servers ->
+                Mnemic.pool(servers.url("tcp://app:secret@{a}/shop")).use { pool ->
+                    var thrown: Throwable? = null
+                    val job = launch {
+                        thrown =
+                            runCatching {
+                                pool.transaction {
+                                    try {
+                                        awaitExecute("WORK")
+                                    } catch (refused: ServerException) {
+                                        currentCoroutineContext().cancel()
+                                        throw refused
+                                    }
+                                }
+                            }
+                                .exceptionOrNull()
+                    }
+                    job.join()
+                    assertTrue(thrown is CancellationException, "$thrown")
+                    assertEquals(1, servers.servers.getValue("a").received.count { it == "WORK" })
                 }
             }
         }

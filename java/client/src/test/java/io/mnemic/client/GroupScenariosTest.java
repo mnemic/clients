@@ -102,11 +102,13 @@ class GroupScenariosTest {
 
     private static void play(Map<String, Object> scenario, GivesUp givesUp) throws Exception {
         try (ScriptedServer.Scenario servers = new ScriptedServer.Scenario(FILE, scenario)) {
+            GroupTimers timers = timers(scenario);
+            servers.settleMs = timers.settleMs();
             ConnectionPool pool = Mnemic.pool(
                     servers.url(Kit.string(scenario, "url")),
                     PoolOptions.builder()
                             .ownWrites(!Boolean.FALSE.equals(scenario.get("ownWrites")))
-                            .timers(timers(scenario))
+                            .timers(timers)
                             .build());
             List<String> differences = new ArrayList<>();
             try (pool) {
@@ -217,7 +219,29 @@ class GroupScenariosTest {
         }
     }
 
+    /**
+     * The kit's times. A scenario that bounds no time and does not end because one is over has an application's own to choose
+     * a server and to settle, which are only limits there and which a busy machine does not reach.
+     */
     private static GroupTimers timers(Map<String, Object> scenario) {
+        GroupTimers kit = kitTimers(scenario);
+        boolean testsATime = scenario.containsKey("times")
+                || Kit.objects(scenario, "run").stream()
+                        .flatMap(step ->
+                                step.containsKey("together") ? Kit.objects(step, "together").stream() : Stream.of(step))
+                        .anyMatch(step -> step.containsKey("withinMs")
+                                || step.containsKey("atLeastMs")
+                                || endsByATime(step.get("then")));
+        return testsATime ? kit : kit.with(GroupTimers.STANDARD.selectMs(), GroupTimers.STANDARD.settleMs());
+    }
+
+    private static boolean endsByATime(@Nullable Object then) {
+        return then instanceof Map<?, ?> expected
+                && expected.get("outcome") instanceof String outcome
+                && (outcome.equals("unknown") || outcome.startsWith("NO_") || outcome.startsWith("Transient/"));
+    }
+
+    private static GroupTimers kitTimers(Map<String, Object> scenario) {
         Map<String, Object> times = new HashMap<>(Kit.object(FILE, "times"));
         if (scenario.containsKey("times")) {
             times.putAll(Kit.object(scenario, "times"));

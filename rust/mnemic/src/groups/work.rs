@@ -178,6 +178,35 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
+/// The attempts in a row of which nothing was written, since their connections had ended before. The first is followed by the
+/// next at once. Then the pauses begin and grow, though the attempts do not count, for a server may end each session as it
+/// begins.
+pub(crate) struct Unwritten {
+    policy: RetryPolicy,
+    backoff: Backoff,
+    row: u32,
+}
+
+impl Unwritten {
+    pub(crate) fn new(policy: RetryPolicy) -> Self {
+        Self { policy, backoff: Backoff::new(policy), row: 0 }
+    }
+
+    /// Notes an attempt that ended, and returns which pause follows, 0 for none; `None` when something was written, whose
+    /// attempts have pauses of their own.
+    pub(crate) fn ended(&mut self, unwritten: bool) -> Option<u32> {
+        if !unwritten {
+            self.row = 0;
+            return None;
+        }
+        if self.row == 0 {
+            self.backoff = Backoff::new(self.policy);
+        }
+        self.row += 1;
+        Some(self.row - 1)
+    }
+}
+
 /// The attempts of one transaction function.
 pub(crate) struct Tries {
     pub(crate) want: Want,
@@ -185,11 +214,15 @@ pub(crate) struct Tries {
     backoff: Backoff,
     /// The attempts that count, the one that runs included.
     pub(crate) attempt: u32,
+    unwritten: Unwritten,
+    /// Which pause follows an attempt of which nothing was written.
+    uncounted: Option<u32>,
 }
 
 impl Tries {
     pub(crate) fn new(policy: RetryPolicy) -> Self {
-        Self { want: Want::writes(), policy, backoff: Backoff::new(policy), attempt: 1 }
+        let (backoff, unwritten) = (Backoff::new(policy), Unwritten::new(policy));
+        Self { want: Want::writes(), policy, backoff, attempt: 1, unwritten, uncounted: None }
     }
 
     /// What follows the attempt that `error` decided, on this server; `commit_written` says that its `COMMIT` was written,
@@ -221,6 +254,7 @@ impl Tries {
 
     /// Whether another attempt is left, which `counts` or not.
     pub(crate) fn again(&mut self, counts: bool) -> Follow {
+        self.uncounted = self.unwritten.ended(!counts);
         if counts {
             // One of which nothing was written shares its time with those before it.
             (self.want.time, self.want.sent) = (None, true);
@@ -232,11 +266,14 @@ impl Tries {
         Follow::Again
     }
 
-    /// Waits before the next attempt: not at all before the second when another server that fits is known.
+    /// Waits before the next attempt. The first pause is left out when another server that fits is known.
     pub(crate) async fn pause<T: Runner>(&mut self, hub: &Hub<T>) {
-        let elsewhere = self.attempt == 2 && hub.pause(&self.want, 1).is_zero();
-        let pause = self.backoff.next_delay();
-        if !elsewhere {
+        let (first, pause) = match self.uncounted {
+            Some(0) => return,
+            Some(nth) => (nth == 1, self.unwritten.backoff.next_delay()),
+            None => (self.attempt == 2, self.backoff.next_delay()),
+        };
+        if !first || !hub.pause(&self.want, 1).is_zero() {
             hub.rest(pause, &self.want).await;
         }
     }
@@ -358,8 +395,7 @@ impl<T: Runner> Hub<T> {
 
     /// Runs a job, and again where the table says, on another server where one fits.
     pub(crate) async fn run(self: &Arc<Self>, job: Job<'_>, checked: Result<()>) -> Result<Done<T>> {
-        // The attempts that count, and those in a row of which nothing was written.
-        let (mut attempt, mut unwritten) = (1, 0);
+        let (mut attempt, mut unwritten) = (1, Unwritten::new(RetryPolicy::default()));
         let mut recording = self.record_job(&job);
         let mut want = match checked.and_then(|()| self.want(&job)) {
             Ok(want) => want,
@@ -405,10 +441,10 @@ impl<T: Runner> Hub<T> {
                 want.failed_on.push(server);
             }
             want.writable_decides |= next == Next::OnWritable;
-            // The connection had ended. When the next one has too, the server may end each as it begins, so the pause grows
-            // though the attempts do not count.
-            unwritten = if next == Next::Uncounted { unwritten + 1 } else { 0 };
-            let pause = self.pause(&want, attempt.max(unwritten));
+            let pause = match unwritten.ended(next == Next::Uncounted).unwrap_or(attempt) {
+                0 => Duration::ZERO,
+                nth => self.pause(&want, nth),
+            };
             if next != Next::Uncounted {
                 if attempt >= ATTEMPTS {
                     return Err(error);
@@ -529,9 +565,16 @@ impl<T: Runner> Hub<T> {
         let deadline = Instant::now() + self.config.settle_timeout;
         let mut want = Want::writes();
         let mut backoff = Backoff::new(RetryPolicy::default());
+        let mut asked_before = false;
         let (word, position, reason) = loop {
             let mut recording = self.record_statement("SHOW TRANSACTION OUTCOME");
-            let leased = self.lease_for(&mut want, &mut recording, Ok(())).await?;
+            let leased = match self.lease_for(&mut want, &mut recording, Ok(())).await {
+                Ok(leased) => leased,
+                // A pool that closed says so itself.
+                Err(error) if !asked_before || matches!(error, Error::Refused(_)) => return Err(error),
+                Err(error) => return Err(error.unsettled(Some(transaction))),
+            };
+            asked_before = true;
             let server = leased.server();
             let age = age.and_then(|age| age.checked_add(asked_at.age())).filter(|age| *age < OLDEST);
             let answered = self.put(leased, &question(transaction, age, None)).await;
@@ -555,9 +598,6 @@ impl<T: Runner> Hub<T> {
             }
             asked_last(&mut want, server);
             self.rest(pause, &want).await;
-            if self.is_closed() {
-                return Err(error.unsettled(Some(transaction)));
-            }
             want.time = Some(self.time_until(deadline));
         };
         let database = &self.config.config.database;
@@ -575,6 +615,20 @@ impl<T: Runner> Hub<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first attempt of which nothing was written is followed by the next at once, and from the second in a row on the
+    /// pauses grow, in a transaction function too. An attempt that was written starts anew.
+    #[test]
+    fn attempts_of_which_nothing_was_written_pause_from_the_second_on() {
+        let policy = RetryPolicy::default();
+        let mut row = Unwritten::new(policy);
+        assert_eq!(row.ended(false), None, "an attempt that was written");
+        assert_eq!(row.ended(true), Some(0), "the first in a row");
+        assert_eq!(row.ended(true), Some(1), "the second");
+        assert_eq!(row.ended(true), Some(2), "the third");
+        assert_eq!(row.ended(false), None, "one that was written");
+        assert_eq!(row.ended(true), Some(0), "the first of another row");
+    }
 
     /// The first clock may stand still while the machine sleeps, and the second may be set back, so the age is the longer
     /// of the two, and rounded up.

@@ -40,8 +40,8 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 - **`acquire_read` takes the `Reads`.** A pool whose queries go to the server that takes writes can so lease one that only reads.
 - **A batch that holds a `COMMIT` of its own** is sent again only when nothing of it was written. "It failed before its `COMMIT` was written" is true of such a batch while its first part is saved.
 - **Rows that arrived before a connection ended** are handed out before the failure, on a single server too.
-- **A full pool** answers a call whose time ends in its queue with `PoolExhausted`. A call the rules refuse there for a reason of its own, such as servers of two groups, keeps that reason.
-- **`transaction_outcome`** asks again for as long as the settle timeout when its answer is lost. It then fails with the unknown outcome of the transaction it was asked about, and no write counts as lost by it.
+- **No function is given a connection without a transaction.** The rules say when a client that offers one runs it again. In this client, statements that commit one by one run on the pool, on a lease or as a batch, and a function that is to run again takes `transaction`. The kit's two scenarios of such a function are therefore not played.
+- **A `COMMIT` whose outcome is being asked about when the pool closes** fails as one of unknown outcome and not as a call on a closed pool, since the application has to learn which transaction it was.
 
 ### Errors
 
@@ -65,7 +65,7 @@ A connection of a group that owes an answer for 10 s asks with a Ping whether it
 
 ## Implementation
 
-- `mnemic/src/groups/scenarios.rs` plays the kit's scenarios in both APIs against scripted servers, `traces.rs` its traces, and `world.rs` random worlds.
+- `mnemic/src/groups/scenarios.rs` plays the kit's scenarios in both APIs against scripted servers, `traces.rs` its traces, and `world.rs` random worlds. The scenario of a process that stands still runs in a process of its own, which is stopped and goes on, on Unix.
 - `groups/drops.rs` drops a call at every place it waits, both when it begins to wait and when it was woken and has not run. After each drop the pool is at rest, the next call gets its place, no server saw a statement inside a transaction left open, and a declared read shows a write that may have happened.
 - `groups/faults.rs` holds what no trace and no scenario shows, such as an address that leads to another server, a long statement on a slow line, and a panic in the keeper.
 

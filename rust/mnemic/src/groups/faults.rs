@@ -60,6 +60,8 @@ in_both! {
     a_write_that_may_have_happened_is_never_forgotten
     a_write_through_a_direct_pool_is_never_forgotten
     a_question_whose_answer_is_lost_is_put_again
+    a_question_that_finds_no_server_any_more_names_its_transaction
+    a_commit_asked_about_when_the_pool_closes_stays_unknown
     a_streamed_write_whose_answer_is_lost_has_an_unknown_outcome
     a_batch_is_sent_again_until_its_commit_is_written
     a_batch_that_commits_itself_is_not_sent_again
@@ -82,15 +84,7 @@ in_both! {
 }
 
 pub(super) fn started(scenario: &Json) -> Arc<Play> {
-    let mut kit = mnemic_kit::read("groups.json");
-    // The error of a COMMIT that nobody marked with its transaction, which the kit does not hold.
-    let mut body = b"\x81\0\0\0\0\0\x08\0Refused.".to_vec();
-    body.extend_from_slice(&[ErrorClass::Cancellation as u8, 22]);
-    body.extend_from_slice(b"COMMIT_OUTCOME_UNKNOWN");
-    let length = u32::try_from(body.len()).unwrap().to_le_bytes();
-    let frame = [&length[..], &body].concat();
-    kit["frames"]["Cancellation/COMMIT_OUTCOME_UNKNOWN"] = json!(mnemic_kit::to_hex(&frame));
-    Play::new(Arc::new(kit), scenario.clone())
+    Play::new(Arc::new(mnemic_kit::read("groups.json")), scenario.clone())
 }
 
 pub(super) fn writes() -> Json {
@@ -199,6 +193,55 @@ fn a_write_through_a_direct_pool_is_never_forgotten<C: Client>() {
     }
 }
 
+/// The question was put, nobody answered, and then no server is left to ask: the application learns that the outcome of its
+/// transaction is unknown. A pool that closes meanwhile says so.
+fn a_question_that_finds_no_server_any_more_names_its_transaction<C: Client>() {
+    let asked: Uuid = "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13".parse().unwrap();
+    for closes in [false, true] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "asksItself": true,
+            "signsIn": 1,
+            "servers": {"a": {"tells": writes(), "answers": {"SHOW": ["(close)"]}}}
+        }));
+        let client = C::open(play.config());
+        let error = std::thread::scope(|scope| {
+            let answer = scope.spawn(|| client.outcome_of(asked, None).expect_err("nobody answered"));
+            until("the question arrives", || !play.received("a").is_empty());
+            if closes {
+                client.start_close();
+            }
+            answer.join().unwrap()
+        });
+        client.close();
+        match &error {
+            Error::TransactionOutcomeUnknown(unknown) if !closes => assert_eq!(unknown.transaction_id(), asked),
+            Error::Refused(refusal) if closes => assert!(refusal.message.contains("closed"), "{refusal:?}"),
+            other => panic!("closes: {closes}, {other:?}"),
+        }
+    }
+}
+
+/// The application has to learn which transaction may have committed, which "the pool is closed" would not tell.
+fn a_commit_asked_about_when_the_pool_closes_stays_unknown<C: Client>() {
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "servers": {"a": {
+            "tells": writes(),
+            "answers": {"COMMIT": ["(close)"], "SHOW": ["schema of an outcome", "running", "end of rows"]}
+        }}
+    }));
+    let client = C::open(play.config());
+    let given = std::thread::scope(|scope| {
+        let call = scope.spawn(|| client.transaction(&["WORK".to_owned()]));
+        until("the question arrives", || play.received("a").iter().any(|word| word == "SHOW"));
+        client.start_close();
+        call.join().unwrap()
+    });
+    client.close();
+    assert_eq!((outcome(given.error.as_ref()).as_str(), given.runs), ("unknown", 1));
+}
+
 /// A question changes nothing: it is put again, names the transaction asked about when it stays without an answer, and
 /// loses no write.
 fn a_question_whose_answer_is_lost_is_put_again<C: Client>() {
@@ -216,7 +259,7 @@ fn a_question_whose_answer_is_lost_is_put_again<C: Client>() {
         let client = C::open(play.config());
         assert!(client.execute(Statement::new("WORK"), None).error.is_none());
         let began = Instant::now();
-        let answer = client.outcome_of(asked);
+        let answer = client.outcome_of(asked, None);
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         let questions = |play: &Play| play.received("a").iter().filter(|word| *word == "SHOW").count();
         if times > 0 {
@@ -563,7 +606,7 @@ fn rows_of_a_write_dropped_early_are_never_forgotten<C: Client>() {
         }
     }));
     let client = C::open(play.config());
-    client.peek(Statement::new("WORK"));
+    assert_eq!(client.leave_after(Statement::new("WORK"), 1).rows, 1);
     assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
     client.close();
     assert_eq!(play.declared("b"), [Some((0, -1))]);

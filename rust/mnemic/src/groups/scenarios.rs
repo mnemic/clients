@@ -39,6 +39,8 @@ struct Server {
     fields: Json,
     /// What it tells of itself, and the number of its newest report.
     tells: Mutex<(Option<Json>, i64)>,
+    /// The server a new connection to this address reaches, where that is another.
+    leads: Mutex<Option<String>>,
     listeners: Mutex<Listeners>,
     received: Mutex<Vec<Received>>,
     arrivals: Mutex<HashMap<String, usize>>,
@@ -108,6 +110,21 @@ impl Session {
     }
 }
 
+/// What a server reads, at most so many bytes of it in a second.
+struct Paced(TcpStream, Option<u32>);
+
+impl Read for Paced {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(most) = self.1 else {
+            return self.0.read(buf);
+        };
+        let some = buf.len().min(16 * 1024);
+        let n = self.0.read(&mut buf[..some])?;
+        std::thread::sleep(Duration::from_secs(1) * u32::try_from(n).unwrap() / most);
+        Ok(n)
+    }
+}
+
 impl Play {
     pub(super) fn new(kit: Arc<Json>, scenario: Json) -> Arc<Self> {
         let (mut listeners, mut dead) = (Vec::new(), Vec::new());
@@ -120,6 +137,9 @@ impl Play {
                 dead.push(socket);
                 listeners.push(None);
             } else {
+                if fields.get("readsBytesPerSecond").is_some() {
+                    socket.set_recv_buffer_size(64 * 1024).unwrap();
+                }
                 socket.listen(128).unwrap();
                 listeners.push(Some(TcpListener::from(socket)));
             }
@@ -128,6 +148,7 @@ impl Play {
                 port,
                 fields: fields.clone(),
                 tells: Mutex::new((fields.get("tells").filter(|t| !t.is_null()).cloned(), 0)),
+                leads: Mutex::new(fields.get("leadsTo").map(|to| str_of(to).to_owned())),
                 listeners: Mutex::default(),
                 received: Mutex::default(),
                 arrivals: Mutex::default(),
@@ -158,11 +179,11 @@ impl Play {
                     if play.over.load(Ordering::SeqCst) {
                         return;
                     }
-                    let (play, server, stream) = (Arc::clone(&play), Arc::clone(&server), stream.unwrap());
+                    let (play, server, stream) = (Arc::clone(&play), play.behind(&server), stream.unwrap());
                     std::thread::spawn(move || {
                         server.open.fetch_add(1, Ordering::SeqCst);
                         play.note(&server, "accepted");
-                        play.serve(&server, stream);
+                        play.serve(&server, &stream);
                         play.note(&server, "closed");
                         server.open.fetch_sub(1, Ordering::SeqCst);
                     });
@@ -223,6 +244,12 @@ impl Play {
 
     fn server(&self, letter: &str) -> &Arc<Server> {
         self.servers.iter().find(|server| server.letter == letter).expect("a server of the scenario")
+    }
+
+    /// The server that a new connection to the address of `server` reaches.
+    fn behind(&self, server: &Arc<Server>) -> Arc<Server> {
+        let leads = lock(&server.leads).clone();
+        Arc::clone(leads.as_deref().map_or(server, |letter| self.server(letter)))
     }
 
     /// The server's report as it is now, numbered anew.
@@ -302,8 +329,10 @@ impl Play {
         bytes
     }
 
-    fn serve(self: &Arc<Self>, server: &Arc<Server>, mut stream: TcpStream) {
+    fn serve(self: &Arc<Self>, server: &Arc<Server>, stream: &TcpStream) {
         stream.set_nodelay(true).unwrap();
+        let pace = server.fields.get("readsBytesPerSecond").map(|most| u32::try_from(int_of(most)).unwrap());
+        let mut reader = Paced(stream.try_clone().unwrap(), pace);
         let session = Arc::new(Session {
             out: Arc::new(Mutex::new(stream.try_clone().unwrap())),
             features: AtomicU32::new(0),
@@ -322,11 +351,11 @@ impl Play {
         let silent = server.fields.get("silent").and_then(Json::as_bool).unwrap_or_default();
         loop {
             let mut length = [0; 4];
-            if stream.read_exact(&mut length).is_err() {
+            if reader.read_exact(&mut length).is_err() {
                 break;
             }
             let mut body = vec![0; u32::from_le_bytes(length) as usize];
-            if stream.read_exact(&mut body).is_err() {
+            if reader.read_exact(&mut body).is_err() {
                 break;
             }
             if silent {
@@ -518,8 +547,11 @@ impl Play {
     /// Whether a question about a transaction asks for the right one, with an age and a wait that fit.
     fn is_fit(&self, server: &Server, mql: &str) -> bool {
         let quoted: Vec<&str> = mql.split('\'').collect();
-        let [_, id, age, given, wait, waited, _] = quoted.as_slice() else {
-            return false;
+        let needs_no_wait = server.fields.get("needsNoWait").and_then(Json::as_bool).unwrap_or_default();
+        let (id, age, given, wait) = match quoted.as_slice() {
+            [_, id, age, given, wait, waited, _] => (id, age, given, Some((wait, waited))),
+            [_, id, age, given, _] if needs_no_wait => (id, age, given, None),
+            _ => return false,
         };
         let ms = |text: &str| {
             text.strip_suffix("ms")
@@ -530,9 +562,10 @@ impl Play {
         let settle = self.kit["times"]["settleMs"].as_u64().unwrap();
         *id == "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13"
             && age.trim() == "OPTION(AGE"
-            && wait.trim() == ", WAIT"
             && ms(given).is_some_and(|age| age >= least)
-            && ms(waited).is_some_and(|wait| wait <= settle.min(5000))
+            && wait.is_none_or(|(word, waited)| {
+                word.trim() == ", WAIT" && ms(waited).is_some_and(|wait| wait <= settle.min(5000))
+            })
     }
 
     /// The configuration of the scenario's pool.
@@ -618,20 +651,24 @@ pub(super) trait Client: Sized + Sync {
     type Lease: Send + Sync;
     fn open(config: PoolConfig) -> Self;
     fn execute(&self, statement: Statement, cancel: Option<Duration>) -> Given;
-    fn query(&self, statement: Statement, pause: Duration) -> Given;
+    fn query(&self, statement: Statement, pause: Duration) -> Given {
+        self.query_until(statement, pause, None)
+    }
+    /// The same, which its caller cancels after a while.
+    fn query_until(&self, statement: Statement, pause: Duration, cancel: Option<Duration>) -> Given;
     fn transaction(&self, statements: &[String]) -> Given;
     /// A transaction function whose statements succeed and which then fails with this error.
     fn transaction_failing(&self, statements: &[&str], error: &(dyn Fn() -> Error + Sync)) -> Given;
     fn batch(&self, statements: &[&str]) -> Result<()>;
-    fn outcome_of(&self, transaction: Uuid) -> Result<TransactionOutcome>;
+    fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome>;
     /// Runs statements on one lease and gives it back.
     fn on_a_lease(&self, statements: Vec<Statement>);
     fn hold(&self) -> Self::Lease;
     fn give_back(&self, lease: Self::Lease);
     /// Runs a statement on a lease, beside others.
     fn runs_on(&self, lease: &Self::Lease, text: &str) -> Given;
-    /// Reads the first row of a query and drops the rest.
-    fn peek(&self, statement: Statement);
+    /// Reads so many rows of a query and drops the rest.
+    fn leave_after(&self, statement: Statement, rows: usize) -> Given;
     /// Runs a query on a lease for reading.
     fn on_a_read_lease(&self, reads: Reads, text: &str);
     /// Has the pool's timers panic once.
@@ -676,9 +713,9 @@ impl Client for Async {
         Given { error, rows: 0, runs: 0 }
     }
 
-    fn query(&self, statement: Statement, pause: Duration) -> Given {
+    fn query_until(&self, statement: Statement, pause: Duration, cancel: Option<Duration>) -> Given {
         let mut given = Given { error: None, rows: 0, runs: 0 };
-        self.0.block_on(async {
+        let reading = async {
             match self.1.query(statement).await {
                 Ok(mut rows) => {
                     while let Some(row) = rows.next().await {
@@ -693,8 +730,28 @@ impl Client for Async {
                 }
                 Err(e) => given.error = Some(e),
             }
+        };
+        let over = self.0.block_on(async {
+            if let Some(after) = cancel {
+                return tokio::time::timeout(after, reading).await.is_err();
+            }
+            reading.await;
+            false
         });
+        if over {
+            given.error = Some(cancelled());
+        }
         given
+    }
+
+    fn leave_after(&self, statement: Statement, rows: usize) -> Given {
+        self.0.block_on(async {
+            let mut reading = self.1.query(statement).await.unwrap();
+            for _ in 0..rows {
+                reading.next().await.unwrap().unwrap();
+            }
+        });
+        Given { error: None, rows, runs: 0 }
     }
 
     fn transaction(&self, statements: &[String]) -> Given {
@@ -738,8 +795,8 @@ impl Client for Async {
         self.0.block_on(self.1.batch(statements.iter().copied())).map(drop)
     }
 
-    fn outcome_of(&self, transaction: Uuid) -> Result<TransactionOutcome> {
-        self.0.block_on(self.1.transaction_outcome(transaction, None))
+    fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome> {
+        self.0.block_on(self.1.transaction_outcome(transaction, age))
     }
 
     fn on_a_lease(&self, statements: Vec<Statement>) {
@@ -785,13 +842,6 @@ impl Client for Async {
 
     fn runs_on(&self, lease: &crate::Lease, text: &str) -> Given {
         Given { error: self.0.block_on(lease.execute(text)).err(), rows: 0, runs: 0 }
-    }
-
-    fn peek(&self, statement: Statement) {
-        self.0.block_on(async {
-            let mut rows = self.1.query(statement).await.unwrap();
-            rows.next().await.unwrap().unwrap();
-        });
     }
 
     fn give_back(&self, lease: crate::Lease) {
@@ -847,8 +897,12 @@ impl Client for Blocking {
         Given { error: self.0.execute(statement).err(), rows: 0, runs: 0 }
     }
 
-    fn query(&self, statement: Statement, pause: Duration) -> Given {
+    fn query_until(&self, statement: Statement, pause: Duration, cancel: Option<Duration>) -> Given {
         let mut given = Given { error: None, rows: 0, runs: 0 };
+        let statement = match cancel {
+            Some(after) => statement.with_timeout(after),
+            None => statement,
+        };
         match self.0.query(statement) {
             Ok(rows) => {
                 for row in rows {
@@ -902,8 +956,8 @@ impl Client for Blocking {
         self.0.batch(statements.iter().copied()).map(drop)
     }
 
-    fn outcome_of(&self, transaction: Uuid) -> Result<TransactionOutcome> {
-        self.0.transaction_outcome(transaction, None)
+    fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome> {
+        self.0.transaction_outcome(transaction, age)
     }
 
     fn on_a_lease(&self, statements: Vec<Statement>) {
@@ -945,8 +999,12 @@ impl Client for Blocking {
         Given { error: lease.execute(text).err(), rows: 0, runs: 0 }
     }
 
-    fn peek(&self, statement: Statement) {
-        self.0.query(statement).unwrap().next().unwrap().unwrap();
+    fn leave_after(&self, statement: Statement, rows: usize) -> Given {
+        let mut reading = self.0.query(statement).unwrap();
+        for _ in 0..rows {
+            reading.next().unwrap().unwrap();
+        }
+        Given { error: None, rows, runs: 0 }
     }
 
     fn give_back(&self, lease: crate::blocking::Lease) {
@@ -1011,44 +1069,102 @@ fn routed(text: &str, read: Option<&Json>) -> Statement {
     statement
 }
 
-/// Plays one scenario and says what went wrong.
-#[allow(clippy::too_many_lines)]
-fn play<C: Client>(kit: &Arc<Json>, scenario: &Json) -> Result<(), String> {
-    let play = Play::new(Arc::clone(kit), scenario.clone());
-    let client = C::open(play.config());
-    let mut wrong = Vec::new();
-    for (at, step) in scenario["run"].as_array().unwrap().iter().enumerate() {
-        if let Some(change) = step.get("change") {
-            play.change(change);
-        }
+/// Has the whole process stand still, its timers and its reading too.
+#[cfg(unix)]
+fn stand_still(time: Duration) {
+    let me = std::process::id();
+    let script = format!("kill -STOP {me}; sleep {}; kill -CONT {me}", time.as_secs_f64());
+    assert!(std::process::Command::new("sh").args(["-c", &script]).status().unwrap().success());
+}
+
+/// The steps of a scenario as they are run.
+struct Steps<'a, C> {
+    play: &'a Arc<Play>,
+    client: &'a C,
+    /// The transaction whose outcome a step left unknown.
+    unknown: Mutex<Option<Uuid>>,
+    wrong: Mutex<Vec<String>>,
+}
+
+impl<C: Client> Steps<'_, C> {
+    /// Has the application do what the step says, and returns what a call gave it, and the answer to a question.
+    fn act(&self, at: &str, step: &Json) -> (Option<Given>, Option<&'static str>) {
+        let client = self.client;
+        let ms = |name: &str| step.get(name).and_then(Json::as_u64).map(Duration::from_millis);
+        let texts = |list: &Json| list.as_array().unwrap().iter().map(|s| str_of(s).to_owned()).collect::<Vec<_>>();
+        let read = step.get("read");
+        let given = if let Some(text) = step.get("execute") {
+            let mut statement = routed(str_of(text), read);
+            if let Some(bytes) = step.get("parameterBytes") {
+                statement = statement.bind("Big", &"x".repeat(usize::try_from(int_of(bytes)).unwrap()));
+            }
+            client.execute(statement, ms("cancelAfterMs"))
+        } else if let Some(text) = step.get("query") {
+            let statement = routed(str_of(text), read);
+            match step.get("leaveAfterRows") {
+                Some(rows) => client.leave_after(statement, usize::try_from(int_of(rows)).unwrap()),
+                None => client.query_until(statement, ms("pauseMs").unwrap_or_default(), ms("cancelAfterMs")),
+            }
+        } else if let Some(statements) = step.get("transaction") {
+            client.transaction(&texts(statements))
+        } else if let Some(statements) = step.get("lease") {
+            client.on_a_lease(texts(statements).into_iter().map(Statement::new).collect());
+            return (None, None);
+        } else if let Some(asked) = step.get("transactionOutcome") {
+            let transaction = lock(&self.unknown).expect("a step before left an outcome unknown");
+            let answer = client.outcome_of(transaction, asked["ageMs"].as_u64().map(Duration::from_millis));
+            let word = answer.as_ref().ok().map(|answer| match answer {
+                TransactionOutcome::Committed(_) => "committed",
+                TransactionOutcome::NotCommitted => "not-committed",
+                TransactionOutcome::Running => "running",
+                TransactionOutcome::Unknown(_) => "unknown",
+            });
+            return (Some(Given { error: answer.err(), rows: 0, runs: 0 }), word);
+        } else if let Some(steps) = step.get("together") {
+            std::thread::scope(|scope| {
+                for (one, step) in steps.as_array().unwrap().iter().enumerate() {
+                    scope.spawn(move || self.run(&format!("{at}, the one at {one}"), step));
+                }
+            });
+            return (None, None);
+        } else if let Some(leads) = step.get("leads") {
+            for (address, to) in leads.as_object().unwrap() {
+                *lock(&self.play.server(address).leads) = Some(str_of(to).to_owned());
+            }
+            return (None, None);
+        } else if let Some(change) = step.get("change") {
+            self.play.change(change);
+            return (None, None);
+        } else {
+            panic!("the step {step}");
+        };
+        (Some(given), None)
+    }
+
+    fn run(&self, at: &str, step: &Json) {
         let during = step.get("during").cloned().map(|during| {
-            let play = Arc::clone(&play);
+            let play = Arc::clone(self.play);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(during["afterMs"].as_u64().unwrap()));
-                play.change(&during["change"]);
+                if let Some(change) = during.get("change") {
+                    play.change(change);
+                }
+                #[cfg(unix)]
+                if let Some(time) = during.get("standStillMs") {
+                    stand_still(Duration::from_millis(time.as_u64().unwrap()));
+                }
             })
         });
-        let ms = |name: &str| step.get(name).and_then(Json::as_u64).map(Duration::from_millis);
         let started = Instant::now();
-        let given = if let Some(text) = step.get("execute") {
-            Some(client.execute(routed(str_of(text), step.get("read")), ms("cancelAfterMs")))
-        } else if let Some(text) = step.get("query") {
-            Some(client.query(routed(str_of(text), step.get("read")), ms("pauseMs").unwrap_or_default()))
-        } else {
-            step.get("transaction").map(|statements| {
-                let statements: Vec<String> =
-                    statements.as_array().unwrap().iter().map(|s| str_of(s).to_owned()).collect();
-                client.transaction(&statements)
-            })
-        };
+        let (given, answer) = self.act(at, step);
         let took = started.elapsed();
         if let Some(during) = during {
             during.join().unwrap();
         }
         let then = &step["then"];
-        let mut check = |what: &str, got: Json, want: &Json| {
+        let check = |what: &str, got: Json, want: &Json| {
             if got != *want {
-                wrong.push(format!("step {at}: {what} is {got} and not {want}"));
+                lock(&self.wrong).push(format!("step {at}: {what} is {got} and not {want}"));
             }
         };
         if let Some(given) = &given {
@@ -1061,24 +1177,42 @@ fn play<C: Client>(kit: &Arc<Json>, scenario: &Json) -> Result<(), String> {
             if let Some(want) = then.get("runs") {
                 check("the number of runs", given.runs.into(), want);
             }
+            if let Some(want) = then.get("answer") {
+                check("the answer", answer.into(), want);
+            }
             if let Some(error) = &given.error {
                 assert!(!format!("{error} {error:?}").contains("secret"), "{error:?}");
+                if let Error::TransactionOutcomeUnknown(unknown) = error {
+                    *lock(&self.unknown) = Some(unknown.transaction_id());
+                }
             }
         }
         if let Some(want) = then.get("position") {
-            check("the position", client.position().into(), want);
+            check("the position", self.client.position().into(), want);
         }
         if let Some(want) = then.get("writable") {
             let until = Instant::now() + Duration::from_secs(1);
-            while client.writable().as_deref() != want.as_str() && Instant::now() < until {
+            while self.client.writable().as_deref() != want.as_str() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            check("the server that takes writes", client.writable().into(), want);
+            check("the server that takes writes", self.client.writable().into(), want);
         }
-        if let Some(within) = ms("withinMs").filter(|within| took > *within) {
-            wrong.push(format!("step {at}: it took {took:?} and not {within:?}"));
+        let within = step.get("withinMs").and_then(Json::as_u64).map(Duration::from_millis);
+        if let Some(within) = within.filter(|within| took > *within) {
+            lock(&self.wrong).push(format!("step {at}: it took {took:?} and not {within:?}"));
         }
     }
+}
+
+/// Plays one scenario and says what went wrong.
+fn play<C: Client>(kit: &Arc<Json>, scenario: &Json) -> Result<(), String> {
+    let play = Play::new(Arc::clone(kit), scenario.clone());
+    let client = C::open(play.config());
+    let steps = Steps { play: &play, client: &client, unknown: Mutex::default(), wrong: Mutex::default() };
+    for (at, step) in scenario["run"].as_array().unwrap().iter().enumerate() {
+        steps.run(&at.to_string(), step);
+    }
+    let mut wrong = steps.wrong.into_inner().unwrap();
     client.close();
     if !play.is_quiet() {
         wrong.push("a connection is open after the pool closed".into());
@@ -1121,13 +1255,36 @@ fn play<C: Client>(kit: &Arc<Json>, scenario: &Json) -> Result<(), String> {
     if wrong.is_empty() { Ok(()) } else { Err(format!("{}\n    [{}]", wrong.join("; "), play.seen())) }
 }
 
+/// Plays a scenario in which the process stands still in a process of its own, for the other tests do not.
+#[cfg(unix)]
+fn play_apart<C: Client>(name: &str) -> Result<(), String> {
+    let test = format!("groups::scenarios::every_scenario_passes_in_the_{}_api", C::NAME);
+    let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+    let ran = process.args([&test, "--exact"]).env("SCENARIO", name).env(APART, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    if ran.status.success() && said.contains("1 passed") { Ok(()) } else { Err(said.into_owned()) }
+}
+
+#[cfg(not(unix))]
+fn play_apart<C: Client>(_: &str) -> Result<(), String> {
+    // The player cannot hold its own process there, and the kit lets it pass the scenario over.
+    Ok(())
+}
+
+/// Set in a process that plays one scenario alone.
+const APART: &str = "MNEMIC_SCENARIO_APART";
+
 fn play_all<C: Client>() {
     let _alone = super::faults::undisturbed();
     let kit = Arc::new(mnemic_kit::read("groups.json"));
     let only = std::env::var("SCENARIO").ok();
-    let scenarios: Vec<Json> = kit["scenarios"].as_array().unwrap().clone();
+    let mut scenarios: Vec<Json> = kit["scenarios"].as_array().unwrap().clone();
+    assert_eq!(scenarios.len(), 64, "the scenarios of the kit");
+    // A function that is given a connection without a transaction: this client offers none.
+    scenarios.retain(|scenario| scenario["run"].as_array().unwrap().iter().all(|step| step.get("function").is_none()));
     let count = scenarios.len();
-    assert_eq!(count, 51, "every scenario of the kit is for this client");
+    assert_eq!(count, 62, "every other scenario is for this client");
+    let apart = std::env::var_os(APART).is_some();
     // The first scenario of a process that runs in an emulator pays for the translation of the code, which no time of the
     // kit allows for.
     let _ = play::<C>(&kit, &scenarios[0]);
@@ -1143,7 +1300,14 @@ fn play_all<C: Client>() {
                     }
                     let (done, played) = mpsc::channel();
                     let (kit, scenario) = (Arc::clone(&kit), scenario.clone());
-                    std::thread::spawn(move || drop(done.send(play::<C>(&kit, &scenario))));
+                    let stands_still = scenario.to_string().contains("standStillMs") && !apart;
+                    std::thread::spawn(move || {
+                        done.send(if stands_still {
+                            play_apart::<C>(str_of(&scenario["name"]))
+                        } else {
+                            play::<C>(&kit, &scenario)
+                        })
+                    });
                     let played = played.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| {
                         Err(match e {
                             mpsc::RecvTimeoutError::Timeout => "it hangs".into(),

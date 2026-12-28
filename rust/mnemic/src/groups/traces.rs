@@ -543,7 +543,7 @@ fn every_trace_is_followed() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
-    assert_eq!(count, 128, "the traces of a client that has watches");
+    assert_eq!(count, 129, "the traces of a client that has watches");
 }
 
 /// The values a member of a row stands for: its list, its one value, or every one when it is left out.

@@ -3,6 +3,7 @@
 //! Plays the scenarios of the conformance kit's `groups.json` to the pools of both APIs, against scripted servers on
 //! loopback (`conformance.md#groupsjson`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -758,15 +759,16 @@ impl Client for Async {
     }
 
     fn transaction(&self, statements: &[String]) -> Given {
-        let mut runs = 0;
+        let runs = Cell::new(0);
         let ran =
             self.0.block_on(self.1.transaction(TransactionOptions::default(), async |tx: &crate::Transaction<'_>| {
-                runs += 1;
+                runs.set(runs.get() + 1);
                 for statement in statements {
                     tx.execute(statement.as_str()).await?;
                 }
-                Ok::<_, Error>(runs)
+                Ok::<_, Error>(runs.get())
             }));
+        let runs = runs.get();
         if let Ok(value) = &ran {
             assert_eq!(*value, runs, "the value of another run");
         }
@@ -782,16 +784,16 @@ impl Client for Async {
     }
 
     fn transaction_failing(&self, statements: &[&str], error: &(dyn Fn() -> Error + Sync)) -> Given {
-        let mut runs = 0;
+        let runs = Cell::new(0);
         let ran =
             self.0.block_on(self.1.transaction(TransactionOptions::default(), async |tx: &crate::Transaction<'_>| {
-                runs += 1;
+                runs.set(runs.get() + 1);
                 for statement in statements {
                     tx.execute(*statement).await?;
                 }
                 Err::<(), _>(error())
             }));
-        Given { error: ran.err(), rows: 0, runs }
+        Given { error: ran.err(), rows: 0, runs: runs.get() }
     }
 
     fn batch(&self, statements: &[&str]) -> Result<()> {

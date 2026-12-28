@@ -86,16 +86,20 @@ impl Connection {
     /// error as an [`Error`] or a boxed error holding one along its sources, a retryable one met on another connection
     /// included, and a refusal of the connection's end it returns as that end; an error of another type, which it
     /// cannot read, is the work's own and runs nothing again.
-    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    ///
+    /// Each run is a clone of `work`, so it begins with the values `work` was given. `work` may borrow whatever its caller
+    /// does, also in a task of its own (`tokio::spawn`), but it cannot change a variable of its caller: what a run learns is
+    /// what it returns.
+    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
-        F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
         let mut backoff = Backoff::new(options.retry());
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match attempt(self, options.isolation(), &mut work, None, false).await {
+            match attempt(self, options.isolation(), work.clone(), None, false).await {
                 Attempt::Done(result) => return result,
                 Attempt::Failed(failed) => {
                     if !failed.next().here(self.is_open()) || attempts >= options.retry().max_attempts() {
@@ -213,12 +217,12 @@ impl Connection {
 pub(crate) async fn attempt<T, E, F>(
     conn: &Connection,
     isolation: Isolation,
-    work: &mut F,
+    work: F,
     begin: Option<Recording>,
     settles: bool,
 ) -> Attempt<T, E>
 where
-    F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+    F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
     E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
 {
     let begin = begin.unwrap_or_else(|| conn.shared().record(isolation.begin()));

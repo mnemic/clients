@@ -96,6 +96,21 @@ fn blocking_a_conflicted_commit_runs_the_function_again() {
     server.join().unwrap();
 }
 
+/// What a run changed of the values its closure owns is not there for the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_run_begins_with_the_values_the_closure_was_given() {
+    let (url, server) = serve(conflict_then_commit);
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let mut left = vec!["UPDATE [Shop].[Orders] SET ([Qty]: 2)"];
+    let work = async move |tx: &mnemic::Transaction<'_>| -> mnemic::Result<usize> {
+        tx.execute(left.pop().expect("a run before took it")).await?;
+        Ok(left.len())
+    };
+    assert_eq!(conn.transaction(fast(), work).await.unwrap(), 0);
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_failed_statement_decides_whatever_the_work_returned() {
     let (url, server) = serve(|peer| {

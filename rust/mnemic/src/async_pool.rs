@@ -308,9 +308,9 @@ impl Pool {
     /// is lost, it asks what became of the transaction for up to [`PoolConfig::with_settle_timeout`], returns what `work`
     /// returned when it committed and runs `work` again when it did not. Dropping the future while the COMMIT has no answer
     /// leaves its outcome unknown.
-    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
-        F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
         let hub = &self.hub;
@@ -327,7 +327,7 @@ impl Pool {
                 (hub.lease_for(&mut tries.want, &mut begin, Ok(())).await?, Some(begin))
             };
             let follows = hub.follows();
-            let attempted = attempt(leased.conn(), options.isolation(), &mut work, begin, follows).await;
+            let attempted = attempt(leased.conn(), options.isolation(), work.clone(), begin, follows).await;
             let failed = match attempted {
                 Attempt::Done(result) => {
                     leased.release().await;
@@ -523,7 +523,7 @@ impl Lease {
     /// Runs `work` in a transaction on the leased connection; see [`Connection::transaction`].
     pub async fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
-        F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
         self.conn().transaction(options, work).await

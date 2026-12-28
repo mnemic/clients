@@ -208,15 +208,15 @@ function received<T>(group: ScriptedGroup, key: string, of: (statement: Scripted
   return key.split(' or ').flatMap((name) => group.server(name).received.map(of));
 }
 
-/** What a client that checks one server at a time leaves out (conformance.md#groupsjson). */
-const NEEDS_WATCHES = 'a dead and a silent address delay nothing';
+/** How long the next check waits beside one that runs, for a client without background work (conformance.md#groupsjson). */
+const NEXT_CHECK_MS = 100;
 
 /** The client gives no function a connection without a transaction, whose statements commit one by one (server-groups.md). */
 const NEEDS_FUNCTIONS = new Set(['a function whose failure comes from elsewhere', 'a function whose own write is refused']);
 
 const PLAYS = [true, false].flatMap((watches) =>
   KIT.scenarios
-    .filter(({ name }) => !NEEDS_FUNCTIONS.has(name) && (watches || name !== NEEDS_WATCHES))
+    .filter(({ name }) => !NEEDS_FUNCTIONS.has(name))
     .map((scenario) => [watches ? scenario.name : `${scenario.name}, without background work`, watches, scenario] as const),
 );
 
@@ -231,7 +231,7 @@ describe('the kit of groups.json', () => {
         {
           transport: openNodeTransport,
           loadTelemetry: null,
-          timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) },
+          timers: { ...GROUP_TIMERS, nextCheckMs: NEXT_CHECK_MS, ...(KIT.times as Partial<GroupTimers>) },
           watches,
         },
       );

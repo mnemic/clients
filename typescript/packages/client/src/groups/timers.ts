@@ -10,6 +10,8 @@ export interface GroupTimers {
   readonly signInMs: number;
   /** From the start of one check of a server to the start of the next, at least. */
   readonly checkGapMs: number;
+  /** From the start of a check that has not ended to that of the next, for a client without background work. */
+  readonly nextCheckMs: number;
   /** After a failure of a server that is `Down`, doubling up to the most. */
   readonly downFirstMs: number;
   readonly downMostMs: number;
@@ -34,6 +36,7 @@ export const GROUP_TIMERS: GroupTimers = {
   checkMs: 5_000,
   signInMs: 30_000,
   checkGapMs: 500,
+  nextCheckMs: 1_000,
   downFirstMs: 500,
   downMostMs: 10_000,
   refusedMs: 10_000,

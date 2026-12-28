@@ -24,6 +24,8 @@ interface Machine {
   readonly id: string;
   address: ServerAddress;
   alive: boolean;
+  /** Whether it accepts connections and answers nothing on them, as a process that was stopped. */
+  silent: boolean;
   refuses: boolean;
   /** Whether its places are taken, whether it has no database for a call, and whether it names itself in what it tells. */
   full: boolean;
@@ -46,9 +48,11 @@ interface Opening {
   readonly route: Route;
   readonly call: GroupCall | null;
   readonly at: number;
+  /** When a client without watches finds its server silent, `null` for an opening that only ends. */
+  readonly silentAt: number | null;
 }
 
-const WELL = { alive: true, refuses: false, full: false, lacks: false, names: true, hears: true, group: 1 } as const;
+const WELL = { alive: true, silent: false, refuses: false, full: false, lacks: false, names: true, hears: true, group: 1 } as const;
 
 export class GroupWorld {
   readonly #random: () => number;
@@ -77,6 +81,8 @@ export class GroupWorld {
   #revision = 1;
   #lists = 0;
   #ports = 100;
+  /** Whether every server that answers does so at once. */
+  #calm = false;
   #instances = 0;
   #now = 0;
   steps = 0;
@@ -179,8 +185,18 @@ export class GroupWorld {
         this.#lastCheck.set(decision.server, this.#now);
         this.#watchesOpen.delete(decision.server);
         this.#open({ ...decision, through: false }, null);
+        if (!this.#watches) {
+          const beside = this.#rules.servers.filter(({ check }) => check !== null && check !== decision.check);
+          const young = beside.some((server) => this.#now - (this.#lastCheck.get(server) ?? 0) < GROUP_TIMERS.nextCheckMs);
+          this.#must(!young, 'a check began beside one that has run for less than a second');
+        }
         break;
       }
+      case 'closeCheck':
+        this.#must(!this.#watches && decision.server.check === null, `the check of ${decision.server.name} was closed and goes on`);
+        this.#must(this.#calls.size === 0, 'a check was closed while a call has no connection');
+        this.#openings = this.#openings.filter(({ route }) => route.check === null || route.server !== decision.server);
+        break;
       case 'forget':
         this.#watchesOpen.delete(decision.server);
         break;
@@ -204,13 +220,35 @@ export class GroupWorld {
   }
 
   #open(route: Route, call: GroupCall | null): void {
-    const slow = this.#random() < 0.1;
-    this.#openings.push({ route, call, at: this.#now + 1 + this.#below(slow ? 6_000 : 30) });
+    const slow = this.#random() < 0.1 && !this.#calm;
+    const silent = this.#reached(route.address)?.silent === true;
+    const at = this.#now + (silent ? 30_000 : 1 + this.#below(slow ? 6_000 : 30));
+    const asksFor = call !== null && !route.through && !this.#watches && !this.#rules.alone;
+    this.#openings.push({ route, call, at, silentAt: asksFor ? this.#now + GROUP_TIMERS.nextCheckMs : null });
+  }
+
+  /** A call's opening took as long as the next check waits: it goes on as its server's check, and the call looks elsewhere. */
+  #tookLong(late: Opening): void {
+    const { route, call, at } = late;
+    this.#openings = this.#openings.filter((other) => other !== late);
+    const waits = (): boolean => call?.given?.server === route.server && call.given.address === route.address;
+    if (call === null || !this.#calls.has(call) || !waits()) {
+      // The call has moved and gave it up.
+      return;
+    }
+    const check = this.#rules.silent(this.#now, route, new Error('answered nothing'), call);
+    if (check !== null) {
+      this.#lastCheck.set(route.server, this.#now - GROUP_TIMERS.nextCheckMs);
+      this.#openings.push({ route: { ...route, check }, call: null, at, silentAt: null });
+    }
+    this.#act();
+    this.#check();
+    this.#must(!waits(), `a call still waits for ${route.server.name}, which is silent`);
   }
 
   #opened({ route, call }: Opening): void {
     const machine = this.#reached(route.address);
-    if (machine === null) {
+    if (machine === null || machine.silent) {
       this.#rules.notOpened(this.#now, route, new Error('nothing answers'), call);
       return;
     }
@@ -248,7 +286,8 @@ export class GroupWorld {
     const until = this.#now + most;
     for (;;) {
       const opening = this.#openings.reduce<Opening | null>((a, b) => (a === null || b.at < a.at ? b : a), null);
-      const next = Math.min(opening?.at ?? Number.POSITIVE_INFINITY, this.#rules.due ?? Number.POSITIVE_INFINITY);
+      const silentAt = Math.min(...this.#openings.map((one) => one.silentAt ?? Number.POSITIVE_INFINITY));
+      const next = Math.min(opening?.at ?? Number.POSITIVE_INFINITY, silentAt, this.#rules.due ?? Number.POSITIVE_INFINITY);
       if (next > until) {
         break;
       }
@@ -257,6 +296,11 @@ export class GroupWorld {
       this.#rules.advance(this.#now);
       this.#act();
       this.#check();
+      for (const late of this.#openings.filter((one) => one.silentAt !== null && one.silentAt <= this.#now)) {
+        if (this.#openings.includes(late)) {
+          this.#tookLong(late);
+        }
+      }
       if (opening !== null && opening.at <= this.#now && this.#openings.includes(opening)) {
         this.#openings = this.#openings.filter((other) => other !== opening);
         this.#opened(opening);
@@ -284,7 +328,11 @@ export class GroupWorld {
     } else if (what < 0.62) {
       this.#push(machine);
     } else if (what < 0.67) {
-      this.#kill(machine);
+      if (!this.#watches && this.#random() < 0.5) {
+        machine.silent = !machine.silent;
+      } else {
+        this.#kill(machine);
+      }
     } else if (what < 0.74) {
       // A connection told of its start when it opened, so the client has heard of each start that it may hear of late.
       if (machine.told !== null && this.#heard.has(machine.told.instance)) {
@@ -437,6 +485,13 @@ export class GroupWorld {
     this.#pass(120_000);
     const writer = this.#machines[this.#writer];
     const gives = this.#given.map((address) => this.#reached(address)).some((machine) => machine !== null);
+    if (!this.#watches && gives && !this.#rules.alone && this.#rules.group === groupId(1) && writer !== undefined) {
+      // Epochs that start again are believed after two heartbeats, whatever is asked meanwhile.
+      if (this.#rules.epoch <= this.#epoch) {
+        this.#writesBeside(writer);
+      }
+      return;
+    }
     if (
       this.#rules.group !== groupId(1) ||
       this.#rules.alone ||
@@ -458,6 +513,33 @@ export class GroupWorld {
       this.#must(server?.state === 'Up', `at rest ${machine.id} works, and the client knows ${names}`);
     }
     this.#must(this.#calls.size === 0, 'at rest a call still waits');
+  }
+
+  /** Without watches, a server that is silent holds a write back for its second and no longer. */
+  #writesBeside(writer: Machine): void {
+    const others = this.#machines.filter((machine) => machine !== writer);
+    const silent = others.length > 0 && this.#random() < 0.6 ? this.#one(others) : null;
+    // One address of a server is asked at a time, so the writer is not to be one that is also asked where the silent one answers.
+    const reached = this.#rules.servers.map(({ addresses }) => addresses.map((address) => this.#reached(address)));
+    if (silent !== null) {
+      silent.silent = reached.some((by) => by.includes(writer)) && !reached.some((by) => by.includes(writer) && by.includes(silent));
+    }
+    this.#calm = true;
+    this.rested++;
+    const ask: CallAsk = { reads: null, stalenessMs: null, after: null, database: 'shop' };
+    const call = this.#rules.choose(this.#now, ask, [this.#random(), this.#random()]);
+    this.#calls.set(call, this.#now);
+    this.#act();
+    this.#check();
+    this.#pass(3_000);
+    const { answer } = call;
+    const states = this.#rules.servers.map(({ name, state, silent: is }) => `${name} ${state}${is ? ' and silent' : ''}`).join(', ');
+    const failure = answer !== null && typeof answer === 'object' && 'failure' in answer ? answer.failure.code : 'nothing';
+    this.#must(
+      !this.#calls.has(call) && failure === 'nothing',
+      `a write to ${writer.id} has ${failure} after 3 s beside ${silent?.id ?? 'none'} that is silent: ${states}`,
+    );
+    this.#calm = false;
   }
 
   /** What holds after every event, whatever it was. */
@@ -488,6 +570,10 @@ export class GroupWorld {
         this.#must(state !== 'Down' || check !== null || checkDue !== null, `${server.name} is Down for good`);
         this.#must(pingDue === null || state === 'Up', `${server.name} is ${state} and watched`);
       }
+    }
+    if (!this.#watches && this.#calls.size === 0) {
+      const running = rules.servers.filter(({ check }) => check !== null).map(({ name }) => name);
+      this.#must(running.length === 0, `${running.join(', ')} is checked, and no call needs it`);
     }
     for (const [call, began] of this.#calls) {
       this.#must(this.#now <= began + 2 * GROUP_TIMERS.selectMs, 'a call waits too long');

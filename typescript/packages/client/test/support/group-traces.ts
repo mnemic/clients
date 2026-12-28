@@ -217,6 +217,13 @@ export class TracePlayer {
       case 'ended':
         this.#rules.ended(now, server, error);
         return;
+      case 'silent': {
+        const goesOn = this.#rules.silent(now, route, error, call);
+        if (goesOn !== null) {
+          this.#checks.set(server, { server, address: route.address, check: goesOn, through: false });
+        }
+        return;
+      }
       case 'ping':
       case 'watchEnded':
         this.#rules.watchEnded(now, server, by === 'ping', error);
@@ -307,6 +314,7 @@ export class TracePlayer {
       states: each('states', (server) => server?.state ?? null),
       writable: rules.writable === null ? null : label(rules.writable),
       check: did('check'),
+      closeCheck: did('closeCheck'),
       ping: did('ping'),
       probe: did('probe'),
       close: did('closeIdle'),

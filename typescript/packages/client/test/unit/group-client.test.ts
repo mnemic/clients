@@ -1021,6 +1021,76 @@ describe('a client without background work', () => {
     expect(network.machine('b').open).toHaveLength(1);
   });
 
+  it('asks the next server beside one that accepts connections and never answers', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.machine('a').mood = 'silent';
+    network.writer = 'b';
+    const client = worker(network, { nextCheckMs: 50 });
+    await client.execute('DELETE FROM [T]');
+    // The check of the silent one ends with the call and says nothing of it.
+    expect(network.machine('a').open).toEqual([]);
+    expect(client.servers.find(({ host }) => host === 'a.test')).toMatchObject({ state: 'New', lastFailure: null });
+    await client.execute('DELETE FROM [T]');
+    expect(network.opened).toEqual(['a.test:5150', 'b.test:5150']);
+  });
+
+  it('leaves no connection to a silent server beside a single one', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.machine('a').mood = 'silent';
+    network.writer = 'b';
+    const defaults = { ...defaultsOf(network, { nextCheckMs: 50 }), watches: false };
+    const connection = await connectWith(`tcp://sa:${PASSWORD}@a.test,b.test/kit`, {}, defaults);
+    clients.push(connection);
+    expect(network.machine('a').open).toEqual([]);
+    expect(network.machine('b').open).toHaveLength(1);
+  });
+
+  it('takes the answer of a server that is only slow', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const { transport } = network;
+    const slow: TransportFactory = async (target) => {
+      if (target.host === 'a.test') {
+        await until(() => network.machine('b').engines.length > 0, 'the other was asked');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return transport(target);
+    };
+    const defaults = { ...defaultsOf(network, { nextCheckMs: 50 }), transport: slow, watches: false };
+    const client = createClientWith(`tcp://sa:${PASSWORD}@a.test,b.test/kit`, {}, defaults);
+    clients.push(client);
+    await client.execute('DELETE FROM [T]');
+    expect(sent(network)).toEqual(['a DELETE FROM [T]']);
+    expect(network.machine('a').engines).toHaveLength(1);
+  });
+
+  it('leaves a server whose new connection does not open, and closes that one once the call has another', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = worker(network, { nextCheckMs: 50 });
+    const lease = await client.acquire();
+    network.machine('a').mood = 'silent';
+    network.takeOver('b');
+    await client.execute('DELETE FROM [T]');
+    expect(sent(network)).toEqual(['b DELETE FROM [T]']);
+    expect(network.opened).toEqual(['a.test:5150', 'a.test:5150', 'b.test:5150']);
+    expect(network.machine('a').open).toHaveLength(1);
+    await lease.release();
+  });
+
+  it('leaves a server that answers no Ping on a connection at hand', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const defaults = { ...defaultsOf(network, { nextCheckMs: 50 }), watches: false };
+    const client = createClientWith(`tcp://sa:${PASSWORD}@a.test,b.test/kit`, { pool: { healthCheckBypassWindow: 0 } }, defaults);
+    clients.push(client);
+    await client.execute('DELETE FROM [Before]');
+    network.machine('a').mood = 'silent';
+    network.takeOver('b');
+    const began = performance.now();
+    await client.execute('DELETE FROM [After]');
+    expect(performance.now() - began).toBeLessThan(1_000);
+    expect(sent(network, 'After')).toEqual(['b DELETE FROM [After]']);
+    expect(network.machine('a').open).toEqual([]);
+  });
+
   it('is told of a database that nobody has', async () => {
     const network = new GroupNetwork('a', 'b');
     network.machine('a').mood = network.machine('b').mood = 'without kit';

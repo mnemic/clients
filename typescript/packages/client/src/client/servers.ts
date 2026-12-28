@@ -11,7 +11,7 @@ import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, TransportFactory } from '../transport/transport.ts';
 import { abortReason } from './abort.ts';
 import { openConnection, unref, type Connection, type ConnectionSettings } from './connection.ts';
-import { MnemicPoolExhaustedError, TIME_IS_OVER } from './server-pool.ts';
+import { MnemicPoolExhaustedError, TIME_IS_OVER, within } from './server-pool.ts';
 
 /** Where a call opens its connection; `through` when that server carries it on to the one that takes writes. */
 export interface Given {
@@ -226,7 +226,7 @@ export class Servers {
    * which may be another than the one asked for.
    */
   async open(given: Given, signal: AbortSignal | undefined): Promise<{ readonly connection: Connection; readonly server: GroupServer }> {
-    const connection = await openConnection(this.settingsAt(given), signal);
+    const connection = await this.#openForCall(given, signal);
     // From here on nothing waits, so no report is lost between the one of the Connect-Ok and the next.
     const route = { ...given, check: null };
     const server = this.rules.report(performance.now(), route, connection.serverReport);
@@ -240,6 +240,65 @@ export class Servers {
       this.#listen(connection, { ...route, server });
     }
     return { connection, server };
+  }
+
+  /**
+   * Opens a connection for a call. Without watches nothing else finds out that its server is silent, so an opening that has run for as
+   * long as the next check waits goes on as the server's check, and the call looks elsewhere beside it.
+   */
+  async #openForCall(given: Given, signal: AbortSignal | undefined): Promise<Connection> {
+    const settings = this.settingsAt(given);
+    if (given.through || this.silentAfter === Number.POSITIVE_INFINITY) {
+      return openConnection(settings, signal);
+    }
+    signal?.throwIfAborted();
+    const watch: Watch = { server: given.server, stop: new AbortController(), connection: null };
+    const giveUp = (): void => {
+      watch.stop.abort(signal?.reason);
+    };
+    signal?.addEventListener('abort', giveUp, { once: true });
+    try {
+      const opening = openConnection(settings, watch.stop.signal);
+      const opened = await within(opening, this.silentAfter);
+      if (opened !== 'timeout') {
+        return opened;
+      }
+      const late = this.#notInTime(given.address);
+      const call = [...this.#callers.keys()].find(({ answer }) => answer === given);
+      const check = call === undefined ? null : this.rules.silent(performance.now(), { ...given, check: null }, late, call);
+      if (check === null) {
+        // The call may have moved, which ends the opening.
+        this.carryOut();
+        return await opening;
+      }
+      // From here on the opening is the check's, and the call that moves does not end it.
+      signal?.removeEventListener('abort', giveUp);
+      this.#open.set(given.server, watch);
+      this.#run(this.#check(watch, { ...given, check }, opening));
+      this.carryOut();
+      throw late;
+    } finally {
+      signal?.removeEventListener('abort', giveUp);
+    }
+  }
+
+  /**
+   * How long a server may leave a call without an answer until it counts as silent: without end where its watch finds that out, and
+   * for a server alone, beside which there is none to ask.
+   */
+  get silentAfter(): number {
+    return this.#watches || this.rules.alone ? Number.POSITIVE_INFINITY : this.#timers.nextCheckMs;
+  }
+
+  /** A connection to the server that is open answered nothing for that long. */
+  silent(server: GroupServer): void {
+    const { address } = server;
+    this.rules.silent(performance.now(), { server, address, check: null, through: false }, this.#notInTime(address));
+    this.carryOut();
+  }
+
+  #notInTime(address: KnownAddress): MnemicConnectionError {
+    return new MnemicConnectionError(`${addressText(address)} answered nothing within ${this.#timers.nextCheckMs} ms.`, 'timeout');
   }
 
   /** Tells the rules every report that a connection calls run on brings from now on. */
@@ -422,6 +481,13 @@ export class Servers {
         this.#run(this.#check(watch, { server, address, check, through: false }));
         break;
       }
+      case 'closeCheck': {
+        const watch = this.#open.get(decision.server);
+        if (watch !== undefined) {
+          this.#end(watch);
+        }
+        break;
+      }
       case 'ping': {
         const watch = this.#open.get(decision.server);
         const connection = watch?.connection ?? null;
@@ -492,12 +558,16 @@ export class Servers {
 
   /**
    * Opens the connection of a check: the watch, or where there are none one of the kind the calls run on, which then serves the call that
-   * waits, so that it signs in once.
+   * waits, so that it signs in once. `begun` is one that a call began and that goes on as the check.
    */
-  async #openCheck(route: Route, signal: AbortSignal): Promise<{ readonly connection: Connection; readonly serves: boolean }> {
+  async #openCheck(
+    route: Route,
+    signal: AbortSignal,
+    begun: Promise<Connection> | undefined,
+  ): Promise<{ readonly connection: Connection; readonly serves: boolean }> {
     if (!this.#watches) {
       try {
-        return { connection: await openConnection(this.#checkSettings(route), signal), serves: true };
+        return { connection: await (begun ?? openConnection(this.#checkSettings(route), signal)), serves: true };
       } catch (error) {
         // A server that refuses what the calls ask, for now or for good, is there, and a connection that asks nothing of the kind shows it.
         const end = openingEnd(error);
@@ -510,11 +580,11 @@ export class Servers {
   }
 
   /** Runs a check, tells the rules what came of it, and stays with the watch it opened until that ends. */
-  async #check(watch: Watch, route: Route): Promise<void> {
+  async #check(watch: Watch, route: Route, begun?: Promise<Connection>): Promise<void> {
     let connection: Connection;
     let serves: boolean;
     try {
-      ({ connection, serves } = await this.#openCheck(route, watch.stop.signal));
+      ({ connection, serves } = await this.#openCheck(route, watch.stop.signal, begun));
     } catch (error) {
       if (!watch.stop.signal.aborted) {
         this.#open.delete(watch.server);
@@ -540,6 +610,11 @@ export class Servers {
     const server = this.rules.report(performance.now(), route, connection.serverReport);
     if (server !== null && serves) {
       this.#open.delete(watch.server);
+      // One that runs at another address of the same server is of no use now.
+      const other = this.#open.get(server);
+      if (other !== undefined) {
+        this.#end(other);
+      }
       this.#listen(connection, { ...route, server, check: null });
       this.#host.keep(server, connection);
       this.carryOut();

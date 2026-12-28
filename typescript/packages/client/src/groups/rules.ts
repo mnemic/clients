@@ -51,6 +51,8 @@ export interface Route {
 export type Decision =
   /** Opens the server's watch at the address, in place of any it has. */
   | { readonly do: 'check'; readonly server: GroupServer; readonly address: KnownAddress; readonly check: number }
+  /** Gives up the server's check, which runs still and which no call needs any more. */
+  | { readonly do: 'closeCheck'; readonly server: GroupServer }
   /** Sends a Ping on the server's watch. */
   | { readonly do: 'ping'; readonly server: GroupServer }
   /** Sends a Ping on every connection to the server that awaits an answer. */
@@ -208,9 +210,12 @@ export class GroupRules {
   /** When the next timer is due, `null` while none runs. The caller then calls `advance`. */
   get due(): number | null {
     const times: (number | null)[] = [this.#anotherEpochDue(), this.#listDue()];
-    const checks = this.#watches || (this.#someoneWaits() && !this.#servers.some((server) => server.check !== null));
     for (const server of this.#servers) {
-      times.push(server.pingDue, checks ? server.checkDue : null);
+      times.push(server.pingDue);
+    }
+    const from = this.#mayCheckFrom();
+    for (const { checkDue } of this.#toCheck()) {
+      times.push(checkDue === null ? null : Math.max(checkDue, from));
     }
     if (!this.alone) {
       for (const call of this.#calls) {
@@ -312,6 +317,7 @@ export class GroupRules {
       }
       server.check = null;
     }
+    server.silent = false;
     const answered = this.#answered(server, route.address, report, byCheck);
     this.#settle();
     return answered;
@@ -320,14 +326,14 @@ export class GroupRules {
   /** A statement was answered on a connection to the server. */
   answer(now: number, of: GroupServer): void {
     this.advance(now);
-    isNow(of).heard = now;
+    isNow(of).answers(now);
   }
 
   /** A watch measured a round trip. */
   pong(now: number, of: GroupServer, roundTripMs: number): void {
     this.advance(now);
     const server = isNow(of);
-    server.heard = now;
+    server.answers(now);
     server.roundTripMs = server.roundTripMs === null ? roundTripMs : server.roundTripMs * 0.8 + roundTripMs * 0.2;
     this.#settle();
   }
@@ -347,6 +353,7 @@ export class GroupRules {
         this.#suspect(server, error);
       }
     } else if (this.#checked(server, route)) {
+      this.#endUnanswered(server);
       this.#notReached(server, route.address, error);
     }
     this.#settle();
@@ -374,6 +381,31 @@ export class GroupRules {
   }
 
   /**
+   * Without watches, a server kept a call waiting for as long as the next check waits: the connection opened for `call` is not open yet,
+   * or, without a call, an idle one answered no Ping. The server may only be slow, so an opening goes on as the server's check, whose
+   * number is returned, `null` when nobody needs the opening any more.
+   */
+  silent(now: number, route: Route, error: unknown, call: GroupCall | null = null): number | null {
+    this.advance(now);
+    const server = isNow(route.server);
+    if (this.#watches || this.#closed || this.alone || server.gone || server.state !== 'Up') {
+      return null;
+    }
+    server.silent = true;
+    const goesOn = call !== null && server.check === null;
+    if (goesOn) {
+      server.check = ++this.#checks;
+      server.checkBegan = this.#now - this.#timers.nextCheckMs;
+      server.checkedAt = route.address;
+      server.checkDue = null;
+    }
+    const { check } = server;
+    this.#suspect(server, error);
+    this.#settle();
+    return goesOn ? check : null;
+  }
+
+  /**
    * The server refused what the `Connect` for `call` asks, such as a database it does not have, for good and not for its user. That says
    * nothing of the server. The one that takes writes has the last word, while one that only reads may not have yet what was made a moment
    * ago.
@@ -383,7 +415,7 @@ export class GroupRules {
     const server = isNow(route.server);
     const failure: OpeningFailure = { code: 'connectRefused', error };
     if (!this.#endedAlone(call, failure) && !this.#didNotCarry(call, route, server)) {
-      server.heard = this.#now;
+      server.answers(this.#now);
       this.#failedOn(call, server);
       this.#refusedFor(call, server, failure);
       call.declinedBy.add(server);
@@ -402,7 +434,7 @@ export class GroupRules {
       const failure: OpeningFailure = { code: 'connectBusy', error };
       if (!this.#endedAlone(call, failure) && !this.#didNotCarry(call, route, server)) {
         const { pauseFirstMs, pauseMostMs } = this.#timers;
-        server.heard = this.#now;
+        server.answers(this.#now);
         call.opening = { error };
         call.busy = failure;
         call.pauseStep = call.pauseStep === 0 ? pauseFirstMs : Math.min(call.pauseStep * 2, pauseMostMs);
@@ -410,9 +442,9 @@ export class GroupRules {
         this.#failedOn(call, server);
       }
     } else if (this.#checked(server, route)) {
+      server.answers(this.#now);
       if (server.state === 'Up') {
         server.check = null;
-        server.heard = this.#now;
         this.#checkLater(server, server.step > 0);
       } else {
         this.#notReached(server, route.address, error);
@@ -797,7 +829,7 @@ export class GroupRules {
       this.#ofAnother.delete(address.key);
     }
     this.#turnFrom(server, address);
-    server.heard = this.#now;
+    server.answers(this.#now);
     if (!byCheck && server.state === 'Refused' && server.failure?.refusal === refusal) {
       // Said again on another connection, it puts off no check.
       return;
@@ -854,28 +886,78 @@ export class GroupRules {
     server.pingDue = this.#now + this.#timers.heartbeatMs;
   }
 
-  /** Begins every check that is due; without watches, one at a time and only while a call waits, the server named first. */
+  /**
+   * The servers whose check is to begin once its time has come: with watches all. Without, all while a call waits, and only the one
+   * named as taking writes while another carries a call on, which could go there directly.
+   */
+  #toCheck(): GroupServer[] {
+    const idle = this.#servers.filter(({ check, checkDue }) => check === null && checkDue !== null);
+    if (this.#watches || this.#someoneWaits()) {
+      return idle;
+    }
+    const carried = [...this.#calls].some(({ given }) => given?.through === true);
+    const named = carried ? this.#namedWritable() : null;
+    return idle.filter((server) => server === named);
+  }
+
+  /** From when on a check may begin: at any time with watches, and without once each check that runs has had its time alone. */
+  #mayCheckFrom(): number {
+    const running = this.#watches ? [] : this.#servers.filter(({ check }) => check !== null);
+    return Math.max(Number.NEGATIVE_INFINITY, ...running.map(({ checkBegan }) => checkBegan + this.#timers.nextCheckMs));
+  }
+
+  /**
+   * Begins every check that is due. Without watches it is one, the silent servers last and before them the one named first, and those
+   * that run end with the last call that has no connection.
+   */
   #check(): void {
-    if (this.#watches) {
-      for (const server of this.#servers.filter(({ checkDue }) => checkDue !== null && checkDue <= this.#now)) {
-        this.#begin(server);
+    if (!this.#watches && this.#calls.size === 0) {
+      this.#closeChecks();
+      return;
+    }
+    if (this.#mayCheckFrom() > this.#now) {
+      return;
+    }
+    const due = this.#toCheck().filter(({ checkDue }) => checkDue !== null && checkDue <= this.#now);
+    if (!this.#watches) {
+      const named = this.#namedWritable();
+      const place = (server: GroupServer): number => (server.silent ? 2 : 0) + (server === named ? 0 : 1);
+      due.sort((a, b) => place(a) - place(b) || a.order - b.order).splice(1);
+    }
+    for (const server of due) {
+      this.#begin(server);
+    }
+  }
+
+  /** Without watches: no call needs a server any more, so nothing runs on. A check closed here says nothing of its server. */
+  #closeChecks(): void {
+    for (const server of this.#servers) {
+      if (server.check !== null) {
+        this.#decisions.push({ do: 'closeCheck', server });
+        this.#endUnanswered(server);
+        server.check = null;
+        if (server.state !== 'Up') {
+          this.#checkSoon(server);
+        }
       }
-      return;
     }
-    if (!this.#someoneWaits() || this.#servers.some(({ check }) => check !== null)) {
-      return;
-    }
-    const due = this.#servers.filter(({ checkDue }) => checkDue !== null && checkDue <= this.#now);
-    const named = this.#namedWritable();
-    const next = named !== null && due.includes(named) ? named : due.sort((a, b) => a.order - b.order)[0];
-    if (next !== undefined) {
-      this.#begin(next);
+  }
+
+  /**
+   * The check of a server ends without an answer. Without watches, one that had its time alone leaves the server silent, and the next
+   * asks it at another of its addresses, where it has one.
+   */
+  #endUnanswered(server: GroupServer): void {
+    if (!this.#watches && server.checkedAt !== null && this.#now - server.checkBegan >= this.#timers.nextCheckMs) {
+      server.silent = true;
+      this.#turnFrom(server, server.checkedAt);
     }
   }
 
   #begin(server: GroupServer): void {
     server.check = ++this.#checks;
     server.checkBegan = this.#now;
+    server.checkedAt = server.address;
     server.checkDue = null;
     server.pingDue = null;
     this.#decisions.push({ do: 'check', server, address: server.address, check: server.check });

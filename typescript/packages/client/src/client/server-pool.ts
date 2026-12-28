@@ -106,6 +106,10 @@ export interface ServerPoolHost {
   keeps(): boolean;
   /** How many connections are in use now. */
   inUse(connections: number): void;
+  /** How long the server may leave a connection without an answer until it counts as silent, without end where nobody is to be told. */
+  silentAfter(): number;
+  /** The server answered nothing for that long. */
+  silent(): void;
 }
 
 interface Idle {
@@ -137,7 +141,8 @@ interface Waiter {
   onAbort: (() => void) | null;
 }
 
-function within<T>(promise: Promise<T>, milliseconds: number): Promise<T | 'timeout'> {
+/** What the promise settles with, or `'timeout'` once the time is over. */
+export function within<T>(promise: Promise<T>, milliseconds: number): Promise<T | 'timeout'> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<'timeout'>((resolve) => {
     timer = unref(
@@ -252,7 +257,7 @@ export class ServerPool {
       first = false;
       handed ??= await this.#wait(opening, signal);
       const { connection } = handed;
-      if (handed.fresh || (await this.#healthy(connection))) {
+      if (handed.fresh || (await this.#healthy(connection, opening.through))) {
         return connection;
       }
       this.#unlease(connection);
@@ -319,7 +324,7 @@ export class ServerPool {
     }
   }
 
-  async #healthy(connection: Connection): Promise<boolean> {
+  async #healthy(connection: Connection, through: boolean): Promise<boolean> {
     if (!connection.reusable) {
       return false;
     }
@@ -328,10 +333,23 @@ export class ServerPool {
       return true;
     }
     try {
-      return (await within(connection.ping(), this.#options.healthCheckTimeout)) !== 'timeout';
+      return await this.#answered(connection.ping(), this.#options.healthCheckTimeout, through);
     } catch {
       return false;
     }
+  }
+
+  /** Whether an answer comes in time. One that a silent server owes is waited for no longer than it takes to call the server so. */
+  async #answered(answer: Promise<unknown>, most: number, through: boolean): Promise<boolean> {
+    // Over a connection that is carried on two servers have to answer, so it tells of neither.
+    const silentAfter = through ? Number.POSITIVE_INFINITY : this.#host.silentAfter();
+    if ((await within(answer, Math.min(most, silentAfter))) !== 'timeout') {
+      return true;
+    }
+    if (silentAfter <= most) {
+      this.#host.silent();
+    }
+    return false;
   }
 
   #wait(opening: Opening, signal: AbortSignal | undefined): Promise<Handed> {
@@ -420,7 +438,7 @@ export class ServerPool {
       let keep = keeps();
       if (keep && connection.holdsSessionState) {
         try {
-          keep = (await within(connection.reset(), this.#options.resetTimeout)) !== 'timeout';
+          keep = await this.#answered(connection.reset(), this.#options.resetTimeout, use.through);
         } catch {
           keep = false;
         }

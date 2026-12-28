@@ -57,6 +57,8 @@ export class GroupServer {
   /** The number of the check that runs, `null` while none does. */
   check: number | null = null;
   checkBegan: number = Number.NEGATIVE_INFINITY;
+  /** Where that check, or the last one, asks it. */
+  checkedAt: KnownAddress | null = null;
   checkDue: number | null = null;
   /** What the wait before the check after the next failure is, before the draw. */
   step = 0;
@@ -67,6 +69,8 @@ export class GroupServer {
   failure: ServerFailure | null = null;
   /** When it last answered anything, by which a client without watches doubts what it knows. */
   heard: number = Number.NEGATIVE_INFINITY;
+  /** Without watches: whether it kept a check or a call waiting for longer than the next check waits, and answered nothing since. */
+  silent = false;
   /** Whether the pool may hold idle connections to it, and connections to it that carry calls on to another. */
   pooled = false;
   carries = false;
@@ -88,6 +92,12 @@ export class GroupServer {
   /** Whether it says itself, and is believed, that it takes writes in `epoch`. */
   claims(epoch: bigint): boolean {
     return this.state === 'Up' && this.report?.takesWrites === true && this.report.epoch === epoch;
+  }
+
+  /** It answered something at `now`. */
+  answers(now: number): void {
+    this.heard = now;
+    this.silent = false;
   }
 
   at(key: string): KnownAddress | undefined {

@@ -47,7 +47,8 @@ interface SettledRow {
 }
 
 const kit = readKit('group-rules.json') as {
-  timers: GroupTimers;
+  timers: Omit<GroupTimers, 'nextCheckMs'>;
+  timersWithoutWatches: Pick<GroupTimers, 'nextCheckMs'>;
   positions: PositionVector[];
   traces: Trace[];
   sentAgain: SentAgainRow[];
@@ -96,7 +97,7 @@ function isIn(
 
 describe('group-rules.json', () => {
   it('holds the times the client works by', () => {
-    expect(GROUP_TIMERS).toEqual(kit.timers);
+    expect(GROUP_TIMERS).toEqual({ ...kit.timers, ...kit.timersWithoutWatches });
   });
 
   it('holds traces with watches and without', () => {
@@ -104,7 +105,7 @@ describe('group-rules.json', () => {
   });
 
   it.each(kit.traces)('plays: $name', (trace) => {
-    new TracePlayer(trace, kit.timers).play();
+    new TracePlayer(trace, { ...kit.timers, ...kit.timersWithoutWatches }).play();
   });
 
   it('is followed for every combination of work and end', () => {

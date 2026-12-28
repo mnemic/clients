@@ -86,6 +86,22 @@ const scenarios = {
     }
   },
 
+  /** Two calls to the servers that `url` names, and how long each took. */
+  async severalServers(env, url) {
+    const client = createClient(url);
+    try {
+      const took = [];
+      for (let i = 0; i < 2; i++) {
+        const began = Date.now();
+        await client.execute('WORK');
+        took.push(Date.now() - began);
+      }
+      return { took };
+    } finally {
+      await client.close();
+    }
+  },
+
   async fingerprint(env) {
     try {
       await connect(withDatabase(env.MNEMIC_TEST_TLS_URL, ''), { tls: { fingerprint: '00'.repeat(32) } });
@@ -116,13 +132,14 @@ const scenarios = {
 
 export default {
   async fetch(request, env) {
-    const name = new URL(request.url).pathname.slice(1);
+    const { pathname, searchParams } = new URL(request.url);
+    const name = pathname.slice(1);
     const scenario = scenarios[name];
     if (scenario === undefined) {
       return new Response(`No scenario ${name}.`, { status: 404 });
     }
     try {
-      return json({ ok: true, value: await scenario(env) });
+      return json({ ok: true, value: await scenario(env, searchParams.get('url')) });
     } catch (error) {
       return json({ ok: false, name: error?.name, message: String(error?.message ?? error), stack: String(error?.stack ?? '') });
     }

@@ -273,6 +273,10 @@ export class Client implements AsyncDisposable {
         inUse: (connections) => {
           rules.inUse(server, connections);
         },
+        silentAfter: () => this.#servers.silentAfter,
+        silent: () => {
+          this.#servers.silent(server);
+        },
       });
       this.#pools.set(server, pool);
       if (server.gone || this.#closing !== null) {

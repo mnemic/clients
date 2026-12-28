@@ -27,6 +27,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** A pool, a lease and a single connection with several servers, where the kit's scenarios do not look. */
 @Timeout(60)
@@ -283,14 +285,19 @@ class SeveralServersTest {
 
     // What the application sees
 
-    @Test
-    void theApplicationIsToldOfTheServersOneViewAfterAnother() throws Exception {
+    /** What a listener throws is its own matter: the next view comes all the same. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theApplicationIsToldOfTheServersOneViewAfterAnother(boolean error) throws Exception {
         List<List<PoolServer>> views = new CopyOnWriteArrayList<>();
         List<Thread> threads = new CopyOnWriteArrayList<>();
         try (ScriptedServer.Scenario servers = two("{}", "{}");
                 ConnectionPool pool = pool(servers, URL, options(10_000, 3_000).onServersChanged(view -> {
                     views.add(view);
                     threads.add(Thread.currentThread());
+                    if (error) {
+                        throw new AssertionError("a listener that fails");
+                    }
                     throw new IllegalStateException("a listener that fails");
                 }))) {
             pool.execute("WORK");

@@ -27,6 +27,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -40,6 +42,28 @@ class GroupScenariosTest {
     private static final long GRACE_MS = 1_000;
 
     private static final Map<String, Object> FILE = Kit.load("groups.json");
+
+    /**
+     * Another process that holds this one for as many seconds as a line tells it. It runs before the first scenario, since to
+     * start it can take longer than the 200 ms by which the kit's pause comes before the end of the time for a Pong.
+     */
+    private static Process holder;
+
+    @BeforeAll
+    static void startHolder() throws IOException {
+        holder = new ProcessBuilder(
+                        "/bin/sh",
+                        "-c",
+                        "echo ready; while read -r time; do kill -STOP $0; sleep $time; kill -CONT $0; echo held; done",
+                        Long.toString(ProcessHandle.current().pid()))
+                .start();
+        assertEquals("ready", holder.inputReader().readLine());
+    }
+
+    @AfterAll
+    static void endHolder() {
+        holder.destroy();
+    }
 
     /** How a caller gives up. */
     private enum GivesUp {
@@ -167,21 +191,14 @@ class GroupScenariosTest {
         differences.addAll(found);
     }
 
-    /** Holds this whole process, the scripted servers too, which another process ends. */
+    /** Holds this whole process, the scripted servers too, until {@link #holder} lets it go on. */
     private static void standStill(int millis) {
         try {
-            new ProcessBuilder(
-                            "/bin/sh",
-                            "-c",
-                            "kill -STOP $0; sleep $1; kill -CONT $0",
-                            Long.toString(ProcessHandle.current().pid()),
-                            BigDecimal.valueOf(millis, 3).toPlainString())
-                    .start()
-                    .waitFor();
+            holder.outputWriter().write(BigDecimal.valueOf(millis, 3).toPlainString() + '\n');
+            holder.outputWriter().flush();
+            assertEquals("held", holder.inputReader().readLine());
         } catch (IOException none) {
             throw new UncheckedIOException(none);
-        } catch (InterruptedException interruption) {
-            Thread.currentThread().interrupt();
         }
     }
 

@@ -1606,8 +1606,10 @@ final class ServerConnections {
             }
             try {
                 listener.accept(next);
-            } catch (RuntimeException dropped) {
-                // What a listener throws ends neither the thread that calls it nor the pool.
+            } catch (Throwable dropped) {
+                // Whatever a listener throws, an error or what Kotlin throws unchecked too, ends neither the thread
+                // that
+                // calls it nor the views that follow.
             }
         }
     }

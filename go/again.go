@@ -502,9 +502,10 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 			none, found := err.(*NoServerError)
 			switch {
 			case err == errLast:
-				err = last
+				// Its attempt was the operation.
+				return last
 			case found && refusal != nil:
-				err = refusal
+				return refusal
 			case found:
 				none.NothingSent, none.Cause = !written, last
 			}
@@ -530,7 +531,8 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 		if next == group.Return {
 			return nil
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && errors.As(err, new(*CanceledError)) {
+			// The caller gave up on the attempt itself, and this says what became of it, whatever was answered.
 			return err
 		}
 		var pause time.Duration
@@ -544,9 +546,10 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 			refusal = err
 		}
 		// After a conflict no server is better than another. After anything else the pause is for the servers the work
-		// failed on, and the next call waits for it, or for another server that fits.
-		if next == group.Again && f.sleep(ctx, pause) != nil {
-			return err
+		// failed on, and the next call waits for it, or for another server that fits. A caller that gives up from here on is
+		// told so as the next call asks for a server.
+		if next == group.Again {
+			_ = f.sleep(ctx, pause)
 		}
 		last = err
 		before := c

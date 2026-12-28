@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -871,7 +870,7 @@ func (c *Conn) trackStatement(id uint32, mql string, discard bool) *request {
 	r.mql, r.followed = mql, c.followed.Load()
 	if c.core.SessionState()&insideTransaction != 0 {
 		r.inside = c.ending == nil || c.reqs[c.ending.id] != c.ending
-		if word := leadingWord(mql); strings.EqualFold(word, "COMMIT") || strings.EqualFold(word, "ROLLBACK") {
+		if endsTransaction(mql) {
 			c.ending = r
 		}
 	}

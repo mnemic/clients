@@ -501,6 +501,12 @@ func begun(tried group.Attempt) group.Attempt {
 	return tried
 }
 
+// endsTransaction reports whether a statement ends the transaction it runs in, by its first word.
+func endsTransaction(mql string) bool {
+	word := leadingWord(mql)
+	return strings.EqualFold(word, "COMMIT") || strings.EqualFold(word, "ROLLBACK")
+}
+
 // triedByWork is how an attempt ended that failed with an error of the work's own; ended says that this reports the end
 // of the connection.
 func triedByWork(err error, ended bool) group.Attempt {
@@ -720,7 +726,8 @@ func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, op
 			return nil
 		}
 		curable := !failure.final && failure.committedNothing && (failure.retryable || failure.sessionEnded)
-		if !curable || ctx.Err() != nil || number >= policy.MaxAttempts || (lease != nil && lease.isReleased()) {
+		if !curable || number >= policy.MaxAttempts || (lease != nil && lease.isReleased()) ||
+			ctx.Err() != nil && errors.As(failure.err, new(*CanceledError)) {
 			return failure.err
 		}
 		elsewhere := failure.sessionEnded || c.ended()
@@ -732,8 +739,11 @@ func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, op
 			release()
 			release = func() {}
 		}
-		if err := policy.backoff(ctx, number); err != nil {
-			return failure.err
+		if policy.backoff(ctx, number) != nil {
+			// The caller gave up between two attempts, which is what ended them, and not the failure before.
+			err := notSent(ctx)
+			cfg.failedOperation(ctx, cfg.beginOperation(opts.Isolation), err)
+			return err
 		}
 		if elsewhere {
 			if c, release, err = open(); err != nil {
@@ -830,7 +840,12 @@ func (c *Conn) runBatch(ctx context.Context, statements []BatchStatement, opts B
 		}
 		compiled[i] = req
 	}
-	return end(c.batch(ctx, begin, compiled, lease))
+	results, tried, err := c.batch(ctx, begin, compiled, lease)
+	if tried.End != group.NotWritten && slices.ContainsFunc(statements, func(st BatchStatement) bool { return endsTransaction(st.MQL) }) {
+		// What it saved by a COMMIT of its own, or behind a ROLLBACK, is not undone with the rest, so nothing runs again.
+		tried = attemptOf(nil, nil)
+	}
+	return end(results, tried, err)
 }
 
 // batchOperation is a batch's operation for telemetry.
@@ -858,7 +873,11 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	}
 	opened, beginning, err := c.untraced(ctx, begin, lease)
 	if err != nil {
-		return nil, attemptOf(beginning, err), &BatchError{Index: -1, Err: err}
+		tried := attemptOf(beginning, err)
+		if beginning.wasSent() {
+			tried = begun(tried)
+		}
+		return nil, tried, &BatchError{Index: -1, Err: err}
 	}
 	// Every statement is queued at once: the core writes each as the pending window has room.
 	requests := make([]*request, 0, len(statements))

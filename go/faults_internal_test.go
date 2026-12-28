@@ -577,7 +577,8 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 	for name, c := range map[string]struct {
 		send     func(ctx context.Context, pool *Pool, big []byte) error
 		received []string
-		// takeover has another server take over the writes as the statement leaves, which then has the short time.
+		// takeover has another server take over the writes as the statement leaves, which then has the short time. The
+		// server before it goes on telling of itself, which takes no time from the bytes that still wait.
 		takeover bool
 	}{
 		"a statement": {send: func(ctx context.Context, pool *Pool, big []byte) error {
@@ -610,6 +611,11 @@ func TestAStatementThatTakesLongToSendLosesNoConnection(t *testing.T) {
 			if c.takeover {
 				soon(t, "the watch of b", func() bool { return pool.Servers()[1].State == ServerUp })
 				defer time.AfterFunc(500*time.Millisecond, func() { p.change(map[string]*groupTells{"b": {Epoch: 8, Flags: []string{"writes", "reads"}}}) }).Stop()
+				for i := range 4 {
+					defer time.AfterFunc(time.Duration(1000+300*i)*time.Millisecond, func() {
+						p.change(map[string]*groupTells{"a": {Epoch: 8, Flags: []string{"reads"}, Writable: "b"}})
+					}).Stop()
+				}
 			}
 			if err := c.send(ctx, pool, make([]byte, 5<<19)); err != nil {
 				t.Errorf("after %v: %v", time.Since(began), err)

@@ -331,8 +331,9 @@ func (p *Pool) Query(ctx context.Context, mql string, args ...any) (*Rows, error
 // Where the pool follows a server group, each attempt chooses the server that takes writes anew, and a COMMIT whose
 // answer was lost is settled (server-groups.md#a-lost-commit): the server says whether it committed, so RunTx returns
 // nil when it did and runs work again when it did not. The attempts of opts.Retry are then for conflicts and a lack of
-// resources; an attempt that a change of its server ended has SelectTimeout in their place. It fails with a *TxOutcomeUnknownError when nothing says so within
-// SettleTimeout, and when ctx ends first.
+// resources; an attempt that a change of its server ended has SelectTimeout in their place. It fails with a
+// *TxOutcomeUnknownError when nothing says so within SettleTimeout, and when ctx ends first. When ctx ends between two
+// attempts, it returns a *CanceledError and not the failure of the one before.
 func (p *Pool) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) error) error {
 	if _, err := beginText(opts.Isolation); err != nil {
 		return p.cfg.refuse(ctx, p.cfg.beginOperation(opts.Isolation), err)
@@ -343,7 +344,9 @@ func (p *Pool) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) erro
 // Batch runs statements as one atomic batch on a leased connection; see Conn.Batch. An empty batch leases no
 // connection (conventions.md#batches): it returns its empty result at once, also on a pool the application closed or
 // one whose every connection is leased, and is measured as a batch of size 0 that succeeded. Where the pool follows a
-// server group, a batch that certainly had no effect is sent again as Exec sends a statement again.
+// server group, a batch that certainly had no effect is sent again as Exec sends a statement again. One with a COMMIT or a
+// ROLLBACK among its statements may have saved something before it failed, so it is sent again only when nothing of it was
+// written.
 func (p *Pool) Batch(ctx context.Context, statements []BatchStatement, opts BatchOptions) ([]Result, error) {
 	if _, err := beginText(opts.Isolation); err != nil {
 		return nil, p.cfg.refuse(ctx, p.cfg.batchOperation(statements), err)

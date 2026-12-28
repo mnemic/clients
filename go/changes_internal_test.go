@@ -167,8 +167,233 @@ func TestAPauseFollowsAConflict(t *testing.T) {
 		}
 		return &Error{Class: ClassConflict, Code: "WRITE_CONFLICT"}
 	})
-	if !errors.Is(err, ClassConflict) || runs != 1 {
+	if !errors.As(err, new(*CanceledError)) || runs != 1 {
 		t.Errorf("RunTx returned %v after %d runs", err, runs)
+	}
+}
+
+// ends is telemetry that says how each operation ended, at the instant it did.
+type ends func(op Operation, err error)
+
+func (e ends) StartOperation(_ context.Context, op Operation) func(error) {
+	return func(err error) { e(op, err) }
+}
+
+func (ends) Pool(PoolInfo, func() PoolStats) PoolTelemetry { return nil }
+
+// A caller that gives up between two attempts, in whichever instant, is told so, and not of the failure before it. What it
+// gave up on may have an outcome that says more: that of a COMMIT in doubt, or of the statement that was cancelled.
+func TestACallerThatGivesUpBetweenTwoAttempts(t *testing.T) {
+	statement := func(ctx context.Context, pool *Pool) error { _, err := pool.Exec(ctx, "WORK"); return err }
+	function := func(ctx context.Context, pool *Pool) error {
+		return pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error { _, err := tx.Exec(ctx, "WORK"); return err })
+	}
+	for name, c := range map[string]struct {
+		answers string
+		call    func(ctx context.Context, pool *Pool) error
+		at      string
+		unknown bool
+	}{
+		"a statement": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, statement, "WORK", false},
+		"a query": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, func(ctx context.Context, pool *Pool) error {
+			_, err := pool.Query(ctx, "WORK")
+			return err
+		}, "WORK", false},
+		"a batch": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, func(ctx context.Context, pool *Pool) error {
+			_, err := pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{})
+			return err
+		}, "WORK", false},
+		"a function":                    {`"WORK": ["Transient/BUSY, nothing in doubt"]`, function, "WORK", false},
+		"a function after a conflict":   {`"WORK": ["Conflict/WRITE_CONFLICT, in the transaction"]`, function, "WORK", false},
+		"a function's COMMIT in doubt":  {`"COMMIT": ["Transient/BUSY, in doubt"]`, function, "COMMIT", true},
+		"a function's COMMIT not taken": {`"COMMIT": ["Transient/BUSY, nothing in doubt"]`, function, "COMMIT", false},
+	} {
+		for _, alone := range []bool{false, true} {
+			if alone && (!strings.HasPrefix(name, "a function") || !strings.Contains(c.answers, "nothing in doubt")) {
+				// A server that is alone gets a statement once, and the kit has no such answer for it that says less.
+				continue
+			}
+			t.Run(fmt.Sprint(name, "&alone=", alone), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				server := `"a": {` + takesWrites + `, "answers": {` + c.answers + `}}`
+				if alone {
+					server = `"a": {"answers": {` + strings.ReplaceAll(c.answers, ", nothing in doubt", "") + `}}`
+				}
+				p, pool := following(t, "{a}/shop", server, func(cfg *PoolConfig) {
+					cfg.Telemetry = ends(func(op Operation, _ error) {
+						if op.Name == c.at {
+							cancel()
+						}
+					})
+				})
+				err := c.call(ctx, pool)
+				if ctx.Err() == nil {
+					t.Fatal("the caller gave up at no operation")
+				}
+				canceled, unknown := new(CanceledError), new(TxOutcomeUnknownError)
+				switch {
+				case c.unknown && !errors.As(err, &unknown):
+					t.Errorf("the call ended with %v, and its COMMIT is in doubt", err)
+				case !c.unknown && (!errors.As(err, &canceled) || canceled.Outcome != OutcomeNotSent || !errors.Is(err, context.Canceled)):
+					t.Errorf("the call ended with %v", err)
+				}
+				n := 0
+				for _, word := range p.servers["a"].words() {
+					if word == "WORK" {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("the server received WORK %d times", n)
+				}
+			})
+		}
+	}
+}
+
+// A statement its caller cancelled keeps the outcome it was answered with, also when the class of the answer would have it
+// sent again.
+func TestACancelledStatementKeepsItsAnswer(t *testing.T) {
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": [{"waitMs": 300}, "Transient/STATEMENT_DRAINED, nothing in doubt"]}}`, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		for len(p.servers["a"].words()) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+	}()
+	_, err := pool.Exec(ctx, "WORK")
+	canceled := new(CanceledError)
+	if !errors.As(err, &canceled) || canceled.Server == nil || canceled.Server.Code != "STATEMENT_DRAINED" {
+		t.Errorf("the call ended with %v", err)
+	}
+}
+
+// A batch with a COMMIT or a ROLLBACK of its own may have saved something before what stopped it: up to that COMMIT, or a
+// statement behind that ROLLBACK, which is a transaction of its own. It is sent again only when nothing of it was written.
+func TestABatchThatEndsItsTransactionItselfIsNotDoubled(t *testing.T) {
+	const busy, lost = `"Transient/BUSY, nothing in doubt"`, `"(close)"`
+	committing := []string{"WORK", "COMMIT", "BEGIN TRANSACTION", "MORE"}
+	for name, c := range map[string]struct {
+		batch   []string
+		answers string
+		// received is what the server gets of it once, and at the statement that stopped it, or -2 for an unknown outcome.
+		received []string
+		at       int
+	}{
+		"lost behind its COMMIT":    {committing, `"MORE": [` + lost + `]`, []string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE"}, 3},
+		"refused behind its COMMIT": {committing, `"MORE": [` + busy + `]`, []string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE"}, 3},
+		"lost at its COMMIT":        {committing, `"COMMIT": [` + lost + `]`, nil, 1},
+		"refused at its COMMIT":     {committing, `"COMMIT": [` + busy + `]`, nil, 1},
+		"lost at the last COMMIT": {committing, `"COMMIT": [["done, no transaction"], [` + lost + `]]`,
+			[]string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE", "COMMIT"}, -2},
+		"refused at the last COMMIT": {committing, `"COMMIT": [["done, no transaction"], [` + busy + `]]`,
+			[]string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE", "COMMIT"}, 4},
+		"lost at the BEGIN":           {committing, `"BEGIN": [` + lost + `]`, []string{"BEGIN"}, -1},
+		"lost behind its ROLLBACK":    {[]string{"ROLLBACK", "WORK", "MORE"}, `"MORE": [` + lost + `]`, []string{"BEGIN", "WORK", "MORE"}, 2},
+		"refused behind its ROLLBACK": {[]string{"ROLLBACK", "WORK", "MORE"}, `"MORE": [` + busy + `]`, []string{"BEGIN", "WORK", "MORE"}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(c.answers, "MORE") {
+				c.answers += `, "MORE": ["done, in the transaction"]`
+			}
+			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, func(cfg *PoolConfig) {
+				cfg.SelectTimeout = time.Second
+			})
+			batch := make([]BatchStatement, len(c.batch))
+			for i, mql := range c.batch {
+				batch[i].MQL = mql
+			}
+			_, err := pool.Batch(t.Context(), batch, BatchOptions{})
+			stopped, unknown := new(BatchError), new(TxOutcomeUnknownError)
+			switch {
+			case c.at == -2 && !errors.As(err, &unknown), c.at != -2 && (!errors.As(err, &stopped) || stopped.Index != c.at):
+				t.Errorf("the batch ended with %v", err)
+			}
+			got := p.servers["a"].words()
+			begins := 0
+			for i, word := range got {
+				if word == "BEGIN" && (i == 0 || got[i-1] != "COMMIT") {
+					begins++
+				}
+			}
+			// What is behind the statement that stopped it may arrive too, since a batch does not wait for each answer.
+			if begins != 1 || c.received != nil && !slices.Equal(got, c.received) {
+				t.Errorf("the server received %v, want %v", got, c.received)
+			}
+		})
+	}
+	for mql, ends := range map[string]bool{
+		"COMMIT": true, " \n/* saved */ -- here\ncommit": true, "RollBack": true, "/* COMMIT */ WORK": false, "COMMITTED": false, "": false,
+	} {
+		if endsTransaction(mql) != ends {
+			t.Errorf("%q ends a transaction: %v", mql, !ends)
+		}
+	}
+}
+
+// A batch that ends its transaction itself, handed to a connection that had ended, counts as not written, and so goes to
+// another.
+func TestABatchOfWhichNothingWasWrittenIsSentAgain(t *testing.T) {
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)
+	lease, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	p.servers["a"].hangUp()
+	soon(t, "the end of the connection", lease.c.ended)
+	_, tried, err := lease.c.runBatch(t.Context(), []BatchStatement{{MQL: "WORK"}, {MQL: "COMMIT"}}, BatchOptions{}, nil)
+	if err == nil || group.Statement.After(tried) != group.Uncounted {
+		t.Errorf("the batch ended with %v, and as an attempt %+v", err, tried)
+	}
+}
+
+// A BEGIN whose answer is lost began nothing that could last, so a batch and a function go again.
+func TestALostBEGINIsSentAgain(t *testing.T) {
+	for name, call := range map[string]func(ctx context.Context, pool *Pool) error{
+		"a batch": func(ctx context.Context, pool *Pool) error {
+			_, err := pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{})
+			return err
+		},
+		"a function": func(ctx context.Context, pool *Pool) error {
+			return pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error { _, err := tx.Exec(ctx, "WORK"); return err })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"BEGIN": [["(close)"], ["began"]]}}`, nil)
+			if err := call(t.Context(), pool); err != nil {
+				t.Error(err)
+			}
+			if got := p.servers["a"].words(); !slices.Equal(got, []string{"BEGIN", "BEGIN", "WORK", "COMMIT"}) {
+				t.Errorf("the server received %v", got)
+			}
+		})
+	}
+}
+
+// Each attempt is an operation, and a call that ends with what its last one failed with is not one more.
+func TestACallThatEndsWithItsLastAttemptIsNoOperationMore(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["Transient/BUSY, nothing in doubt"]}}`, func(cfg *PoolConfig) {
+		cfg.SelectTimeout = 700 * time.Millisecond
+		cfg.Telemetry = ends(func(Operation, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			n++
+		})
+	})
+	_, err := pool.Exec(t.Context(), "WORK")
+	if server := new(Error); !errors.As(err, &server) || server.Code != "BUSY" || errors.As(err, new(*ConnectionError)) {
+		t.Fatalf("the call ended with %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sent := len(p.servers["a"].words()); n != sent || sent < 2 {
+		t.Errorf("%d operations for %d attempts", n, sent)
 	}
 }
 

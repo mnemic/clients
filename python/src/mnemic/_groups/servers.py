@@ -14,6 +14,7 @@ from mnemic.protocol.group import GroupFlags, ServerGroup, address_key
 __all__ = [
     "TIMERS",
     "Ask",
+    "Attempts",
     "Failed",
     "FailureCode",
     "Given",
@@ -32,6 +33,7 @@ class Timers:
 
     heartbeat_ms: float = 10_000
     pong_ms: float = 5_000
+    short_pong_ms: float = 2_000
     check_ms: float = 5_000
     sign_in_ms: float = 30_000
     check_gap_ms: float = 500
@@ -79,6 +81,8 @@ class FailureCode(enum.StrEnum):
     """The server's certificate is not trusted, with the error that says so."""
     AFTER = "after"
     """The position it asks for is of no form the client knows, or of another group or database."""
+    LAST = "last"
+    """It waits out a pause on every server that fits, so what ended its last attempt is what it fails with."""
     CLOSED = "closed"
 
 
@@ -247,12 +251,36 @@ class Failed:
     error: BaseException | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Attempts:
+    """What the next attempt of a call goes on from."""
+
+    conflicts: int = 0
+    """The attempts that ended in a conflict or for a lack of resources."""
+    changes: int = 0
+    """The attempts in a row whose server changed or went away."""
+    until: float | None = None
+    """When the time of that row is over, `None` while there is none."""
+    unwritten: int = 0
+    """The last attempts in a row of which nothing was written."""
+    shared: tuple[float, bool] | None = None
+    """The deadline of the last of those, and whether its time was started again."""
+    failed_on: frozenset[GroupServer] = frozenset()
+    """The servers whose attempts ended in anything but a conflict, which go last."""
+    paused_until: float = float("-inf")
+    """Until when none of them is asked."""
+
+
+NO_ATTEMPTS: Final = Attempts()
+
+
 class GroupCall:
     """One attempt of a call, from its question for a server until it has a connection."""
 
     __slots__ = (
         "answer",
         "ask",
+        "attempts",
         "busy",
         "deadline",
         "declined",
@@ -276,6 +304,7 @@ class GroupCall:
         failed_on: Iterable[GroupServer],
         deadline: float,
         refused_user: BaseException | None = None,
+        attempts: Attempts = NO_ATTEMPTS,
     ) -> None:
         self.ask = ask
         self.draw = draw
@@ -283,6 +312,8 @@ class GroupCall:
         self.failed_on = {server.now for server in failed_on}
         """The servers its work already failed on, which count only when no other fits."""
         self.deadline = deadline
+        self.attempts = attempts
+        """The attempts before it, and once it ended, with it, which the next one goes on from."""
         self.answer: Given | Failed | None = None
         """What it holds now; `None` while it waits, or is about to be told."""
         self.waits = False
@@ -298,9 +329,10 @@ class GroupCall:
         self.declined: BaseException | None = None
         """What the first of them said."""
         self.paused_on: dict[GroupServer, float] = {}
-        """Until when it does not ask the servers again that refused its `Connect` for now."""
+        """Until when it does not ask the servers again that refused its `Connect` for now, or that the call failed on
+        in an attempt before."""
         self.pause_step = 0.0
-        """The step of its last such pause, before the draw."""
+        """The step of the last pause after a refusal, before the draw."""
         self.busy: BaseException | None = None
         """What the last of them said."""
         self.opening: BaseException | None = None

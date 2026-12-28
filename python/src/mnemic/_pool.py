@@ -494,13 +494,11 @@ class ConnectionPool:
                 return result
             except MnemicError as error:
                 work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
-                pause = servers.follows(repeats, work, lease._connection._latest, error)
-                if pause is None:
+                if not servers.follows(repeats, work, lease._connection._latest, error):
                     raise
             finally:
                 if not keeps:
                     lease.release()
-            servers.pause(pause, repeats, cancel)
 
     def _failed(self, statement: Statement) -> Callable[[BaseException], None]:
         """Records the operation of a statement no connection came for."""
@@ -543,10 +541,8 @@ class ConnectionPool:
 
         def again(answer: PendingAnswer, error: BaseException) -> Rows | None:
             work = Work.DECLARED_READ if answer.only_reads else Work.STATEMENT
-            pause = servers.follows(repeats, work, answer, error)
-            if pause is None:
+            if not servers.follows(repeats, work, answer, error):
                 return None
-            servers.pause(pause, repeats, cancel)
             return self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)
 
         rows = self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)

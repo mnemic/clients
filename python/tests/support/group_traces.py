@@ -4,10 +4,12 @@ what the client holds after each step with what the step says."""
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from mnemic._groups.repeats import Next
 from mnemic._groups.rules import (
     Answered,
     Changed,
@@ -18,6 +20,7 @@ from mnemic._groups.rules import (
     Forget,
     GroupRules,
     Probe,
+    ProbeShort,
     Route,
     SendPing,
 )
@@ -187,12 +190,14 @@ class TracePlayer:
                 )
             case "left":
                 rules.left(now, self.calls[given["call"]])
-            case "pause":
+            case "ended":
                 drawn, self.random = self.random, given.get("unit", 0)
-                failed_on = [self._named(name) for name in given.get("failedOn", ())]
-                pause = rules.pause_ms(given["attempt"], _ask(given), failed_on)
+                most = given.get("attempts", rules.timers.attempts)
+                call = self.calls[given["call"]]
+                assert isinstance(call.answer, Given)
+                pause = rules.next_attempt(now, call, call.answer.server, Next(given["next"]), most)
                 self.random = drawn
-                return pause
+                return None if pause is None else math.floor(pause)
             case "position":
                 database = given.get("database", "shop")
                 if given.get("lost"):
@@ -265,6 +270,7 @@ class TracePlayer:
             "check": did(Check),
             "ping": did(SendPing),
             "probe": did(Probe),
+            "probeShort": did(ProbeShort),
             "close": did(CloseIdle),
             "closeThrough": did(CloseCarrying),
             "forget": did(Forget),

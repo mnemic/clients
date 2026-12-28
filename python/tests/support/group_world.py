@@ -12,7 +12,8 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from mnemic._groups.rules import Answered, Check, Forget, GroupRules, Route, SendPing
+from mnemic._groups.repeats import Next
+from mnemic._groups.rules import Answered, Check, Forget, GroupRules, ProbeShort, Route, SendPing
 from mnemic._groups.servers import TIMERS, Ask, Failed, FailureCode, Given, GroupCall, GroupServer, ServerState
 from mnemic._url import HostPort, Reads
 from mnemic.protocol.group import GroupFlags, ListedServer, ServerGroup, address_key
@@ -86,6 +87,12 @@ class Caller:
     call: GroupCall
     began: float
     opening: int = 0
+    failed_on: set[GroupServer] = field(default_factory=set)
+    """The servers its attempts before failed on."""
+    held_back: float = float("-inf")
+    """Until when none of them may be asked."""
+    row_until: float | None = None
+    """When the time is over that its attempts in a row have, whose server changed."""
 
 
 @dataclass
@@ -121,6 +128,8 @@ class World:
         self.began: dict[GroupServer, float] = {}
         self.forgotten: set[GroupServer] = set()
         self.checks = 0
+        self.asked: set[int] = set()
+        self.known_epoch = -1
         self.rules.start(self.now)
         self.carry_out()
 
@@ -220,6 +229,10 @@ class World:
 
     def carry_out(self) -> None:
         rules = self.rules
+        if rules.epoch < self.known_epoch:
+            # The group was set up again, so its epochs come once more.
+            self.asked.clear()
+        self.known_epoch = rules.epoch
         while decisions := rules.take():
             for decision in decisions:
                 if isinstance(decision, Check):
@@ -230,6 +243,10 @@ class World:
                     assert decision.server not in self.forgotten, "a server is forgotten twice"
                     self.forgotten.add(decision.server)
                     self.close_watch(decision.server)
+                elif isinstance(decision, ProbeShort):
+                    assert decision.server is not rules.writable, "the server that takes writes is asked in haste"
+                    assert rules.epoch not in self.asked, "a server is asked twice after one took over"
+                    self.asked.add(rules.epoch)
                 elif isinstance(decision, SendPing):
                     server = decision.server
                     self.later(self.draw.choice([1, 20]), lambda server=server: self.pong(server))  # type: ignore[misc]
@@ -256,8 +273,12 @@ class World:
         caller.opening += 1
         if isinstance(told.answer, Failed):
             self.calls.remove(caller)
+            if told.answer.code is FailureCode.LAST:
+                assert caller.failed_on, "a call that failed nowhere fails with what it failed with there"
         elif told.answer is not None:
             assert told.answer.server not in self.forgotten, "a call is given a forgotten server"
+            if told.answer.server in {server.now for server in caller.failed_on} and not told.answer.through:
+                assert self.now >= caller.held_back, "a server a call failed on is asked before the pause is over"
             self.opens(Route(told.answer.server, told.answer.address, None, told.answer.through), caller)
 
     def opens(self, route: Route, caller: Caller | None) -> None:
@@ -298,9 +319,48 @@ class World:
                 self.fits(caller.call, answer.server)
                 self.calls.remove(caller)
                 self.rules.left(self.now, caller.call)
+                if self.draw.random() < 0.7:
+                    self.later(self.draw.choice([1, 100, 9000]), lambda: self.goes_on(caller, server))
             elif route.through:
                 self.calls.remove(caller)
                 self.rules.left(self.now, caller.call)
+
+    def goes_on(self, caller: Caller, server: GroupServer) -> None:
+        """An attempt ended, and its work is sent again."""
+        most = TIMERS.attempts
+        follows = self.draw.choice([Next.AGAIN, Next.CHANGED, Next.CHANGED, Next.UNCOUNTED])
+        before = caller.call.attempts
+        pause = self.rules.next_attempt(self.now, caller.call, server, follows, most)
+        after = caller.call.attempts
+        if pause is None:
+            over = before.conflicts + 1 >= most if follows is Next.AGAIN else before.until is not None
+            assert over, "a call ends that has time and attempts left"
+            self.carry_out()
+            return
+        assert after.conflicts == before.conflicts + (follows is Next.AGAIN) < most
+        if follows is Next.CHANGED:
+            until = caller.row_until or self.now + TIMERS.select_ms
+            assert after.until == until > self.now, "attempts in a row share one time"
+            caller.row_until = until
+        elif follows is Next.AGAIN:
+            assert after.until is None
+            caller.row_until = None
+        if follows is not Next.AGAIN:
+            caller.failed_on.add(server)
+            caller.held_back = self.now + pause
+
+        def asks() -> None:
+            draw = (self.draw.random(), self.draw.random())
+            caller.call = self.rules.choose(self.now, caller.call.ask, draw, goes_on_from=caller.call)
+            caller.began = self.now
+            caller.opening = 0
+            self.calls.append(caller)
+            self.carry_out()
+
+        if follows is Next.AGAIN:
+            self.later(pause, asks)
+        else:
+            asks()
 
     def fits(self, call: GroupCall, server: GroupServer) -> None:
         report = server.report
@@ -386,6 +446,8 @@ class World:
         assert due is None or due > self.now or min(due, self.now) == due, "a timer is lost"
         for caller in self.calls:
             assert self.now <= caller.began + 2 * TIMERS.select_ms, "a call waits beyond its time"
+            if caller.row_until is not None:
+                assert self.now <= caller.row_until, "a call waits beyond the time of a change"
 
     def rests(self) -> None:
         """Every fault ends, and after two minutes the client knows the servers as they are."""

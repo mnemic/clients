@@ -1651,17 +1651,14 @@ class AsyncConnection:
         """Whether reading paused, for rows or notifications nobody takes: nothing is seen to arrive meanwhile."""
         return self._paused_for is not None
 
-    def _probe(self, waiter: PendingAnswer | None = None) -> bool:
-        """Send a Ping whose Pong nobody waits for, or `waiter` holds. Returns `False` and sends nothing while other
-        bytes are on their way out; see `Connection._probe`."""
+    def _probe(self, waiter: PendingAnswer, *, behind: bool) -> bool:
+        """Send a Ping whose Pong `waiter` will hold; see `Connection._probe`."""
         session = self._session
         if not session.usable or self._transport_closed or self._waiting_to_leave:
             return False
-        if waiter is None and self._unconfirmed:
+        if not behind and self._unconfirmed:
             return False
-        payload = session.ping()
-        if waiter is not None:
-            session.wait_for_pong(payload, waiter)
+        session.wait_for_pong(session.ping(), waiter)
         self._flush()
         return True
 

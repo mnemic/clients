@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from mnemic._groups.position import Position, parse_position
-from mnemic._groups.repeats import Attempt, End, Next, Work, after_asking, keeps_server, what_follows
+from mnemic._groups.repeats import Attempt, End, Next, Work, after_asking, what_follows
 from mnemic._groups.servers import TIMERS
 from mnemic.errors import ErrorClass
 from support.group_traces import TracePlayer, group_of, timers_of
@@ -66,10 +66,13 @@ def test_what_is_sent_again(work: Work) -> None:
 
 
 def test_which_answers_say_nothing_about_the_server() -> None:
+    """Such a server does not go last, which `Next.AGAIN` alone leaves out."""
     for name, error_class in CLASSES.items():
-        attempt = Attempt(Work.STATEMENT, End.ANSWERED, error_class, 0)
-        assert keeps_server(attempt) is (name in KIT["keepsServer"]), name
-    assert not any(keeps_server(Attempt(Work.STATEMENT, end)) for end in End)
+        follows = what_follows(Attempt(Work.TRANSACTION, End.ANSWERED, error_class, 0))
+        assert (follows is Next.AGAIN) is (name in KIT["keepsServer"]), name
+    for work, end in itertools.product(Work, End):
+        if end is not End.ANSWERED:
+            assert what_follows(Attempt(work, end)) is not Next.AGAIN
 
 
 def test_what_follows_the_question_about_a_transaction() -> None:

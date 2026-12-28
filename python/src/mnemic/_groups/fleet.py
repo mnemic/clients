@@ -18,7 +18,7 @@ from typing import Final, Generic, Protocol, TypeAlias, TypeVar
 from mnemic._client import HOLDS, PendingAnswer
 from mnemic._groups.again import Ending, Repeats, attempt_of
 from mnemic._groups.position import Position
-from mnemic._groups.repeats import Work
+from mnemic._groups.repeats import Next, Work
 from mnemic._groups.rules import (
     Answered,
     Changed,
@@ -28,6 +28,7 @@ from mnemic._groups.rules import (
     Forget,
     GroupRules,
     Probe,
+    ProbeShort,
     Route,
     SendPing,
 )
@@ -63,8 +64,8 @@ _OUT_OF_TIME: Final = (
 )
 """What a call fails with whose time to choose a server ended."""
 _SILENCE_STEPS: Final = 10
-"""The steps in which the time a Ping goes unanswered is counted. A process that stood still, or whose event loop did,
-finds that time over before it has read what arrived meanwhile, so no step counts for more than its length."""
+"""The steps in which the shortest time a Ping may go unanswered is counted. A process that stood still, or whose event
+loop did, finds that time over before it has read what arrived meanwhile, so no step counts for more than its length."""
 UNANSWERED: Final = "The server did not answer a Ping in time; the connection is closed."
 
 
@@ -95,12 +96,14 @@ class Held(Generic[C]):
         "leased_at",
         "pinged",
         "place",
+        "pong",
         "probed_at",
         "retires",
         "silent_at",
         "since",
         "through",
         "way_out",
+        "within",
     )
 
     def __init__(self, connection: C, place: Place[C], through: bool) -> None:
@@ -119,6 +122,10 @@ class Held(Generic[C]):
         """When it was sent a Ping, and has not moved since as far as is known."""
         self.pinged = False
         """Whether that Ping left, and did not have to wait behind what was still on its way out."""
+        self.pong = PendingAnswer(0)
+        """Holds the Pong once it arrived."""
+        self.within = 0.0
+        """The milliseconds after which it is silent when nothing moves, once it was sent a Ping."""
         self.way_out = 0.0
         """How far what was on its way out had come then, a mark that changes with it."""
         self.retires = False
@@ -157,6 +164,7 @@ class Ticket(Generic[C]):
 
     __slots__ = (
         "abort",
+        "after",
         "began",
         "call",
         "ended",
@@ -166,21 +174,24 @@ class Ticket(Generic[C]):
         "place",
         "queued",
         "route",
+        "unsent",
         "until",
         "wait",
         "wake",
     )
 
-    def __init__(
-        self, call: GroupCall, wake: Callable[[], None], began: float, wait: float, until: float | None = None
-    ) -> None:
+    def __init__(self, call: GroupCall, repeats: Repeats, wake: Callable[[], None], began: float, wait: float) -> None:
         self.call = call
+        self.after = repeats.failure
+        """What the attempt before it failed with."""
+        self.unsent = not repeats.written
+        """Whether nothing of the work was sent in any attempt before."""
         self.wake = wake
         self.began = began
         """When it began to wait, in milliseconds."""
         self.wait = wait
         """The milliseconds it waits for a pool that is full."""
-        self.until = until
+        self.until = None if repeats.until is None else repeats.until * 1000
         """When the caller's own time is over."""
         self.gave_up = False
         """Whether the caller waits no longer."""
@@ -247,9 +258,10 @@ class Close(Generic[C]):
 
 @dataclass(frozen=True, slots=True)
 class Ping(Generic[C]):
-    """Send a Ping on a watch."""
+    """Send a Ping on a watch, which is silent `within` so many milliseconds without a Pong."""
 
     watch: Watch[C]
+    within: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +315,7 @@ class Fleet(Generic[C]):
         self._exhausted = exhausted
         self._places: dict[GroupServer, Place[C]] = {}
         self._tickets: dict[GroupCall, Ticket[C]] = {}
+        self._step = min(self.timers.pong_ms, self.timers.short_pong_ms) / _SILENCE_STEPS
         self._counted = 0.0
         """The milliseconds in which an answer could be read, counted in steps."""
         self._looked_at = 0.0
@@ -349,21 +362,21 @@ class Fleet(Generic[C]):
 
     def _count(self, now: float) -> None:
         """Count the time since the last look, up to one step."""
-        self._counted += min(max(now - self._looked_at, 0), self.timers.pong_ms / _SILENCE_STEPS)
+        self._counted += min(max(now - self._looked_at, 0), self._step)
         self._looked_at = max(now, self._looked_at)
 
     def _counts_to(self, count: float) -> float:
         """When to look next on the way to a count."""
-        return self._looked_at + min(max(count - self._counted, 0), self.timers.pong_ms / _SILENCE_STEPS)
+        return self._looked_at + min(max(count - self._counted, 0), self._step)
 
-    def _silent_at(self, now: float) -> float:
-        """The count at which a Ping sent now has gone unanswered for too long."""
+    def _silent_at(self, now: float, within: float) -> float:
+        """The count at which nothing has moved from now on `within` so many milliseconds."""
         self._count(now)
-        return self._counted + self.timers.pong_ms
+        return self._counted + within
 
-    def pinged(self, watch: Watch[C], waiter: PendingAnswer, now: float) -> None:
+    def pinged(self, watch: Watch[C], waiter: PendingAnswer, now: float, within: float) -> None:
         """A watch sends a Ping, whose Pong `waiter` holds."""
-        watch.pings.append((now, self._silent_at(now), waiter))
+        watch.pings.append((now, self._silent_at(now, within), waiter))
 
     def advance(self, now: float) -> None:
         """Act on every timer due by `now`."""
@@ -386,24 +399,60 @@ class Fleet(Generic[C]):
 
     def _look(self, held: Held[C], now: float) -> None:
         if held.probed_at is not None:
-            if held.silent_at <= self._counted:
+            if held.pong.events:
+                self.alive(held, now)
+            elif held.connection._last_received * 1000 > held.probed_at:
+                # The Pong waits behind what arrives, which begins the time anew.
+                held.probed_at, held.silent_at = now, self._silent_at(now, held.within)
+            elif held.silent_at <= self._counted:
                 self.work.append(Judge(held, False, held.probed_at))
                 # Looked at again a while later, should whoever judges it be late.
-                held.probed_at, held.silent_at = now, self._silent_at(now)
+                held.probed_at, held.silent_at = now, self._silent_at(now, held.within)
         elif held.alive_at + self.timers.heartbeat_ms <= now:
             if held.connection.busy:
-                self._probe(held, now)
+                self._probe(held, now, held.within)
             else:
                 held.alive_at = now
 
-    def _probe(self, held: Held[C], now: float) -> None:
+    def _probe(self, held: Held[C], now: float, within: float) -> None:
         self.work.append(Judge(held, True, now))
-        held.probed_at, held.silent_at = now, self._silent_at(now)
+        held.within = within
+        held.pinged = False
+        held.pong = PendingAnswer(0)
+        held.probed_at, held.silent_at = now, self._silent_at(now, within)
+
+    def _ask_soon(self, server: GroupServer) -> None:
+        """Ask a server that another took over from whether it still answers. A Ping that waits for its Pong already is
+        not sent twice, and waits no longer than the short time from now on."""
+        now, short = self.rules.now, self.timers.short_pong_ms
+        silent_at = self._silent_at(now, short)
+        watch = self.watches.get(server)
+        if watch is not None and watch.pings:
+            sent_at, silent, waiter = watch.pings[0]
+            watch.pings[0] = sent_at, min(silent, silent_at), waiter
+        elif watch is not None:
+            self.work.append(Ping(watch, short))
+        for held in self.used.values():
+            if held.place.server is not server or not held.connection.busy:
+                continue
+            if held.probed_at is None:
+                self._probe(held, now, short)
+            else:
+                held.within, held.silent_at = short, min(held.silent_at, silent_at)
 
     def alive(self, held: Held[C], now: float) -> None:
-        """A connection in use moved since it was sent a Ping, which is sent again soon when that one never left."""
-        held.alive_at = now if held.pinged else now - self.timers.heartbeat_ms / 2
+        """A connection in use moved since it was sent a Ping. While its Pong is still to come, the time begins anew. A
+        Ping that never left is sent again soon."""
+        if held.pinged and not held.pong.events and held.connection.busy:
+            held.probed_at, held.silent_at = now, self._silent_at(now, held.within)
+            return
+        heartbeat = self.timers.heartbeat_ms
         held.probed_at = None
+        if held.pinged:
+            held.alive_at = now
+            held.within = self.timers.pong_ms
+        else:
+            held.alive_at = now - heartbeat + min(held.within, heartbeat / 2)
 
     def silent(self, held: Held[C], now: float, error: BaseException) -> bool:
         """Nothing arrived on a connection in use since it was sent a Ping. Returns whether it is to be closed, which it
@@ -418,14 +467,14 @@ class Fleet(Generic[C]):
     def call(self, now: float, repeats: Repeats, wake: Callable[[], None], wait: float) -> Ticket[C]:
         """A call asks for a connection."""
         draw = (self.random(), self.random())
-        call = self.rules.choose(now, repeats.ask, draw, repeats.failed_on, repeats.call, repeats.refused_user)
+        call = self.rules.choose(now, repeats.ask, draw, goes_on_from=repeats.call, refused_user=repeats.refused_user)
         repeats.call = call
-        ticket: Ticket[C] = Ticket(call, wake, now, wait, None if repeats.until is None else repeats.until * 1000)
+        ticket: Ticket[C] = Ticket(call, repeats, wake, now, wait)
         self._tickets[call] = ticket
         self._carry_out()
         return ticket
 
-    def step(self, ticket: Ticket[C], now: float, nothing_sent: bool = True) -> C | Route | None:
+    def step(self, ticket: Ticket[C], now: float) -> C | Route | None:
         """What the call does now: take the connection, open one along the route, or wait until it is woken or
         `until` passed. Raises when it ended without a connection."""
         self.advance(now)
@@ -435,8 +484,8 @@ class Fleet(Generic[C]):
             self._tickets.pop(ticket.call, None)
             if stood is not None and stood.size >= self._max_size and answer.code in _OUT_OF_TIME:
                 # Its time ended behind the application's own full pool, and no server failed it.
-                raise self._exhausted(stood, (now - ticket.began) / 1000)
-            raise self._failure(ticket, answer, now, nothing_sent)
+                raise self._exhausted(stood, (now - ticket.began) / 1000) from ticket.after
+            raise self._failure(ticket, answer, now)
         if answer is None:
             self._unqueue(ticket)
             return None
@@ -456,7 +505,7 @@ class Fleet(Generic[C]):
             ticket.full_until = now + ticket.wait
         if ticket.full_until is not None and now >= ticket.full_until and (full or self.rules.alone):
             self.leave(ticket, now)
-            raise self._exhausted(place, (now - ticket.began) / 1000)
+            raise self._exhausted(place, (now - ticket.began) / 1000) from ticket.after
         return None
 
     def until(self, ticket: Ticket[C]) -> float | None:
@@ -490,6 +539,7 @@ class Fleet(Generic[C]):
         held.place.used += 1
         held.alive_at = now
         held.probed_at = None
+        held.within = self.timers.pong_ms
         held.asks = False
         self.used[id(held.connection)] = held
         self.rules.in_use(held.place.server, held.place.used)
@@ -601,7 +651,7 @@ class Fleet(Generic[C]):
         self.rules.left(now, ticket.call)
         self._carry_out()
 
-    def _failure(self, ticket: Ticket[C], answer: Failed, now: float, nothing_sent: bool) -> BaseException:
+    def _failure(self, ticket: Ticket[C], answer: Failed, now: float) -> BaseException:
         """The error of a call that ended without a server."""
         waited = (now - ticket.began) / 1000
         match answer.code:
@@ -627,8 +677,15 @@ class Fleet(Generic[C]):
                 return error
             case FailureCode.OPENING:
                 return ConnectionFailedError(f"No connection to a server opened within {waited:.3g} s.")
+            case FailureCode.LAST if ticket.after is not None:
+                return ticket.after
             case code:
-                return no_server(code, self.rules.facts(), now, waited, nothing_sent)
+                return self._no_server(code, ticket, now)
+
+    def _no_server(self, code: FailureCode, ticket: Ticket[C], now: float) -> NoServerError:
+        error = no_server(code, self.rules.facts(), now, (now - ticket.began) / 1000, ticket.unsent)
+        error.__cause__ = ticket.after
+        return error
 
     def full(self, ticket: Ticket[C], now: float) -> PoolExhaustedError | None:
         """The error of a caller whose own time ended behind the application's own full pool, `None` elsewhere."""
@@ -645,7 +702,7 @@ class Fleet(Generic[C]):
             code = FailureCode.NO_WRITABLE_SERVER
         else:
             code = FailureCode.NO_READABLE_SERVER
-        return no_server(code, self.rules.facts(), now, (now - ticket.began) / 1000, True)
+        return self._no_server(code, ticket, now)
 
     # Connections in use
 
@@ -717,36 +774,40 @@ class Fleet(Generic[C]):
         work: Work,
         answer: PendingAnswer | None,
         error: BaseException,
+        now: float,
         *,
         rows: bool = False,
-    ) -> float | None:
-        """The milliseconds to wait before the work is sent again, `None` when it is not."""
+    ) -> bool:
+        """Whether the work is sent again, at once on another server that fits: the rules hold back the ones it failed
+        on."""
         if self.closed or self.rules.alone or self.rules.group is None:
-            return None
+            return False
         server = repeats.server
         report = None if server is None else server.now.report
         only_reads = report is not None and not report.flags & GroupFlags.TAKES_WRITES
         attempt = attempt_of(work, answer, error, rows=rows, only_reads=only_reads)
         if attempt is None:
+            return False
+        return self._goes_on(repeats, repeats.ended(attempt, error), now) is not None
+
+    def _goes_on(self, repeats: Repeats, follows: Next | None, now: float) -> float | None:
+        if follows is None or repeats.call is None or repeats.server is None:
             return None
-        last = repeats.attempt
-        if not repeats.again(attempt, error):
-            return None
-        if repeats.unwritten:
-            return self.rules.pause_unwritten_ms(repeats.unwritten)
-        return self.rules.pause_ms(last, repeats.ask, repeats.failed_on, repeats.refused_user is not None)
+        return self.rules.next_attempt(now, repeats.call, repeats.server, follows, repeats.most)
 
     def after_transaction(
-        self, repeats: Repeats, ending: Ending, error: BaseException, policy: RetryPolicy
+        self, repeats: Repeats, ending: Ending, error: BaseException, policy: RetryPolicy, now: float
     ) -> float | None:
-        """The seconds to wait before a transaction function runs again after an attempt, `None` when it does not."""
-        attempt = repeats.attempt
-        if self.closed or not repeats.runs_again(ending, error):
+        """The seconds to wait before a transaction function runs again after an attempt, `None` when it does not. Only
+        after a conflict does it wait, by the application's `policy`; after any other end the rules hold back the
+        servers it failed on."""
+        if self.closed:
             return None
-        if ending.unwritten:
-            return self.rules.pause_unwritten_ms(repeats.unwritten) / 1000
-        at_once = attempt == 1 and not self.rules.pause_ms(1, repeats.ask, repeats.failed_on)
-        return 0 if at_once else policy.delay(attempt)
+        follows = repeats.function_ended(ending, error)
+        if self._goes_on(repeats, follows, now) is None:
+            return None
+        assert repeats.call is not None
+        return policy.delay(repeats.call.attempts.conflicts) if follows is Next.AGAIN else 0
 
     def bounds(self, ask: Ask) -> DeclaredRead | None:
         return self.rules.bounds(ask)
@@ -862,11 +923,13 @@ class Fleet(Generic[C]):
                 case SendPing(server=server):
                     watch = self.watches.get(server)
                     if watch is not None:
-                        self.work.append(Ping(watch))
+                        self.work.append(Ping(watch, self.timers.pong_ms))
                 case Probe(server=server):
                     for held in self.used.values():
                         if held.place.server is server and held.probed_at is None and held.connection.busy:
-                            self._probe(held, self.rules.now)
+                            self._probe(held, self.rules.now, self.timers.pong_ms)
+                case ProbeShort(server=server):
+                    self._ask_soon(server)
                 case CloseIdle(server=server):
                     self._close_idle(self._places.get(server))
                 case CloseCarrying(server=server):

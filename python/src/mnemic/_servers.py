@@ -5,7 +5,6 @@ it waits for a socket."""
 from __future__ import annotations
 
 import contextlib
-import math
 import random
 import time
 import uuid
@@ -51,7 +50,7 @@ class Followed(Pooled, Protocol):
     @property
     def db_name(self) -> str: ...
     def _unread(self) -> bool: ...
-    def _probe(self, waiter: PendingAnswer | None = None) -> bool: ...
+    def _probe(self, waiter: PendingAnswer, *, behind: bool) -> bool: ...
     @property
     def _reads_since(self) -> float: ...
     @property
@@ -96,6 +95,7 @@ def _exhausted(options: ConnectOptions, max_size: int) -> Callable[[Place[Any], 
 
 
 POOL_WAS_CLOSED: Final = "the pool was closed before anybody said what became of it"
+OUT_OF_TIME: Final = "no server said what became of it in time"
 
 
 def what_told(told: Told) -> tuple[AfterAsking, str]:
@@ -185,18 +185,18 @@ class ServersBase(ABC, Generic[C]):
 
     # Whether the servers are still there
 
-    def _ping(self, watch: Watch[C]) -> None:
+    def _ping(self, watch: Watch[C], within: float) -> None:
         waiter = PendingAnswer(0)
         with self.lock:
-            self.fleet.pinged(watch, waiter, clock())
-        watch.connection._probe(waiter)
+            self.fleet.pinged(watch, waiter, clock(), within)
+        watch.connection._probe(waiter, behind=True)
 
     def _judge(self, job: Judge[C]) -> None:
         """Send a connection in use a Ping, or close it when nothing arrived since the last one."""
         held, connection = job.held, job.held.connection
         waits = connection._unread()
         if job.probe and not waits:
-            held.pinged = connection._probe()
+            held.pinged = connection._probe(held.pong, behind=False)
             held.way_out = connection._way_out
             return
         # The time in which nobody read says nothing, and bytes that leave say as much while they keep the Ping back.
@@ -281,30 +281,24 @@ class ServersBase(ABC, Generic[C]):
 
     def follows(
         self, repeats: Repeats, work: Work, answer: PendingAnswer | None, error: BaseException, *, rows: bool = False
-    ) -> float | None:
-        """The seconds to wait before the work is sent again, `None` when it is not."""
-        with self.lock:
-            pause = self.fleet.follows(repeats, work, answer, error, rows=rows)
-        return None if pause is None else pause / 1000
+    ) -> bool:
+        """Whether the work is sent again, on another server at once and on one it failed on after a pause."""
+        with self._fleet() as fleet:
+            return fleet.follows(repeats, work, answer, error, clock(), rows=rows)
 
     def after_transaction(
         self, repeats: Repeats, ending: Ending, error: BaseException, policy: RetryPolicy
     ) -> float | None:
         """The seconds to wait before a transaction function runs again, `None` when it does not."""
-        with self.lock:
-            return self.fleet.after_transaction(repeats, ending, error, policy)
-
-    def _pauses_for(self, seconds: float, repeats: Repeats) -> float:
-        """The seconds of a pause, for no longer than the caller waits."""
-        left = math.inf if repeats.until is None else repeats.until - time.monotonic()
-        return max(min(seconds, left), 0)
+        with self._fleet() as fleet:
+            return fleet.after_transaction(repeats, ending, error, policy, clock())
 
     # What became of a transaction
 
     def _settle_pause(self, attempt: int, until: float) -> float:
-        """The seconds before a transaction is asked about once more, whose first pause is not left out."""
+        """The seconds before a transaction is asked about once more."""
         with self.lock:
-            pause = self.fleet.rules.pause_ms(attempt, Ask(), self.fleet.rules.servers) / 1000
+            pause = self.fleet.rules.pause_ms(attempt) / 1000
         return max(min(pause, until - time.monotonic()), 0)
 
     def _wrote(self, database: str, position: int | None) -> None:
@@ -337,13 +331,17 @@ class ServersBase(ABC, Generic[C]):
             return None
         return self._settle_pause(attempt, until) if time.monotonic() < until else None
 
-    def _outcome(self, question: Question, told: Told, database: str) -> TransactionOutcome:
-        """What the application gets that asked what became of a transaction."""
+    def _outcome(self, question: Question, told: Told, database: str, until: float) -> TransactionOutcome:
+        """What the application gets that asked what became of a transaction. An error that ends a question whose time
+        is over says nothing, that of its own cancellation least of all."""
         if isinstance(told, BaseException):
             follows, why = what_told(told)
-            unheard = isinstance(told, NoServerError) and not question.reached
-            if unheard or follows is not AfterAsking.ASK:
+            if isinstance(told, NoServerError) and not question.reached:
                 raise told
+            if follows is not AfterAsking.ASK:
+                if not isinstance(told, RequestTimeoutError) and time.monotonic() < until:
+                    raise told
+                why = OUT_OF_TIME
             # Its class is not that of the refusal, which would look like one to run the transaction again for.
             raise in_doubt(question.tx_id, why, None) from told
         if told is None:

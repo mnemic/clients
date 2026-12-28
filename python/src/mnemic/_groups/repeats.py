@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from mnemic.errors import ErrorClass
 
-__all__ = ["AfterAsking", "Attempt", "End", "Next", "Work", "after_asking", "keeps_server", "what_follows"]
+__all__ = ["AfterAsking", "Attempt", "End", "Next", "Work", "after_asking", "what_follows"]
 
 
 class Work(enum.Enum):
@@ -41,8 +41,12 @@ class Next(enum.Enum):
     """What follows."""
 
     AGAIN = "again"
+    """Again after a pause, as one of a number of attempts: it met a conflict or a lack of resources, which say nothing
+    about the server."""
+    CHANGED = "changed"
+    """Again for as long as a change of the servers may take: its server changed or went away."""
     UNCOUNTED = "uncounted"
-    """Again, without counting the attempt."""
+    """Again within the time to choose a server: nothing of it was written."""
     ON_WRITABLE = "onWritable"
     """Once on the server that takes writes, whose answer is final."""
     SETTLE = "settle"
@@ -57,7 +61,8 @@ class AfterAsking(enum.Enum):
     """What follows the question what became of a transaction."""
 
     RETURN = "return"
-    AGAIN = "again"
+    CHANGED = "changed"
+    """Run the work again, as after a change of the servers."""
     ASK = "ask"
     """Ask once more, after a pause."""
     UNKNOWN = "unknown"
@@ -81,7 +86,7 @@ class Attempt:
     """Whether the `COMMIT` of a transaction was written."""
 
 
-_RUNS_AGAIN = frozenset({ErrorClass.TRANSIENT, ErrorClass.CONFLICT, ErrorClass.RESOURCE_PRESSURE})
+_SAYS_NOTHING_OF_THE_SERVER = frozenset({ErrorClass.CONFLICT, ErrorClass.RESOURCE_PRESSURE})
 
 
 def what_follows(attempt: Attempt) -> Next:
@@ -94,40 +99,37 @@ def what_follows(attempt: Attempt) -> Next:
         case End.NOT_WRITTEN:
             return Next.FAIL if attempt.rows else Next.UNCOUNTED
         case End.NOT_RUN:
-            return Next.FAIL if attempt.rows else Next.AGAIN
+            return Next.FAIL if attempt.rows else Next.CHANGED
         case End.LOST if attempt.work is Work.STATEMENT:
             return Next.UNKNOWN
         case End.LOST:
-            return Next.FAIL if attempt.rows else Next.AGAIN
+            return Next.FAIL if attempt.rows else Next.CHANGED
         case End.ANSWERED:
             pass
     if attempt.work is Work.STATEMENT:
         if attempt.outcome == 1:
             return Next.UNKNOWN
         nothing_happened = attempt.outcome == 0 and attempt.error_class is ErrorClass.TRANSIENT
-        return Next.AGAIN if nothing_happened and not attempt.rows else Next.FAIL
+        return Next.CHANGED if nothing_happened and not attempt.rows else Next.FAIL
     if attempt.rows:
         return Next.FAIL
     if attempt.refused_user:
         return Next.ON_WRITABLE
-    return Next.AGAIN if attempt.outcome != 1 and attempt.error_class is ErrorClass.TRANSIENT else Next.FAIL
+    return Next.CHANGED if attempt.outcome != 1 and attempt.error_class is ErrorClass.TRANSIENT else Next.FAIL
 
 
 def _after_transaction(attempt: Attempt) -> Next:
     if attempt.end is End.NOT_WRITTEN:
         return Next.UNCOUNTED
     if attempt.end is End.NOT_RUN:
-        return Next.AGAIN
+        return Next.CHANGED
     if attempt.end is End.LOST:
-        return Next.SETTLE if attempt.commit_written else Next.AGAIN
+        return Next.SETTLE if attempt.commit_written else Next.CHANGED
     if attempt.outcome == 1 or (attempt.outcome is None and attempt.commit_written):
         return Next.SETTLE
-    return Next.AGAIN if attempt.error_class in _RUNS_AGAIN else Next.FAIL
-
-
-def keeps_server(attempt: Attempt) -> bool:
-    """Whether the server does not count as one the work failed on, since its answer says nothing about the server."""
-    return attempt.end is End.ANSWERED and attempt.error_class in (ErrorClass.CONFLICT, ErrorClass.RESOURCE_PRESSURE)
+    if attempt.error_class in _SAYS_NOTHING_OF_THE_SERVER:
+        return Next.AGAIN
+    return Next.CHANGED if attempt.error_class is ErrorClass.TRANSIENT else Next.FAIL
 
 
 def after_asking(answer: str | None = None, *, refused: ErrorClass | None = None, lost: bool = False) -> AfterAsking:
@@ -140,7 +142,7 @@ def after_asking(answer: str | None = None, *, refused: ErrorClass | None = None
         case "committed":
             return AfterAsking.RETURN
         case "not-committed":
-            return AfterAsking.AGAIN
+            return AfterAsking.CHANGED
         case "running":
             return AfterAsking.ASK
         case _:

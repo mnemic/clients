@@ -5,6 +5,7 @@ received."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import re
 import socket
@@ -82,22 +83,46 @@ class Session:
         self.in_transaction = False
         self._writing = threading.Lock()
         self._buffer = b""
+        self._later: collections.deque[tuple[int, bytes]] = collections.deque()
+        """The frames that arrived while it waited with an answer."""
 
-    def _read(self, count: int) -> bytes:
-        while len(self._buffer) < count:
+    def _received(self, until: float | None) -> tuple[int, bytes]:
+        """The next frame that arrives, at most until a time; what arrived of one by then stays."""
+        while len(self._buffer) < 4 or len(self._buffer) < 4 + int.from_bytes(self._buffer[:4], "little"):
+            self.sock.settimeout(None if until is None else max(until - time.monotonic(), 0.001))
             data = self.sock.recv(65536)
             if not data:
                 raise EOFError
             self._buffer += data
             if self._pace:
                 time.sleep(len(data) / self._pace)
-        data, self._buffer = self._buffer[:count], self._buffer[count:]
-        return data
+        end = 4 + int.from_bytes(self._buffer[:4], "little")
+        body, self._buffer = self._buffer[4:end], self._buffer[end:]
+        return body[0], body[1:]
 
     def frame(self) -> tuple[int, bytes]:
-        (length,) = struct.unpack("<i", self._read(4))
-        body = self._read(length)
-        return body[0], body[1:]
+        """The next frame to answer."""
+        return self._later.popleft() if self._later else self._received(None)
+
+    def wait(self, seconds: float) -> None:
+        """Wait with an answer, and go on answering the Pings that arrive meanwhile."""
+        until = time.monotonic() + seconds
+        try:
+            while time.monotonic() < until:
+                opcode, body = self._received(until)
+                if opcode == 0x70:
+                    self.pong(body)
+                else:
+                    self._later.append((opcode, body))
+        except (EOFError, OSError):
+            # The time passed, or the client closed the connection, which ends nothing of the script.
+            time.sleep(max(until - time.monotonic(), 0))
+        with contextlib.suppress(OSError):
+            self.sock.settimeout(None)
+
+    def pong(self, body: bytes) -> None:
+        if not self.deaf:
+            self.write(server_frame(0x71, body))
 
     def write(self, data: bytes) -> None:
         # What is pushed to a connection its client closed meanwhile reaches nobody.
@@ -136,6 +161,8 @@ class ScriptedServer:
         self.sessions = 0
         """How often it was asked for a connection to a database, the checks of a pool left out."""
         self._number = 1
+        self._silent = bool(script.get("silent"))
+        """Whether it answers nothing, as a process that was stopped."""
         self._listener = socket.create_server(("127.0.0.1", 0))
         self._pace = int(script.get("readsBytesPerSecond", 0))
         if self._pace:
@@ -167,7 +194,7 @@ class ScriptedServer:
             self._number += 1
             self._tells = self._group.report(self.name, tells, self._number)
             body = encode_report(self._tells)
-            told = [session for session in self._sessions if session.follows]
+            told = [session for session in self._sessions if session.follows and not self._silent]
         for session in told:
             session.write(server_frame(0x78, body))
 
@@ -200,7 +227,7 @@ class ScriptedServer:
                 if not self.answers.is_set():
                     self.waiting.append(opcode)
                     self.answers.wait(30)
-                if not self._script.get("silent"):
+                if not self._silent:
                     self._answer(session, opcode, body)
         except (EOFError, OSError):
             # The connection ended, by the client or by the script.
@@ -214,8 +241,7 @@ class ScriptedServer:
 
     def _answer(self, session: Session, opcode: int, body: bytes) -> None:
         if opcode == 0x70:
-            if not session.deaf:
-                session.write(server_frame(0x71, body))
+            session.pong(body)
             return
         (request_id,) = struct.unpack_from("<I", body)
         match opcode:
@@ -266,7 +292,7 @@ class ScriptedServer:
             session.in_transaction = False
             with self._lock:
                 self.rollbacks += 1
-            self._send(session, "done, no transaction", request_id)
+            self._play(session, request_id, self._answers(word))
             return
         with self._lock:
             self.received.append(received)
@@ -305,7 +331,7 @@ class ScriptedServer:
                     # The client learned of the other server a few milliseconds ago, in the call that is answered.
                     self._group.change(changes, watched=True)
                 case {"waitMs": wait}:
-                    time.sleep(wait / 1000)
+                    session.wait(wait / 1000)
                 case {"frame": frame, "times": times}:
                     session.write(self._frame(frame, request_id) * times)
                 case "(close)":
@@ -313,6 +339,9 @@ class ScriptedServer:
                     return
                 case "(deaf)":
                     session.deaf = True
+                case "(silent)":
+                    self._silent = True
+                    return
                 case "done":
                     held = "in the" if session.in_transaction else "no"
                     self._send(session, f"done, {held} transaction", request_id)

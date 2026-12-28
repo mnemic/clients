@@ -28,7 +28,7 @@ from mnemic._groups.rules import Check, Route
 from mnemic._groups.servers import Ask
 from mnemic._groups.view import ServerInfo
 from mnemic._options import ConnectOptions, PoolOptions
-from mnemic._servers import ENDS_WITHIN, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
+from mnemic._servers import ENDS_WITHIN, OUT_OF_TIME, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
 from mnemic._telemetry import PoolInstrumentation
 from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
 from mnemic.protocol.group import ServerGroup
@@ -83,8 +83,8 @@ class AsyncServers(ServersBase[AsyncConnection]):
             match job:
                 case Check():
                     self._watch(job)
-                case Ping(watch=watch):
-                    self._ping(watch)
+                case Ping(watch=watch, within=within):
+                    self._ping(watch, within)
                 case Judge():
                     self._judge(job)
                 case Close(connection=connection, bound=bound):
@@ -231,7 +231,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     raise cancelled_before_sending()
                 self._check_time(repeats, ticket)
                 with self._fleet() as fleet:
-                    got = fleet.step(ticket, clock(), not repeats.written)
+                    got = fleet.step(ticket, clock())
                     until = fleet.until(ticket)
                 if got is None:
                     with contextlib.suppress(TimeoutError):
@@ -348,26 +348,17 @@ class AsyncServers(ServersBase[AsyncConnection]):
                 return False
         return connection._reusable
 
-    async def pause(self, seconds: float, repeats: Repeats, cancel: CancelHandle | None = None) -> None:
-        """Wait before the next attempt, for no longer than the caller does."""
-        await self.sleep(self._pauses_for(seconds, repeats), cancel)
-        if cancel is not None and cancel.cancelled:
-            raise cancelled_before_sending()
-
-    async def sleep(self, seconds: float, cancel: CancelHandle | None = None) -> None:
-        """Wait between two attempts, at most until the caller gives up or the pool closes, which the next one finds."""
+    async def sleep(self, seconds: float) -> None:
+        """Wait between two attempts, at most until the pool closes, which the next one finds."""
         if self.fleet.closed or seconds <= 0:
             return
-        loop = asyncio.get_running_loop()
         woken = asyncio.Event()
         self._pauses.add(woken)
-        unregister = nothing if cancel is None else cancel.register(lambda: _on_loop(loop, woken.set))
         try:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(seconds):
                     await woken.wait()
         finally:
-            unregister()
             self._pauses.discard(woken)
 
     # What became of a transaction
@@ -378,7 +369,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
         until = time.monotonic() + self.options.group.timers.settle_ms / 1000
         question = Question(tx_id, began, settles=True)
         attempt = 1
-        why = "no server said what became of it in time"
+        why = OUT_OF_TIME
         try:
             while time.monotonic() < until:
                 told = await self._ask(question, database, until)
@@ -387,7 +378,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     assert isinstance(told, tuple)
                     self._wrote(database, told[1])
                     return True
-                if follows is AfterAsking.AGAIN:
+                if follows is AfterAsking.CHANGED:
                     return False
                 if follows is AfterAsking.UNKNOWN:
                     break
@@ -438,7 +429,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     await self.sleep(pause)
                     attempt += 1
                 if pause is None or time.monotonic() >= until:
-                    return self._outcome(question, told, database)
+                    return self._outcome(question, told, database, until)
         except InterfaceError as closed:
             if not (opened and self.fleet.closed):
                 raise

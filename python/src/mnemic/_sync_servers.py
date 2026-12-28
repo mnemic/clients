@@ -33,7 +33,7 @@ from mnemic._groups.rules import Check, Route
 from mnemic._groups.servers import Ask
 from mnemic._groups.view import ServerInfo
 from mnemic._options import ConnectOptions, PoolOptions
-from mnemic._servers import ENDS_WITHIN, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
+from mnemic._servers import ENDS_WITHIN, OUT_OF_TIME, POOL_WAS_CLOSED, ServersBase, Told, clock, what_told
 from mnemic._sync import Connection, Opening
 from mnemic._telemetry import PoolInstrumentation
 from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
@@ -138,8 +138,8 @@ class Servers(ServersBase[Connection]):
             match job:
                 case Check():
                     self._start(self._watch, job, f"mnemic-watch-{job.address.where}")
-                case Ping(watch=watch):
-                    self._ping(watch)
+                case Ping(watch=watch, within=within):
+                    self._ping(watch, within)
                 case Judge():
                     self._judge(job)
                 case Close(connection=connection, bound=bound):
@@ -260,7 +260,7 @@ class Servers(ServersBase[Connection]):
                     raise cancelled_before_sending()
                 self._check_time(repeats, ticket)
                 with self._fleet() as fleet:
-                    got = fleet.step(ticket, clock(), not repeats.written)
+                    got = fleet.step(ticket, clock())
                     until = fleet.until(ticket)
                     if isinstance(got, Route):
                         options = self._toward(fleet, got)
@@ -366,24 +366,16 @@ class Servers(ServersBase[Connection]):
                 return False
         return connection._reusable
 
-    def pause(self, seconds: float, repeats: Repeats, cancel: CancelHandle | None = None) -> None:
-        """Wait before the next attempt, for no longer than the caller does."""
-        self.sleep(self._pauses_for(seconds, repeats), cancel)
-        if cancel is not None and cancel.cancelled:
-            raise cancelled_before_sending()
-
-    def sleep(self, seconds: float, cancel: CancelHandle | None = None) -> None:
-        """Wait between two attempts, at most until the caller gives up or the pool closes, which the next one finds."""
+    def sleep(self, seconds: float) -> None:
+        """Wait between two attempts, at most until the pool closes, which the next one finds."""
         woken = threading.Event()
         with self.lock:
             if self.fleet.closed or seconds <= 0:
                 return
             self._pauses.add(woken)
-        unregister = nothing if cancel is None else cancel.register(woken.set)
         try:
             woken.wait(seconds)
         finally:
-            unregister()
             with self.lock:
                 self._pauses.discard(woken)
 
@@ -395,7 +387,7 @@ class Servers(ServersBase[Connection]):
         until = time.monotonic() + self.options.group.timers.settle_ms / 1000
         question = Question(tx_id, began, settles=True)
         attempt = 1
-        why = "no server said what became of it in time"
+        why = OUT_OF_TIME
         try:
             while time.monotonic() < until:
                 told = self._ask(question, database, until)
@@ -404,7 +396,7 @@ class Servers(ServersBase[Connection]):
                     assert isinstance(told, tuple)
                     self._wrote(database, told[1])
                     return True
-                if follows is AfterAsking.AGAIN:
+                if follows is AfterAsking.CHANGED:
                     return False
                 if follows is AfterAsking.UNKNOWN:
                     break
@@ -457,7 +449,7 @@ class Servers(ServersBase[Connection]):
                     self.sleep(pause)
                     attempt += 1
                 if pause is None or time.monotonic() >= until:
-                    return self._outcome(question, told, database)
+                    return self._outcome(question, told, database, until)
         except InterfaceError as closed:
             if not (opened and self.fleet.closed):
                 raise

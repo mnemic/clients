@@ -12,20 +12,19 @@ from dataclasses import dataclass
 from typing import Final
 
 from mnemic._client import PendingAnswer
-from mnemic._groups.repeats import Attempt, End, Next, Work, keeps_server, what_follows
+from mnemic._groups.repeats import Attempt, End, Next, Work, what_follows
 from mnemic._groups.servers import Ask, GroupCall, GroupServer
-from mnemic._transaction import Rerun
+from mnemic._transaction import Rerun, reports_the_end
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     BatchError,
-    ConflictError,
     ConnectionClosedError,
     ErrorClass,
-    ResourcePressureError,
     ServerError,
     SessionEndedError,
     SessionTerminatedError,
     TransactionOutcomeUnknownError,
+    TransientError,
     TransportError,
     outcome_unknown,
     server_error,
@@ -47,43 +46,36 @@ __all__ = [
 
 _ENDED_SESSION: Final = (SessionTerminatedError, SessionEndedError)
 _ENDED: Final = (ConnectionClosedError, TransportError, *_ENDED_SESSION)
+_SENDS_AGAIN: Final = frozenset({Next.AGAIN, Next.CHANGED, Next.UNCOUNTED, Next.ON_WRITABLE})
 _REFUSED_USER: Final = frozenset({"AUTHENTICATION_FAILED", "INSUFFICIENT_PRIVILEGE"})
 MOST_AGE_MS: Final = 24 * 3_600_000
 """The age past which no server is asked what became of a transaction."""
 
 
 class Repeats:
-    """One call of the application: which servers its attempts failed on, and what the next one shares with them."""
+    """One call of the application: what its attempts have in common."""
 
     __slots__ = (
         "ask",
         "asked_writable",
-        "attempt",
         "call",
-        "failed_on",
         "failure",
         "leases",
         "most",
         "refused_user",
         "server",
         "until",
-        "unwritten",
         "written",
     )
 
     def __init__(self, ask: Ask, most: int, until: float | None = None) -> None:
         self.ask = ask
         self.most = most
-        """The attempts there are at most."""
+        """The attempts there are at most that meet a conflict. With 1, no work that ran runs again."""
         self.until = until
         """When the caller's own time is over, on the monotonic clock in seconds."""
-        self.attempt = 1
-        """The attempt that runs, those of which nothing was written left out."""
-        self.unwritten = 0
-        """The last attempts in a row of which nothing was written."""
-        self.failed_on: set[GroupServer] = set()
         self.call: GroupCall | None = None
-        """The question for a server whose time the next attempt shares, after one of which nothing was written."""
+        """The last attempt's question for a server, which the next one goes on from."""
         self.server: GroupServer | None = None
         """The server the attempt runs on."""
         self.refused_user: BaseException | None = None
@@ -96,45 +88,33 @@ class Repeats:
         self.leases = False
         """Whether the application asked for the connection itself."""
 
-    def again(self, attempt: Attempt, error: BaseException) -> bool:
-        """Whether the work is sent once more after `attempt`, which ended with `error`."""
+    def ended(self, attempt: Attempt, error: BaseException) -> Next | None:
+        """What follows `attempt`, which ended with `error`, `None` when the work is not sent once more."""
         follows = what_follows(attempt)
         self.written = self.written or attempt.end is not End.NOT_WRITTEN
-        if self.asked_writable or follows not in (Next.AGAIN, Next.UNCOUNTED, Next.ON_WRITABLE):
-            return False
-        if follows is Next.UNCOUNTED:
-            self.unwritten += 1
-        elif self.attempt >= self.most:
-            return False
-        else:
-            self._count()
+        if self.asked_writable or follows not in _SENDS_AGAIN:
+            return None
         self.failure = error
         if follows is Next.ON_WRITABLE:
             self.refused_user = error
             self.asked_writable = True
-        if self.server is not None and not keeps_server(attempt):
-            self.failed_on.add(self.server)
-        return True
+        return follows
 
-    def _count(self) -> None:
-        self.attempt += 1
-        self.unwritten = 0
-        self.call = None
-
-    def runs_again(self, ending: Ending, error: BaseException) -> bool:
-        """Whether a transaction function runs once more after the attempt with this `ending`."""
-        if ending.unwritten:
-            self.unwritten += 1
-        elif not (ending.runs_again or ending.in_doubt) or self.attempt >= self.most:
-            return False
-        else:
-            self._count()
-            self.written = True
+    def function_ended(self, ending: Ending, error: BaseException) -> Next | None:
+        """What follows an attempt of a transaction function, `None` when it does not run once more."""
         self.failure = error
+        if ending.unwritten:
+            return Next.UNCOUNTED
+        self.written = True
+        if ending.in_doubt:
+            # It is known by now that its `COMMIT` did not commit.
+            return Next.CHANGED
+        if not ending.runs_again:
+            return None
         deciding = ending.inside or error
-        if self.server is not None and not isinstance(deciding, (ConflictError, ResourcePressureError)):
-            self.failed_on.add(self.server)
-        return True
+        changed = isinstance(deciding, TransientError) or reports_the_end(deciding)
+        # A class only the application's own policy names has no change of the servers to wait for either.
+        return Next.CHANGED if changed else Next.AGAIN
 
 
 def attempt_of(

@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Literal, TypeAlias
 
 from mnemic._groups.position import OwnWrites, Position, parse_position, same_database
+from mnemic._groups.repeats import Next
 from mnemic._groups.servers import (
+    NO_ATTEMPTS,
     TIMERS,
     Ask,
+    Attempts,
     Failed,
     FailureCode,
     Given,
@@ -42,6 +45,7 @@ __all__ = [
     "GroupRules",
     "GroupState",
     "Probe",
+    "ProbeShort",
     "Route",
     "SendPing",
     "ServerFacts",
@@ -91,6 +95,14 @@ class Probe:
 
 
 @dataclass(frozen=True, slots=True)
+class ProbeShort:
+    """Ask the server, from which another took over, whether it still answers: a Ping on its watch and on every
+    connection to it that awaits an answer, with the short time for a sign of life."""
+
+    server: GroupServer
+
+
+@dataclass(frozen=True, slots=True)
 class CloseIdle:
     """Close the idle connections to the server."""
 
@@ -124,7 +136,7 @@ class Changed:
     """What the application can see of the servers changed."""
 
 
-Decision: TypeAlias = Check | SendPing | Probe | CloseIdle | CloseCarrying | Forget | Answered | Changed
+Decision: TypeAlias = Check | SendPing | Probe | ProbeShort | CloseIdle | CloseCarrying | Forget | Answered | Changed
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +194,8 @@ class GroupRules:
         self._another_epoch_since: float | None = None
         self._list_unsaid_since: float | None = None
         self._writable: GroupServer | None = None
+        self._took_writes: tuple[GroupServer, int] | None = None
+        """The server that took writes last, and the epoch it did in, until another took over from it."""
         self._learned = 0
         self._reports = 0
         self._checks = 0
@@ -329,13 +343,20 @@ class GroupRules:
         goes_on_from: GroupCall | None = None,
         refused_user: BaseException | None = None,
     ) -> GroupCall:
-        """A call asks for a server; it holds its answer, which later decisions may replace until `left`. An attempt of
-        which nothing was written `goes_on_from` the one before, whose time to choose it shares."""
+        """A call asks for a server; it holds its answer, which later decisions may replace until `left`. An attempt
+        after the first `goes_on_from` the one before, as `next_attempt` said."""
         self.advance(now)
-        deadline = now + self.timers.select_ms if goes_on_from is None else goes_on_from.deadline
-        call = GroupCall(ask, draw, failed_on, deadline, refused_user)
-        if goes_on_from is not None:
-            call.started_again = goes_on_from.started_again
+        before = NO_ATTEMPTS if goes_on_from is None else goes_on_from.attempts
+        deadline, started_again = now + self.timers.select_ms, False
+        if before.until is not None:
+            # The row has one time, which no move of the group starts again.
+            deadline, started_again = before.until, True
+        elif before.shared is not None:
+            deadline, started_again = before.shared
+        call = GroupCall(ask, draw, (*failed_on, *before.failed_on), deadline, refused_user, before)
+        call.started_again = started_again
+        if before.paused_until > now:
+            call.paused_on = dict.fromkeys(call.failed_on, before.paused_until)
         if self._closed:
             self._end(call, FailureCode.CLOSED)
             return call
@@ -494,21 +515,50 @@ class GroupRules:
         self.advance(now)
         self._positions.lost(database, now)
 
-    def pause_ms(self, attempt: int, ask: Ask, failed_on: Iterable[GroupServer], only_writable: bool = False) -> float:
-        """How long to wait before work is sent again after its attempt numbered `attempt`: nothing after the first when
-        another server that fits is known."""
-        call = GroupCall(ask, (0, 0), failed_on, self._now, LookupError() if only_writable else None)
-        if attempt == 1 and any(server not in call.failed_on for server in self._fitting(call)):
+    def next_attempt(self, now: float, call: GroupCall, ran_on: GroupServer, follows: Next, most: int) -> float | None:
+        """The attempt `call` stands for, which `ran_on` a server, ended, after which what `follows` is to be done.
+        Returns the pause before the next one, or `None` when nothing is sent again: after `most` attempts that met a
+        conflict, when the time a change of the servers has is over, or since the application asked for a single
+        attempt.
+
+        The caller waits out a pause after `AGAIN`. After any other it asks for a server at once, since the pause then
+        holds for the servers the call failed on, and the moment another one fits is not to be slept through."""
+        self.advance(now)
+        before = call.attempts
+        failed_on = before.failed_on if follows is Next.AGAIN else before.failed_on | {ran_on}
+        if follows is Next.UNCOUNTED:
+            # The first may only have met a connection that had been idle for too long. A server that ends each session
+            # as it begins is not asked without a pause.
+            unwritten = before.unwritten + 1
+            pause = 0 if unwritten == 1 else self.pause_ms(unwritten - 1)
+            shared = (call.deadline, call.started_again)
+            until = self._now + pause
+            call.attempts = replace(before, unwritten=unwritten, shared=shared, failed_on=failed_on, paused_until=until)
+            return pause
+        if follows is Next.ON_WRITABLE:
+            call.attempts = Attempts(before.conflicts, before.changes, before.until, failed_on=failed_on)
             return 0
-        return self._backoff(attempt)
+        if most == 1:
+            return None
+        if follows is Next.AGAIN:
+            conflicts = before.conflicts + 1
+            if conflicts >= most:
+                return None
+            call.attempts = Attempts(conflicts, failed_on=failed_on)
+            return self.pause_ms(conflicts)
+        assert follows is Next.CHANGED
+        until = self._now + self.timers.select_ms if before.until is None else before.until
+        if until <= self._now:
+            return None
+        changes = before.changes + 1
+        pause = self.pause_ms(changes)
+        paused_until = self._now + pause
+        call.attempts = Attempts(before.conflicts, changes, until, failed_on=failed_on, paused_until=paused_until)
+        return pause
 
-    def pause_unwritten_ms(self, in_a_row: int) -> float:
-        """How long to wait after so many attempts in a row of which nothing was written: nothing after the first, and
-        then longer each time, since a server may end each session as it begins."""
-        return 0 if in_a_row < 2 else self._backoff(in_a_row - 1)
-
-    def _backoff(self, attempt: int) -> float:
-        # The power is bounded, since attempts of which nothing was written have no limit but the time.
+    def pause_ms(self, attempt: int) -> float:
+        """The pause after so many attempts, drawn from zero up to a step that doubles."""
+        # The power is bounded, since only a time bounds some attempts.
         grown = self.timers.pause_first_ms * 2.0 ** min(attempt - 1, 30)
         return self._random() * min(self.timers.pause_most_ms, grown)
 
@@ -689,6 +739,21 @@ class GroupRules:
         writable = self._named(None if report.writable is None else report.writable.id)
         if newer and report.epoch == self._epoch and writable is not None and writable.state is ServerState.DOWN:
             self._check_anew(writable)
+        self._ask_the_one_before(server)
+
+    def _ask_the_one_before(self, teller: GroupServer) -> None:
+        """When another server is named that takes writes in a higher epoch, ask the one that did before whether it
+        still answers: it may have frozen or been cut off, and what runs there would wait for its next Ping. One that
+        told it itself has just answered."""
+        if self._took_writes is None:
+            return
+        before, epoch = self._took_writes[0].now, self._took_writes[1]
+        after = self._named_writable()
+        if self._epoch <= epoch or after is None or after is before:
+            return
+        self._took_writes = None
+        if teller is not before and before.state in (ServerState.UP, ServerState.SUSPECT):
+            self._decisions.append(ProbeShort(before))
 
     def _follow(self, report: ServerGroup) -> None:
         """Take a report's list for the group's."""
@@ -922,6 +987,7 @@ class GroupRules:
         if self._writable not in claiming:
             self._writable = min(claiming, key=lambda server: server.claimed_as, default=None)
         if self._writable is not None:
+            self._took_writes = self._writable, self._epoch
             for server in self._servers:
                 if server.carries:
                     server.carries = False
@@ -1036,8 +1102,10 @@ class GroupRules:
     def _end_in_time(self, call: GroupCall) -> None:
         """The time to choose a server is over."""
         refusal = self._latest_refusal()
-        if call.paused_on:
+        if call.busy is not None and any(until >= self._now for until in call.paused_on.values()):
             self._end(call, FailureCode.CONNECT_BUSY, call.busy)
+        elif call.attempts is not NO_ATTEMPTS and self._fitting(call, after_pauses=True):
+            self._end(call, FailureCode.LAST)
         elif call.refused_user is not None:
             self._end(call, FailureCode.CREDENTIALS, call.refused_user)
         elif call.declined is not None:
@@ -1087,10 +1155,10 @@ class GroupRules:
             return server in self._fitting(call)
         return self._serves(server, call.ask)
 
-    def _fitting(self, call: GroupCall) -> list[GroupServer]:
-        """The servers a call may be given now, of which it draws one, none of them one it is to ask again only after a
-        pause."""
-        paused = {server for server, until in call.paused_on.items() if until > self._now}
+    def _fitting(self, call: GroupCall, after_pauses: bool = False) -> list[GroupServer]:
+        """The servers a call may be given now, or `after_pauses`, of which it draws one: none of them one it is to ask
+        again only after a pause."""
+        paused = {server for server, until in call.paused_on.items() if until > self._now and not after_pauses}
         writable = self._writable
         failed_on = call.failed_on
         if call.only_writable:

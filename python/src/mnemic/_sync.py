@@ -1926,10 +1926,10 @@ class Connection:
         """The newest report the server told of its group on this connection, `None` when it told of none."""
         return self._session.protocol.server_group
 
-    def _probe(self, waiter: PendingAnswer | None = None) -> bool:
-        """Send a Ping whose Pong nobody waits for, or `waiter` holds, without ever waiting: returns `False` and sends
-        nothing while other bytes are on their way out. A Ping nobody waits for says nothing either behind bytes the
-        server has not confirmed, which show by themselves whether it is there."""
+    def _probe(self, waiter: PendingAnswer, *, behind: bool) -> bool:
+        """Send a Ping whose Pong `waiter` will hold, without ever waiting: returns `False` and sends nothing while
+        other bytes are on their way out, nor, unless it may go `behind` them, while the server has not confirmed all of
+        them, which show by themselves whether it is there."""
         if not self._write_lock.acquire(blocking=False):
             return False
         try:
@@ -1937,11 +1937,9 @@ class Connection:
                 session = self._session
                 if not session.usable or session.protocol.unsent or not self._transport.writable():
                     return False
-                if waiter is None and not self._transport.confirmed():
+                if not behind and not self._transport.confirmed():
                     return False
-                payload = session.ping()
-                if waiter is not None:
-                    session.wait_for_pong(payload, waiter)
+                session.wait_for_pong(session.ping(), waiter)
                 data = session.protocol.data_to_send()
             self._put(data)
         finally:

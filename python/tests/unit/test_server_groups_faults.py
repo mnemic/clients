@@ -22,6 +22,7 @@ from mnemic import _sockets
 from mnemic._groups import servers as group_servers
 from mnemic._groups.repeats import Work
 from mnemic._groups.servers import Failed
+from mnemic._servers import clock
 from mnemic.errors import ErrorClass, server_error
 from mnemic.protocol.group import GroupFlags
 from support.both import KINDS, eventually, pool_of
@@ -66,7 +67,7 @@ def _words(group: ScriptedGroup, name: str) -> list[str]:
 @pytest.mark.parametrize(
     ("code", "fails", "word", "runs"),
     [
-        ("Transient/BUSY", 3, None, 3),
+        ("Transient/BUSY", 5, None, 6),
         ("Conflict/WRITE_CONFLICT", 1, None, 2),
         ("Cancellation/SESSION_TERMINATED", 3, None, 1),
         ("Cancellation/COMMIT_OUTCOME_UNKNOWN", 3, None, 1),
@@ -212,7 +213,8 @@ def test_whatever_a_call_waits_for_it_ends_when_the_pool_closes(
         waiting = [threads.submit(call, pool) for _ in range(calls)]
         # Each waits for its next attempt, or for its first.
         servers = getattr(pool, "_target", pool)._servers
-        assert eventually(lambda: "next" not in what or len(servers._pauses) == calls), waiting
+        paused = "next" in what
+        assert eventually(lambda: not paused or len(servers._pauses) + servers.fleet.waiting == calls), waiting
         time.sleep(0.2)
         began = time.monotonic()
         pool.close(5)
@@ -320,19 +322,31 @@ def test_the_pauses_after_attempts_of_which_nothing_was_written() -> None:
         pool.execute("WORK")
         servers = pool._servers
         servers.fleet.rules._random = lambda: 1.0
-        first = servers.fleet.rules.timers.pause_first_ms / 1000
+        first = servers.fleet.rules.timers.pause_first_ms
         repeats = servers.repeats(pool._reading(None, None, None))
-        # The only server that takes writes failed, which makes no pause after the first either.
         servers.release(servers.acquire(repeats))
-        pauses = [servers.follows(repeats, Work.STATEMENT, None, ended) for _ in range(4)]
-        assert pauses == pytest.approx([0, first, 2 * first, 4 * first])
+
+        def pause(answer: Any, error: BaseException) -> float:
+            """How long the only server is not asked, after which it is."""
+            with servers._fleet() as fleet:
+                assert fleet.follows(repeats, Work.STATEMENT, answer, error, clock())
+                assert repeats.call is not None
+                held = repeats.call.attempts.paused_until - fleet.rules.now
+            asked = time.monotonic()
+            servers.release(servers.acquire(repeats))
+            assert (time.monotonic() - asked) * 1000 >= held - 1
+            return held
+
+        # The only server that takes writes failed, which makes no pause after the first either.
+        pauses = [pause(None, ended) for _ in range(4)]
+        assert pauses == pytest.approx([0, first, 2 * first, 4 * first], abs=0.01)
         with pool.connection() as lease:
             with pytest.raises(mnemic.TransientError) as refused:
                 lease.execute("BUSY")
             answer = lease._connection._latest
         assert answer is not None
-        assert servers.follows(repeats, Work.STATEMENT, answer, refused.value) == pytest.approx(first)
-        assert servers.follows(repeats, Work.STATEMENT, None, ended) == 0
+        assert pause(answer, refused.value) == pytest.approx(first, abs=0.01)
+        assert pause(None, ended) == pytest.approx(0, abs=0.01)
 
 
 @both
@@ -670,6 +684,7 @@ def test_a_question_that_finds_no_server_says_so_unless_an_answer_was_lost(kind:
 @both
 @pytest.mark.parametrize("answer", ["(close)", "Transient/BUSY, nothing in doubt"])
 def test_a_question_nobody_answers_names_the_transaction_asked_about(kind: str, answer: str) -> None:
+    """The time to settle a transaction bounds the questions, and no number of attempts."""
     with (
         _servers({"SHOW": [answer]}) as group,
         pool_of(kind, url=_url(group.servers["a"].port), settle_timeout=0.5) as pool,
@@ -681,6 +696,23 @@ def test_a_question_nobody_answers_names_the_transaction_asked_about(kind: str, 
         assert raised.value.error_class is ErrorClass.CANCELLATION
         assert 0.3 < time.monotonic() - began < 3
         assert _words(group, "a").count("SHOW") > 1
+
+
+@both
+@pytest.mark.parametrize(
+    "answers", [[], ["Cancellation/CANCELLED"], ["User/INVALID_STATEMENT, nothing in doubt"], ["(close)"]]
+)
+def test_a_question_whose_time_ends_says_nothing_but_that(kind: str, answers: list[Any]) -> None:
+    """An answer that comes after it, that of the cancelled question too, is none to what became of the transaction."""
+    late = [{"waitMs": 900}, *answers] if answers else []
+    with (
+        _servers({"SHOW": late}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), settle_timeout=0.5, cancel_grace=1) as pool,
+    ):
+        with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
+            pool.transaction_outcome(TRANSACTION, 3)
+        assert raised.value.tx_id == TRANSACTION
+        assert raised.value.error_class is ErrorClass.CANCELLATION
 
 
 @both

@@ -62,7 +62,10 @@ class Got:
                 return code
             case mnemic.CancellationError() | asyncio.CancelledError():
                 return "cancelled"
-            case mnemic.ServerError(answered=True, error_class=kind, code=code):
+            case (
+                mnemic.ServerError(answered=True, error_class=kind, code=code)
+                | mnemic.RollbackFailedError(error_class=mnemic.ErrorClass() as kind, code=code)
+            ):
                 return f"{kind.mql_name}/{code}"
             case ValueError():
                 return "refused"
@@ -72,18 +75,16 @@ class Got:
                 return repr(error)
 
 
-@pytest.fixture(autouse=True)
-def _timers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(servers, "TIMERS", timers_of(KIT["times"]))
-
-
-def _options(scenario: Json, group: ScriptedGroup) -> Json:
+def _options(scenario: Json, group: ScriptedGroup, times: Json) -> Json:
     return {
         "url": group.addressed(scenario["url"]),
         "own_writes": scenario.get("ownWrites", True),
-        "select_timeout": KIT["times"]["selectMs"] / 1000,
-        "settle_timeout": KIT["times"]["settleMs"] / 1000,
+        **_waits(times),
     }
+
+
+def _waits(times: Json) -> Json:
+    return {"select_timeout": times["selectMs"] / 1000, "settle_timeout": times["settleMs"] / 1000}
 
 
 def _read(step: Json) -> Json:
@@ -134,6 +135,8 @@ def _writes_go_to(pool: Any, group: ScriptedGroup, name: str | None) -> bool:
 def _compare(step: Json, got: Got, took: float, position: str | None) -> None:
     if "withinMs" in step:
         assert took * 1000 <= step["withinMs"], got.error
+    if "atLeastMs" in step:
+        assert took * 1000 >= step["atLeastMs"], got.error
     values = {"outcome": got.outcome, "runs": got.runs, "rows": got.rows, "answer": got.answer}
     values["position"] = position
     then = {name: value for name, value in step.get("then", {}).items() if name != "writable"}
@@ -144,6 +147,8 @@ def _compare_received(scenario: Json, group: ScriptedGroup) -> None:
     then = scenario.get("then", {})
     received = then.get("received", {})
     assert {names: [each.word for each in group.received(names)] for names in received} == received
+    for names, most in then.get("atMost", {}).items():
+        assert len(group.received(names)) <= most, names
     declared = {
         names: [
             None if each.declared is None else dict(zip(("maxStalenessMs", "minPosition"), each.declared, strict=True))
@@ -168,7 +173,8 @@ def _play(pool: mnemic.ConnectionPool, step: Json, group: ScriptedGroup, asked: 
     def work(transaction: mnemic.Transaction) -> None:
         got.runs += 1
         for statement in step["transaction"]:
-            transaction.execute(statement)
+            # A blocking function is given up through the handle its statements take.
+            transaction.execute(statement, cancel=cancel)
 
     try:
         if "execute" in step:
@@ -193,7 +199,7 @@ def _play(pool: mnemic.ConnectionPool, step: Json, group: ScriptedGroup, asked: 
                     if isinstance(statement, str):
                         lease.execute(statement)
                         continue
-                    with mnemic.ConnectionPool(group.addressed(statement["url"])) as other:
+                    with mnemic.ConnectionPool(group.addressed(statement["url"]), **_waits(KIT["times"])) as other:
                         other.execute(statement["execute"])
     except BaseException as error:  # the scenario says what it is
         got.error = error
@@ -234,7 +240,8 @@ async def _play_async(
                     if isinstance(statement, str):
                         await lease.execute(statement)
                         continue
-                    async with mnemic.AsyncConnectionPool(group.addressed(statement["url"])) as other:
+                    url = group.addressed(statement["url"])
+                    async with mnemic.AsyncConnectionPool(url, **_waits(KIT["times"])) as other:
                         await other.execute(statement["execute"])
 
     playing = asyncio.create_task(play())
@@ -246,9 +253,11 @@ async def _play_async(
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_a_scenario_of_several_servers(kind: str, scenario: Json) -> None:
+def test_a_scenario_of_several_servers(kind: str, scenario: Json, monkeypatch: pytest.MonkeyPatch) -> None:
+    times = KIT["times"] | scenario.get("times", {})
+    monkeypatch.setattr(servers, "TIMERS", timers_of(times))
     with ScriptedGroup(scenario, KIT) as group:
-        with pool_of(kind, **_options(scenario, group)) as pool:
+        with pool_of(kind, **_options(scenario, group, times)) as pool:
             asked: uuid.UUID | None = None
 
             def run(step: Json) -> Got:

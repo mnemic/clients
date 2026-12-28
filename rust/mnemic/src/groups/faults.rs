@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use mnemic_kit::{Json, json, str_of};
@@ -645,7 +645,7 @@ fn no_text_shows_the_password<C: Client>() {
     let no_writer = json!({"epoch": 7, "flags": ["reads", "staleReads"]});
     let cases = [
         ("NO_WRITABLE_SERVER", json!({"a": {"tells": no_writer}})),
-        ("SERVERS_NOT_ONE_GROUP", json!({"a": {"tells": writes()}, "b": {}})),
+        ("SERVERS_NOT_ONE_GROUP", json!({"a": {"tells": writes()}, "b": {"watchAfterMs": 300}})),
         (
             "User/AUTHENTICATION_FAILED",
             json!({"a": {"tells": writes(), "refuses": {"session": "User/AUTHENTICATION_FAILED", "watch": "User/AUTHENTICATION_FAILED"}}}),
@@ -658,7 +658,10 @@ fn no_text_shows_the_password<C: Client>() {
         let config = play.config();
         let mut texts = format!("{config:?}");
         let client = C::open(config);
-        let error = client.execute(Statement::new("WORK"), None).error.expect(want);
+        // A server that takes writes gets its calls until the other address told of no group.
+        let error = OnceLock::new();
+        until(want, || client.execute(Statement::new("WORK"), None).error.is_some_and(|told| error.set(told).is_ok()));
+        let error = error.into_inner().unwrap();
         assert_eq!(outcome(Some(&error)), want, "{error}");
         texts = [texts, format!("{error} {error:?}"), client.shown()].join(" ");
         client.close();

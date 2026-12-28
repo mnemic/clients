@@ -154,6 +154,24 @@ func TestABatchSentAgainAfterItsROLLBACK(t *testing.T) {
 	}
 }
 
+// A conflict is followed by its pause, also where the next attempt could begin at once, and a context that ends in the
+// pause ends the call with the conflict.
+func TestAPauseFollowsAConflict(t *testing.T) {
+	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runs := 0
+	err := pool.RunTx(ctx, TxOptions{Retry: RetryPolicy{InitialDelay: 100 * time.Hour, MaxDelay: 100 * time.Hour}}, func(*Tx) error {
+		if runs++; runs == 1 {
+			time.AfterFunc(100*time.Millisecond, cancel)
+		}
+		return &Error{Class: ClassConflict, Code: "WRITE_CONFLICT"}
+	})
+	if !errors.Is(err, ClassConflict) || runs != 1 {
+		t.Errorf("RunTx returned %v after %d runs", err, runs)
+	}
+}
+
 // An attempt that ends as the pool closes is followed by no other, and the call says that the pool is closed.
 func TestAnAttemptThatEndsAsThePoolCloses(t *testing.T) {
 	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)

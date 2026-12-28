@@ -13,7 +13,6 @@ use Mnemic\ErrorClass;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConflictException;
 use Mnemic\Exception\ConnectionLostException;
-use Mnemic\Exception\RollbackFailedException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\UserException;
 use Mnemic\Exception\ValueException;
@@ -338,18 +337,15 @@ final class ConventionsTest extends EngineTestCase
         self::assertContains('COMMIT', $this->engine->commands());
     }
 
-    public function testAWrittenRollbackTheEndOfTheSessionFailedStopsAPoolToo(): void
+    public function testARollbackLostWithItsConnectionIsNoFailedOneAndTheWorkRunsAgain(): void
     {
-        $this->engine->conflicts = 5;
+        $this->engine->conflicts = 1;
         $this->engine->rollbackDrops = 1;
         [$runs, $failure] = $this->runPooled(static function (Transaction $transaction): void {
             $transaction->execute('CONFLICT');
         }, $this->pool());
-        self::assertInstanceOf(RollbackFailedException::class, $failure);
-        self::assertInstanceOf(ConflictException::class, $failure->failure);
-        self::assertSame([ErrorClass::Conflict, 'TX_CONFLICT_FWW'], [$failure->errorClass, $failure->errorCode]);
-        self::assertInstanceOf(ConnectionLostException::class, $failure->rollback);
-        self::assertSame([1, 1], [$runs, $this->engine->connects]);
+        self::assertNull($failure);
+        self::assertSame([2, 2], [$runs, $this->engine->connects]);
     }
 
     public function testNoRollbackIsSentOnceTheSessionHoldsNoTransaction(): void

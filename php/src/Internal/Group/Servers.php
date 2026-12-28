@@ -209,11 +209,11 @@ final class Servers
      * A connection for a call, leased to it alone: an idle one of the server the rules give it, or a new one. It chooses
      * again whenever that server stops fitting, until the time to choose a server ends or, when a group is followed,
      * `$deadline`, the end of the caller's own time. `$acquire` is how long an acquire waits while every connection is
-     * leased. `$nothingSent` tells whether the caller's work has sent nothing yet.
+     * leased. `$nothingSent` tells whether the caller's work has sent nothing yet, and `$last` what its last attempt failed with.
      *
      * @throws MnemicException
      */
-    public function connection(GroupCall $call, float $acquire, ?float $deadline, ?CancelHandle $cancel, bool $nothingSent = true): Connection
+    public function connection(GroupCall $call, float $acquire, ?float $deadline, ?CancelHandle $cancel, bool $nothingSent = true, ?\Throwable $last = null): Connection
     {
         $began = $this->waiter->now();
         $seat = new Seat($call);
@@ -234,7 +234,7 @@ final class Servers
                     if ($call->refusal === Refusal::NoServerAnswered) {
                         $this->firstAsked?->failed($this->rules->known);
                     }
-                    throw $this->refusal($call, $seat, $began, $nothingSent);
+                    throw $this->refusal($call, $seat, $began, $nothingSent, $last);
                 }
                 if ($cancel?->isCancelled() === true) {
                     throw new CancelledException('The acquire was cancelled before a connection was leased.', false);
@@ -482,12 +482,6 @@ final class Servers
             $this->waiter->wait(null, 0, $until, $cancel, $this->ending);
         }
         return !$this->closed;
-    }
-
-    /** When the time of a call to choose a server ends, on the waiter's clock. */
-    public function choosesUntil(GroupCall $call): float
-    {
-        return $this->zero + $call->deadline / 1000;
     }
 
     /** Somebody who waits for the last lease is to look again. */
@@ -908,9 +902,12 @@ final class Servers
         };
     }
 
-    private function refusal(GroupCall $call, Seat $seat, float $began, bool $nothingSent): \Throwable
+    private function refusal(GroupCall $call, Seat $seat, float $began, bool $nothingSent, ?\Throwable $last): \Throwable
     {
         $refusal = $call->refusal;
+        if ($refusal === Refusal::LastAttempt && $last !== null) {
+            return $last;
+        }
         if ($seat->queued !== null && ($refusal === Refusal::Opening || $refusal === Refusal::ConnectBusy)) {
             // Its time ended, and no server failed it.
             $this->telemetry?->timedOut();
@@ -923,12 +920,13 @@ final class Servers
             Refusal::PositionOfAnother => new ValueException('The position to read after is of another server group or database than the one the read goes to.'),
             Refusal::ConnectRefused, Refusal::ConnectBusy => $seat->failureAt($call->refusedBy) ?? $of ?? $seat->failure ?? new ConnectionFailedException('The servers refused the connection.'),
             Refusal::Credentials, Refusal::Certificate => $of ?? $seat->failure ?? new ConnectionFailedException('Every server refused the client.'),
-            Refusal::Opening => $seat->failure ?? $of ?? new ConnectionFailedException(
+            // The time of a row of attempts may be over before an opening began, and then the last attempt failed last.
+            Refusal::Opening => $seat->failure ?? $last ?? $of ?? new ConnectionFailedException(
                 \sprintf('The connection to %s was not open in time.', $call->refusedBy?->address() ?? Socket::authority($this->url->host, $this->url->port)),
                 0,
                 new TimeoutException(\sprintf('The call waited %.3F s for a connection.', $waited)),
             ),
-            default => new NoServerException($refusal->value, $waited, $this->view(), $nothingSent, $seat->failure),
+            default => new NoServerException($refusal->value, $waited, $this->view(), $nothingSent, $seat->failure ?? $last),
         };
     }
 

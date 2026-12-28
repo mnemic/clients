@@ -34,7 +34,8 @@ use Mnemic\Uuid;
  * the attempt again on the same connection, or on another once that connection ended; the end of the session before
  * `COMMIT` was written runs it again on another connection; nothing runs again after any other failure, after a
  * `COMMIT` written and not answered or answered with an unknown outcome, after a `ROLLBACK_CLEANUP_FAILED` from any statement of the attempt, or after a
- * written `ROLLBACK` that failed, which is thrown joined with the attempt's failure. Another connection is the next
+ * `ROLLBACK` answered with an error, which is thrown joined with the attempt's failure. A `ROLLBACK` lost with its connection
+ * is no failed one: the end of the session rolls the transaction back. Another connection is the next
  * one `$open` gives when `$reconnects` is set; without it the failure is thrown instead. On the connection of the
  * application's lease, given back while the work runs, the attempt's `BEGIN` and `COMMIT` are refused, no `ROLLBACK`
  * is sent and nothing runs again: the lease has no connection to run an attempt on.
@@ -147,7 +148,7 @@ final class TransactionRunner
                 /** @var T */
                 return $attempt->value;
             }
-            $next = $attempt->end === null || $cancel?->isCancelled() === true ? Next::Fail : $attempts->after($attempt->end);
+            $next = $attempt->end === null || $cancel?->isCancelled() === true ? Next::Fail : $attempts->after($attempt->end, $attempt->error);
             if ($next->isAnother()) {
                 continue;
             }
@@ -161,9 +162,10 @@ final class TransactionRunner
                 case Settled::Return:
                     /** @var T */
                     return $attempt->value;
-                case Settled::Again:
-                    if (!$attempts->goOn($attempt->end)) {
-                        throw self::ofNoEffect($attempt->error);
+                case Settled::Changed:
+                    $failure = self::ofNoEffect($attempt->error);
+                    if (!$attempts->goOn(Next::Changed, $failure)) {
+                        throw $failure;
                     }
                     break;
                 default:
@@ -248,13 +250,13 @@ final class TransactionRunner
     }
 
     /**
-     * An attempt's failure once its `ROLLBACK` ran: a written `ROLLBACK` that failed stops the retries, and so do, as
+     * An attempt's failure once its `ROLLBACK` ran: one answered with an error stops the retries, and so do, as
      * `$final`, a `ROLLBACK_CLEANUP_FAILED` anywhere in the attempt and a statement its caller had cancelled, whatever
      * answered it.
      */
     private static function failed(\Throwable $failure, \Throwable $decisive, bool $sessionEnded, ?\Throwable $rollback, bool $committedNothing, bool $final): Attempt
     {
-        if ($rollback !== null) {
+        if ($rollback !== null && Failures::answeredRollback($rollback)) {
             return Attempt::failed(new RollbackFailedException($failure, $rollback), $committedNothing, false, false, true);
         }
         if ($final || Failures::cleanupFailed($failure) || Failures::cleanupFailed($decisive)) {

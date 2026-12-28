@@ -25,6 +25,8 @@ enum Refusal: string
     case ConnectRefused = 'connectRefused';
     /** A server refused the Connect of the call for now until the time to choose one was over. */
     case ConnectBusy = 'connectBusy';
+    /** Its time is over while a server fits that its work failed on: it fails with what ended its last attempt. */
+    case LastAttempt = 'last';
     /** The call reads after a position that is none of its group and database. */
     case PositionOfAnother = 'after';
     case Closed = 'closed';

@@ -236,7 +236,7 @@ final class Pool
                 $lease->release();
             }];
         };
-        $unbegun = fn(\Throwable $error): \Throwable => $this->failedOperation($this->operation($begin), $error);
+        $unbegun = fn(\Throwable $error): \Throwable => $this->unbegun($attempts, $this->operation($begin), $error);
         if ($cancel?->isCancelled() !== true) {
             try {
                 $first = $this->lease($attempts);
@@ -244,7 +244,7 @@ final class Pool
                 throw $unbegun($error);
             }
             if ($this->servers->follows()) {
-                $settling = new Settling($this->servers, $waiter, $options->retry, $this->options->acquireTimeout, $cancel);
+                $settling = new Settling($this->servers, $waiter, $this->options->acquireTimeout, $cancel);
                 return TransactionRunner::follow($options, $attempts, $open, $work, $cancel, $waiter, $unbegun, $settling);
             }
         }
@@ -319,18 +319,18 @@ final class Pool
             try {
                 [$lease, $connection] = $this->lease($attempts);
             } catch (\Throwable $error) {
-                throw $this->failedOperation($this->batchOperation($texts), $error);
+                throw $this->unbegun($attempts, $this->batchOperation($texts), $error);
             }
             $follows = $this->servers->follows();
-            $committed = false;
+            $committed = $mayHold = false;
             try {
-                return $connection->batchOn($lease, $statements, $isolation, $this->left($deadline, $timeout), $cancel, $committed);
+                return $connection->batchOn($lease, $statements, $isolation, $this->left($deadline, $timeout), $cancel, $committed, $mayHold);
             } catch (\Throwable $error) {
-                $end = $follows ? AttemptEnd::ofBatch($error, $committed) : null;
+                $end = $follows && !$mayHold ? AttemptEnd::ofBatch($error, $committed) : null;
             } finally {
                 $lease->release();
             }
-            if ($end === null || !$attempts->after($end)->isAnother()) {
+            if ($end === null || !$attempts->after($end, $error)->isAnother()) {
                 throw $error;
             }
         }
@@ -444,7 +444,7 @@ final class Pool
             try {
                 [$lease, $connection] = $this->lease($attempts);
             } catch (\Throwable $error) {
-                throw $this->failedOperation($this->operation($text), $error);
+                throw $this->unbegun($attempts, $this->operation($text), $error);
             }
             $follows = $this->servers->follows();
             $member = $connection->link()->observer();
@@ -457,7 +457,7 @@ final class Pool
                 /** @var ?Pending $pending */
                 $end = $follows ? AttemptEnd::of($error, $pending, $onlyReads) : null;
             }
-            if ($end === null || !$attempts->after($end)->isAnother()) {
+            if ($end === null || !$attempts->after($end, $error)->isAnother()) {
                 throw $error;
             }
         }
@@ -508,6 +508,12 @@ final class Pool
         $connection = $attempts->connection();
         $this->telemetry?->waited($waiter->now() - $started);
         return [new Lease($this, $connection), $connection];
+    }
+
+    /** Records work that got no connection, unless it fails with what ended its last attempt, which was told with that attempt. */
+    private function unbegun(Attempts $attempts, Operation $operation, \Throwable $error): \Throwable
+    {
+        return $error === $attempts->failure() ? $error : $this->failedOperation($operation, $error);
     }
 
     private function operation(string $text): Operation

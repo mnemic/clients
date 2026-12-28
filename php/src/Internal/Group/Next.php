@@ -15,8 +15,13 @@ enum Next: string
 {
     /** It fails with the error that ended the attempt. */
     case Fail = 'fail';
-    /** It is sent, or its function runs, again as the next attempt. */
+    /** Its function runs again, as the next of the few attempts a conflict or a lack of resources may end. */
     case Again = 'again';
+    /**
+     * It is sent, or its function runs, again: its server changed or went away. That may last longer than a few attempts, so
+     * they have a time and not a number.
+     */
+    case Changed = 'changed';
     /** It is sent again, and the attempt that never reached a server counts as none. */
     case Uncounted = 'uncounted';
     /** It is sent once more to the server that takes writes, whose answer is final. */
@@ -29,6 +34,6 @@ enum Next: string
     /** Whether another attempt follows. */
     public function isAnother(): bool
     {
-        return $this === self::Again || $this === self::Uncounted || $this === self::OnWritable;
+        return $this === self::Again || $this === self::Changed || $this === self::Uncounted || $this === self::OnWritable;
     }
 }

@@ -65,7 +65,9 @@ A connection whose call waits for a silent server is closed after a Ping without
 
 A write is noted as lost when its caller stops waiting for it, not only when its answer ends: rows of a write that are closed early, dropped or cancelled may still be on their way when the next read goes out.
 
-A pause before another attempt ends when the pool closes, and the call then says that it is closed. Of a `COMMIT` in doubt that would hide what may have taken effect, so the call, or the application's own question, fails with `TransactionOutcomeUnknownException`, the id and the closed pool in its text. When nothing was written of two attempts in a row, the next one waits longer each time, since a server may end every session as it begins.
+`GroupRules::attemptEnded` keeps what the attempts of a call came to: five for conflicts, the time for choosing a server for a row of them whose server changed or went away. `Attempts` sleeps only after a conflict. After any other end the next call asks at once, and the rules hold the pause against the servers the work failed on, so it goes on in the moment another server takes over. When the time is over, the call throws what failed last, or a `NoServerException` with that as its previous exception. A batch whose `ROLLBACK` was answered with an error is not sent again, as no function is.
+
+A wait before another attempt ends when the pool closes, and the call then says that it is closed. Of a `COMMIT` in doubt that would hide what may have taken effect, so the call, or the application's own question, fails with `TransactionOutcomeUnknownException`, the id and the closed pool in its text. From the second attempt in a row of which nothing was written, that server has a pause too, longer each time, since it may end every session as it begins.
 
 A transaction function runs again for an error of a retryable class it throws itself, whoever answered with it, as the [retry rule](../../spec/Clients/conventions.md#retrying-transactions) says. The transaction was rolled back, so no write of it happens twice. The end of another connection, or an unknown commit elsewhere, runs nothing again.
 

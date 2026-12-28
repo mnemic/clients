@@ -81,7 +81,7 @@ final class GroupRules
         $due = [$this->epochDue(), $this->listDue()];
         foreach ($this->calls as $call) {
             $due[] = $call->deadline;
-            $due[] = $call->waits && $call->pausedUntil > 0 ? $call->pausedUntil : null;
+            $due[] = $call->waits && $call->pausedOn !== [] ? min($call->pausedOn) : null;
         }
         foreach ($this->known->servers as $server) {
             $due[] = $server->pingDue;
@@ -300,7 +300,7 @@ final class GroupRules
         if ($failure === Failure::ConnectBusy) {
             $call->busy = $server;
             $call->pauseMs = $call->pauseMs === 0 ? $this->timers->pauseFirstMs : min($call->pauseMs * 2, $this->timers->pauseMostMs);
-            $call->pausedUntil = $now + (int) ceil($call->pauseMs * $part);
+            $call->pauseAt($server, $now + (int) ceil($call->pauseMs * $part));
         } else {
             $call->notServedBy[] = $server;
         }
@@ -346,9 +346,15 @@ final class GroupRules
         if (!$this->settings->watches && !$this->known->isAlone()) {
             $this->doubtWhatIsOld($now);
         }
-        $before = $call->goesOnFrom;
-        $call->deadline = $before === null ? $now + $this->timers->selectMs : $before->deadline;
-        $call->moved = $before !== null && $before->moved;
+        $made = $call->attempts;
+        // A row of attempts has one time, which no move starts again.
+        $call->deadline = $made->until ?? $made->deadline ?? $now + $this->timers->selectMs;
+        $call->moved = $made->until !== null || $made->moved;
+        if ($made->pausedUntil !== null && $made->pausedUntil > $now) {
+            foreach ($call->failedOn as $server) {
+                $call->pauseAt($server, $made->pausedUntil);
+            }
+        }
         $this->calls[] = $call;
         if (!$this->tryGive($call, $now)) {
             $this->wait($call, $now);
@@ -403,17 +409,52 @@ final class GroupRules
     }
 
     /**
-     * How long to wait before work is sent again after its `$attempt`th attempt, counted from 1. `$next` is the call of the
-     * next one, and `$unit` a number drawn from 0 up to 1, 1 not included.
+     * The attempt of a call that had its connection ended, and `$next` follows, another attempt. Returns the pause before it,
+     * `$unit` of its step, a number drawn from 0 up to 1, 1 not included, or null when nothing is sent again: after `$most`
+     * attempts that ended in a conflict or for a lack of resources, or when the time is over that attempts in a row have whose
+     * server changed or went away. With 1 for `$most`, work that ran never runs again. After `Next::Again` the caller waits the
+     * pause out. After any other it chooses at once with a call that goes on from this one, since the pause then holds for the
+     * servers the work failed on alone, and the moment another one fits is not to be slept through.
      */
-    public function pauseMs(GroupCall $next, int $attempt, float $unit): int
+    public function attemptEnded(int $now, GroupCall $call, Next $next, float $unit, int $most): ?int
     {
-        if ($attempt === 1 && !$this->known->isAlone()) {
-            $server = $this->choosing->pick($next);
-            if ($server !== null && !\in_array($server, $next->failedOn, true)) {
-                return 0;
-            }
+        $this->act($now);
+        $before = $call->attempts;
+        if ($next !== Next::Again && $call->server !== null && !\in_array($call->server, $call->failedOn, true)) {
+            $call->failedOn[] = $call->server;
         }
+        switch ($next) {
+            case Next::Again:
+                $counted = $before->counted + 1;
+                if ($counted >= $most) {
+                    return null;
+                }
+                $call->attempts = new AttemptsMade($counted);
+                return $this->pauseAfter($counted, $unit);
+            case Next::Changed:
+                $until = $before->until ?? $now + $this->timers->selectMs;
+                if ($most === 1 || $until <= $now) {
+                    return null;
+                }
+                $pause = $this->pauseAfter($before->changed + 1, $unit);
+                $call->attempts = new AttemptsMade($before->counted, $before->changed + 1, $until, pausedUntil: $now + $pause);
+                return $pause;
+            case Next::Uncounted:
+                // Its connection may only have been idle for too long. A server that ends each session as it begins is not to be stormed.
+                $pause = $before->unwritten === 0 ? 0 : $this->pauseAfter($before->unwritten, $unit);
+                $call->attempts = new AttemptsMade($before->counted, $before->changed, $before->until, $before->unwritten + 1, $call->deadline, $call->moved, $now + $pause);
+                return $pause;
+            case Next::OnWritable:
+                $call->attempts = new AttemptsMade($before->counted, $before->changed, $before->until);
+                return 0;
+            default:
+                return null;
+        }
+    }
+
+    /** The pause after the `$attempt`th of its kind, counted from 1. */
+    private function pauseAfter(int $attempt, float $unit): int
+    {
         return (int) (min($this->timers->pauseMostMs, $this->timers->pauseFirstMs * 2 ** min($attempt - 1, 30)) * $unit);
     }
 
@@ -1066,8 +1107,8 @@ final class GroupRules
     /** Gives a call a server, or refuses it when waiting is of no use; false when it has to wait. */
     private function tryGive(GroupCall $call, int $now): bool
     {
-        if ($call->pausedUntil <= $now) {
-            $call->pausedUntil = 0;
+        if ($now < $call->deadline) {
+            $call->pausedOn = array_filter($call->pausedOn, static fn(int $until): bool => $until > $now);
         }
         if ($this->known->isAfterAnother($call)) {
             $this->refuse($call, Refusal::PositionOfAnother);
@@ -1088,9 +1129,6 @@ final class GroupRules
         }
         $server = $this->choosing->pick($call);
         if ($server !== null) {
-            if ($call->isPausedAt($server)) {
-                return false;
-            }
             $this->give($call, $server, false);
             return true;
         }
@@ -1188,6 +1226,14 @@ final class GroupRules
         if ($call->server !== null) {
             $this->refuse($call, Refusal::Opening, $call->server);
             return;
+        }
+        if ($call->pausedOn !== []) {
+            // Its time is over, and with it the pause.
+            $call->pausedOn = [];
+            if ($this->choosing->pick($call) !== null) {
+                $this->refuse($call, Refusal::LastAttempt);
+                return;
+            }
         }
         if ($call->writableDecides) {
             $this->refuse($call, Refusal::Credentials, $call->refusedBy);

@@ -91,8 +91,6 @@ final class Pending
     public ?Uuid $commits = null;
     /** Whether such a commit written and never answered is reported as one of unknown outcome. */
     public bool $reportsUnanswered = false;
-    /** Whether the caller reads the rows as they arrive, so rows cut short are the connection's failure. */
-    public bool $streams = false;
     /** A statement's text. */
     public ?string $text = null;
     /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
@@ -169,7 +167,7 @@ final class Pending
                 throw $this->cancellation($this->written, $this->failure, null);
             }
             // The notice that ends a session fails only requests that never ran.
-            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException && !($this->streams && $this->schema !== null && $this->group === null)) {
+            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException) {
                 throw TransactionOutcomeUnknownException::unanswered($this->commits, $this->failure);
             }
             throw $this->failure;

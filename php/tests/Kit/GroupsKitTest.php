@@ -11,6 +11,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\NoServerException;
+use Mnemic\Exception\RollbackFailedException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
@@ -88,13 +89,18 @@ final class GroupsKitTest extends TestCase
         $then = Kit::object($scenario['then']);
         $received = [];
         $declared = [];
-        foreach (array_keys(Kit::object($then['received'])) as $who) {
+        $expectedOf = Kit::object($then['received'] ?? []);
+        foreach (Kit::object($then['atMost'] ?? []) as $who => $most) {
+            $of = array_filter($group->order, static fn(array $statement): bool => $statement[0] === $who);
+            self::assertLessThanOrEqual($most, \count($of), \sprintf('what %s received', $who));
+        }
+        foreach (array_keys($expectedOf) as $who) {
             $servers = explode(' or ', $who);
             $of = array_values(array_filter($group->order, static fn(array $statement): bool => \in_array($statement[0], $servers, true)));
             $received[$who] = array_column($of, 1);
             $declared[$who] = array_map(static fn(array $statement): ?array => $statement[2], $of);
         }
-        self::assertSame(Kit::object($then['received']), $received, 'what the servers received');
+        self::assertSame($expectedOf, $received, 'what the servers received');
         if (isset($then['declared'])) {
             $expected = Kit::object($then['declared']);
             self::assertEquals($expected, array_intersect_key($declared, $expected), 'what the reads declared');
@@ -215,6 +221,9 @@ final class GroupsKitTest extends TestCase
             }
             self::assertSame($then['writable'], self::writable($pool), $told);
         }
+        if (isset($step['atLeastMs'])) {
+            self::assertGreaterThanOrEqual(Kit::int($step['atLeastMs']), (int) ceil($took * 1000), $told . ' was over too soon');
+        }
         if (isset($step['withinMs'])) {
             self::assertLessThanOrEqual(Kit::int($step['withinMs']), (int) ($took * 1000), $told . ' took too long');
         }
@@ -262,6 +271,8 @@ final class GroupsKitTest extends TestCase
             $error instanceof TransactionOutcomeUnknownException => 'unknown',
             $error instanceof NoServerException => $error->errorCode,
             $error instanceof ServerException => $error->errorClass->name . '/' . $error->errorCode,
+            // One whose ROLLBACK failed too answers as the attempt's failure does.
+            $error instanceof RollbackFailedException && $error->errorClass !== null => $error->errorClass->name . '/' . $error->errorCode,
             $error instanceof ConnectionException => 'connection',
             $error instanceof ValueException => 'refused',
             default => $error::class,

@@ -13,6 +13,7 @@ use Mnemic\Internal\Group\GroupCall;
 use Mnemic\Internal\Group\GroupRules;
 use Mnemic\Internal\Group\GroupSettings;
 use Mnemic\Internal\Group\KnownServer;
+use Mnemic\Internal\Group\Next;
 use Mnemic\Internal\Group\Opened;
 use Mnemic\Internal\Group\OwnWrites;
 use Mnemic\Internal\Group\Position;
@@ -144,8 +145,14 @@ final class GroupTrace
             case 'left':
                 $this->rules->leave($at, $this->calls[Kit::int($body['call'])]);
                 break;
-            case 'pause':
-                $pause = $this->rules->pauseMs($this->call($body), Kit::int($body['attempt']), self::number($body['unit']));
+            case 'ended':
+                $pause = $this->rules->attemptEnded(
+                    $at,
+                    $this->calls[Kit::int($body['call'])],
+                    Next::from(Kit::string($body['next'])),
+                    self::number($body['unit']),
+                    Kit::int($body['attempts'] ?? (new Timers())->attempts),
+                );
                 break;
             case 'position':
                 $this->position($at, $body);

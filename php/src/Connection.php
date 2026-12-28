@@ -271,7 +271,7 @@ final class Connection implements Session
     /**
      * `batch`, on this connection as a lease's connection when `$lease` is given, whose release refuses the statement or
      * the `COMMIT` the batch would send next and leaves its `ROLLBACK` to the pool's reset. `$committed` tells whether the
-     * `COMMIT` was written.
+     * `COMMIT` was written, and `$mayHold` whether a `ROLLBACK` was answered with an error, so that nothing runs again.
      *
      * @internal
      *
@@ -279,7 +279,7 @@ final class Connection implements Session
      *
      * @return list<Outcome>
      */
-    public function batchOn(?Lease $lease, array $statements, ?Isolation $isolation, ?float $timeout, ?CancelHandle $cancel, bool &$committed = false): array
+    public function batchOn(?Lease $lease, array $statements, ?Isolation $isolation, ?float $timeout, ?CancelHandle $cancel, bool &$committed = false, bool &$mayHold = false): array
     {
         $texts = [];
         $compiled = [];
@@ -290,7 +290,7 @@ final class Connection implements Session
         }
         $end = $this->startOperation(Operation::batch($this->namespace(), $this->url->host, $this->url->port, $texts));
         try {
-            $outcomes = $this->runBatch($compiled, $isolation, $timeout, $cancel, $lease, $committed);
+            $outcomes = $this->runBatch($compiled, $isolation, $timeout, $cancel, $lease, $committed, $mayHold);
         } catch (\Throwable $error) {
             $end?->__invoke($error);
             throw $error;
@@ -473,7 +473,6 @@ final class Connection implements Session
         };
         try {
             $pending = $this->submit($text, $parameters, $this->declaring($options, true, $own), $cancel, false, false, $own, null, false);
-            $pending->streams = true;
             $request = $pending;
             $deadline = self::deadline($this->link, $timeout);
             // Rows that arrive after a cancel are held until the answer says whether they are a statement's outcome.
@@ -775,7 +774,7 @@ final class Connection implements Session
      *
      * @return list<Outcome>
      */
-    private function runBatch(array $statements, ?Isolation $isolation, ?float $timeout, ?CancelHandle $cancel, ?Lease $lease, bool &$committed): array
+    private function runBatch(array $statements, ?Isolation $isolation, ?float $timeout, ?CancelHandle $cancel, ?Lease $lease, bool &$committed, bool &$mayHold): array
     {
         // An empty batch sends nothing, not even its BEGIN TRANSACTION.
         if ($statements === []) {
@@ -839,7 +838,7 @@ final class Connection implements Session
                 $this->link->await(static fn(): bool => $request->isSettled(), $request->graceDeadline);
             }
             if (!$released()) {
-                $this->rollbackIfHeld();
+                $mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
             if ($failure instanceof CancelledException) {
                 throw $failure;
@@ -856,7 +855,7 @@ final class Connection implements Session
         } catch (\Throwable $error) {
             $committed = $pending !== null && $pending->wasSent();
             if (!$released()) {
-                $this->rollbackIfHeld();
+                $mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
             // A batch's error says that nothing of it committed, which nobody can tell here.
             if ($error instanceof TransactionOutcomeUnknownException || $error instanceof CancelledException) {

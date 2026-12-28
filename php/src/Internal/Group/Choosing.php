@@ -22,7 +22,7 @@ final readonly class Choosing
 
     /**
      * The server a call is to go to, by its `reads`, or null when none fits. One the call already failed on is taken only
-     * when no other fits.
+     * when no other fits, and not before its pause there is over.
      */
     public function pick(GroupCall $call): ?KnownServer
     {
@@ -33,7 +33,8 @@ final readonly class Choosing
             }
         }
         // No server that only reads would serve it, whatever its `reads`.
-        return $call->notServedBy === [] ? null : $this->writableOf($this->known->servers);
+        $writable = $call->notServedBy === [] ? null : $this->writableOf($this->known->servers);
+        return $writable === null || $call->isPausedAt($writable) ? null : $writable;
     }
 
     /** Whether a server given to a call earlier is still one it may go to. */
@@ -77,7 +78,7 @@ final readonly class Choosing
 
     private function pickAmong(GroupCall $call, bool $again): ?KnownServer
     {
-        $candidates = array_values(array_filter($this->known->servers, static fn(KnownServer $server): bool => \in_array($server, $call->failedOn, true) === $again));
+        $candidates = array_values(array_filter($this->known->servers, static fn(KnownServer $server): bool => \in_array($server, $call->failedOn, true) === $again && !$call->isPausedAt($server)));
         $writable = $this->mayWrite($call) ? $this->writableOf($candidates) : null;
         $readers = $this->mayRead($call) ? array_values(array_filter($candidates, fn(KnownServer $server): bool => $this->serves($server, $call))) : [];
         // A read that failed on a server goes on to the one that takes writes, whose answer is final.

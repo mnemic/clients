@@ -95,6 +95,12 @@ final class Failures
             && (str_contains($error->getMessage(), 'certificate verify failed') || str_contains($error->getMessage(), 'did not match expected ')));
     }
 
+    /** Whether a `ROLLBACK` failed so was answered with an error, and not lost with its connection, whose end rolls back. */
+    public static function answeredRollback(?\Throwable $rollback): bool
+    {
+        return $rollback !== null && self::server($rollback) !== null && !self::endedSession($rollback);
+    }
+
     public static function server(\Throwable $error): ?ServerException
     {
         for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {

@@ -14,6 +14,7 @@ use Mnemic\Internal\Group\GroupSettings;
 use Mnemic\Internal\Group\GroupState;
 use Mnemic\Internal\Group\KnownAddress;
 use Mnemic\Internal\Group\KnownServer;
+use Mnemic\Internal\Group\Next;
 use Mnemic\Internal\Group\Opened;
 use Mnemic\Internal\Group\Reads;
 use Mnemic\Protocol\ServerGroup;
@@ -416,7 +417,6 @@ final class GroupWorld
             $reads,
             $stalenessMs,
             self::DATABASE,
-            failedOn: $before->failedOn ?? [],
             goesOnFrom: $before,
             draw: [$this->unit(), $this->unit()],
         );
@@ -499,12 +499,26 @@ final class GroupWorld
     {
         $this->rules->failed($this->now, new Opened($server, $address), Failure::Ended);
         $this->obey();
-        if ($this->chance(2)) {
-            $call->failedOn[] = $server;
+        $next = [Next::Again, Next::Changed, Next::Uncounted, Next::OnWritable][$this->random->getInt(0, 3)];
+        $made = $call->attempts;
+        $most = $this->chance(10) ? 1 : 5;
+        $pause = $this->rules->attemptEnded($this->now, $call, $next, $this->unit(), $most);
+        $over = match ($next) {
+            Next::Again => $made->counted + 1 >= $most,
+            Next::Changed => $most === 1 || ($made->until !== null && $made->until <= $this->now),
+            default => false,
+        };
+        self::hold(($pause === null) === $over, \sprintf('After %d conflicts and %s the next attempt waits %s ms.', $made->counted, $next->value, $pause ?? 'no'));
+        if ($pause === null) {
+            return;
         }
-        $pause = $this->rules->pauseMs($call, $this->random->getInt(1, 3), $this->unit());
         self::hold($pause >= 0 && $pause < 1_000, 'A pause is longer than the longest.');
-        $this->later($pause, fn(): GroupCall => $this->ask($call->reads, $call->stalenessMs));
+        // Only after a conflict is the pause waited out. Any other call asks at once, and the pause is for the servers it failed on.
+        $this->later($next === Next::Again ? $pause : 0, function () use ($call): void {
+            $another = $this->ask($call->reads, $call->stalenessMs, false, $call);
+            $row = $another->attempts->until;
+            self::hold($row === null || $another->deadline === $row, 'An attempt in a row has more time than the row.');
+        });
     }
 
     /** Every watch of a server that lives reads its newest report. */
@@ -750,7 +764,7 @@ final class GroupWorld
         self::hold($report->epoch === $highest, \sprintf('A call got %s of epoch %d, and another says %d.', $name, $report->epoch, $highest));
         $mayWrite = $call->reads !== Reads::ReadOnly || $call->writableDecides;
         $takesWrites = $report->has(ServerGroup::TAKES_WRITES);
-        self::hold($call->pausedUntil <= $this->now || !\in_array($server, $call->failedOn, true), \sprintf('A call asks %s again before its pause is over.', $name));
+        self::hold(!$call->isPausedAt($server), \sprintf('A call asks %s again before its pause is over.', $name));
         if ($call->through) {
             self::hold(!$takesWrites && $mayWrite, \sprintf('A call is carried on by %s, which it could use itself.', $name));
             return;

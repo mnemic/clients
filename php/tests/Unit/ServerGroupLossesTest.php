@@ -332,7 +332,8 @@ final class ServerGroupLossesTest extends TestCase
                 }
             }
             self::assertSame([null], array_values(array_unique($results)));
-            self::assertLessThan(5, $a->connects + $b->connects - $connects);
+            // The call and the watch may both go by the balancer once, and the watch's answer may end the call's opening once.
+            self::assertLessThan(7, $a->connects + $b->connects - $connects);
             self::assertLessThan(1.0, $waiter->now() - $began);
             self::assertLessThan(0.5, self::processorTime() - $used);
             $pool->close();

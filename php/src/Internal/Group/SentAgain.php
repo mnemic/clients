@@ -43,7 +43,7 @@ final class SentAgain
     {
         return match ($state) {
             'committed' => Settled::Return,
-            'not-committed' => Settled::Again,
+            'not-committed' => Settled::Changed,
             'running' => Settled::Ask,
             default => Settled::Unknown,
         };
@@ -61,7 +61,7 @@ final class SentAgain
             $end->kind === EndKind::Lost, $end->kind === EndKind::Answered && $end->outcome === true => Next::Unknown,
             $end->rows => Next::Fail,
             $end->kind === EndKind::NotWritten => Next::Uncounted,
-            $end->kind === EndKind::NotRun, $end->outcome === false && $end->class === ErrorClass::Transient => Next::Again,
+            $end->kind === EndKind::NotRun, $end->outcome === false && $end->class === ErrorClass::Transient => Next::Changed,
             default => Next::Fail,
         };
     }
@@ -71,9 +71,9 @@ final class SentAgain
         return match (true) {
             $end->rows => Next::Fail,
             $end->kind === EndKind::NotWritten => Next::Uncounted,
-            $end->kind !== EndKind::Answered => Next::Again,
+            $end->kind !== EndKind::Answered => Next::Changed,
             $end->refusedUser => Next::OnWritable,
-            $end->outcome !== true && $end->class === ErrorClass::Transient => Next::Again,
+            $end->outcome !== true && $end->class === ErrorClass::Transient => Next::Changed,
             default => Next::Fail,
         };
     }
@@ -82,9 +82,10 @@ final class SentAgain
     {
         return match (true) {
             $end->kind === EndKind::NotWritten => Next::Uncounted,
-            $end->kind === EndKind::NotRun => Next::Again,
-            $end->kind === EndKind::Lost => $end->commitWritten ? Next::Settle : Next::Again,
+            $end->kind === EndKind::NotRun => Next::Changed,
+            $end->kind === EndKind::Lost => $end->commitWritten ? Next::Settle : Next::Changed,
             $end->outcome === true, $end->outcome === null && $end->commitWritten => Next::Settle,
+            $end->class === ErrorClass::Transient => Next::Changed,
             $end->class?->isRetryable() === true => Next::Again,
             default => Next::Fail,
         };

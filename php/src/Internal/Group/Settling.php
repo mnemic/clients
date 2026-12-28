@@ -26,6 +26,9 @@ use Mnemic\Uuid;
  */
 final readonly class Settling
 {
+    /** The pauses are the protocol's: those an application sets are for conflicts. */
+    private RetryPolicy $retry;
+
     /** The longest age a server takes, a day: past it nobody can tell. */
     private const int MOST_AGE_MS = 86_400_000;
     private const int MOST_WAIT_MS = 5_000;
@@ -33,10 +36,12 @@ final readonly class Settling
     public function __construct(
         private Servers $servers,
         private Waiter $waiter,
-        private RetryPolicy $retry,
         private float $acquire,
         private ?CancelHandle $cancel,
-    ) {}
+    ) {
+        $timers = $servers->settings->timers;
+        $this->retry = new RetryPolicy(initialDelay: $timers->pauseFirstMs / 1000, maxDelay: $timers->pauseMostMs / 1000);
+    }
 
     /** What the transaction function does now: returns, runs its work again, or fails with an unknown outcome. */
     public function of(Uuid $transaction, Since $since): Settled

@@ -40,10 +40,12 @@ final class GroupCall
     public array $notServedBy = [];
     /** The pause after the last Connect a server refused for now, in milliseconds, or 0 while none did. */
     public int $pauseMs = 0;
-    /** When it may ask a server again that it failed on. */
-    public int $pausedUntil = 0;
+    /** @var array<int, int> by the object id of a server it failed on, when it may ask that one again */
+    public array $pausedOn = [];
     /** The last server that refused its Connect for now. */
     public ?KnownServer $busy = null;
+    /** What the attempts before it came to, and once its own ended, what the next one goes on from. */
+    public AttemptsMade $attempts;
 
     /**
      * @param list<KnownServer>   $failedOn the servers the work already failed on
@@ -55,21 +57,27 @@ final class GroupCall
         public readonly string $database = '',
         public readonly ?Position $after = null,
         public array $failedOn = [],
-        /** The attempt before, of which nothing was written, whose time to choose a server it shares. */
-        public readonly ?self $goesOnFrom = null,
+        /** The call of the attempt before, whose failed servers, time and pause it goes on with. */
+        ?self $goesOnFrom = null,
         public readonly array $draw = [0.0, 0.0],
     ) {
-        $this->writableDecides = $goesOnFrom !== null && $goesOnFrom->writableDecides;
-        $this->notServedBy = $goesOnFrom->notServedBy ?? [];
-        $this->pauseMs = $goesOnFrom->pauseMs ?? 0;
-        $this->pausedUntil = $goesOnFrom->pausedUntil ?? 0;
-        $this->busy = $goesOnFrom?->busy;
+        $this->attempts = $goesOnFrom->attempts ?? new AttemptsMade();
+        if ($goesOnFrom !== null) {
+            $this->failedOn = [...$failedOn, ...$goesOnFrom->failedOn];
+            $this->writableDecides = $goesOnFrom->writableDecides;
+        }
+    }
+
+    /** Has it leave this server, on which it failed, alone until then. */
+    public function pauseAt(KnownServer $server, int $until): void
+    {
+        $this->pausedOn[spl_object_id($server)] = $until;
     }
 
     /** Whether it has to wait before it asks this server, on which it failed, again. */
     public function isPausedAt(KnownServer $server): bool
     {
-        return $this->pausedUntil > 0 && \in_array($server, $this->failedOn, true);
+        return isset($this->pausedOn[spl_object_id($server)]);
     }
 
     /** Whether it is a declared read, which may go to another server than the one that takes writes. */

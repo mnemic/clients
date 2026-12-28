@@ -11,6 +11,7 @@ import {
   type KnownAddress,
 } from '../../src/groups/group-server.ts';
 import { GroupRules, serverAt, type Decision, type Route } from '../../src/groups/rules.ts';
+import type { AnotherAttempt } from '../../src/groups/sent-again.ts';
 import type { GroupTimers } from '../../src/groups/timers.ts';
 import type { ServerAddress } from '../../src/protocol/address.ts';
 import type { GroupMember, ServerReport } from '../../src/protocol/server-group.ts';
@@ -163,14 +164,13 @@ export class TracePlayer {
       this.#calls.set(choose['call'] as number, call);
     } else if ('left' in step) {
       rules.left(now, this.#call((step['left'] as { call: number }).call));
-    } else if ('pause' in step) {
-      const pause = step['pause'] as Json;
+    } else if ('ended' in step) {
+      const { call, next, unit, attempts } = step['ended'] as { call: number; next: AnotherAttempt; unit: number; attempts?: number };
       const drawn = this.#random;
-      this.#random = (pause['unit'] ?? 0) as number;
-      const failedOn = ((pause['failedOn'] ?? []) as string[]).map((name) => this.#named(name));
-      const milliseconds = rules.pause(pause['attempt'] as number, askOf(pause), failedOn, false);
+      this.#random = unit;
+      const pauseMs = rules.attemptEnded(now, this.#call(call), next, attempts);
       this.#random = drawn;
-      return milliseconds;
+      return pauseMs;
     } else if ('position' in step) {
       const position = step['position'] as Json;
       const database = (position['database'] ?? 'shop') as string;

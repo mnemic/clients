@@ -3,7 +3,7 @@
 // several servers. After every step it checks what must hold whatever happened, and now and then it lets the world rest and checks
 // that the client found its way. The traces of the kit show single rules; this shows that no order of events leaves them.
 import { knownAddress, type CallAsk, type GroupCall, type GroupServer } from '../../src/groups/group-server.ts';
-import { GroupRules, type Decision, type Route } from '../../src/groups/rules.ts';
+import { GroupRules, isNow, type Decision, type Route } from '../../src/groups/rules.ts';
 import { GROUP_TIMERS } from '../../src/groups/timers.ts';
 import { addressKey, type ServerAddress } from '../../src/protocol/address.ts';
 import type { GroupMember, ServerReport } from '../../src/protocol/server-group.ts';
@@ -66,6 +66,8 @@ export class GroupWorld {
   #openings: Opening[] = [];
   readonly #watchesOpen = new Map<GroupServer, Machine>();
   readonly #calls = new Map<GroupCall, number>();
+  /** The calls that have their connection, whose work runs. */
+  readonly #atWork: GroupCall[] = [];
   readonly #lastCheck = new Map<GroupServer, number>();
   /** The last report of starts that ended, which a connection that nobody read until now may still hold, and every start the client heard. */
   readonly #unread: {
@@ -276,6 +278,7 @@ export class GroupWorld {
     } else if (call !== null && this.#calls.has(call) && server !== null && server === call.given?.server) {
       this.#rules.left(this.#now, call);
       this.#calls.delete(call);
+      this.#atWork.push(call);
     } else if (call !== null && this.#calls.has(call) && this.#openings.every((opening) => opening.call !== call) && call.given !== null) {
       this.#rules.notOpened(this.#now, route, new Error('another server answered'), call);
     }
@@ -317,6 +320,11 @@ export class GroupWorld {
   /** One thing happens, and the client learns of it as it would. */
   step(): void {
     this.steps++;
+    if (this.#atWork.length > 0 && this.#random() < 0.3) {
+      this.#attemptEnded();
+      this.#act();
+      this.#check();
+    }
     const what = this.#random();
     const machine = this.#one(this.#machines);
     if (what < 0.3) {
@@ -385,6 +393,29 @@ export class GroupWorld {
     }
     this.#act();
     this.#check();
+  }
+
+  /** The work of a call ended, for good or so that another attempt follows, unless the number or the time of those is over. */
+  #attemptEnded(): void {
+    const [call] = this.#atWork.splice(this.#below(this.#atWork.length), 1);
+    if (call === undefined || this.#random() < 0.3) {
+      return;
+    }
+    const { counted, until } = call.attempts;
+    const next = this.#one(['again', 'changed', 'uncounted', 'onWritable'] as const);
+    const pauseMs = this.#rules.attemptEnded(this.#now, call, next);
+    const over = next === 'again' ? counted === GROUP_TIMERS.attempts - 1 : next === 'changed' && until !== null && until <= this.#now;
+    this.#must((pauseMs === null) === over, `after ${next} the next attempt waits ${String(pauseMs)} ms, ${counted} counted`);
+    if (pauseMs === null) {
+      return;
+    }
+    this.#must(pauseMs >= 0 && pauseMs <= GROUP_TIMERS.pauseMostMs, `a pause of ${pauseMs} ms`);
+    const another = this.#rules.choose(this.#now, call.ask, [this.#random(), this.#random()], [], call);
+    const row = another.attempts.until;
+    this.#must(row === null || another.deadline === row, 'an attempt in a row has more time than the row');
+    if (typeof another.answer === 'string' || (another.answer !== null && 'server' in another.answer)) {
+      this.#calls.set(another, this.#now);
+    }
   }
 
   #call(): void {
@@ -578,7 +609,7 @@ export class GroupWorld {
     for (const [call, began] of this.#calls) {
       this.#must(this.#now <= began + 2 * GROUP_TIMERS.selectMs, 'a call waits too long');
       this.#must(call.answer !== null, 'a call has no answer');
-      if (call.answer === 'wait' && call.pausedOn.size === 0) {
+      if (call.answer === 'wait' && ![...call.pausedOn.keys()].some((paused) => isNow(paused) === writable)) {
         this.#must(call.ask.reads !== null || writable === null, 'a write waits though a server takes writes');
         this.#must(call.ask.reads !== 'nearest' || writable === null, 'a read that may go anywhere waits though a server takes writes');
       }

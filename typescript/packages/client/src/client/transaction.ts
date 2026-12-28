@@ -26,9 +26,12 @@ import type { Operation } from './telemetry.ts';
 /** The isolation of a transaction: `snapshot`, the default, or `serializable`. */
 export type Isolation = 'snapshot' | 'serializable';
 
-/** How often, and how patiently, a transaction runs again after a failure that a retry can cure. */
+/**
+ * How often, and how patiently, a transaction runs again after a failure that a retry can cure. A client of several servers holds to
+ * these after a `Conflict` or a `ResourcePressure` alone: while the servers change it runs the work again for up to `selectTimeoutMs`.
+ */
 export interface RetryOptions {
-  /** The most times the work runs, the first included; 5 by default. */
+  /** The most times the work runs, the first included; 5 by default. With 1, work that ran never runs again, whatever ended it. */
   readonly maxAttempts?: number;
   /** The ceiling of the first backoff, in milliseconds; 20 by default. Each later ceiling doubles. */
   readonly initialDelay?: number;
@@ -73,10 +76,10 @@ export class MnemicBatchError extends Error {
 }
 
 /**
- * A transaction function's attempt that failed, whose `ROLLBACK`, written, failed too: answered with an error, cut short by the
- * connection's end or failed by a SessionTerminated notice (conventions.md, "Retrying transactions"). The session may still have
- * held the transaction, so the client closed the connection, whose end rolls it back, and ran nothing again. It answers as the
- * attempt's failure would: `errorClass` and `code` are that failure's, `null` when the server reported none, and
+ * A transaction function's attempt that failed, whose `ROLLBACK` was answered with an error too (conventions.md, "Retrying
+ * transactions"). The session may still have held the transaction, so the client closed the connection, whose end rolls it back, and
+ * ran nothing again. A `ROLLBACK` lost with its connection is none: the end of the session rolled the transaction back. It answers as
+ * the attempt's failure would: `errorClass` and `code` are that failure's, `null` when the server reported none, and
  * `isRetryableError` tells whether a retry could cure it. `errors` holds the attempt's failure first, which is also `failure`
  * and `cause` and which the message names first, and the rollback's, which is also `rollback`.
  */
@@ -244,9 +247,9 @@ function holdsTransaction(connection: Connection): boolean {
  * Rolls back what the session holds, only while it holds the transaction as the answer read last reports: a refused `COMMIT`
  * already ended it, and a session that ended before the `ROLLBACK` was written rolled it back, so neither sends one, and a
  * `ROLLBACK` the client never sent is no failed one. Nor does the transaction of a lease given back, whose pool's reset rolled it
- * back and whose connection may already be the next holder's. A `ROLLBACK` that was written and failed in any way, answered with
- * an error, cut short by the connection's end or failed by a SessionTerminated notice, closes the connection, whose end rolls the
- * session back, and is returned.
+ * back and whose connection may already be the next holder's. Nor is one lost with its connection, cut short by its end or failed by
+ * the notice of the session's: that end rolls the transaction back, whether the `ROLLBACK` ran or not. One answered with an error may
+ * leave the session its transaction, so it closes the connection, whose end rolls the session back, and is returned.
  */
 async function rollback(connection: Connection, traced = true, lease: LeaseGuard | null = null): Promise<Error | null> {
   if (lease?.released === true || connection.closed || !holdsTransaction(connection)) {
@@ -261,7 +264,7 @@ async function rollback(connection: Connection, traced = true, lease: LeaseGuard
       return null;
     }
     await connection.close();
-    return error instanceof Error ? error : new Error(String(error));
+    return endedTheSession(error) ? null : error instanceof Error ? error : new Error(String(error));
   }
 }
 
@@ -460,8 +463,8 @@ function nextAfterWork(failure: unknown, ended: ReadonlySet<unknown>, refused: R
 
 /**
  * One attempt's failure: what it reports, the work's own error when it threw one and otherwise the failure that decided, and what
- * follows it. Nothing follows an attempt whose `COMMIT` may have committed, one whose written `ROLLBACK` failed, since the session
- * may still hold the transaction, or one that met `ROLLBACK_CLEANUP_FAILED`, its `BEGIN`'s, its `COMMIT`'s and its `ROLLBACK`'s
+ * follows it. Nothing follows an attempt whose `COMMIT` may have committed, one whose `ROLLBACK` was answered with an error, since the
+ * session may still hold the transaction, or one that met `ROLLBACK_CLEANUP_FAILED`, its `BEGIN`'s, its `COMMIT`'s and its `ROLLBACK`'s
  * included.
  */
 export class AttemptFailure extends Error {

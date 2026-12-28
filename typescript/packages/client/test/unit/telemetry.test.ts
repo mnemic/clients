@@ -779,6 +779,25 @@ describe('a client of several servers', () => {
     expect(pools).toEqual(expect.arrayContaining(['a.test:5150/kit', 'b.test:5150/kit']));
     await client.close();
   });
+
+  it('tells the failure of the last attempt with that attempt alone, when the time for a change is over', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = createClient('tcp://sa:secret@a.test,b.test/kit', {
+      heartbeatInterval: 0,
+      selectTimeoutMs: 300,
+      telemetry: { api },
+      transport: network.transport,
+    });
+    let refused = 0;
+    network.script = (text) => {
+      refused += text === 'INSERT' ? 1 : 0;
+      return text === 'INSERT' ? { kind: 'error', errorClass: 'Transient', code: 'SHUTTING_DOWN', outcome: 0 } : undefined;
+    };
+    await expect(client.execute('INSERT')).rejects.toMatchObject({ code: 'SHUTTING_DOWN' });
+    expect(refused).toBeGreaterThan(1);
+    expect(spans.getFinishedSpans()).toHaveLength(refused);
+    await client.close();
+  });
 });
 
 describe('pool metrics', () => {

@@ -389,7 +389,8 @@ export class Client implements AsyncDisposable {
     const started = (async () => {
       const { mql, parameters, options, ask } = await this.#resolve(statement, second, third, this.#queries);
       const attempts = new Attempts(this.#host, ask, options?.signal);
-      return this.#stream<R>(mql, parameters, options, ask, attempts, await this.#leaseFor(mql, options?.signal, () => attempts.lease()));
+      const lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
+      return this.#stream<R>(mql, parameters, options, ask, attempts, lease);
     })();
     return new LeasedResult(started);
   }
@@ -424,7 +425,7 @@ export class Client implements AsyncDisposable {
         if (!(await this.#again(attempts, error, { sent, ask, lease, rows, txId: named.txId }))) {
           return null;
         }
-        const another = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
+        const another = await this.#leaseFor(mql, options?.signal, () => attempts.lease(), attempts);
         return this.#stream<R>(mql, parameters, options, ask, attempts, another);
       },
     );
@@ -475,7 +476,7 @@ export class Client implements AsyncDisposable {
     if (next === 'unknown' && txId !== undefined && !(error instanceof MnemicTransactionOutcomeUnknownError)) {
       throw inDoubt(error, txId);
     }
-    return attempts.goOn(next, ending, lease);
+    return attempts.goOn(next, ending, lease, error);
   }
 
   /**
@@ -544,7 +545,7 @@ export class Client implements AsyncDisposable {
       if (!(await this.#again(attempts, failure, { sent, ask, lease, rows: false, txId: named.txId }))) {
         throw failure;
       }
-      lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
+      lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease(), attempts);
     }
   }
 
@@ -556,8 +557,9 @@ export class Client implements AsyncDisposable {
    * that failed a statement or the `COMMIT` included, runs it again on a new lease. A `COMMIT` written and not answered has an
    * unknown outcome and is never retried, and nothing else runs `work` again. `work` may therefore run more than once.
    *
-   * On the servers of a group each attempt goes to the one that takes writes then, and after a `COMMIT` whose answer was lost the client
-   * asks what became of the transaction: it returns the value of `work` for one that committed, runs `work` again for one that did not,
+   * On the servers of a group each attempt goes to the one that takes writes then. The retry options hold for conflicts and a lack of
+   * resources alone: while the server changes or goes away, `work` runs again for up to `selectTimeoutMs`, however often that is, unless
+   * the options allow one attempt only. After a `COMMIT` whose answer was lost the client asks what became of the transaction: it returns the value of `work` for one that committed, runs `work` again for one that did not,
    * and throws a `MnemicTransactionOutcomeUnknownError` when nobody can tell.
    */
   async transaction<T>(work: (transaction: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
@@ -725,11 +727,18 @@ export class Client implements AsyncDisposable {
    * Leases a connection for a statement. A statement the pool gives no connection, its wait run out, its signal aborted or the
    * connection opened for it failed, is an operation that failed, with the pool's failure.
    */
-  async #leaseFor(mql: string, signal: AbortSignal | undefined, lease: () => Promise<GroupLease>): Promise<ClientLease> {
+  async #leaseFor(
+    mql: string,
+    signal: AbortSignal | undefined,
+    lease: () => Promise<GroupLease>,
+    attempts?: Attempts,
+  ): Promise<ClientLease> {
     try {
       return asClientLease(await lease());
     } catch (error) {
-      await this.#failed(mql, error, isAbortOf(error, signal));
+      if (attempts === undefined || error !== attempts.failure) {
+        await this.#failed(mql, error, isAbortOf(error, signal));
+      }
       throw error;
     }
   }

@@ -38,7 +38,7 @@ export interface GroupLease extends AttemptConnection {
 }
 
 /** What an attempt is found a server by. */
-export type Finds = Pick<FindOptions<never>, 'failedOn' | 'goesOnFrom' | 'sentBefore'>;
+export type Finds = Pick<FindOptions<never>, 'goesOnFrom' | 'sentBefore' | 'last'>;
 
 /** The pool work runs in. */
 export interface GroupHost {
@@ -48,8 +48,11 @@ export interface GroupHost {
   /** Aborted once the pool closes. */
   readonly closed: AbortSignal;
   lease(ask: CallAsk, signal: AbortSignal | undefined, finds?: Finds): Promise<GroupLease>;
-  /** Leases for a statement with `lease`, whose failure is that of the statement's operation. */
-  leaseFor(mql: string, signal: AbortSignal | undefined, lease: () => Promise<GroupLease>): Promise<GroupLease>;
+  /**
+   * Leases for a statement with `lease`, whose failure is that of the statement's operation, but for the failure of the last of its
+   * `attempts`, which was told with that attempt.
+   */
+  leaseFor(mql: string, signal: AbortSignal | undefined, lease: () => Promise<GroupLease>, attempts?: Attempts): Promise<GroupLease>;
 }
 
 /** The longest one question waits at the server for a transaction that runs, and the longest a server remembers one for sure. */
@@ -62,15 +65,15 @@ export class Attempts {
   readonly #ask: CallAsk;
   readonly #retry: Required<RetryOptions> | null;
   readonly #signal: AbortSignal | undefined;
-  readonly #failedOn = new Set<GroupServer>();
-  #goesOnFrom: GroupCall | null = null;
-  #made = 1;
-  /** How many attempts in a row were over before anything of them was written. */
-  #unwritten = 0;
+  /** The call of the last attempt, by which the rules know what the attempts came to until now. */
+  #last: GroupCall | null = null;
+  #failure: unknown = null;
+  /** Whether an attempt may have reached a server. */
+  #sent = false;
   /** Whether a server that only reads refused the user, after which the one that takes writes has the last word. */
   #refused = false;
 
-  /** With `retry`, its attempts and pauses are the caller's own rather than the protocol's. */
+  /** With `retry`, the number of attempts a conflict may end, and the pauses after them, are the caller's own. */
   constructor(host: GroupHost, ask: CallAsk, signal: AbortSignal | undefined, retry: Required<RetryOptions> | null = null) {
     this.#host = host;
     this.#ask = ask;
@@ -80,8 +83,13 @@ export class Attempts {
 
   /** Leases a connection for the attempt that comes now. */
   lease(): Promise<GroupLease> {
-    const finds: Finds = { failedOn: this.#failedOn, goesOnFrom: this.#goesOnFrom, sentBefore: this.#made > 1 };
+    const finds: Finds = { goesOnFrom: this.#last, sentBefore: this.#sent, last: this.#failure };
     return this.#host.lease(this.#refused ? { ...this.#ask, reads: null } : this.#ask, this.#signal, finds);
+  }
+
+  /** What the last attempt failed with, `null` before one did. */
+  get failure(): unknown {
+    return this.#failure;
   }
 
   /** What a statement of the attempt is sent with when it is a declared read, by what the pool knows at this moment. */
@@ -98,42 +106,29 @@ export class Attempts {
     );
   }
 
-  /** Whether another attempt follows the one that ended so `on` a server; waits until it may begin. */
-  async goOn(next: Next, ending: Ending, on: GroupLease): Promise<boolean> {
-    if (this.#signal?.aborted === true || !(next === 'again' || next === 'uncounted' || next === 'onWritable')) {
+  /**
+   * Whether another attempt follows the one of `call` that ended so, with `failure`; waits until it may begin. That is the pause after a
+   * conflict, which holds for every server. After a change the next attempt asks at once, and waits only while no other server fits.
+   */
+  async goOn(next: Next, ending: Ending, { call }: GroupLease, failure: unknown): Promise<boolean> {
+    if (
+      call === null ||
+      this.#signal?.aborted === true ||
+      (this.#refused && ending.end === 'answered') ||
+      !(next === 'again' || next === 'changed' || next === 'uncounted' || next === 'onWritable')
+    ) {
       return false;
     }
-    if (this.#refused && ending.end === 'answered') {
+    const wait = this.#host.rules.attemptEnded(performance.now(), call, next, this.#retry?.maxAttempts);
+    if (wait === null) {
       return false;
     }
-    if (!saysNothingOfTheServer(ending)) {
-      this.#failedOn.add(on.server);
-    }
-    if (next === 'uncounted') {
-      // Nothing of it was written, so it counts as none, and the next one goes on in the same time to find a server.
-      this.#goesOnFrom = on.call;
-      if (this.#unwritten++ > 0) {
-        // A server that ends each session as it begins is not signed in to over and over without a pause.
-        const { pauseFirstMs, pauseMostMs, attempts } = this.#host.timers;
-        const wait = backoff(this.#unwritten - 1, { maxAttempts: attempts, initialDelay: pauseFirstMs, maxDelay: pauseMostMs });
-        await pause(wait, this.#signal, this.#host.closed);
-      }
-      return true;
-    }
-    this.#unwritten = 0;
-    if (next === 'again' && this.#made >= (this.#retry?.maxAttempts ?? this.#host.timers.attempts)) {
-      return false;
-    }
-    this.#goesOnFrom = null;
-    const made = this.#made++;
-    if (next === 'onWritable') {
-      this.#refused = true;
-      return true;
-    }
-    // After a conflict the server did not fail, but it is no other than the attempt's, so the first pause stands.
-    const wait = this.#host.rules.pause(made, this.#ask, [...this.#failedOn, on.server], this.#refused);
-    if (wait > 0) {
-      await pause(this.#retry === null ? wait : backoff(made, this.#retry), this.#signal, this.#host.closed);
+    this.#last = call;
+    this.#failure = failure;
+    this.#sent ||= next !== 'uncounted';
+    this.#refused ||= next === 'onWritable';
+    if (next === 'again') {
+      await pause(this.#retry === null ? wait : backoff(call.attempts.counted, this.#retry), this.#signal, this.#host.closed);
     }
     return true;
   }
@@ -283,7 +278,7 @@ async function settle(host: GroupHost, txId: string, began: Since, signal: Abort
 
 /**
  * Runs a transaction function over the servers of a group, its first attempt on `first`. Each later one chooses its server anew, but
- * stays where it is after a conflict, which says nothing of the server.
+ * stays where it is after a conflict, which says nothing of the server, for as long as that takes writes.
  */
 export async function followTransaction<T>(
   host: GroupHost,
@@ -296,7 +291,7 @@ export async function followTransaction<T>(
   let lease: GroupLease | null = first;
   try {
     for (;;) {
-      lease ??= await host.leaseFor(beginText(options.isolation), signal, () => attempts.lease());
+      lease ??= await host.leaseFor(beginText(options.isolation), signal, () => attempts.lease(), attempts);
       const began = new Since();
       let failure: AttemptFailure;
       try {
@@ -334,14 +329,19 @@ export async function followTransaction<T>(
           case 'unknown':
             host.rules.positionLost(performance.now(), host.database);
             throw host.closed.aborted ? closedInDoubt(txId, host.closed) : inDoubt(error, txId);
-          case 'again':
+          case 'changed':
             // It did not commit, so what ended the attempt is all there is to tell.
             error = error instanceof MnemicTransactionOutcomeUnknownError ? (error.cause ?? error) : error;
-            next = 'again';
+            next = 'changed';
         }
       }
-      if (!(await attempts.goOn(next, ending, ended))) {
+      if (!(await attempts.goOn(next, ending, ended, error))) {
         throw error;
+      }
+      if (lease !== null && (next !== 'again' || lease.connection.closed || lease.server !== host.rules.writable)) {
+        // During the pause its server went away, or another took over.
+        lease = null;
+        await ended.release();
       }
     }
   } finally {

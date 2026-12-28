@@ -244,7 +244,15 @@ export class ScriptedServer {
     const requestId = requestIdOf(payload);
     if (word === 'ROLLBACK') {
       session.inTransaction = false;
-      this.#send(session, 'done, no transaction', requestId);
+      // It is no statement of the script's, unless that says how it is answered.
+      const [entry = 'done, no transaction'] = this.#answerTo(word);
+      if (entry === '(close)') {
+        session.socket.destroySoon();
+      } else if (typeof entry === 'string') {
+        this.#send(session, entry, requestId);
+      } else {
+        throw new Error('The scripted server answers a ROLLBACK with one frame or none.');
+      }
       return;
     }
     this.received.push({ word, mql, flags, read });

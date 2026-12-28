@@ -1333,10 +1333,8 @@ export class Connection implements AsyncDisposable {
           // The client's own cancel withdrew it unwritten, by its signal or by leaving its result early: the core fails it with an
           // AbortError, which no server answered, and the caller is told the signal's reason where it has one.
           const withdrawn = pending?.cancelled === true && event.outcome === 'not-sent';
-          // Written and never answered, a commit the connection reports on is of unknown outcome, cancelled or not. The notice that
-          // ends a session fails only requests that never ran, and rows already on their way to the caller end in the failure itself,
-          // except where the pool follows a group, which names each lost statement's transaction so that it can be asked about.
-          const streamed = pending?.sink instanceof ResultStream && pending.sink.started && !this.followsGroup;
+          // Written and never answered, a commit the connection reports on is of unknown outcome, cancelled or not, and whatever rows
+          // of it are on their way to the caller already. The notice that ends a session fails only requests that never ran.
           const commits = pending?.commits ?? null;
           if (
             event.outcome === 'unknown' &&
@@ -1346,13 +1344,7 @@ export class Connection implements AsyncDisposable {
           ) {
             this.listener?.positionLost();
           }
-          if (
-            pending !== undefined &&
-            commits !== null &&
-            event.outcome === 'unknown' &&
-            !(event.error instanceof MnemicError) &&
-            !streamed
-          ) {
+          if (pending !== undefined && commits !== null && event.outcome === 'unknown' && !(event.error instanceof MnemicError)) {
             const unknown = unansweredCommit(commits, event.error);
             pending.operation?.end(unknown);
             pending.sink.onFail(unknown);

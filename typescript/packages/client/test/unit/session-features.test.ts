@@ -332,7 +332,7 @@ describe('a commit whose outcome the client cannot know', () => {
     await db.close();
   });
 
-  it('is never one the session’s end failed, nor rows already on their way', async () => {
+  it('is never one the session’s end failed, and is one though rows of it are already on their way', async () => {
     for (const answer of [{ kind: 'end' }, { kind: 'terminate' }] as const) {
       const { engine, options } = serving(asked);
       engine.script = () => answer;
@@ -340,10 +340,7 @@ describe('a commit whose outcome the client cannot know', () => {
       expect(await db.execute('INSERT').catch((error: unknown) => error)).not.toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
       await db.close();
     }
-    for (const [how, streamed] of [
-      ['query', true],
-      ['execute', false],
-    ] as const) {
+    for (const how of ['query', 'execute'] as const) {
       const { engine, options } = serving(asked);
       engine.script = () => {
         engine.server.send(Opcode.ResultSchema, resultSchema(2, ID_SCHEMA));
@@ -351,7 +348,7 @@ describe('a commit whose outcome the client cannot know', () => {
       };
       const db = await connect(URL_TEXT, options);
       const failure = await (how === 'query' ? db.query('INSERT').all() : db.execute('INSERT')).catch((error: unknown) => error);
-      expect(failure instanceof MnemicTransactionOutcomeUnknownError).toBe(!streamed);
+      expect(failure).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
       await db.close();
     }
   });

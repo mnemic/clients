@@ -661,14 +661,14 @@ describe('the end of a retry', () => {
 });
 
 describe('where an attempt runs again', () => {
-  /** A client whose every connection is a FakeEngine the test can reach, the first one scripted. */
-  function scriptedClient(script: FakeEngine['script']): { client: Client; engines: FakeEngine[] } {
+  /** A client whose every connection is a FakeEngine the test can reach, the first one scripted, or `every` one. */
+  function scriptedClient(script: FakeEngine['script'], every = false): { client: Client; engines: FakeEngine[] } {
     const engines: FakeEngine[] = [];
     const client = createClient('tcp://sa:secret@fake:5150/kit', {
       heartbeatInterval: 0,
       transport: () => {
         const engine = new FakeEngine();
-        if (engines.length === 0) {
+        if (every || engines.length === 0) {
           engine.script = script;
         }
         engines.push(engine);
@@ -754,15 +754,67 @@ describe('where an attempt runs again', () => {
   });
 
   it.each([
-    ['answered with an error', { kind: 'error', errorClass: 'Internal', code: 'INTERNAL_ERROR' }],
-    ['failed by the end of the connection before its answer', { kind: 'close' }],
+    ['cut short by the end of its connection', { kind: 'close' }],
     ['failed by a SessionTerminated notice', { kind: 'terminate' }],
-  ] as const)('is none once a written ROLLBACK was %s, whatever failure decided', async (_, answer) => {
+    ['failed by a SessionEnded notice', { kind: 'end' }],
+  ] as const)('is another connection after a ROLLBACK %s, which is no failed one', async (_, answer) => {
+    for (const conflicts of [1, 5]) {
+      const { client, engines } = scriptedClient(
+        (text) =>
+          text.startsWith('UPDATE') && runs <= conflicts
+            ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
+            : text === 'ROLLBACK'
+              ? answer
+              : undefined,
+        true,
+      );
+      let runs = 0;
+      const outcome = await client
+        .transaction(
+          async (tx) => {
+            runs++;
+            await tx.execute('UPDATE [Kit].[Ids] SET ([N]: 1)');
+            return 'done';
+          },
+          { retry: FAST },
+        )
+        .catch((error: unknown) => error);
+      if (conflicts === 1) {
+        expect(outcome).toBe('done');
+      } else {
+        // The last attempt's own failure, and nothing of its ROLLBACK.
+        expect(outcome).toBeInstanceOf(MnemicError);
+        expect(outcome).toMatchObject({ code: 'TX_CONFLICT_FWW' });
+      }
+      expect(runs).toBe(Math.min(conflicts + 1, 5));
+      expect(engines).toHaveLength(runs);
+      await client.close();
+    }
+  });
+
+  it('is none on one connection alone after its ROLLBACK was lost with it, whose failure is the attempt’s', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) =>
+      text.startsWith('UPDATE')
+        ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
+        : text === 'ROLLBACK'
+          ? { kind: 'close' }
+          : undefined;
+    const failure = await db
+      .transaction((tx) => tx.execute('UPDATE [Kit].[Ids] SET ([N]: 1)'), { retry: FAST })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(MnemicError);
+    expect(failure).toMatchObject({ code: 'TX_CONFLICT_FWW' });
+    expect(engine.texts.filter((text) => text.startsWith('UPDATE'))).toHaveLength(1);
+    await db.close();
+  });
+
+  it('is none once a written ROLLBACK was answered with an error, whatever failure decided', async () => {
     const { client, engines } = scriptedClient((text) =>
       text.startsWith('UPDATE')
         ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
         : text === 'ROLLBACK'
-          ? answer
+          ? { kind: 'error', errorClass: 'Internal', code: 'INTERNAL_ERROR' }
           : undefined,
     );
     let runs = 0;

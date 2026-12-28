@@ -18,10 +18,12 @@ export type Ending =
   | { readonly end: 'answered'; readonly errorClass: ErrorClass | 'unknown'; readonly outcome: 0 | 1 | null };
 
 /**
- * What follows: `again`, `uncounted`, again without counting the attempt, `onWritable`, once on the server that takes writes,
- * `settle`, ask what became of the transaction, `unknown`, fail with an unknown outcome, or `fail` with the attempt's own error.
+ * What follows: `again`, as one of the few attempts a conflict may end, `changed`, again within a time, since the server changed or went
+ * away, `uncounted`, again as if there had been no attempt, `onWritable`, once on the server that takes writes, `settle`, ask what became
+ * of the transaction, `unknown`, fail with an unknown outcome, or `fail` with the attempt's own error.
  */
-export type Next = 'again' | 'uncounted' | 'onWritable' | 'settle' | 'unknown' | 'fail';
+export type Next = AnotherAttempt | 'settle' | 'unknown' | 'fail';
+export type AnotherAttempt = 'again' | 'changed' | 'uncounted' | 'onWritable';
 
 export interface Attempt {
   readonly work: Work;
@@ -43,12 +45,12 @@ export function whatFollows({ work, ending, rows, refusedUser, commitWritten }: 
     case 'notWritten':
       return handedOut ? 'fail' : 'uncounted';
     case 'notRun':
-      return handedOut ? 'fail' : 'again';
+      return handedOut ? 'fail' : 'changed';
     case 'lost':
       if (work === 'transaction') {
-        return commitWritten ? 'settle' : 'again';
+        return commitWritten ? 'settle' : 'changed';
       }
-      return work === 'statement' ? 'unknown' : handedOut ? 'fail' : 'again';
+      return work === 'statement' ? 'unknown' : handedOut ? 'fail' : 'changed';
     case 'answered':
       break;
   }
@@ -57,15 +59,15 @@ export function whatFollows({ work, ending, rows, refusedUser, commitWritten }: 
     if (outcome === 1 || (outcome === null && commitWritten)) {
       return 'settle';
     }
-    return errorClass === 'Transient' || errorClass === 'Conflict' || errorClass === 'ResourcePressure' ? 'again' : 'fail';
+    return errorClass === 'Transient' ? 'changed' : errorClass === 'Conflict' || errorClass === 'ResourcePressure' ? 'again' : 'fail';
   }
   if (work === 'statement') {
-    return outcome === 1 ? 'unknown' : outcome === 0 && errorClass === 'Transient' && !handedOut ? 'again' : 'fail';
+    return outcome === 1 ? 'unknown' : outcome === 0 && errorClass === 'Transient' && !handedOut ? 'changed' : 'fail';
   }
   if (handedOut) {
     return 'fail';
   }
-  return refusedUser ? 'onWritable' : outcome !== 1 && errorClass === 'Transient' ? 'again' : 'fail';
+  return refusedUser ? 'onWritable' : outcome !== 1 && errorClass === 'Transient' ? 'changed' : 'fail';
 }
 
 /** Whether an end says nothing about the server, which then does not count as one the work failed on. */
@@ -79,8 +81,11 @@ export function saysNothingOfTheServer(ending: Ending): boolean {
  */
 export type Asked = { readonly answer: string } | { readonly refused: ErrorClass | 'unknown' } | 'lost' | 'notAnswered';
 
-/** What a transaction function does then: `return` its value, run `again`, `ask` once more after a pause, or fail as `unknown`. */
-export type AfterAsking = 'return' | 'again' | 'ask' | 'unknown';
+/**
+ * What a transaction function does then: `return` its value, run again as after any other attempt whose server `changed`, `ask` once more
+ * after a pause, or fail as `unknown`.
+ */
+export type AfterAsking = 'return' | 'changed' | 'ask' | 'unknown';
 
 export function afterAsking(asked: Asked): AfterAsking {
   if (asked === 'lost') {
@@ -96,7 +101,7 @@ export function afterAsking(asked: Asked): AfterAsking {
     case 'committed':
       return 'return';
     case 'not-committed':
-      return 'again';
+      return 'changed';
     case 'running':
       return 'ask';
     default:

@@ -47,12 +47,12 @@ export interface ServerView extends Omit<RulesView, 'lastFailure'> {
 export interface FindOptions<T> {
   /** What is at hand at a server already, so that nothing has to be opened there. */
   readonly ready?: (given: Given) => T | null;
-  /** The servers the work already failed on, which come last. */
-  readonly failedOn?: Iterable<GroupServer>;
-  /** The attempt before, when nothing of it was written, so that the two share one time to find a server. */
+  /** The call of the attempt before, whose failed servers come last, and whose time and pause the next one goes on with. */
   readonly goesOnFrom?: GroupCall | null;
   /** Whether an earlier attempt may have reached a server, which the error then does not deny. */
   readonly sentBefore?: boolean;
+  /** What the attempt before failed with, which is what the work fails with when its time is over, or the cause of that. */
+  readonly last?: unknown;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -86,9 +86,12 @@ export class MnemicNoServerError extends Error {
   /** Each server as the client knew it then: where it is, its state, and what it last failed with. */
   readonly servers: readonly Pick<ServerView, 'host' | 'port' | 'state' | 'lastFailure'>[];
 
-  constructor(code: NoServerCode, waited: number, servers: readonly ServerView[], nothingSent: boolean) {
+  constructor(code: NoServerCode, waited: number, servers: readonly ServerView[], nothingSent: boolean, cause: unknown = null) {
     const each = servers.map((server) => `${addressText(server)} ${condition(server)}`).join(', ');
-    super(`${HEADS[code]}: ${each}. Waited ${Math.round(waited / 1_000)} s.${nothingSent ? ' Nothing was sent.' : ''}`);
+    super(
+      `${HEADS[code]}: ${each}. Waited ${Math.round(waited / 1_000)} s.${nothingSent ? ' Nothing was sent.' : ''}`,
+      cause === null ? undefined : { cause },
+    );
     this.code = code;
     this.errorClass = code === 'SERVERS_NOT_ONE_GROUP' ? 'User' : 'Transient';
     this.waited = waited;
@@ -324,7 +327,7 @@ export class Servers {
     ask: CallAsk,
     open: (given: Given, signal: AbortSignal) => Promise<T>,
     discard: (value: T) => void,
-    { ready, failedOn = [], goesOnFrom = null, sentBefore = false, signal }: FindOptions<T> = {},
+    { ready, goesOnFrom = null, sentBefore = false, last: failure = null, signal }: FindOptions<T> = {},
   ): Promise<Found<T>> {
     signal?.throwIfAborted();
     const began = performance.now();
@@ -332,7 +335,7 @@ export class Servers {
       this.#started = true;
       this.rules.start(began);
     }
-    const call = this.rules.choose(began, ask, [Math.random(), Math.random()], failedOn, goesOnFrom);
+    const call = this.rules.choose(began, ask, [Math.random(), Math.random()], [], goesOnFrom);
     const caller: Caller = { moved: null, wake: null };
     this.#callers.set(call, caller);
     this.carryOut();
@@ -355,7 +358,7 @@ export class Servers {
           continue;
         }
         if ('failure' in answer) {
-          throw exhausted ?? this.#errorOf(answer.failure, performance.now() - began, sentBefore, last);
+          throw exhausted ?? this.#errorOf(answer.failure, performance.now() - began, sentBefore, last, failure);
         }
         last = answer.address;
         const atHand = ready?.(answer) ?? null;
@@ -714,15 +717,20 @@ export class Servers {
   }
 
   /** The error a call ends with, whose connection to `last` may still be on its way. */
-  #errorOf(failure: CallFailure, waited: number, sentBefore: boolean, last: KnownAddress | null): unknown {
+  #errorOf(failure: CallFailure, waited: number, sentBefore: boolean, last: KnownAddress | null, cause: unknown): unknown {
     switch (failure.code) {
       case 'opening': {
+        // The time was over before an opening began, so the last attempt is what failed last.
+        if (failure.error === null && last === null && cause !== null) {
+          return cause;
+        }
         const where = last === null ? 'No server' : addressText(last);
         return (
           failure.error ??
           new MnemicConnectionError(
             `${where} did not open a connection within the ${this.#timers.selectMs} ms to find a server.`,
             'timeout',
+            cause === null ? undefined : { cause },
           )
         );
       }
@@ -735,8 +743,10 @@ export class Servers {
         return new MnemicConnectionError('The client was closed.', 'pool-closed', { outcome: 'not-sent' });
       case 'after':
         return new TypeError("The position given as 'after' is of another server group or database, or is no position. Nothing was sent.");
+      case 'last':
+        return cause;
       default:
-        return new MnemicNoServerError(failure.code, waited, this.view(), !sentBefore);
+        return new MnemicNoServerError(failure.code, waited, this.view(), !sentBefore, cause);
     }
   }
 }

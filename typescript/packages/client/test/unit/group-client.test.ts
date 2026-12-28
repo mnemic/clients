@@ -244,14 +244,42 @@ describe('a statement of a client that follows a group', () => {
     expect(client.stats.leased).toBe(0);
   });
 
-  it('is sent five times at most', async () => {
+  it('is sent again until the time for a change is over, and fails with what failed last', async () => {
     const network = new GroupNetwork('a', 'b');
-    const client = clientOf(network);
+    const client = clientOf(network, undefined, {}, { selectMs: 300 });
     script(network, { INSERT: transient });
+    const began = performance.now();
     const error = await failed(client.execute('INSERT'));
     expect(error).toMatchObject({ code: 'SHUTTING_DOWN' });
-    expect(sent(network, 'INSERT')).toHaveLength(5);
+    expect(performance.now() - began).toBeGreaterThan(290);
+    expect(sent(network, 'INSERT').length).toBeGreaterThan(5);
     expect(client.stats.leased).toBe(0);
+  });
+
+  it('fails with the last failure as the cause when no server takes writes until its time is over', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, {}, { selectMs: 300 });
+    script(network, { INSERT: transient });
+    const running = failed(client.execute('INSERT'));
+    await until(() => sent(network, 'INSERT').length > 0, 'the first attempt');
+    network.takeOver('nobody');
+    const error = await running;
+    expect(error).toMatchObject({ code: 'NO_WRITABLE_SERVER', cause: { code: 'SHUTTING_DOWN' } });
+    expect((error as Error).message).not.toMatch(/Nothing was sent/u);
+  });
+
+  it('goes to the server that takes over at once, however long the pause for the one it failed on', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, {}, { pauseFirstMs: 60_000, pauseMostMs: 60_000 });
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    script(network, { INSERT: [transient] });
+    const running = client.execute('INSERT');
+    await until(() => sent(network, 'INSERT').length === 1, 'the first attempt');
+    const began = performance.now();
+    network.takeOver('b');
+    await running;
+    expect(performance.now() - began).toBeLessThan(2_000);
+    expect(sent(network, 'INSERT')).toEqual(['a INSERT', 'b INSERT']);
   });
 
   it('has the last word from the server that takes writes after another refused its user', async () => {
@@ -495,6 +523,25 @@ describe('a batch of a client that follows a group', () => {
     expect(sent(network, 'BEGIN')).toHaveLength(3);
   });
 
+  it('is sent again when its ROLLBACK was lost with the connection, but not when that was answered with an error', async () => {
+    for (const [rollback, begun] of [
+      [{ kind: 'close' }, 2],
+      [{ kind: 'error', errorClass: 'Internal', code: 'INTERNAL_ERROR', outcome: 0 }, 1],
+    ] as const) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network);
+      script(network, { INSERT: [transient], ROLLBACK: [rollback] });
+      const outcome = await client.batch(['INSERT 1']).catch((error: unknown) => error);
+      expect(sent(network, 'BEGIN')).toHaveLength(begun);
+      if (begun === 2) {
+        expect(outcome).toHaveLength(1);
+      } else {
+        expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: 0, cause: { code: 'SHUTTING_DOWN' } });
+      }
+      expect(client.stats.leased).toBe(0);
+    }
+  });
+
   it('is not sent again for an error of its own', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network);
@@ -612,6 +659,35 @@ describe('a transaction of a client that follows a group', () => {
     await expect(work).rejects.toMatchObject({ code: 'WRITE_CONFLICT' });
     expect(sent(network, 'BEGIN')).toHaveLength(3);
     expect(network.machine('a').engines.filter(({ statements }) => statements.length > 0)).toHaveLength(1);
+  });
+
+  it('runs again for as long as its server changes, however few conflicts its options allow', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    const conflict = { kind: 'error', errorClass: 'Conflict', code: 'WRITE_CONFLICT', outcome: 0 } as const;
+    script(network, { INSERT: [transient, transient, transient, conflict, transient, transient, transient, transient] });
+    const run = (maxAttempts: number): Promise<unknown> =>
+      client.transaction((transaction) => transaction.execute('INSERT 1'), { retry: { maxAttempts, initialDelay: 0, maxDelay: 0 } });
+    await run(2);
+    expect(sent(network, 'BEGIN')).toHaveLength(9);
+    // With one attempt, a function that ran never runs again, whatever ended it.
+    script(network, { INSERT: [transient] });
+    expect(await failed(run(1))).toMatchObject({ code: 'SHUTTING_DOWN' });
+    expect(sent(network, 'BEGIN')).toHaveLength(10);
+  });
+
+  it('goes to the server that took over during the pause after a conflict', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { INSERT: [{ kind: 'error', errorClass: 'Conflict', code: 'WRITE_CONFLICT', outcome: 0 }] });
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const running = client.transaction((transaction) => transaction.execute('INSERT 1'), { retry: { initialDelay: 400, maxDelay: 400 } });
+    await until(() => sent(network, 'ROLLBACK').length === 1 || sent(network, 'INSERT').length === 1, 'the conflict');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    network.takeOver('b');
+    await running;
+    expect(sent(network, 'INSERT')).toEqual(['a INSERT 1', 'b INSERT 1']);
+    expect(client.stats.leased).toBe(0);
   });
 
   it('waits before it runs again where it is, since no other server fits', async () => {

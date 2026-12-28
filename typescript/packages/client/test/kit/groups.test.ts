@@ -6,6 +6,7 @@ import {
   MnemicConnectionError,
   MnemicError,
   MnemicNoServerError,
+  MnemicRollbackFailedError,
   MnemicTransactionOutcomeUnknownError,
   type Client,
   type RequestOptions,
@@ -39,6 +40,7 @@ interface Step {
   readonly pauseMs?: number;
   /** How many rows the application takes before it leaves the others. */
   readonly leaveAfterRows?: number;
+  readonly atLeastMs?: number;
   readonly withinMs?: number;
   readonly then?: Readonly<Record<string, unknown>>;
 }
@@ -47,6 +49,8 @@ interface PlayedScenario extends Scenario {
   readonly run: readonly Step[];
   readonly then?: {
     readonly received?: Readonly<Record<string, readonly string[]>>;
+    /** The most statements a server received, where how many depends on the pauses. */
+    readonly atMost?: Readonly<Record<string, number>>;
     readonly declared?: Readonly<Record<string, readonly unknown[]>>;
   };
 }
@@ -69,6 +73,7 @@ const MEMBERS = new Set([
   'cancelAfterMs',
   'pauseMs',
   'leaveAfterRows',
+  'atLeastMs',
   'withinMs',
   'then',
 ]);
@@ -101,7 +106,8 @@ function outcomeOf(error: unknown, signal: AbortSignal): string {
   if (error instanceof MnemicNoServerError) {
     return error.code;
   }
-  if (error instanceof MnemicError) {
+  // One whose ROLLBACK failed too answers as the attempt's failure does.
+  if (error instanceof MnemicError || error instanceof MnemicRollbackFailedError) {
     return `${error.errorClass}/${error.code}`;
   }
   if (signal.aborted && error === signal.reason) {
@@ -190,6 +196,7 @@ async function play(played: Played, step: Step): Promise<void> {
   const { writable, ...expected } = step.then ?? {};
   const actual: Record<string, unknown> = { outcome: outcomeOf(failure, signal), runs, rows, answer, position: client.position };
   expect(Object.fromEntries(Object.keys(expected).map((member) => [member, actual[member]])), String(failure)).toEqual(expected);
+  expect(took).toBeGreaterThanOrEqual(step.atLeastMs ?? 0);
   expect(took).toBeLessThanOrEqual(step.withinMs ?? Number.POSITIVE_INFINITY);
   if (writable !== undefined) {
     const believed = (): string | undefined =>
@@ -253,6 +260,9 @@ describe('the kit of groups.json', () => {
           received(group, key, ({ word }) => word),
           key,
         ).toEqual(words);
+      }
+      for (const [key, most] of Object.entries(scenario.then?.atMost ?? {})) {
+        expect(received(group, key, ({ word }) => word).length, key).toBeLessThanOrEqual(most);
       }
       for (const [key, reads] of Object.entries(scenario.then?.declared ?? {})) {
         const declared = received(group, key, ({ read }) =>

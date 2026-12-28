@@ -9,6 +9,7 @@ import {
   GroupServer,
   knownAddress,
   memberOf,
+  NONE_MADE,
   type CallAnswer,
   type CallAsk,
   type CallFailure,
@@ -18,6 +19,7 @@ import {
   type ServerState,
 } from './group-server.ts';
 import { OwnWrites, parsePosition, positionText, sameDatabase } from './position.ts';
+import type { AnotherAttempt } from './sent-again.ts';
 import { GROUP_TIMERS, type GroupTimers } from './timers.ts';
 
 /** What the application set, and what the rules are given in place of what they must not have. */
@@ -253,7 +255,10 @@ export class GroupRules {
     this.#settle();
   }
 
-  /** A call asks for a server. It holds its answer, which later decisions may replace until `left`. */
+  /**
+   * A call asks for a server. It holds its answer, which later decisions may replace until `left`. With `goesOnFrom` it is the next attempt
+   * of the work of that call, whose end `attemptEnded` was told of.
+   */
   choose(
     now: number,
     ask: CallAsk,
@@ -262,14 +267,20 @@ export class GroupRules {
     goesOnFrom: GroupCall | null = null,
   ): GroupCall {
     this.advance(now);
-    const call = new GroupCall(
-      ask,
-      draw,
-      [...failedOn].map(isNow),
-      now,
-      goesOnFrom === null ? now + this.#timers.selectMs : goesOnFrom.deadline,
-    );
-    call.startedAgain = goesOnFrom?.startedAgain ?? false;
+    const attempts = goesOnFrom?.attempts ?? NONE_MADE;
+    // A row of attempts has one time, which no move starts again.
+    const time =
+      attempts.until === null
+        ? (attempts.shared ?? { deadline: now + this.#timers.selectMs, startedAgain: false })
+        : { deadline: attempts.until, startedAgain: true };
+    const call = new GroupCall(ask, draw, [...failedOn, ...(goesOnFrom?.failedOn ?? [])].map(isNow), now, time.deadline);
+    call.startedAgain = time.startedAgain;
+    call.attempts = attempts;
+    if (attempts.pausedUntil !== null && attempts.pausedUntil > now) {
+      for (const server of call.failedOn) {
+        call.pausedOn.set(server, attempts.pausedUntil);
+      }
+    }
     if (this.#closed) {
       this.#end(call, { code: 'closed' });
       return call;
@@ -485,15 +496,58 @@ export class GroupRules {
     this.#ownWrites.lost(database, now);
   }
 
-  /** How long work waits before its next attempt, after `attempt` of them: nothing the first time when another server already fits. */
-  pause(attempt: number, ask: CallAsk, failedOn: Iterable<GroupServer>, onlyWritable: boolean): number {
-    const failed = new Set([...failedOn].map(isNow));
-    const call = new GroupCall(ask, [0, 0], failed, this.#now, 0);
-    call.refusedUser = onlyWritable;
-    if (attempt === 1 && this.#fitting(call).some((server) => !failed.has(server))) {
-      return 0;
+  /**
+   * An attempt ended of the work of a call that had its connection, and `next` follows. Returns the pause before the next one, or `null` when
+   * nothing is sent again: after `most` attempts that ended in a conflict or for a lack of resources, or when the time is over that a row of
+   * attempts has whose server changed or went away. With `most` 1 the work never runs again. After `again` the caller waits the pause out.
+   * After any other it chooses at once, going on from this call, since the pause then holds for the servers the work failed on alone, and the
+   * moment another one fits is not to be slept through.
+   */
+  attemptEnded(now: number, call: GroupCall, next: AnotherAttempt, most: number = this.#timers.attempts): number | null {
+    this.advance(now);
+    const before = call.attempts;
+    // An attempt that stayed on the connection of the one before chose no server, so its call's time to choose is long over.
+    const stayed = call.attempted;
+    call.attempted = true;
+    if (next !== 'again' && call.given !== null) {
+      call.failedOn.add(isNow(call.given.server));
     }
-    return this.#options.random() * Math.min(this.#timers.pauseMostMs, this.#timers.pauseFirstMs * 2 ** (attempt - 1));
+    switch (next) {
+      case 'again': {
+        const counted = before.counted + 1;
+        if (counted >= most) {
+          return null;
+        }
+        call.attempts = { ...NONE_MADE, counted };
+        return this.#pause(counted);
+      }
+      case 'changed': {
+        const until = before.until ?? now + this.#timers.selectMs;
+        if (most === 1 || until <= now) {
+          return null;
+        }
+        const changed = before.changed + 1;
+        const pauseMs = this.#pause(changed);
+        call.attempts = { ...NONE_MADE, counted: before.counted, changed, until, pausedUntil: now + pauseMs };
+        return pauseMs;
+      }
+      case 'uncounted': {
+        // Its connection may only have been idle for too long. A server that ends each session as it begins is signed in to after pauses.
+        const pauseMs = before.unwritten === 0 ? 0 : this.#pause(before.unwritten);
+        const shared = stayed ? null : { deadline: call.deadline, startedAgain: call.startedAgain };
+        call.attempts = { ...before, unwritten: before.unwritten + 1, shared, pausedUntil: now + pauseMs };
+        return pauseMs;
+      }
+      case 'onWritable':
+        call.attempts = { ...before, unwritten: 0, shared: null, pausedUntil: null };
+        return 0;
+    }
+  }
+
+  /** The pause after the `attempt`th of its kind, in whole milliseconds. */
+  #pause(attempt: number): number {
+    const { pauseFirstMs, pauseMostMs } = this.#timers;
+    return Math.floor(this.#options.random() * Math.min(pauseMostMs, pauseFirstMs * 2 ** (attempt - 1)));
   }
 
   /** The application closes the pool, and nothing that comes later changes anything. */
@@ -1267,6 +1321,8 @@ export class GroupRules {
       this.#end(call, { code: 'opening', error: call.opening?.error ?? null });
     } else if (call.pausedOn.size > 0 && call.busy !== null) {
       this.#end(call, call.busy);
+    } else if (this.#fitsAfterItsPause(call)) {
+      this.#end(call, { code: 'last' });
     } else if (call.refusal !== null) {
       this.#end(call, call.refusal);
     } else if (this.#servers.some(({ state }) => state === 'Up')) {
@@ -1275,6 +1331,15 @@ export class GroupRules {
       const refusal = this.#latestRefusal();
       this.#end(call, refusal.code === 'SERVERS_NOT_ONE_GROUP' ? { code: 'NO_SERVER_ANSWERED' } : refusal);
     }
+  }
+
+  /** Whether only the pause after its last attempt kept a call, whose time is over and that pause with it, from a server that fits. */
+  #fitsAfterItsPause(call: GroupCall): boolean {
+    if (call.pausedOn.size === 0) {
+      return false;
+    }
+    call.pausedOn.clear();
+    return this.#fitting(call).length > 0;
   }
 
   /** The latest refusal of the user or the certificate among the servers that are `Refused`, or that their groups are not one. */
@@ -1400,7 +1465,7 @@ export class GroupRules {
 }
 
 /** The server a server is now, since one the client knew by an address alone may have turned out to be another it knew. */
-function isNow(server: GroupServer): GroupServer {
+export function isNow(server: GroupServer): GroupServer {
   let now = server;
   while (now.became !== null) {
     now = now.became;

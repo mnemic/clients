@@ -116,9 +116,15 @@ export interface CallAsk {
   readonly database: string;
 }
 
-/** Why the rules ended a call without a server, or the `cause` of an opening they ended it with. */
+/**
+ * Why the rules ended a call without a server, or the `cause` of an opening they ended it with. With `last` its time is over while a
+ * server fits that its work failed on: it fails with what ended its last attempt.
+ */
 export type CallFailure =
-  | { readonly code: 'NO_WRITABLE_SERVER' | 'NO_READABLE_SERVER' | 'NO_SERVER_ANSWERED' | 'SERVERS_NOT_ONE_GROUP' | 'after' | 'closed' }
+  | {
+      readonly code:
+        'NO_WRITABLE_SERVER' | 'NO_READABLE_SERVER' | 'NO_SERVER_ANSWERED' | 'SERVERS_NOT_ONE_GROUP' | 'last' | 'after' | 'closed';
+    }
   | OpeningFailure;
 
 /** What an opening failed with: its server refused the user, or the `Connect` for good or for now, or could not be reached or trusted. */
@@ -131,6 +137,27 @@ export interface OpeningFailure {
 export type CallAnswer =
   { readonly server: GroupServer; readonly address: KnownAddress; readonly through: boolean } | 'wait' | { readonly failure: CallFailure };
 
+/**
+ * What the attempts of a call's work came to that ended before it (server-groups.md#how-often-it-is-sent-again): how many count, and the
+ * time and the pause the next one goes on with.
+ */
+export interface AttemptsMade {
+  /** How many ended in a conflict or for a lack of resources, the only ones whose number is bounded. */
+  readonly counted: number;
+  /** How many in a row ended since their server changed or went away, a row that one which counts ends. */
+  readonly changed: number;
+  /** When the time that row has is over, `null` outside of one. */
+  readonly until: number | null;
+  /** How many in a row, the last among them, wrote nothing. */
+  readonly unwritten: number;
+  /** The time to choose a server that the next one shares with one that wrote nothing, `null` when it has its own. */
+  readonly shared: { readonly deadline: number; readonly startedAgain: boolean } | null;
+  /** Until when none of the servers the work failed on is asked, `null` for no pause, or for one that holds for every server. */
+  readonly pausedUntil: number | null;
+}
+
+export const NONE_MADE: AttemptsMade = { counted: 0, changed: 0, until: null, unwritten: 0, shared: null, pausedUntil: null };
+
 /** One call, or one attempt of it, from its question for a server until it has a connection. */
 export class GroupCall {
   readonly ask: CallAsk;
@@ -142,6 +169,10 @@ export class GroupCall {
   readonly didNotCarry: Set<GroupServer> = new Set<GroupServer>();
   readonly began: number;
   deadline: number;
+  /** What the attempts before it came to, and once its own ended, what the next one goes on from. */
+  attempts: AttemptsMade = NONE_MADE;
+  /** Whether an attempt ended on the connection it got, on which another may have followed. */
+  attempted = false;
   answer: CallAnswer | null = null;
   /** Whether its server took writes when it was given, and whether losing that already started its time again. */
   givenAsWritable = false;
@@ -152,7 +183,10 @@ export class GroupCall {
   readonly declinedBy: Set<GroupServer> = new Set<GroupServer>();
   /** What the first server that refused the user or the `Connect` for good said. */
   refusal: OpeningFailure | null = null;
-  /** Until when each server that refused its `Connect` for now is left alone, the last step of those waits, and what the last one said. */
+  /**
+   * Until when each server is left alone that its work failed on or that refused its `Connect` for now, the last step of the waits for
+   * such a refusal, and what the last one said.
+   */
   readonly pausedOn: Map<GroupServer, number> = new Map<GroupServer, number>();
   pauseStep = 0;
   busy: OpeningFailure | null = null;

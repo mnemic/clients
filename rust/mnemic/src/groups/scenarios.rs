@@ -700,6 +700,24 @@ pub(super) fn outcome(error: Option<&Error>) -> String {
 }
 
 /// One of the two APIs.
+/// An error of an application's own, which says where the client's came from.
+#[derive(Debug)]
+pub(super) struct Placed(pub(super) &'static str, pub(super) Error);
+
+impl From<Error> for Placed {
+    fn from(error: Error) -> Self {
+        Self("nowhere", error)
+    }
+}
+
+impl std::fmt::Display for Placed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for Placed {}
+
 pub(super) trait Client: Sized + Sync {
     const NAME: &'static str;
     /// How often a test that looks for a race is repeated.
@@ -719,6 +737,8 @@ pub(super) trait Client: Sized + Sync {
     fn transaction_with(&self, options: TransactionOptions, statements: &[String], cancel: Option<Duration>) -> Given;
     /// A transaction function whose statements succeed and which then fails with this error.
     fn transaction_failing(&self, statements: &[&str], error: &(dyn Fn() -> Error + Sync)) -> Given;
+    /// A transaction function of one statement, whose failure it tells as one from `place`.
+    fn transaction_telling(&self, statement: &str, place: &'static str) -> std::result::Result<(), Placed>;
     fn batch(&self, statements: &[&str]) -> Result<()>;
     fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome>;
     /// Runs statements on one lease and gives it back.
@@ -859,6 +879,12 @@ impl Client for Async {
                 Err::<(), _>(error())
             }));
         Given { error: ran.err(), rows: 0, runs: runs.get() }
+    }
+
+    fn transaction_telling(&self, statement: &str, place: &'static str) -> std::result::Result<(), Placed> {
+        self.0.block_on(self.1.transaction(TransactionOptions::default(), async |tx: &crate::Transaction<'_>| {
+            tx.execute(statement).await.map(drop).map_err(|error| Placed(place, error))
+        }))
     }
 
     fn batch(&self, statements: &[&str]) -> Result<()> {
@@ -1029,6 +1055,12 @@ impl Client for Blocking {
             Err::<(), _>(error())
         });
         Given { error: ran.err(), rows: 0, runs }
+    }
+
+    fn transaction_telling(&self, statement: &str, place: &'static str) -> std::result::Result<(), Placed> {
+        self.0.transaction(TransactionOptions::default(), |tx| {
+            tx.execute(statement).map(drop).map_err(|error| Placed(place, error))
+        })
     }
 
     fn batch(&self, statements: &[&str]) -> Result<()> {

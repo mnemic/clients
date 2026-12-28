@@ -92,6 +92,8 @@ struct World {
     watches: BTreeMap<u64, Conn>,
     pool: Vec<Conn>,
     calls: BTreeMap<CallKey, (Answer, u64)>,
+    /// The servers the work of a call failed on, and until when none of them is asked.
+    paused: BTreeMap<CallKey, (Vec<ServerKey>, u64)>,
     left: Option<Left>,
     /// The servers asked for a sign of life within the short time, with the epoch of the takeover and when the group started
     /// again last, from where the epochs may come a second time.
@@ -164,6 +166,7 @@ impl World {
             watches: BTreeMap::new(),
             pool: Vec::new(),
             calls: BTreeMap::new(),
+            paused: BTreeMap::new(),
             left: None,
             asked_shortly: HashSet::new(),
             last_call: 0,
@@ -233,6 +236,12 @@ impl World {
                     assert!(self.watches.contains_key(&watch), "a Ping on {watch}, which is not open");
                 }
                 Decision::Answer { call, answer } => {
+                    if let Answer::Server { server, .. } = &answer
+                        && let Some((failed_on, until)) = self.paused.get(&call)
+                    {
+                        let early = *until > self.rules.now && failed_on.contains(server) && !self.rules.alone();
+                        assert!(!early, "a call got {server:?}, on which its work failed, before its pause is over");
+                    }
                     if let Some(known) = self.calls.get_mut(&call) {
                         known.0 = answer.clone();
                     }
@@ -406,6 +415,9 @@ impl World {
         self.last_call += 1;
         let (call, ask) = (self.last_call, self.ask());
         self.calls.insert(call, (Answer::Wait, self.now));
+        if let Some(until) = ask.attempts.paused_until {
+            self.paused.insert(call, (ask.failed_on.clone(), until));
+        }
         self.rules.choose(self.now, call, ask);
         self.carry_out();
     }
@@ -451,6 +463,10 @@ impl World {
             if self.calls.contains_key(&call) && kept == Some(link.server) {
                 self.calls.remove(&call);
                 self.left = self.rules.leave(self.now, call);
+                // Its work fails there, if it goes on.
+                if let Some(left) = self.left.as_mut().filter(|left| !left.failed_on.contains(&link.server)) {
+                    left.failed_on.push(link.server);
+                }
             }
         } else {
             let failure = failure.unwrap_or(Failure::Opening);

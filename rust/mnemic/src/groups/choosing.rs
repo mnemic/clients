@@ -72,7 +72,7 @@ pub(crate) struct Attempts {
     /// The time to choose a server that such a row shares; `None` when the next attempt has one of its own.
     time: Option<Time>,
     /// Until when none of the servers the work failed on is asked.
-    paused_until: Option<u64>,
+    pub(super) paused_until: Option<u64>,
 }
 
 impl Attempts {
@@ -385,9 +385,11 @@ impl Rules {
         (call.ask.wants_writable() && takes_writes) || (call.ask.wants_readers() && self.serves(server, call))
     }
 
-    /// A server that may carry the call on to the one that takes writes, which is named and cannot be reached.
+    /// A server that may carry the call on to the one that takes writes, which is named and cannot be reached. One the
+    /// call failed on is held back by the pause like any other.
     fn carrier(&self, call: &Call) -> Option<&Server> {
-        let carriers = self.servers.iter().filter(|s| self.carries_on(s) && !call.not_carried_by.contains(&s.key));
+        let may = |s: &&Server| !call.not_carried_by.contains(&s.key) && !call.is_paused_on(s.key);
+        let carriers = self.servers.iter().filter(|s| self.carries_on(s)).filter(may);
         if call.ask.wants_writable() { self.draw(carriers.collect(), call.ask.draw) } else { None }
     }
 

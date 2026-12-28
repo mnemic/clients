@@ -551,6 +551,61 @@ fn a_suspect_server_is_checked_at_once() {
     assert_eq!(played(&read("group-rules.json"), &trace), None);
 }
 
+/// "None of them is asked before the pause is over" is said of every server the work failed on, so of one that carried it on
+/// too. Another that can carry it on gets it at once.
+#[test]
+fn a_server_that_carries_a_call_on_is_held_back_by_the_pause() {
+    let trace = json!({
+        "name": "calls that fail on the servers that carry them on",
+        "given": ["a", "b", "c"],
+        "servers": ["a", "b", "c"],
+        "options": {},
+        "steps": [
+            {"at": 0, "start": true, "then": {"check": ["a", "b", "c"]}},
+            {"at": 1, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+            {"at": 2, "report": {"from": "c", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+            {"at": 3, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}}},
+            {"at": 10, "choose": {"call": 1}, "then": {"chosen": {"1": {"through": "b"}}}},
+            {"at": 11, "left": {"call": 1}, "then": {}},
+            {"at": 12, "ended": {"call": 1, "next": "changed", "unit": 0.5}, "then": {"pauseMs": 10}},
+            {"at": 12, "choose": {"call": 2, "goesOnFrom": 1}, "then": {"chosen": {"2": {"through": "c"}}}},
+            {"at": 13, "left": {"call": 2}, "then": {}},
+            {"at": 14, "ended": {"call": 2, "next": "changed", "unit": 0.5}, "then": {"pauseMs": 20}},
+            {"at": 14, "choose": {"call": 3, "goesOnFrom": 2}, "then": {"chosen": {"3": "wait"}}},
+            {"at": 33, "wait": true, "then": {"chosen": {}}},
+            {"at": 34, "wait": true, "then": {"chosen": {"3": {"through": "b"}}}}
+        ]
+    });
+    assert_eq!(played(&read("group-rules.json"), &trace), None);
+}
+
+/// The first attempt of which nothing was written is followed by the next at once, and the second in a row by a pause.
+#[test]
+fn a_second_attempt_in_a_row_that_was_not_written_is_followed_by_a_pause() {
+    let trace = json!({
+        "name": "a server that ends each session",
+        "given": ["a", "b"],
+        "servers": ["a", "b"],
+        "options": {},
+        "steps": [
+            {"at": 0, "start": true, "then": {"check": ["a", "b"]}},
+            {"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads", "staleReads"]},
+                "then": {"writable": "a"}},
+            {"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+            {"at": 10, "choose": {"call": 1}, "then": {"chosen": {"1": "a"}}},
+            {"at": 11, "left": {"call": 1}, "then": {}},
+            {"at": 12, "ended": {"call": 1, "next": "uncounted", "unit": 0.5}, "then": {"pauseMs": 0}},
+            {"at": 12, "choose": {"call": 2, "goesOnFrom": 1}, "then": {"chosen": {"2": "a"}}},
+            {"at": 13, "left": {"call": 2}, "then": {}},
+            {"at": 14, "ended": {"call": 2, "next": "uncounted", "unit": 0.5}, "then": {"pauseMs": 10}},
+            {"at": 14, "choose": {"call": 3, "goesOnFrom": 2}, "then": {"chosen": {"3": "wait"}}},
+            {"at": 23, "wait": true, "then": {"chosen": {}}},
+            {"at": 24, "wait": true, "then": {"chosen": {"3": "a"}}}
+        ]
+    });
+    assert_eq!(played(&read("group-rules.json"), &trace), None);
+}
+
 #[test]
 fn every_trace_is_followed() {
     let kit = read("group-rules.json");

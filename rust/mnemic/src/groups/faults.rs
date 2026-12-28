@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mnemic_kit::{Json, json, str_of};
 
-use super::scenarios::{Async, Blocking, Client, NO_ANSWER, Play, lock, outcome};
+use super::scenarios::{Async, Blocking, Client, NO_ANSWER, Placed, Play, lock, outcome};
 use crate::address::Reads;
 use crate::config::{DEFAULT_CANCEL_GRACE, DEFAULT_SELECT_TIMEOUT};
 use crate::error::Error;
@@ -89,6 +89,7 @@ in_both! {
     a_question_ends_with_its_time
     a_batch_that_may_still_be_open_is_not_sent_again
     a_call_that_finds_no_server_names_what_ended_its_attempt
+    a_function_fails_with_the_error_it_made_itself
     a_transaction_function_ends_with_its_time
     a_function_that_may_run_once_never_runs_again
     a_pool_tells_what_its_calls_meet
@@ -915,6 +916,19 @@ fn a_call_that_finds_no_server_names_what_ended_its_attempt<C: Client>() {
     let error = client.execute(Statement::new("WORK"), None).error.expect("no server takes writes");
     let cause = std::error::Error::source(&error).and_then(|cause| cause.downcast_ref::<Error>());
     assert_eq!((outcome(Some(&error)).as_str(), outcome(cause).as_str()), ("NO_WRITABLE_SERVER", "Transient/BUSY"));
+    client.close();
+}
+
+/// When the time ends while the call waits out a pause, it fails with what its last run returned, in the application's words.
+fn a_function_fails_with_the_error_it_made_itself<C: Client>() {
+    let play = started_with_short_times(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "servers": {"a": {"tells": writes(), "answers": {"WORK": ["Transient/BUSY, nothing in doubt"]}}}
+    }));
+    let client = C::open(play.config());
+    let Placed(place, error) = client.transaction_telling("WORK", "the kitchen").expect_err("the server refuses it");
+    assert_eq!((place, outcome(Some(&error)).as_str()), ("the kitchen", "Transient/BUSY"));
+    assert!(play.received("a").iter().filter(|word| *word == "WORK").count() > 1, "it ran once");
     client.close();
 }
 

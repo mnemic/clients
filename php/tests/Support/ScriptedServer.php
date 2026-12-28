@@ -39,6 +39,8 @@ final class ScriptedServer
     /** @var list<array{maxStalenessMs: int, minPosition: ?int}|null> what each was declared with */
     public array $declared = [];
     public int $connects = 0;
+    /** @var ?\Closure(\Closure(): void): void what a Ping runs in place of its answer, which its argument sends */
+    public ?\Closure $onPing = null;
     private int $number = 0;
 
     /**

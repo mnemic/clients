@@ -220,6 +220,54 @@ final class ServerGroupTest extends TestCase
         });
     }
 
+    /**
+     * A busy computer, a debugger or a laptop that slept: the time of a Pong is over before the client read anything. The
+     * Pong waits in the socket then, or comes a moment after, when the server's side stood still as well.
+     */
+    #[DataProvider('pauses')]
+    public function testAProcessThatStoodStillTakesThatForNoSilenceOfTheServer(bool $loop, bool $answersAfter): void
+    {
+        $rows = [['waitMs' => 3500], 'schema', 'row', 'end of rows'];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['ROWS' => $rows]]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($answersAfter): void {
+            $server = $group->servers['a'];
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $pool->execute('WORK');
+            $connects = $server->connects;
+            [$stalls, $late] = [0, []];
+            $server->onPing = static function (\Closure $pong) use ($answersAfter, &$stalls, &$late): void {
+                if (++$stalls > 2) {
+                    $pong();
+                    return;
+                }
+                $answersAfter ? $late[] = [hrtime(true) / 1e9 + 1.25, $pong] : $pong();
+                usleep(1_200_000);
+            };
+            $group->onTick = static function () use (&$late): void {
+                foreach ($late as $at => [$due, $pong]) {
+                    if (hrtime(true) / 1e9 >= $due) {
+                        unset($late[$at]);
+                        $pong();
+                    }
+                }
+            };
+            self::assertCount(1, $pool->query('ROWS')->toList());
+            self::assertGreaterThan(0, $stalls);
+            self::assertSame([$connects, ServerState::Up, null], [$server->connects, $pool->servers()[0]->state, $pool->servers()[0]->lastFailure]);
+            $pool->close();
+        });
+    }
+
+    /** @return array<string, array{bool, bool}> */
+    public static function pauses(): array
+    {
+        return [
+            'on an event loop, the Pong is there' => [true, false],
+            'on an event loop, the Pong comes after' => [true, true],
+            'blocking, the Pong is there' => [false, false],
+            'blocking, the Pong comes after' => [false, true],
+        ];
+    }
+
     #[DataProvider('waiters')]
     public function testTelemetryNamesTheServerThatWasUsedAndNoneWhenThereWasNone(bool $loop): void
     {

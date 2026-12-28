@@ -142,8 +142,11 @@ final class ScriptedConnection
     private function frame(int $opcode, string $body): void
     {
         if ($opcode === Opcode::Ping->value) {
-            if (!$this->deaf) {
+            $pong = function () use ($body): void {
                 $this->send(Harness::pong(substr($body, 0, 64)));
+            };
+            if (!$this->deaf) {
+                $this->server->onPing === null ? $pong() : ($this->server->onPing)($pong);
             }
             return;
         }

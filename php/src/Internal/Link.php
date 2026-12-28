@@ -62,6 +62,8 @@ use Mnemic\Uuid;
  */
 final class Link
 {
+    /** How long after its time a decision about a silent server may come before it tells of a process that stood still, in seconds. */
+    private const float LATE = 0.5;
     private const int READ_STEP = 1_048_576;
     private const int WRITE_CHUNK = 1_048_576;
 
@@ -692,6 +694,11 @@ final class Link
         }
         if ($this->probedAt === null) {
             $this->probe();
+            return;
+        }
+        if ($this->waiter->now() - $silent > self::LATE) {
+            // The process stood still, and with it whatever would have read the Pong: it gets its time once more.
+            $this->probedAt = $this->waiter->now();
             return;
         }
         $this->close(new ConnectionLostException(\sprintf('The server answered no Ping within %.3F s while a request awaited its answer, so the connection is closed.', $this->pongWithin)));

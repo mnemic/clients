@@ -32,6 +32,8 @@ final readonly class Attempt
         public ?AttemptEnd $end = null,
         /** Its transaction, once it began. */
         public ?Uuid $transaction = null,
+        /** Whether its `COMMIT` may have committed, which nobody noted. One the work sent itself was noted as it was answered. */
+        public bool $inDoubt = false,
     ) {}
 
     public static function succeeded(mixed $value): self
@@ -47,6 +49,6 @@ final readonly class Attempt
     /** This attempt, with how it ended, and with what its work returned when only its `COMMIT` failed. */
     public function ending(?AttemptEnd $end, ?Uuid $transaction, mixed $value = null): self
     {
-        return new self($this->succeeded, $value, $this->error, $this->committedNothing, $this->retryable, $this->sessionEnded, $this->final, $this->final ? null : $end, $transaction);
+        return new self($this->succeeded, $value, $this->error, $this->committedNothing, $this->retryable, $this->sessionEnded, $this->final, $this->final ? null : $end, $transaction, !$this->committedNothing);
     }
 }

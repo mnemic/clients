@@ -113,7 +113,10 @@ final class GroupRules
         }
     }
 
-    /** The application makes its first call: with several addresses given, all are to be checked, the one at `$first` before the others where they are checked one at a time. */
+    /**
+     * The application makes its first call: with several addresses given, all are to be checked, the one at `$first` before
+     * the others where they are checked one at a time.
+     */
     public function start(int $now, ?ServerAddress $first = null): void
     {
         $this->act($now);

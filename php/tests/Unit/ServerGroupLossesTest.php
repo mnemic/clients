@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Mnemic\Tests\Unit;
 
+use Mnemic\CancelHandle;
 use Mnemic\ErrorClass;
 use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
@@ -88,9 +89,9 @@ final class ServerGroupLossesTest extends TestCase
             'a lease, in doubt' => ['Transient/BUSY, in doubt'],
             'a lease, no answer in time', 'the pool, no answer in time' => ['(deaf)', ['waitMs' => 60_000]],
             'the pool, answered without a position' => ['done'],
-            'a lease, COMMIT as text', 'a transaction by hand', 'a function that sends its COMMIT', 'a function, never settled', 'a batch' => ['done'],
+            'a lease, COMMIT as text', 'a transaction by hand', 'a function that sends its COMMIT', 'a function, never settled', 'a function, cancelled at its COMMIT', 'a batch' => ['done'],
             default => ['(close)'],
-        }, 'COMMIT' => ['(close)'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
+        }, 'COMMIT' => $way === 'a function, cancelled at its COMMIT' ? [['waitMs' => 100], '(close)'] : ['(close)'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
         $servers = ['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]];
         self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($direct, $way): void {
             $pool = new Pool(self::url($group, 'a') . ($direct ? '?direct=true' : ''), self::poolOptions($waiter, cancelGrace: 0.1));
@@ -99,6 +100,7 @@ final class ServerGroupLossesTest extends TestCase
             $read();
             self::assertSame(['maxStalenessMs' => 5000, 'minPosition' => 7], self::lastOrder($group)[2]);
             $lease = str_starts_with($way, 'a lease') || $way === 'a transaction by hand' ? $pool->acquire() : null;
+            $cancel = new CancelHandle();
             $error = self::failureOrNull(static fn() => match ($way) {
                 'a lease', 'a lease, in doubt' => $lease?->execute('WORK'),
                 'a lease, no answer in time' => $lease?->execute('WORK', timeout: 0.05),
@@ -114,6 +116,10 @@ final class ServerGroupLossesTest extends TestCase
                     }
                 }),
                 'a function, never settled' => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK')),
+                'a function, cancelled at its COMMIT' => $pool->runTransaction(static function (Transaction $transaction) use ($waiter, $cancel): void {
+                    $transaction->execute('WORK');
+                    self::later($waiter, 0.05, $cancel->cancel(...));
+                }, cancel: $cancel),
                 'a batch' => $pool->batch(['WORK']),
                 'the pool, rows' => $pool->query('GONE')->toList(),
                 'the pool, no answer in time' => $pool->execute('WORK', timeout: 0.05),
@@ -127,12 +133,31 @@ final class ServerGroupLossesTest extends TestCase
         });
     }
 
+    /** The position of its COMMIT was told, so its failure afterwards hides nothing. */
+    #[DataProvider('waiters')]
+    public function testAFunctionThatFailsAfterItsOwnCommitLosesNoWrite(bool $loop): void
+    {
+        $answers = ['COMMIT' => ['position 7, current', 'done'], 'ROWS' => ['schema', 'row', 'end of rows']];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $error = self::failureOrNull(static fn() => $pool->runTransaction(static function (Transaction $transaction): void {
+                $transaction->execute('WORK');
+                $transaction->execute('COMMIT');
+                throw new \DomainException('It has other things to do.');
+            }));
+            self::assertInstanceOf(\DomainException::class, $error);
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 5.0))->toList());
+            self::assertSame(['maxStalenessMs' => 5000, 'minPosition' => 7], self::lastOrder($group)[2]);
+            $pool->close();
+        });
+    }
+
     /** @return \Generator<string, array{bool, bool, string}> */
     public static function losses(): \Generator
     {
         $ways = [
             'a lease', 'a lease, in doubt', 'a lease, no answer in time', 'a lease, rows', 'a lease, COMMIT as text', 'a transaction by hand',
-            'a function that sends its COMMIT', 'a function, never settled', 'a batch', 'the pool', 'the pool, rows', 'the pool, no answer in time',
+            'a function that sends its COMMIT', 'a function, never settled', 'a function, cancelled at its COMMIT', 'a batch', 'the pool', 'the pool, rows', 'the pool, no answer in time',
             'the pool, answered without a position',
         ];
         foreach ($ways as $way) {

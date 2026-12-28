@@ -138,18 +138,14 @@ final class TransactionRunner
                 /** @var T */
                 return $attempt->value;
             }
-            if ($attempt->end === null || $cancel?->isCancelled() === true) {
-                throw $attempt->error;
-            }
-            $next = $attempts->after($attempt->end);
+            $next = $attempt->end === null || $cancel?->isCancelled() === true ? Next::Fail : $attempts->after($attempt->end);
             if ($next->isAnother()) {
                 continue;
             }
-            if ($next !== Next::Settle) {
-                throw $attempt->error;
-            }
-            if ($attempt->transaction === null) {
-                $settling->nobodyKnows();
+            if ($attempt->end === null || $next !== Next::Settle || $attempt->transaction === null) {
+                if ($attempt->inDoubt) {
+                    $settling->nobodyKnows();
+                }
                 throw $attempt->error;
             }
             switch ($settling->of($attempt->transaction, $since)) {

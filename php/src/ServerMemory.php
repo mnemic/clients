@@ -8,9 +8,10 @@ namespace Mnemic;
 
 /**
  * Where a process without an event loop leaves word for the next one which of the addresses it was given to ask
- * first, such as an adapter over the application's own cache: the one that served it, or the next one when none did. It is only an order: what is
- * remembered never says which server takes writes, a value that is none of the addresses given is passed over, and
- * nothing in it is a secret. An implementation that throws is treated as one that remembers nothing.
+ * first, such as an adapter over the application's own cache: the one that served it, or the next one when none did.
+ * It is only an order: what is remembered never says which server takes writes, a value that is none of the addresses
+ * given is passed over, and nothing in it is a secret. An implementation that throws is treated as one that remembers
+ * nothing.
  */
 interface ServerMemory
 {

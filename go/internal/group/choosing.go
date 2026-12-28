@@ -57,6 +57,20 @@ type Call struct {
 	refuser   *Server
 	refusal   Cause
 	refusedBy []*Server
+	// busy are the servers that refused its Connect for now, which it asks again only after a pause, and pause the step
+	// the last of those was drawn from.
+	busy  []busyServer
+	pause time.Duration
+}
+
+type busyServer struct {
+	server *Server
+	until  time.Duration
+}
+
+// isBusy reports whether the call pauses before it asks a server again.
+func (c *Call) isBusy(s *Server) bool {
+	return slices.ContainsFunc(c.busy, func(b busyServer) bool { return b.server == s })
 }
 
 // Given is the server the call was given, its address, and whether it is to carry the call on; nil while the call waits.
@@ -98,6 +112,7 @@ func (r *Rules) moveCalls() {
 
 func (r *Rules) choose(call *Call) {
 	over := !r.single() && call.deadline <= r.now
+	call.busy = slices.DeleteFunc(call.busy, func(b busyServer) bool { return b.until <= r.now && !over })
 	if call.server != nil {
 		if r.keeps(call) {
 			if over {
@@ -172,6 +187,8 @@ func (r *Rules) wait(call *Call) {
 func (r *Rules) end(call *Call, why Cause, s *Server) {
 	if why == NoServerAnswered {
 		switch refused := r.latestRefusal(); {
+		case len(call.busy) != 0:
+			why, s = ConnectBusy, call.busy[len(call.busy)-1].server
 		case call.refuser != nil:
 			why, s = call.refusal, call.refuser
 		case slices.ContainsFunc(r.servers, func(s *Server) bool { return s.state == Up }):
@@ -225,11 +242,20 @@ func (r *Rules) failedCall(call *Call, by Cause) {
 			return
 		}
 		call.OnWritable = true
+	case ConnectBusy:
+		if call.pause == 0 {
+			call.pause = r.timers.PauseFirst
+		} else {
+			call.pause = min(2*call.pause, r.timers.PauseMost)
+		}
+		call.busy = append(call.busy, busyServer{s, r.now + time.Duration(float64(call.pause)*r.options.Wait())})
 	}
 	if (by == Credentials || by == ConnectRefused) && call.refuser == nil {
 		call.refuser, call.refusal = s, by
 	}
-	call.FailedOn = append(slices.Clone(call.FailedOn), s)
+	if !slices.Contains(call.FailedOn, s) {
+		call.FailedOn = append(slices.Clone(call.FailedOn), s)
+	}
 	call.server = nil
 }
 
@@ -284,7 +310,7 @@ func (r *Rules) pick(call *Call) *Server {
 		var readers []*Server
 		for _, s := range r.servers {
 			switch {
-			case slices.Contains(call.FailedOn, s) != failed:
+			case slices.Contains(call.FailedOn, s) != failed || call.isBusy(s):
 			case call.mayWrite() && r.claims(s):
 				if writer == nil || s == r.believed || (writer != r.believed && s.claimed < writer.claimed) {
 					writer = s

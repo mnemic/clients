@@ -3,6 +3,7 @@
 package mnemic
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -67,12 +68,25 @@ type scenarioOfGroups struct {
 }
 
 type groupServer struct {
-	Tells      *groupTells       `json:"tells"`
-	Answers    map[string][]any  `json:"answers"`
-	Dead       bool              `json:"dead"`
-	Silent     bool              `json:"silent"`
-	Refuses    map[string]string `json:"refuses"`
-	LeastAgeMs int               `json:"leastAgeMs"`
+	Tells      *groupTells         `json:"tells"`
+	Answers    map[string][]any    `json:"answers"`
+	Dead       bool                `json:"dead"`
+	Silent     bool                `json:"silent"`
+	Refuses    map[string]refusals `json:"refuses"`
+	LeastAgeMs int                 `json:"leastAgeMs"`
+}
+
+// refusals are the frames that answer one Connect after another, the last of them each later one too; an empty one stands
+// for Connect-Ok.
+type refusals []string
+
+func (r *refusals) UnmarshalJSON(text []byte) error {
+	var one string
+	if json.Unmarshal(text, &one) == nil {
+		*r = refusals{one}
+		return nil
+	}
+	return json.Unmarshal(text, (*[]string)(r))
 }
 
 type groupTells struct {
@@ -101,6 +115,7 @@ type groupStep struct {
 		Change  map[string]*groupTells `json:"change"`
 	} `json:"during"`
 	CancelAfterMs int            `json:"cancelAfterMs"`
+	PauseMs       int            `json:"pauseMs"`
 	WithinMs      int            `json:"withinMs"`
 	Then          map[string]any `json:"then"`
 }
@@ -221,6 +236,9 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		rows, err := pool.Query(ctx, step.Query, args...)
 		if err == nil {
 			for rows.Next() {
+				if n == 0 {
+					time.Sleep(time.Duration(step.PauseMs) * time.Millisecond)
+				}
 				n++
 			}
 			err = rows.Err()
@@ -376,6 +394,8 @@ type scriptedServer struct {
 	declared []any
 	// question is the last question about a transaction.
 	question string
+	// refused counts the refusals of each kind of Connect.
+	refused map[string]int
 	// asked are the features each session asked for, and signIns how many Connects there were, those of watches too.
 	asked   []protocol.Features
 	signIns int
@@ -389,7 +409,7 @@ func (p *groupPlayer) listen(name string, about *groupServer) *scriptedServer {
 		p.Fatal(err)
 	}
 	address := ln.Addr().(*net.TCPAddr)
-	return &scriptedServer{p: p, name: name, about: about, address: ServerAddress{"127.0.0.1", address.Port}, ln: ln, conns: map[*scriptedConn]struct{}{}}
+	return &scriptedServer{p: p, name: name, about: about, address: ServerAddress{"127.0.0.1", address.Port}, ln: ln, conns: map[*scriptedConn]struct{}{}, refused: map[string]int{}}
 }
 
 func (s *scriptedServer) serve() {
@@ -459,6 +479,7 @@ type scriptedConn struct {
 	// reads is set once the Connect asked for reports, deaf once the connection answers no Ping, and watch when the
 	// Connect named no database; s.mu guards them.
 	reads, deaf, watch bool
+	features           protocol.Features
 	inside             bool
 }
 
@@ -539,13 +560,17 @@ func (c *scriptedConn) connect(body []byte) {
 	}
 	c.s.mu.Lock()
 	c.s.signIns++
-	c.watch = kind == "watch"
-	quiet := c.s.quiet
+	c.watch, c.features = kind == "watch", features
+	quiet, refusal := c.s.quiet, ""
+	if all := c.s.about.Refuses[kind]; len(all) != 0 && !quiet {
+		refusal = all[min(c.s.refused[kind], len(all)-1)]
+		c.s.refused[kind]++
+	}
 	c.s.mu.Unlock()
 	if quiet {
 		return
 	}
-	if refusal := c.s.about.Refuses[kind]; refusal != "" {
+	if refusal != "" {
 		c.write(c.s.p.frame(refusal, id))
 		return
 	}
@@ -643,6 +668,12 @@ func (p *groupPlayer) answerTo(s *scriptedServer, word string) []any {
 	return answer[min(n, len(answer)-1)].([]any)
 }
 
+func (c *scriptedConn) askedFor(feature protocol.Features) bool {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return c.features&feature != 0
+}
+
 func (c *scriptedConn) answer() {
 	p := c.s.p
 	for statement := range c.statements {
@@ -661,6 +692,9 @@ func (c *scriptedConn) answer() {
 		}
 		for _, entry := range p.answerTo(c.s, word) {
 			if name, frame := entry.(string); frame {
+				if strings.Contains(name, "/STATEMENT_DRAINED") && !c.askedFor(protocol.FeatureStatementDrained) {
+					continue
+				}
 				switch name {
 				case "(close)":
 					_ = c.nc.Close()
@@ -683,6 +717,8 @@ func (c *scriptedConn) answer() {
 				Push   *groupTells            `json:"push"`
 				Change map[string]*groupTells `json:"change"`
 				WaitMs int                    `json:"waitMs"`
+				Frame  string                 `json:"frame"`
+				Times  int                    `json:"times"`
 			}
 			text, _ := json.Marshal(entry)
 			if err := json.Unmarshal(text, &does); err != nil {
@@ -692,6 +728,9 @@ func (c *scriptedConn) answer() {
 				c.s.push(p.report(c.s.name, does.Push))
 			}
 			p.change(does.Change)
+			if does.Frame != "" {
+				c.write(bytes.Repeat(p.frame(does.Frame, statement.id), does.Times))
+			}
 			time.Sleep(time.Duration(does.WaitMs) * time.Millisecond)
 		}
 	}

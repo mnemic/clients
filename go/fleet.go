@@ -314,7 +314,7 @@ func (f *fleet) check(d group.Decision) {
 				cause = group.Opening
 			}
 			f.tell(func(now time.Duration) {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && (cause != group.ConnectBusy || d.Server.State() != group.Up) {
 					f.failedWithLocked(d.Server, err)
 				}
 				f.rules.Failed(now, l.at, cause, nil)
@@ -337,8 +337,10 @@ func openingCause(err error, through bool) group.Cause {
 		return group.Opening
 	case untrusted(err):
 		return group.Certificate
-	case endNotice(err) != nil, !errors.As(err, &server) || server.Class == ClassTransient || server.Class == ClassResourcePressure:
+	case endNotice(err) != nil, !errors.As(err, &server):
 		return group.Opening
+	case server.Class == ClassTransient, server.Class == ClassResourcePressure:
+		return group.ConnectBusy
 	case server.Code == "AUTHENTICATION_FAILED":
 		return group.Credentials
 	}

@@ -639,6 +639,40 @@ func TestADatabaseAReaderDoesNotHaveYet(t *testing.T) {
 	}
 }
 
+// A server whose places stay taken says so to the call whose time is over, and is not taken for one that failed.
+func TestAServerWhosePlacesStayTaken(t *testing.T) {
+	const busy = `, "refuses": {"session": "Transient/BUSY"}`
+	for name, c := range map[string]struct {
+		url, servers string
+		signIns      func(n int) bool
+	}{
+		"in a group":                 {"{a},{b}/shop", `"a": {` + takesWrites + busy + `}, "b": {` + onlyReads + `}`, func(n int) bool { return n > 3 }},
+		"one server without a group": {"{a}/shop", `"a": {"refuses": {"session": "Transient/BUSY"}}`, func(n int) bool { return n == 1 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, pool := following(t, c.url, c.servers, func(cfg *PoolConfig) { cfg.SelectTimeout = 300 * time.Millisecond })
+			_, err := pool.Exec(context.Background(), "WORK")
+			server := new(Error)
+			if !errors.As(err, &server) || server.Code != "BUSY" {
+				t.Errorf("the call failed with %v", err)
+			}
+			a := p.servers["a"]
+			a.mu.Lock()
+			refused := a.refused["session"]
+			a.mu.Unlock()
+			if !c.signIns(refused) {
+				t.Errorf("the server was asked %d times", refused)
+			}
+			if words := a.words(); len(words) != 0 {
+				t.Errorf("the server received %v", words)
+			}
+			if s := pool.Servers()[0]; name == "in a group" && (s.State != ServerUp || !s.TakesWrites || s.LastFailure != "") {
+				t.Errorf("the server is %+v", s)
+			}
+		})
+	}
+}
+
 func TestAFullPoolAndAtMostTwoOpenings(t *testing.T) {
 	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": [{"waitMs": 60}, "done"]}}`, func(cfg *PoolConfig) {
 		cfg.MaxConnections, cfg.AcquireTimeout = 6, 20*time.Millisecond

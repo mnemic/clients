@@ -137,13 +137,13 @@ type call struct {
 	// move ends what the call does with the server it was given, once it is told something else.
 	move context.CancelCauseFunc
 
-	// failure is how its last opening failed. Only the call's own goroutine uses it.
-	failure error
+	// failures are how its openings failed last, by server. Only the call's own goroutine uses them.
+	failures map[*group.Server]error
 }
 
 func (f *fleet) newCall(a asked) *call {
 	reads := map[Reads]group.Reads{ReadsPreferWritable: group.PreferWritable, ReadsReadOnly: group.ReadOnly, ReadsPreferReadOnly: group.PreferReadOnly, ReadsNearest: group.Nearest}
-	c := &call{news: make(chan struct{}, 1)}
+	c := &call{news: make(chan struct{}, 1), failures: map[*group.Server]error{}}
 	c.Call = group.Call{
 		Reads: reads[a.reads], Stale: a.staleness > 0, StalenessMs: uint32(a.staleness / time.Millisecond), After: a.after,
 		Database: f.cfg.Database, Draw: [2]float64{rand.Float64(), rand.Float64()},
@@ -262,10 +262,10 @@ func (f *fleet) follow(ctx context.Context, c *call, given group.Decision, n int
 	case errors.Is(err, ErrPoolClosed), errors.As(err, new(*PoolExhaustedError)):
 		return nil, err
 	default:
-		c.failure = err
+		c.failures[given.Server] = err
 		cause := openingCause(err, given.Through)
 		f.tell(func(now time.Duration) {
-			if cause != group.ConnectRefused {
+			if cause != group.ConnectRefused && cause != group.ConnectBusy {
 				f.failedWithLocked(given.Server, err)
 			}
 			f.rules.Failed(now, group.Link{Server: given.Server, Address: given.Address, Through: given.Through}, cause, &c.Call)
@@ -326,9 +326,10 @@ func (f *fleet) refusal(end group.Decision, c *call, waited time.Duration) error
 	case group.NotOneGroup:
 		code = ServersNotOneGroup
 	default:
-		// A failure to open a connection: the call's own, or the last one of the server the rules name.
-		if c.failure != nil && openingCause(c.failure, false) == end.End {
-			return c.failure
+		// A failure to open a connection to the server the rules name: the call's own, or the last one anybody met.
+		own := c.failures[end.Server]
+		if own != nil && openingCause(own, false) == end.End {
+			return own
 		}
 		f.mu.Lock()
 		failure := f.failures[end.Server]
@@ -336,8 +337,8 @@ func (f *fleet) refusal(end group.Decision, c *call, waited time.Duration) error
 		switch {
 		case failure != nil:
 			return failure
-		case c.failure != nil:
-			return c.failure
+		case own != nil:
+			return own
 		}
 		return &ConnectionError{Message: fmt.Sprintf("no connection to %s opened within the time to choose a server", end.Server.Address()),
 			Outcome: OutcomeNotSent, Err: ErrTimeout}

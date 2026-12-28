@@ -390,7 +390,8 @@ func (p *player) link(from, over string) Link {
 	return Link{Server: p.at(at), Address: at, Through: over == "through"}
 }
 
-var causes = map[string]Cause{"opening": Opening, "ping": Ping, "ended": Ended, "watchEnded": WatchEnded, "credentials": Credentials, "certificate": Certificate, "connectRefused": ConnectRefused}
+var causes = map[string]Cause{"opening": Opening, "ping": Ping, "ended": Ended, "watchEnded": WatchEnded, "credentials": Credentials, "certificate": Certificate, "connectRefused": ConnectRefused,
+	"connectBusy": ConnectBusy}
 
 func (p *player) step(step *step) map[string]any {
 	r, now := p.rules, ms(step.At)
@@ -407,9 +408,14 @@ func (p *player) step(step *step) map[string]any {
 	case step.Report != nil:
 		p.advance(now)
 		report := p.report(step.Report)
-		on := p.link(step.Report.From, step.Report.Over)
-		if step.Report.OpenedFor != "" {
-			on.Server = p.named(step.Report.OpenedFor)
+		var on Link
+		if opened := step.Report.OpenedFor; opened == "" {
+			on = p.link(step.Report.From, step.Report.Over)
+		} else {
+			on = Link{Server: p.named(opened), Address: address(step.Report.From)}
+			if step.Report.Over == "" && p.checks[on.Server].Same(on.Address) {
+				on.Check = on.Server.check
+			}
 		}
 		r.Report(now, on, report)
 	case step.None != nil:
@@ -489,7 +495,7 @@ func (p *player) fail(now time.Duration, step *step) {
 	switch by {
 	case Ping, WatchEnded:
 		link.Check = s.watch
-	case Opening, Credentials, Certificate:
+	case Opening, Credentials, Certificate, ConnectBusy:
 		if s.check != 0 {
 			link.Check, link.Address = s.check, p.checks[s]
 		}
@@ -571,9 +577,8 @@ func (p *player) each(step *step, member string, of func(*Server) any) map[strin
 	for name := range maps.Keys(wanted) {
 		got[name] = nil
 		for _, s := range p.rules.servers {
-			// An address names a server until it has an id. An older kit names one by it still, and then tells its state.
-			byAddress := p.rules.byID(name) == nil && has(s.ring(), address(name)) && (s.ID == "" || wanted[name] != nil)
-			if s.ID == name || byAddress {
+			// An address names a server until it has an id.
+			if s.ID == name || (s.ID == "" && p.rules.byID(name) == nil && has(s.ring(), address(name))) {
 				got[name] = of(s)
 			}
 		}

@@ -10,7 +10,7 @@ import (
 	"mnemic.io/go/protocol"
 )
 
-// keptStarts is how many replaced starts of a server the client remembers.
+// keptStarts is how many replaced starts of a server the client remembers, and how many that may run.
 const keptStarts = 4
 
 // place is an address the application gave: the server it leads to, whether a server of the client's group ever
@@ -42,8 +42,9 @@ type Rules struct {
 	revision    [16]byte
 	list        []protocol.GroupServer
 	hasList     bool
-	// heldSince is the order in which the report that told the list arrived.
+	// heldSince is the order in which the report that told the list arrived, and taken is set until the list was applied.
 	heldSince int
+	taken     bool
 
 	places   []*place
 	servers  []*Server
@@ -189,6 +190,9 @@ func (r *Rules) Next() (time.Duration, bool) {
 	}
 	for _, c := range r.calls {
 		at(c.deadline)
+		for _, busy := range c.busy {
+			at(busy.until)
+		}
 	}
 	return next, next != never
 }
@@ -308,7 +312,8 @@ func (r *Rules) report(on Link, report *protocol.GroupReport) (*Server, bool) {
 	r.told = true
 	s := r.answering(on, report)
 	if s == nil {
-		if r.knows(on.Server) {
+		// What answers at an address the server has left meanwhile says nothing about it.
+		if r.knows(on.Server) && (check || has(on.Server.ring(), on.Address)) {
 			r.fail(on.Server, on.Address, Opening, check)
 		}
 		return nil, false
@@ -401,7 +406,7 @@ func (r *Rules) answering(on Link, report *protocol.GroupReport) *Server {
 // nameless is the server that wrote a report which names nobody, read where on says.
 func (r *Rules) nameless(on Link, report *protocol.GroupReport) *Server {
 	s := on.Server
-	expected := s.ID == "" || (s.last != nil && s.last.Instance == report.Instance) || (!s.listed && !names(report.Servers, s.ID))
+	expected := s.ID == "" || (s.started && s.start == report.Instance) || (!s.listed && !names(report.Servers, s.ID))
 	p := r.placeAt(on.Address)
 	switch {
 	case expected && r.knows(s):
@@ -468,14 +473,17 @@ func (s *Server) replace(old [8]byte) {
 
 // accept takes a newer report as the server's last.
 func (r *Rules) accept(s *Server, report *protocol.GroupReport) {
-	if report.Self >= 0 && (!s.started || s.start != report.Instance) {
-		if s.started {
-			s.replace(s.start)
+	if !slices.Contains(s.starts, report.Instance) {
+		s.starts = append(s.starts, report.Instance)
+		s.starts = s.starts[max(0, len(s.starts)-keptStarts):]
+	}
+	if report.Self >= 0 {
+		// It replaces each start heard of before it, those that named nobody too. One heard of after it may run already.
+		before := slices.Index(s.starts, report.Instance)
+		for _, old := range s.starts[:before] {
+			s.replace(old)
 		}
-		if s.last != nil && s.last.Instance != report.Instance {
-			// One that named nobody ends with this start too: a connection to it may name the server late.
-			s.replace(s.last.Instance)
-		}
+		s.starts = s.starts[before:]
 		s.start, s.started = report.Instance, true
 	}
 	r.arrivals++
@@ -504,7 +512,7 @@ func (r *Rules) count(s *Server) {
 
 // hold follows the list of a server's last report.
 func (r *Rules) hold(s *Server) {
-	r.revision, r.list, r.hasList, r.heldSince = s.last.Revision, s.last.Servers, true, s.arrived
+	r.revision, r.list, r.hasList, r.heldSince, r.taken = s.last.Revision, s.last.Servers, true, s.arrived, true
 }
 
 func (r *Rules) up(s *Server) {
@@ -555,12 +563,16 @@ func (r *Rules) Failed(now time.Duration, on Link, by Cause, call *Call) {
 		if mine {
 			r.failedCall(call, by)
 		}
-		if by == ConnectRefused {
+		if by == ConnectRefused || (by == ConnectBusy && !check) {
 			break
 		}
 		if r.knows(s) && (on.Check == 0 || check || s.watch == on.Check) {
 			if check {
 				s.check = 0
+			}
+			if by == ConnectBusy && s.state == Up {
+				r.checkLater(s)
+				break
 			}
 			r.fail(s, on.Address, by, check)
 		}
@@ -572,6 +584,7 @@ func (r *Rules) Failed(now time.Duration, on Link, by Cause, call *Call) {
 func (r *Rules) fail(s *Server, at Address, by Cause, check bool) {
 	switch {
 	case by == Credentials || by == Certificate:
+		r.saysNothing(s, at)
 		r.refuse(s, at, by, check)
 	case by == WatchEnded:
 		s.watch = 0
@@ -587,19 +600,28 @@ func (r *Rules) fail(s *Server, at Address, by Cause, check bool) {
 			r.off(s)
 			s.state = Down
 		}
-		if s.step == 0 {
-			s.step = r.timers.DownFirst
-		} else {
-			s.step = min(2*s.step, r.timers.DownMost)
-		}
-		s.due = r.now + time.Duration(float64(s.step)*r.options.Wait())
-		// An address that stopped answering tells of no other group.
-		if p := r.placeAt(at); p != nil && p.server == s {
-			p.foreign = false
-		}
+		r.checkLater(s)
+		r.saysNothing(s, at)
 	case s.state == Up:
 		s.failure, s.failedAt = by, r.now
 		r.suspect(s)
+	}
+}
+
+// checkLater has a server without a watch checked after a wait that doubles each time.
+func (r *Rules) checkLater(s *Server) {
+	if s.step == 0 {
+		s.step = r.timers.DownFirst
+	} else {
+		s.step = min(2*s.step, r.timers.DownMost)
+	}
+	s.due = r.now + time.Duration(float64(s.step)*r.options.Wait())
+}
+
+// saysNothing forgets that an address told of another group: it stopped answering, or refuses the user now.
+func (r *Rules) saysNothing(s *Server, at Address) {
+	if p := r.placeAt(at); p != nil && p.server == s {
+		p.foreign = false
 	}
 }
 
@@ -721,11 +743,18 @@ func (r *Rules) applyList() {
 				r.stopCheck(s)
 			}
 		}
+		if r.taken && s.last != nil && s.last.Self < 0 {
+			// What answered last named nobody, and may be another server than the one the list names now.
+			r.stopCheck(s)
+			r.closeWatch(s)
+			s.due = r.now
+		}
 		s.listed, s.fingerprint = true, nil
 		if r.options.TrustsFingerprints && entry.HasFingerprint {
 			s.fingerprint = &entry.Fingerprint
 		}
 	}
+	r.taken = false
 	for _, s := range slices.Clone(r.servers) {
 		if !s.listed || names(r.list, s.ID) {
 			continue

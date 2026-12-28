@@ -179,7 +179,7 @@ func failureText(cause group.Cause, err error) string {
 		return "it answered no Ping"
 	case group.Ended, group.WatchEnded:
 		return "its connection ended"
-	case group.Opening, group.ConnectRefused:
+	case group.Opening, group.ConnectRefused, group.ConnectBusy:
 		var name *net.DNSError
 		var timeout net.Error
 		switch {

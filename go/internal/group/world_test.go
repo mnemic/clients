@@ -284,7 +284,7 @@ func (w *world) happen() {
 		m.silent = !m.silent
 		w.note("%s is silent: %t", m.id, m.silent)
 	case 13:
-		m.refuses = []Cause{None, None, Credentials, Certificate, ConnectRefused}[w.random.IntN(5)]
+		m.refuses = []Cause{None, None, None, Credentials, Certificate, ConnectRefused, ConnectBusy}[w.random.IntN(7)]
 		w.note("%s refuses: %v", m.id, m.refuses)
 	case 14:
 		if _, forwarded := w.ports[address("v")]; forwarded {
@@ -510,6 +510,14 @@ func (w *world) arrive(f *flight) {
 		w.note("%v at %v fails: %v", name(f.link.Server), f.link.Address, why)
 		before := f.link.Server.state
 		w.rules.Failed(w.now, f.link, why, f.call)
+		if s := f.link.Server; why == ConnectBusy && (before == Up || f.call != nil) && s.state != before {
+			w.Errorf("a Connect refused for now made %s %v", name(s), s.state)
+		}
+		if why == ConnectBusy && f.call != nil && !f.link.Through && w.calls[f.call] != nil {
+			if given, _, through := f.call.Given(); !through && given != nil && given == f.link.Server && !w.rules.single() {
+				w.Errorf("a call asks %s again without a pause", name(given))
+			}
+		}
 		if why == ConnectRefused {
 			if f.link.Server.state != before {
 				w.Errorf("a refused Connect made %s %v", name(f.link.Server), f.link.Server.state)

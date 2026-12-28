@@ -338,6 +338,17 @@ impl Play {
         }
     }
 
+    /// Waits until the client follows the servers that are about to change: a statement can arrive before that on a busy
+    /// machine, and the client would learn of the change only as it signs in. For the time a call waits for a server at most.
+    fn await_followers(&self, change: &Json) {
+        let until = Instant::now() + Duration::from_millis(self.time("selectMs") / 2);
+        for letter in change.as_object().unwrap().keys() {
+            while lock(&self.server(letter).listeners).is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     pub(super) fn change(&self, change: &Json) {
         for (letter, fields) in change.as_object().unwrap() {
             self.push(letter, fields);
@@ -558,6 +569,7 @@ impl Play {
                         self.push(&server.letter, report);
                     }
                     if let Some(change) = entry.get("change") {
+                        self.await_followers(change);
                         self.change(change);
                     }
                     if let Some(ms) = entry.get("waitMs") {
@@ -628,7 +640,7 @@ impl Play {
         let config = Config::parse(&url)
             .unwrap()
             .with_select_timeout(ms("selectMs"))
-            .with_cancel_grace(Duration::from_millis(300));
+            .with_cancel_grace(self.kit["times"].get("graceMs").map_or(Duration::from_millis(300), |_| ms("graceMs")));
         let mut config = PoolConfig::new(config).with_settle_timeout(ms("settleMs")).with_own_writes(own_writes);
         config.timers = GroupTimers {
             rules: Timers {

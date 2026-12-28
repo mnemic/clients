@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mnemic_kit::{Json, json};
 
-use super::faults::{heavy, only_reads, stale, started, until, writes};
+use super::faults::{heavy, only_reads, stale, started, started_with_short_times, until, writes};
 use super::scenarios::{Play, outcome};
 use crate::address::Reads;
 use crate::statement::Statement;
@@ -239,7 +239,7 @@ fn a_pool_that_closes_ends_every_call_at_every_wait() {
     let mut completed = false;
     while !completed && waits < 60 {
         waits += 1;
-        let play = started(&group(&answers));
+        let play = started_with_short_times(&group(&answers));
         runtime.block_on(async {
             let pool = Pool::with_config(play.config()).unwrap();
             let (mut call, mut left, closing) = (transaction(pool.clone()), waits, pool.clone());

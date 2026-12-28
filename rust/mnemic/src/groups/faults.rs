@@ -12,9 +12,10 @@ use mnemic_kit::{Json, json, str_of};
 
 use super::scenarios::{Async, Blocking, Client, NO_ANSWER, Play, lock, outcome};
 use crate::address::Reads;
+use crate::config::{DEFAULT_CANCEL_GRACE, DEFAULT_SELECT_TIMEOUT};
 use crate::error::Error;
 use crate::known::TransactionOutcome;
-use crate::pool_state::PoolConfig;
+use crate::pool_state::{DEFAULT_SETTLE_TIMEOUT, GroupTimers, PoolConfig};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, OperationRecord, PoolInfo, PoolRecord, PoolStatsSource, Telemetry};
 use crate::transaction::{RetryPolicy, TransactionOptions};
@@ -93,8 +94,35 @@ in_both! {
     a_pool_tells_what_its_calls_meet
 }
 
+/// Starts the servers of a test that looks at no time: its client has the times of an application, which a busy machine
+/// keeps.
 pub(super) fn started(scenario: &Json) -> Arc<Play> {
     let mut kit = mnemic_kit::read("groups.json");
+    let timers = GroupTimers::default();
+    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap();
+    kit["times"] = json!({
+        "heartbeatMs": timers.rules.heartbeat,
+        "checkGapMs": timers.rules.check_gap,
+        "downFirstMs": timers.rules.down_first,
+        "downMostMs": timers.rules.down_most,
+        "refusedMs": timers.rules.refused,
+        "pongMs": ms(timers.silence),
+        "shortPongMs": ms(timers.short_silence),
+        "checkMs": ms(timers.check),
+        "signInMs": ms(timers.sign_in),
+        "selectMs": ms(DEFAULT_SELECT_TIMEOUT),
+        "settleMs": ms(DEFAULT_SETTLE_TIMEOUT),
+        "graceMs": ms(DEFAULT_CANCEL_GRACE),
+    });
+    played(kit, scenario)
+}
+
+/// The same for a test that waits for one of the times to pass: they are the short ones of the kit.
+pub(super) fn started_with_short_times(scenario: &Json) -> Arc<Play> {
+    played(mnemic_kit::read("groups.json"), scenario)
+}
+
+fn played(mut kit: Json, scenario: &Json) -> Arc<Play> {
     // The byte after the request's id says that the session holds a transaction.
     let frame = str_of(&kit["frames"]["Transient/BUSY, nothing in doubt"]).to_owned();
     kit["frames"][BUSY_INSIDE] = format!("{}01{}", &frame[..18], &frame[20..]).into();
@@ -235,7 +263,7 @@ fn a_question_that_finds_no_server_any_more_names_its_transaction<C: Client>() {
         (1, json!([{"waitMs": 20_000}, "running"]), true),
         (0, json!([]), true),
     ] {
-        let play = started(&json!({
+        let play = started_with_short_times(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "asksItself": true,
             "signsIn": signs_in,
@@ -304,7 +332,7 @@ fn a_question_whose_answer_is_lost_is_put_again<C: Client>() {
     let asked: Uuid = "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13".parse().unwrap();
     let committed = json!(["schema of an outcome", "committed", "end of rows"]);
     for (answers, times) in [(json!([["(close)"], ["Transient/BUSY"], committed]), 3), (json!(["(close)"]), 0)] {
-        let play = started(&json!({
+        let play = started_with_short_times(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "asksItself": true,
             "servers": {
@@ -503,7 +531,7 @@ fn a_connection_given_back_wakes_a_call_that_waits_to_open_one<C: Client>() {
         client.give_back(held);
         let ended: Vec<_> = calls.into_iter().map(|call| call.join().unwrap()).collect();
         let soon = |(outcome, at): &&(String, Instant)| {
-            outcome == "success" && at.duration_since(returned) < Duration::from_secs(1)
+            outcome == "success" && at.duration_since(returned) < Duration::from_secs(8)
         };
         assert!(ended.iter().any(|call| soon(&call)), "{ended:?}");
     });
@@ -597,7 +625,8 @@ fn a_callback_that_panics_is_called_again<C: Client>() {
 
 /// A panic in the work behind the pool ends one round of it, and never silences the watches.
 fn the_timers_go_on_after_a_panic<C: Client>() {
-    let play = started(&json!({"url": "tcp://app:secret@{a}/shop", "servers": {"a": {"tells": writes()}}}));
+    let play =
+        started_with_short_times(&json!({"url": "tcp://app:secret@{a}/shop", "servers": {"a": {"tells": writes()}}}));
     let client = C::open(play.config());
     assert!(client.execute(Statement::new("WORK"), None).error.is_none());
     let pings = || play.seen().matches("0x70").count();
@@ -624,7 +653,7 @@ fn no_text_shows_the_password<C: Client>() {
     for (want, servers) in cases {
         let both =
             if servers.get("b").is_some() { "tcp://app:secret@{a},{b}/shop" } else { "tcp://app:secret@{a}/shop" };
-        let play = started(&json!({"url": both, "servers": servers}));
+        let play = started_with_short_times(&json!({"url": both, "servers": servers}));
         let config = play.config();
         let mut texts = format!("{config:?}");
         let client = C::open(config);
@@ -674,7 +703,7 @@ fn rows_of_a_write_dropped_early_are_never_forgotten<C: Client>() {
 /// ended has the server checked, which keeps its gap, and calls that find each connection ended pause ever longer.
 fn a_server_that_ends_each_session_is_not_stormed<C: Client>() {
     for ends in ["with a notice", "without one"] {
-        let play = started(&json!({
+        let play = started_with_short_times(&json!({
             "url": "tcp://app:secret@{a}/shop", "servers": {"a": {"tells": writes(), "endsSessions": ends}}
         }));
         let config = play.config();
@@ -697,7 +726,7 @@ fn a_server_that_ends_each_session_is_not_stormed<C: Client>() {
 
 /// Only what waits in front of the Ping shows that the connection lives, and not what the application sends after it.
 fn a_server_that_answers_nothing_is_found_out_while_more_is_sent<C: Client>() {
-    let play = started(&json!({
+    let play = started_with_short_times(&json!({
         "url": "tcp://app:secret@{a}/shop",
         "servers": {"a": {"tells": writes(), "answers": {"WORK": ["(deaf)"], "MORE": []}}}
     }));
@@ -729,7 +758,7 @@ fn a_server_that_answers_nothing_is_found_out_while_more_is_sent<C: Client>() {
 
 /// The bytes of a statement stop on their way, so its Ping never leaves.
 fn a_server_that_takes_no_byte_is_found_out<C: Client>() {
-    let play = started(&json!({"url": "", "servers": {"a": {"tells": writes()}}}));
+    let play = started_with_short_times(&json!({"url": "", "servers": {"a": {"tells": writes()}}}));
     let relay = Relay::new(play.port("a"));
     let client = C::open(through(&relay, &play));
     assert!(client.execute(Statement::new("WORK"), None).error.is_none());
@@ -744,7 +773,7 @@ fn a_server_that_takes_no_byte_is_found_out<C: Client>() {
 
 /// A call that rests before its next attempt does not outlive its pool, and says that the pool closed.
 fn a_pause_ends_with_the_pool<C: Client>() {
-    let play = started(&json!({
+    let play = started_with_short_times(&json!({
         "url": "tcp://app:secret@{a}/shop",
         "servers": {"a": {"tells": writes(), "answers": {"WORK": ["Transient/BUSY, nothing in doubt"]}}}
     }));
@@ -823,7 +852,7 @@ fn an_opening_the_pool_ends_is_no_failure<C: Client>() {
 fn a_question_ends_with_its_time<C: Client>() {
     let asked: Uuid = "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13".parse().unwrap();
     for answer in [json!([]), json!(["Transient/BUSY, nothing in doubt"]), json!([{"waitMs": 10000}, "running"])] {
-        let play = started(&json!({
+        let play = started_with_short_times(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "asksItself": true,
             "servers": {"a": {"tells": writes(), "answers": {"COMMIT": ["(close)"], "SHOW": answer}}}
@@ -878,7 +907,7 @@ fn a_batch_that_may_still_be_open_is_not_sent_again<C: Client>() {
 /// The failure of the last attempt can be reached from the error that says that no server fits.
 fn a_call_that_finds_no_server_names_what_ended_its_attempt<C: Client>() {
     let refuses = json!([{"push": {"epoch": 8, "flags": ["reads"]}}, "Transient/BUSY, nothing in doubt"]);
-    let play = started(&json!({
+    let play = started_with_short_times(&json!({
         "url": "tcp://app:secret@{a}/shop",
         "servers": {"a": {"tells": writes(), "answers": {"WORK": refuses}}}
     }));

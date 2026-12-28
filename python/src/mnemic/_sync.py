@@ -32,8 +32,8 @@ from mnemic._client import (
     CancelHandle,
     CancelReason,
     Feed,
-    Follower,
     Notification,
+    Observer,
     Outcome,
     PendingAnswer,
     Session,
@@ -391,7 +391,7 @@ class Rows:
     def _collects(
         self, connection: Connection, answer: PendingAnswer
     ) -> weakref.finalize[[deque[int], int, deque[str] | None, str], Rows]:
-        dropped = dropped_of(answer, connection._follower)
+        dropped = dropped_of(answer, connection._observer)
         return weakref.finalize(
             self, collected, connection._session.abandoned, answer.request_id, dropped, connection.db_name
         )
@@ -783,7 +783,7 @@ class Connection:
         self._attempt: Attempt | None = None
         """The attempt of a retried transaction running on the connection."""
         self._features = options.features
-        self._follower: Follower[Connection] | None = None
+        self._observer: Observer[Connection] | None = None
         self._latest: PendingAnswer | None = None
         """The statement sent last, a `ROLLBACK` of the client's own left out."""
         self._declares: DeclaredRead | None = None
@@ -1039,7 +1039,7 @@ class Connection:
 
     def _positioned(self, answer: PendingAnswer, outcome: Outcome) -> Outcome:
         """The outcome with the position its answer told, as text."""
-        return positioned(answer, outcome, self.db_name, self._follower, self._group_report)
+        return positioned(answer, outcome, self.db_name, self._observer, self._group_report)
 
     def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
         """Read the answer of a statement `_send` sent to its end, and return how it ended."""
@@ -1063,8 +1063,8 @@ class Connection:
         attempt = self._attempt
         if attempt is not None:
             attempt.ended(answer, error)
-        if self._follower is not None and not answer.unsent:
-            self._follower.answered(self, answer)
+        if self._observer is not None and not answer.unsent:
+            self._observer.answered(self, answer)
         operation = answer.operation
         if operation is not None:
             answer.operation = None
@@ -1716,12 +1716,12 @@ class Connection:
         self._last_send = time.monotonic()
 
     def _tell_end(self) -> None:
-        """Tell the follower that the connection ended, unless the application closed it."""
-        if self._follower is None or self._closed:
+        """Tell the observer that the connection ended, unless the application closed it."""
+        if self._observer is None or self._closed:
             return
         session = self._session
         error = session.terminated.to_exception() if session.terminated is not None else session.protocol.error
-        self._follower.ended(self, error or ConnectionLostError("The server closed the connection."))
+        self._observer.ended(self, error or ConnectionLostError("The server closed the connection."))
 
     def _wait(self, answer: PendingAnswer, deadline: float | None = None) -> Answer | Pong:
         """The next event of an answer, reading frames until it arrives; past `deadline`, `TimeoutError`."""
@@ -1843,9 +1843,9 @@ class Connection:
                 self._held, events = events, []
                 self._reporter = threading.get_ident()
         try:
-            if reports and self._follower is not None:
+            if reports and self._observer is not None:
                 # Of several that came at once only the newest counts.
-                self._follower.told(self, reports[-1])
+                self._observer.told(self, reports[-1])
             if answers:
                 self._session.report(answers)
         finally:

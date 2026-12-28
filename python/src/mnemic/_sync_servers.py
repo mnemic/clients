@@ -214,7 +214,7 @@ class Servers(ServersBase[Connection]):
             watch = fleet.watch_opened(check, connection, clock())
         if watch is None:
             return
-        connection._follower = _WatchFollower(self, watch)
+        connection._observer = _WatchObserver(self, watch)
 
         def ponged() -> bool:
             return bool(watch.pings) and bool(watch.pings[0][2].events)
@@ -306,7 +306,7 @@ class Servers(ServersBase[Connection]):
             return None
         if self._metrics is not None:
             self._metrics.created(time.monotonic() - began)
-        connection._follower = self
+        connection._observer = self
         with self._fleet() as fleet:
             taken = fleet.opened(ticket, connection, clock())
         if connection._transport_closed:
@@ -500,7 +500,7 @@ class Servers(ServersBase[Connection]):
                 thread.join(max(until - time.monotonic(), 0))
 
 
-class _WatchFollower:
+class _WatchObserver:
     """What a server's watch tells the pool; it runs no statement."""
 
     __slots__ = ("_servers", "_watch", "dropped")
@@ -548,7 +548,7 @@ def connect_one(kind: type[Connection], options: ConnectOptions) -> Connection:
         connection = servers.acquire(servers.repeats(ask))
         connection._declares = servers.bounds(ask)
         connection._session.reports_unknown(options.report_unknown_commit_outcomes)
-        connection._follower = None
+        connection._observer = None
         servers.disown(connection)
     finally:
         servers.close(0)

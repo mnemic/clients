@@ -192,7 +192,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
             with self._fleet() as fleet:
                 watch = fleet.watch_opened(check, connection, clock())
                 if watch is not None:
-                    connection._follower = _WatchFollower(self, watch)
+                    connection._observer = _WatchObserver(self, watch)
             if watch is not None and connection._transport_closed:
                 # It ended before anybody was told.
                 connection._tell_end()
@@ -282,7 +282,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
         connection = task.result()
         if self._metrics is not None:
             self._metrics.created(time.monotonic() - began)
-        connection._follower = self
+        connection._observer = self
         with self._fleet() as fleet:
             taken = fleet.opened(ticket, connection, clock())
         if connection._transport_closed:
@@ -473,7 +473,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
         await asyncio.gather(*(connection._gone() for connection in self._closing))
 
 
-class _WatchFollower:
+class _WatchObserver:
     """What a server's watch tells the pool; it runs no statement."""
 
     __slots__ = ("_servers", "_watch", "dropped")
@@ -537,7 +537,7 @@ async def connect_one(kind: type[AsyncConnection], options: ConnectOptions) -> A
         connection = await servers.acquire(servers.repeats(ask))
         connection._declares = servers.bounds(ask)
         connection._session.reports_unknown(options.report_unknown_commit_outcomes)
-        connection._follower = None
+        connection._observer = None
         servers.disown(connection)
     finally:
         await servers.close(0)

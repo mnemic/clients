@@ -26,8 +26,8 @@ from mnemic._client import (
     CancelHandle,
     CancelReason,
     Feed,
-    Follower,
     Notification,
+    Observer,
     Outcome,
     PendingAnswer,
     Session,
@@ -232,7 +232,7 @@ class AsyncRows:
         return None if self.outcome is None else self.outcome.position
 
     def _collects(self, connection: AsyncConnection, answer: PendingAnswer) -> weakref.finalize[..., AsyncRows]:
-        dropped = dropped_of(answer, connection._follower)
+        dropped = dropped_of(answer, connection._observer)
         return weakref.finalize(self, _dropped, weakref.ref(connection), answer.request_id, dropped, connection.db_name)
 
     def _go_on_as(self, other: AsyncRows) -> None:
@@ -594,7 +594,7 @@ class AsyncConnection:
         self._attempt: Attempt | None = None
         """The attempt of a retried transaction running on the connection."""
         self._features = options.features
-        self._follower: Follower[AsyncConnection] | None = None
+        self._observer: Observer[AsyncConnection] | None = None
         self._latest: PendingAnswer | None = None
         """The statement sent last, a `ROLLBACK` of the client's own left out."""
         self._declares: DeclaredRead | None = None
@@ -840,7 +840,7 @@ class AsyncConnection:
 
     def _positioned(self, answer: PendingAnswer, outcome: Outcome) -> Outcome:
         """The outcome with the position its answer told, as text."""
-        return positioned(answer, outcome, self.db_name, self._follower, self._group_report)
+        return positioned(answer, outcome, self.db_name, self._observer, self._group_report)
 
     async def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
         """Read the answer of a statement `_send` sent to its end, and return how it ended."""
@@ -864,8 +864,8 @@ class AsyncConnection:
         attempt = self._attempt
         if attempt is not None:
             attempt.ended(answer, error)
-        if self._follower is not None and not answer.unsent:
-            self._follower.answered(self, answer)
+        if self._observer is not None and not answer.unsent:
+            self._observer.answered(self, answer)
         operation = answer.operation
         if operation is not None:
             answer.operation = None
@@ -1505,9 +1505,9 @@ class AsyncConnection:
         try:
             reports = [event for event in events if isinstance(event, ServerGroup)]
             answers = self._session.answered(events)
-            if reports and self._follower is not None:
+            if reports and self._observer is not None:
                 # Of several that came at once only the newest counts.
-                self._follower.told(self, reports[-1])
+                self._observer.told(self, reports[-1])
             if answers:
                 self._session.report(answers)
         finally:
@@ -1518,8 +1518,8 @@ class AsyncConnection:
             assert isinstance(waiter, PendingAnswer)
             waiter.events.append(pong)
             self._notify(waiter)
-            if self._follower is not None:
-                self._follower.ponged(self)
+            if self._observer is not None:
+                self._observer.ponged(self)
         if self._session.closed is not None or self._session.terminated is not None:
             self._tell_end()
             self._close_transport()
@@ -1529,12 +1529,12 @@ class AsyncConnection:
             self._maybe_pause()
 
     def _tell_end(self) -> None:
-        """Tell the follower that the connection ended, unless the application closed it."""
-        if self._follower is None or self._closed:
+        """Tell the observer that the connection ended, unless the application closed it."""
+        if self._observer is None or self._closed:
             return
         session = self._session
         error = session.terminated.to_exception() if session.terminated is not None else session.protocol.error
-        self._follower.ended(self, error or ConnectionLostError("The server closed the connection."))
+        self._observer.ended(self, error or ConnectionLostError("The server closed the connection."))
 
     def _release_dropped(self) -> None:
         """Abandon the results collected unread, reading their answers to the terminal frame within the grace."""

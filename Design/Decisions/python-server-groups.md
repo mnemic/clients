@@ -61,7 +61,7 @@ One table, `mnemic._groups.repeats`, says for each kind of work and each way an 
 ## Implementation
 
 - `mnemic._groups` — the rules (`rules.GroupRules`, `servers`, `repeats`, `position`), the fleet (`fleet.Fleet`), the attempts of one call (`again.Repeats`, `again.Ending`, `again.Question`), the settings (`settings.GroupSettings`) and the view (`view.ServerInfo`).
-- `mnemic._servers.ServersBase`, `mnemic._sync_servers.Servers`, `mnemic._async_servers.AsyncServers` — what carries it out; `mnemic._client.Follower` — what a connection tells them; `mnemic._sockets.unconfirmed` — the bytes the server has not confirmed.
+- `mnemic._servers.ServersBase`, `mnemic._sync_servers.Servers`, `mnemic._async_servers.AsyncServers` — what carries it out; `mnemic._client.Observer` — what a connection tells them; `mnemic._sockets.unconfirmed` — the bytes the server has not confirmed.
 - `mnemic.NoServerError`, `mnemic.ServerInfo`, `mnemic.ServerState`, `mnemic.TransactionOutcome` — what a program sees.
 - `tests/kit/test_group_rules_kit.py`, `tests/kit/test_groups_kit.py`, `tests/unit/test_group_rules.py`, `tests/unit/test_server_groups.py`, `tests/unit/test_server_groups_faults.py` — the traces, the scenarios, the random worlds, and what neither shows.
 

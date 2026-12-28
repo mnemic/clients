@@ -74,8 +74,8 @@ __all__ = [
     "CancelHandle",
     "CancelReason",
     "Feed",
-    "Follower",
     "Notification",
+    "Observer",
     "Outcome",
     "OutcomeKind",
     "PendingAnswer",
@@ -751,7 +751,7 @@ class Session:
 K_contra = TypeVar("K_contra", contravariant=True)
 
 
-class Follower(Protocol[K_contra]):
+class Observer(Protocol[K_contra]):
     """What a connection tells whoever keeps it, a pool or a server's watch, without a lock of the connection's."""
 
     def told(self, connection: K_contra, report: ServerGroup) -> None:
@@ -776,17 +776,17 @@ class Follower(Protocol[K_contra]):
 
 
 def collected(abandoned: deque[int], request_id: int, dropped: deque[str] | None, database: str) -> None:
-    """A result was collected unread: note its request for abandoning, and its database for the follower when the
+    """A result was collected unread: note its request for abandoning, and its database for the observer when the
     statement may have written there. It runs wherever the collector runs, so it only appends."""
     abandoned.append(request_id)
     if dropped is not None:
         dropped.append(database)
 
 
-def dropped_of(answer: PendingAnswer, follower: Follower[Any] | None) -> deque[str] | None:
+def dropped_of(answer: PendingAnswer, observer: Observer[Any] | None) -> deque[str] | None:
     """Where a statement's database is noted when its rows are collected unread, if anywhere: a declared read writes
     nothing, and in a transaction only the answer to its `COMMIT` tells of a write."""
-    return None if follower is None or answer.only_reads or answer.own else follower.dropped
+    return None if observer is None or answer.only_reads or answer.own else observer.dropped
 
 
 def declared(options: RequestOptions | None, read: DeclaredRead | None, state: SessionState) -> RequestOptions | None:
@@ -801,16 +801,16 @@ def positioned(
     answer: PendingAnswer,
     outcome: Outcome,
     database: str,
-    follower: Follower[Any] | None,
+    observer: Observer[Any] | None,
     report: ServerGroup | None,
 ) -> Outcome:
-    """The outcome with the position its answer told, as text: by the group the follower knows, or else by the one the
+    """The outcome with the position its answer told, as text: by the group the observer knows, or else by the one the
     server told of on this very connection."""
     value = answer.annotations.get("mnemic.position")
     if not isinstance(value, int) or isinstance(value, bool):
         return outcome
-    if follower is not None:
-        return replace(outcome, position=follower.position(value, database))
+    if observer is not None:
+        return replace(outcome, position=observer.position(value, database))
     return replace(outcome, position=None if report is None else str(Position(report.group_id, value, database)))
 
 

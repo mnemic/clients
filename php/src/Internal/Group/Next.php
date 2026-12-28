@@ -25,4 +25,10 @@ enum Next: string
     case Unknown = 'unknown';
     /** The client asks what became of the transaction. */
     case Settle = 'settle';
+
+    /** Whether another attempt follows. */
+    public function isAnother(): bool
+    {
+        return $this === self::Again || $this === self::Uncounted || $this === self::OnWritable;
+    }
 }

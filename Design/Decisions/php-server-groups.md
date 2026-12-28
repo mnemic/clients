@@ -1,0 +1,76 @@
+# The PHP client and several servers
+
+## Context
+
+Several servers can hold the same data as one server group, of which one takes writes at a time. The manual fixes what every client does with them ([several servers](../../spec/Clients/server-groups.md)): which server a call goes to, what is sent again, how a lost `COMMIT` is settled and when a server counts as gone. The kit holds the rules as traces and as scenarios ([conformance](../../spec/Protocol/conformance.md)).
+
+PHP adds one force of its own. Most PHP has no background work: a request starts, talks to the server and ends within milliseconds, and a worker that lives for days still runs nothing between two requests. A client there keeps no connection that only listens, sends no Ping in between, and learns of a change from its answers and its own questions alone. On the Revolt event loop the same package can do what clients in other languages do.
+
+## Decision
+
+### The rules are one part that knows only events
+
+`Internal\Group\GroupRules` decides everything the manual's rules decide: the state of each server, who takes writes, what to check and when, which server a call goes to, and what a read is declared with. It is told events with the time in whole milliseconds and answers with a list of `Decision`s. It opens nothing, reads no clock and draws no random number: whoever tells it an event gives the time and the draw. So every trace of the kit plays against it directly, and random worlds of a million steps hold it to what must never happen. What is sent again is one table, `SentAgain`, checked against every row of the kit's.
+
+`Internal\Group\Servers` runs the rules for a pool. A decision may set off the next event, so decisions are taken in rounds, and what a connection learns while it reads is told to the rules at once and carried out only when the connection is free again.
+
+### One pool, whether one server or many
+
+`Pool` keeps its methods and finds a group by itself, from the addresses given and from what one server tells of the others. Each server has connections of its own, up to `maxConnections`, and at most two of them are opened at once. One address whose server tells of no group works as before: one Connect, no watch, no timer and nothing sent again.
+
+A caller's timeout covers the choice of a server, the pauses and every repeat once the pool follows a group. With one server alone it bounds the statement, as it always did.
+
+`Connection::connect` chooses a server by the same rules, through a pool of one that hands its connection over and ends. Nothing on a connection or a lease goes to another server or is sent again.
+
+### On an event loop a watch for each server, without one a question when a call waits
+
+The pool asks its waiter which of the two it is. `RevoltWaiter` implements the internal interface `Background`, so timers and readable streams are there: each server has a watch, a server-level connection that no fiber waits for, whose timers and streams are unreferenced and never keep the loop running. Before anything is judged by the time after the loop stood still, what arrived meanwhile is read.
+
+Every other waiter blocks, or is the application's own, and gets no watch. A check then runs inside a call that has no server to go to, one server after another. It opens a connection the call can use, with the database and the session parameters, so a healthy request signs in once to the server it works with and not a second time to look at it. A server that refuses such a session for a reason of its own, such as a database it does not have, is asked again by a server-level connection, since that refusal says nothing about its health. An idle connection that answers a Ping is as good as a new one, because a server pushes what changed before the Pong, so a worker that rested signs in nowhere again.
+
+A call that waits without an event loop reads the idle connections it has every 25 ms, which is how it hears that a server takes writes again. It would otherwise learn that only by the next check, ten seconds later.
+
+### Nothing about who takes writes outlives the process
+
+A process that begins knows only its addresses. It asks the first of them, and that server names the one that takes writes. So a request costs one sign-in when the first address is the right one, and two otherwise.
+
+### Trust is per server
+
+A server's certificate is checked for the host of the address it is reached at. Where the application trusts by fingerprint, `TlsTrust` adds the one the group tells for a server to those given, for that server alone. Where authorities decide, a told fingerprint is nothing. A certificate that is not trusted is an error of its own inside the client, `CertificateException`, so that a server is `Refused` for it and not merely down.
+
+### Errors
+
+`NoServerException` is the one new public exception. It carries the manual's code, whether a retry may help, the time waited, and what the client knew of each server as `ServerInfo`. The text of a server's failure is a few words of the client's own or the server's error code, never the server's message, which may hold a value.
+
+`TransactionOutcomeUnknownException` keeps its class and now also reports any statement whose answer says that its outcome is in doubt.
+
+## Consequences
+
+- A PHP process without an event loop finds out that a server is gone by failing on it. The call that does so goes on to another server when the table allows it, and waits for one within `selectTimeout`.
+- Every request begins at the first address given. A host there that swallows packets, rather than refusing them, costs up to 5 s, the time of a check, before the next address is asked.
+- A blocking `Pool` of several servers holds up to `maxConnections` to each.
+- An application that brings its own `Waiter` gets the behaviour without a loop, even when it runs fibers, since `Waiter` has no way to watch a stream beside a call.
+- A callback in `onServersChanged` runs on the loop as things change. Without a loop it runs as a call of the pool ends.
+
+## Rejected alternatives
+
+- **New methods on `Waiter`** for timers and streams. It is a public interface that applications implement, and each new method would break them.
+- **A watch without an event loop**, read at the start of each call. It would cost a second connection to every server for a process that may live for 50 ms, and nobody would answer its Pings between two calls.
+- **A check as a connection of its own without an event loop**, as the watch is on one. Each request would sign in twice to the server it works with, and a sign-in is deliberately slow.
+- **Remembering between requests which server takes writes.** The knowledge is wrong exactly when it matters, after another server took over, and a write sent by it is refused or, worse, waits.
+- **A class of its own for a pool of several servers.** An application would have to know beforehand what its servers are, and would change its code to add a second one.
+
+## Implementation
+
+- `Pool`: the public calls, and the repeats of a statement and a batch. `Internal\TransactionRunner::follow` repeats a transaction function.
+- `Internal\Group\GroupRules` with `Knowledge`, `KnownServer`, `Choosing`, `OwnWrites`, `SentAgain` and `Timers`: the rules.
+- `Internal\Group\Servers`, `ServerConnections`, `Watch` and `Member`: the rules at work, the connections of one server, a watch, and what a pool's connection tells the rules.
+- `Internal\Group\Attempts` and `Settling`: the attempts of one call, and the question about a lost `COMMIT`.
+- `tests/Kit/GroupRulesKitTest.php` and `tests/Kit/GroupsKitTest.php`: the kit's traces and scenarios. `tests/Support/GroupWorld.php` and `tests/Support/GroupStorm.php`: the random worlds, of the rules and of the whole pool.
+
+## References
+
+- [Several servers](../../spec/Clients/server-groups.md) and [the server group protocol](../../spec/Protocol/server-groups.md).
+- [The PHP client](php-client.md).
+- Michael Mitzenmacher, *The Power of Two Choices in Randomized Load Balancing*, IEEE Transactions on Parallel and Distributed Systems 12(10), 2001. <https://doi.org/10.1109/71.963420>
+- Revolt, *The event loop for PHP*: `EventLoop::unreference`. <https://revolt.run/>

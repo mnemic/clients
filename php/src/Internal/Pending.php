@@ -11,6 +11,7 @@ use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Internal\Group\Position;
 use Mnemic\Outcome;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
@@ -96,6 +97,19 @@ final class Pending
     public ?string $text = null;
     /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
     public array $annotations = [];
+    /** Whether the statement is a declared read. */
+    public bool $declared = false;
+    /** Whether the session held a transaction as it was sent. */
+    public bool $held = false;
+    /** Whether its effect lasts once it is answered: it commits alone, or it is the `COMMIT` of a transaction. */
+    public bool $lasts = false;
+    /** Whether whoever sent it finds out what became of it, and notes the position of what it wrote. */
+    public bool $followedUp = false;
+    /** When it was sent, by the clock of the pool's own writes. */
+    public int $sentAt = 0;
+    /** What the position of its answer is of: the group of the server, and the database. */
+    public ?Uuid $group = null;
+    public string $database = '';
     private ?ServerException $serverError = null;
 
     public function __construct(
@@ -132,13 +146,13 @@ final class Pending
     {
         $terminal = $this->terminal;
         if ($terminal instanceof MqlOk) {
-            return Outcome::ofMqlOk($terminal);
+            return Outcome::ofMqlOk($terminal, $this->position());
         }
         if ($terminal instanceof ResultEnd) {
             if ($this->cancelled !== null && !$terminal->statementOutcome) {
                 throw $this->cancellation(true, null, $terminal->sessionState);
             }
-            return Outcome::ofRows($terminal, $this->rowCount);
+            return Outcome::ofRows($terminal, $this->rowCount, $this->position());
         }
         if ($terminal instanceof ErrorFrame) {
             $error = $this->serverError ??= $this->answeredError($terminal);
@@ -155,12 +169,21 @@ final class Pending
                 throw $this->cancellation($this->written, $this->failure, null);
             }
             // The notice that ends a session fails only requests that never ran.
-            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException && !($this->streams && $this->schema !== null)) {
+            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException && !($this->streams && $this->schema !== null && $this->group === null)) {
                 throw TransactionOutcomeUnknownException::unanswered($this->commits, $this->failure);
             }
             throw $this->failure;
         }
         throw new \LogicException('The request has not settled.');
+    }
+
+    /** The position its answer told, as text an application passes on, or null when it told none. */
+    public function position(): ?string
+    {
+        $value = $this->annotations['mnemic.position'] ?? null;
+        return $this->group === null || !\is_int($value) || $value < 0 || $this->database === ''
+            ? null
+            : (string) new Position($this->group, $value, $this->database);
     }
 
     /** The server's error answering the request, when one did. */

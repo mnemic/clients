@@ -25,6 +25,11 @@ abstract class ServerException extends \RuntimeException implements MnemicExcept
         /** What the session held once the request settled, when the error was a request's own answer. */
         public readonly ?SessionState $sessionState = null,
         ?\Throwable $previous = null,
+        /**
+         * Whether the answer said that a commit may have taken effect: false when it said that nothing did, and null when
+         * it did not say, as when the statement did not ask.
+         */
+        public readonly ?bool $inDoubt = null,
     ) {
         parent::__construct($message, 0, $previous);
     }
@@ -41,21 +46,21 @@ abstract class ServerException extends \RuntimeException implements MnemicExcept
     /**
      * The exception of an error's class: `SessionTerminatedException` for `Cancellation / SESSION_TERMINATED`.
      */
-    public static function of(string $message, ErrorClass $class, string $code, ?SessionState $state = null): self
+    public static function of(string $message, ErrorClass $class, string $code, ?SessionState $state = null, ?bool $inDoubt = null): self
     {
         return match ($class) {
-            ErrorClass::User => new UserException($message, $class, $code, $state),
-            ErrorClass::Transient => new TransientException($message, $class, $code, $state),
-            ErrorClass::Conflict => new ConflictException($message, $class, $code, $state),
+            ErrorClass::User => new UserException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::Transient => new TransientException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::Conflict => new ConflictException($message, $class, $code, $state, null, $inDoubt),
             ErrorClass::Cancellation => $code === 'SESSION_TERMINATED'
-                ? new SessionTerminatedException($message, $class, $code, $state)
-                : new CancellationException($message, $class, $code, $state),
-            ErrorClass::Validation => new ValidationException($message, $class, $code, $state),
-            ErrorClass::ResourcePressure => new ResourcePressureException($message, $class, $code, $state),
-            ErrorClass::StructuralCorruption => new StructuralCorruptionException($message, $class, $code, $state),
-            ErrorClass::ContractViolation => new ContractViolationException($message, $class, $code, $state),
-            ErrorClass::PluginFault => new PluginFaultException($message, $class, $code, $state),
-            ErrorClass::Internal => new InternalException($message, $class, $code, $state),
+                ? new SessionTerminatedException($message, $class, $code, $state, null, $inDoubt)
+                : new CancellationException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::Validation => new ValidationException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::ResourcePressure => new ResourcePressureException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::StructuralCorruption => new StructuralCorruptionException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::ContractViolation => new ContractViolationException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::PluginFault => new PluginFaultException($message, $class, $code, $state, null, $inDoubt),
+            ErrorClass::Internal => new InternalException($message, $class, $code, $state, null, $inDoubt),
         };
     }
 }

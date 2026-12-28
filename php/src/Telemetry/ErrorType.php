@@ -11,6 +11,7 @@ use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\NameException;
+use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\RequestTimeoutException;
@@ -54,7 +55,7 @@ final class ErrorType
         if ($error instanceof ServerException) {
             return [$error->errorClass->name . '/' . $error->errorCode, $error->errorCode];
         }
-        for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
+        for ($cause = $error instanceof NoServerException ? null : $error; $cause !== null; $cause = $cause->getPrevious()) {
             if ($cause instanceof TimeoutException) {
                 return ['Timeout', null];
             }
@@ -66,6 +67,7 @@ final class ErrorType
             $error instanceof ProtocolException => ['ProtocolFault', null],
             $error instanceof ConnectionException => ['ConnectionFailed', null],
             $error instanceof PoolExhaustedException => ['PoolExhausted', null],
+            $error instanceof NoServerException => ['NoServer', null],
             $error instanceof ValueException, $error instanceof NameException, $error instanceof UrlException,
             $error instanceof InvalidOperationException, $error instanceof \InvalidArgumentException => ['Refused', null],
             default => ['_OTHER', null],

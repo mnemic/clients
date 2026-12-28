@@ -7,6 +7,10 @@ declare(strict_types=1);
 namespace Mnemic\Protocol;
 
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\Group\Position;
+use Mnemic\Internal\Group\ReadBounds;
+use Mnemic\Internal\Group\Reads;
+use Mnemic\Internal\Group\Staleness;
 use Mnemic\Uuid;
 
 /**
@@ -47,6 +51,16 @@ final readonly class RequestOptions
         public ?int $maxStalenessMs = null,
         /** The position the data of a declared read must have reached, 0 or more, or -1 for none; given with `$maxStalenessMs`. */
         public int $minPosition = -1,
+        /**
+         * Which server of a group the statement may go to, `writable`, `prefer-writable`, `read-only`,
+         * `prefer-read-only` or `nearest`, in place of what the pool or the connection says. With any but `writable` it is
+         * declared to only read, and one that writes is refused before it runs.
+         */
+        public ?string $reads = null,
+        /** Seconds the data of such a read may be behind, in place of what the pool or the connection says. */
+        public ?float $staleness = null,
+        /** The `position` another call or process told, whose write such a read sees. */
+        public ?string $after = null,
     ) {
         if (($pageOffset === null) !== ($pageLimit === null)) {
             throw new ValueException('A page needs both its offset and its limit.');
@@ -66,6 +80,15 @@ final readonly class RequestOptions
         if ($maxStalenessMs !== null && $transactionId !== null) {
             throw new ValueException('A declared read commits nothing, so it names no transaction.');
         }
+        if ($reads !== null) {
+            Reads::of($reads);
+        }
+        if ($staleness !== null) {
+            Staleness::of($staleness);
+        }
+        if ($after !== null) {
+            Position::parse($after);
+        }
         if ($transactionId?->isNil() === true) {
             throw new ValueException('The transaction a statement names is not the all-zero GUID.');
         }
@@ -81,6 +104,27 @@ final readonly class RequestOptions
     {
         $named = $this->maxStalenessMs === null ? $this->transactionId ?? $transaction : null;
         return new self($this->includeTotalCount, $this->readSources, $this->pageOffset, $this->pageLimit, true, $named, $this->maxStalenessMs, $this->minPosition);
+    }
+
+    /**
+     * These options for the server the statement goes to: declared to only read within `$bounds`, or, without them, sent
+     * as any other statement.
+     *
+     * @internal
+     */
+    public function declared(?ReadBounds $bounds): self
+    {
+        return new self($this->includeTotalCount, $this->readSources, $this->pageOffset, $this->pageLimit, $this->reportCommitOutcome, $bounds === null ? $this->transactionId : null, $bounds->maxStalenessMs ?? $this->maxStalenessMs, $bounds->minPosition ?? $this->minPosition);
+    }
+
+    /**
+     * The options of a statement without any that only reads within `$bounds`, or null without them.
+     *
+     * @internal
+     */
+    public static function declaring(?ReadBounds $bounds): ?self
+    {
+        return $bounds === null ? null : (new self())->declared($bounds);
     }
 
     /** The `flags` byte of the ExecuteMql that carries these options. */

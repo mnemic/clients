@@ -8,11 +8,23 @@ namespace Mnemic\Internal;
 
 use Mnemic\CancelHandle;
 use Mnemic\Connection;
+use Mnemic\ErrorClass;
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RollbackFailedException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Internal\Group\AttemptEnd;
+use Mnemic\Internal\Group\Attempts;
+use Mnemic\Internal\Group\EndKind;
+use Mnemic\Internal\Group\Next;
+use Mnemic\Internal\Group\Settled;
+use Mnemic\Internal\Group\Settling;
+use Mnemic\Internal\Group\Since;
 use Mnemic\Lease;
 use Mnemic\TransactionOptions;
 use Mnemic\Transport\Waiter;
+use Mnemic\Uuid;
 
 /**
  * A transaction function's attempts, as the failure that decides each says (the conventions' retrying transactions).
@@ -96,14 +108,92 @@ final class TransactionRunner
     }
 
     /**
+     * `run` for a pool that follows several servers: each attempt has a connection of its own, the table of `SentAgain` says
+     * what follows one that failed, and what became of a transaction whose `COMMIT` nobody answered is asked.
+     *
+     * @template T
+     *
+     * @param \Closure(): array{Connection, \Closure(): void} $open     a connection and the call that gives it back
+     * @param callable(\Mnemic\Transaction): T                  $work
+     * @param \Closure(\Throwable): \Throwable                  $unbegun records an attempt that sent no BEGIN as that BEGIN
+     *
+     * @return T
+     */
+    public static function follow(TransactionOptions $options, Attempts $attempts, \Closure $open, callable $work, ?CancelHandle $cancel, Waiter $waiter, \Closure $unbegun, Settling $settling): mixed
+    {
+        while (true) {
+            try {
+                [$connection, $release] = $open();
+            } catch (\Throwable $error) {
+                throw $unbegun($error);
+            }
+            // The age of the transaction, should anybody have to ask what became of it, runs from before its BEGIN.
+            $since = new Since($waiter);
+            try {
+                $attempt = self::attempt($connection, null, $options, $work, $cancel, true);
+            } finally {
+                $release();
+            }
+            if ($attempt->succeeded) {
+                /** @var T */
+                return $attempt->value;
+            }
+            if ($attempt->end === null || $cancel?->isCancelled() === true) {
+                throw $attempt->error;
+            }
+            $next = $attempts->after($attempt->end);
+            if ($next->isAnother()) {
+                continue;
+            }
+            if ($next !== Next::Settle || $attempt->transaction === null) {
+                throw $attempt->error;
+            }
+            switch ($settling->of($attempt->transaction, $since)) {
+                case Settled::Return:
+                    /** @var T */
+                    return $attempt->value;
+                case Settled::Again:
+                    if (!$attempts->goOn($attempt->end)) {
+                        throw self::ofNoEffect($attempt->error);
+                    }
+                    break;
+                default:
+                    throw self::inDoubt($attempt->error, $attempt->transaction);
+            }
+        }
+    }
+
+    /** What ended an attempt of which nothing took effect after all: not that nobody knows. */
+    private static function ofNoEffect(\Throwable $error): \Throwable
+    {
+        return $error instanceof TransactionOutcomeUnknownException
+            ? $error->getPrevious() ?? ServerException::of($error->getMessage(), $error->errorClass, $error->errorCode, $error->sessionState, false)
+            : $error;
+    }
+
+    private static function inDoubt(\Throwable $error, Uuid $transaction): \Throwable
+    {
+        if ($error instanceof TransactionOutcomeUnknownException) {
+            return $error;
+        }
+        $server = Failures::server($error);
+        return $server === null && $error instanceof MnemicException
+            ? TransactionOutcomeUnknownException::unanswered($transaction, $error)
+            : new TransactionOutcomeUnknownException($error->getMessage(), $server->errorClass ?? ErrorClass::Internal, $server->errorCode ?? ServerException::COMMIT_OUTCOME_UNKNOWN, $transaction, $server?->sessionState, $error);
+    }
+
+    /**
      * @param callable(\Mnemic\Transaction): mixed $work
      */
-    private static function attempt(Connection $connection, ?Lease $lease, TransactionOptions $options, callable $work, ?CancelHandle $cancel): Attempt
+    private static function attempt(Connection $connection, ?Lease $lease, TransactionOptions $options, callable $work, ?CancelHandle $cancel, bool $follows = false): Attempt
     {
+        $begin = null;
         try {
-            $transaction = $connection->beginOn($lease, $options->isolation, null, $cancel);
+            $transaction = $connection->beginOn($lease, $options->isolation, null, $cancel, $begin);
         } catch (\Throwable $error) {
-            return self::failed($error, $error, Failures::endedSession($error), null, true, false);
+            $ended = Failures::endedSession($error);
+            return self::failed($error, $error, $ended, null, true, false)
+                ->ending($ended && ($begin === null || !$begin->wasSent()) ? new AttemptEnd(EndKind::NotWritten) : AttemptEnd::ofTransaction($error, $ended, false), null);
         }
         $failure = null;
         $value = null;
@@ -125,7 +215,8 @@ final class TransactionRunner
             [$decisive, $sessionEnded] = $statement !== null
                 ? [$statement, Failures::endedSession($statement)]
                 : [$failure, $transaction->reportsEnd($failure)];
-            return self::failed($failure, $decisive, $sessionEnded, $transaction->rollbackIfHeld(), true, $transaction->cleanupFailed() || $transaction->isFinal());
+            return self::failed($failure, $decisive, $sessionEnded, $transaction->rollbackIfHeld(), true, $transaction->cleanupFailed() || $transaction->isFinal())
+                ->ending(AttemptEnd::ofTransaction($decisive, $sessionEnded, false), $transaction->id());
         }
         try {
             // The work gave its lease back: the pool's reset rolled the transaction back.
@@ -135,10 +226,11 @@ final class TransactionRunner
         }
         $pending = null;
         try {
-            $connection->run('COMMIT', [], null, null, null, true, $pending, own: true, commits: $transaction->id());
+            $connection->run('COMMIT', [], null, null, null, true, $pending, own: true, commits: $transaction->id(), followedUp: $follows);
         } catch (\Throwable $error) {
             $sent = $pending !== null && $pending->wasSent();
-            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !Failures::mayHaveCommitted($error, $sent), false);
+            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !Failures::mayHaveCommitted($error, $sent), false)
+                ->ending(AttemptEnd::ofTransaction($error, false, $sent), $transaction->id(), $value);
         }
         return Attempt::succeeded($value);
     }

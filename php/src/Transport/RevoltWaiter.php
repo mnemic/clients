@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Transport;
 
 use Mnemic\CancelHandle;
+use Mnemic\Internal\Background;
 use Revolt\EventLoop;
 
 /**
@@ -22,7 +23,7 @@ use Revolt\EventLoop;
  * early or dropped, a transaction dropped open, a lease given back and a subscription's loop left early write what
  * they must and hand the reading of its answer to the loop, through `defer`.
  */
-final class RevoltWaiter implements Waiter
+final class RevoltWaiter implements Waiter, Background
 {
     /** @var \WeakMap<object, array<int, \Closure(): void>> the wakers of the waits of each key */
     private \WeakMap $waits;
@@ -90,6 +91,28 @@ final class RevoltWaiter implements Waiter
     {
         EventLoop::queue($task);
         return true;
+    }
+
+    /** @internal */
+    public function delay(float $seconds, \Closure $task): string
+    {
+        return EventLoop::unreference(EventLoop::delay(max(0.0, $seconds), static function () use ($task): void {
+            $task();
+        }));
+    }
+
+    /** @internal */
+    public function readable(mixed $stream, \Closure $task): string
+    {
+        return EventLoop::unreference(EventLoop::onReadable($stream, static function () use ($task): void {
+            $task();
+        }));
+    }
+
+    /** @internal */
+    public function cancel(string $id): void
+    {
+        EventLoop::cancel($id);
     }
 
     /**

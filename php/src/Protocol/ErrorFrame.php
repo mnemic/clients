@@ -62,7 +62,7 @@ final readonly class ErrorFrame implements Answer
         if ($this->txId !== null) {
             return new TransactionOutcomeUnknownException($this->message, $this->errorClass, $this->code, $this->txId, $this->sessionState);
         }
-        return ServerException::of($this->message, $this->errorClass, $this->code, $this->sessionState);
+        return ServerException::of($this->message, $this->errorClass, $this->code, $this->sessionState, $this->outcome === null ? null : $this->outcome === 1);
     }
 
     public function requestId(): int

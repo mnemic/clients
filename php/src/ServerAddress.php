@@ -28,6 +28,15 @@ final readonly class ServerAddress implements \Stringable
         }
     }
 
+    /** Read `host` or `host:port`, an IPv6 address in brackets, as a URL's authority has it. */
+    public static function parse(string $text): self
+    {
+        if (strpbrk($text, '@/?#,') !== false) {
+            throw new UrlException(UrlRule::Host, 'An address is a host and its port alone.');
+        }
+        return ConnectionUrl::parse('tcp://' . $text)->addresses[0];
+    }
+
     /**
      * What two addresses share when they are the same: one port, and hosts equal without regard to ASCII case or that are
      * one IPv6 address.

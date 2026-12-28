@@ -270,6 +270,19 @@ final class GroupRules
         $server->answeredAt = $now;
     }
 
+    /**
+     * Without watches, the client has no connection left on which `$server` could push what changes. A call that waits for
+     * a change would then wait until what the server said last is old, so it has the server asked.
+     */
+    public function unheard(int $now, KnownServer $server): void
+    {
+        $this->act($now);
+        if (!$this->settings->watches && !$this->closed && !$this->known->isAlone() && !$server->gone && $server->isUp() && $server->checkDue === null) {
+            $this->checkSoon($server, $now);
+            $this->startChecks($now);
+        }
+    }
+
     /** A call asks for a server. What it is given is in the next decision that names it. */
     public function choose(int $now, GroupCall $call): void
     {

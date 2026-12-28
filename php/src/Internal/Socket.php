@@ -73,9 +73,9 @@ final class Socket
      * timeout for `tcps://`, checking a fingerprint, from the options or the URL, the validity period and an IP address
      * host's certificate before anything is sent.
      */
-    public static function open(ConnectionUrl $url, ConnectionOptions $options): self
+    public static function open(ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms = new OpenTerms()): self
     {
-        $tls = TlsTrust::resolve($url, $options->tls);
+        $tls = TlsTrust::resolve($url, $terms->tls ?? $options->tls, $terms->fingerprint);
         if ($tls !== null && !\extension_loaded('openssl')) {
             throw new ConnectionFailedException('A tcps:// connection needs the openssl extension, which this PHP lacks.');
         }
@@ -84,11 +84,12 @@ final class Socket
             'socket' => ['tcp_nodelay' => true],
             'ssl' => $tls !== null ? self::sslOptions($url->host, $tls) : [],
         ]);
-        $stream = self::connect($url->host, $url->port, $context, $waiter, $waiter->now() + $options->connectTimeout, $options->connectTimeout);
+        $terms->check();
+        $stream = self::connect($url->host, $url->port, $context, $waiter, $terms->until($waiter->now(), $options->connectTimeout, false), $terms);
         $socket = new self($stream, self::authority($url->host, $url->port));
         if ($tls !== null) {
             try {
-                $socket->handshake($url->host, $tls, $waiter, $options->tlsHandshakeTimeout);
+                $socket->handshake($url->host, $tls, $waiter, $terms->until($waiter->now(), $options->tlsHandshakeTimeout, false), $terms);
             } catch (\Throwable $error) {
                 $socket->close();
                 throw $error;
@@ -221,7 +222,7 @@ final class Socket
             'disable_compression' => true,
             'capture_peer_cert' => true,
         ];
-        if ($tls->fingerprintBytes !== null) {
+        if ($tls->trusted !== []) {
             // The fingerprint replaces the chain and the host name; its own two checks run once the handshake is done.
             $ssl += ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true];
         } else {
@@ -294,8 +295,9 @@ final class Socket
      *
      * @return resource
      */
-    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, float $timeout): mixed
+    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, OpenTerms $terms): mixed
     {
+        $timeout = max(0.001, $deadline - $waiter->now());
         $addresses = self::addresses($host);
         $failures = [];
         if ($addresses === null) {
@@ -371,7 +373,8 @@ final class Socket
                 if (\count($pending) > 1) {
                     $until = min($until, $now + self::RACE_SLICE);
                 }
-                $waiter->wait($pending[\count($pending) - 1][1], Waiter::WRITE, $until);
+                $waiter->wait($pending[\count($pending) - 1][1], Waiter::WRITE, $until, $terms->cancel);
+                $terms->check();
             }
         } finally {
             foreach ($pending as [, $stream]) {
@@ -436,9 +439,9 @@ final class Socket
         return $stream;
     }
 
-    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $timeout): void
+    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $deadline, OpenTerms $terms): void
     {
-        $deadline = $waiter->now() + $timeout;
+        $timeout = max(0.001, $deadline - $waiter->now());
         $method = \STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | \STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
         while (true) {
             [$done, $message] = Io::call(fn(): bool|int => stream_socket_enable_crypto($this->stream, true, $method));
@@ -446,9 +449,15 @@ final class Socket
                 break;
             }
             if ($done === false) {
-                throw new ConnectionFailedException('The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message));
+                $why = 'The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message);
+                // OpenSSL's own word for a certificate no authority vouches for, or one for another name, is all PHP hands on.
+                throw str_contains($why, 'certificate verify failed') || str_contains($why, 'did not match expected CN')
+                    ? new CertificateException($why)
+                    : new ConnectionFailedException($why);
             }
-            if ($waiter->wait($this->stream, Waiter::READ, $deadline) === 0) {
+            $ready = $waiter->wait($this->stream, Waiter::READ, $deadline, $terms->cancel);
+            $terms->check();
+            if ($ready === 0) {
                 throw new ConnectionFailedException(
                     'The TLS handshake with ' . $this->address . ' did not complete in time.',
                     0,
@@ -466,8 +475,8 @@ final class Socket
         if (!$certificate instanceof \OpenSSLCertificate) {
             throw new CertificateException('The server presented no certificate.');
         }
-        if ($tls->fingerprintBytes !== null) {
-            self::checkFingerprint($certificate, $tls->fingerprintBytes);
+        if ($tls->trusted !== []) {
+            self::checkFingerprint($certificate, $tls->trusted);
         } elseif (self::isAddress($tls->serverName ?? $host)) {
             self::checkAddress($certificate, $tls->serverName ?? $host);
         }
@@ -479,15 +488,23 @@ final class Socket
         return trim(preg_replace('/[\t\n\x0B\f\r ]+/', ' ', $text) ?? $text);
     }
 
-    /** The fingerprint's two checks: the certificate's fingerprint is the one given, and now lies in its validity. */
-    private static function checkFingerprint(\OpenSSLCertificate $certificate, string $fingerprint): void
+    /**
+     * The fingerprint's two checks: the certificate's fingerprint is one given, and now lies in its validity.
+     *
+     * @param list<string> $trusted
+     */
+    private static function checkFingerprint(\OpenSSLCertificate $certificate, array $trusted): void
     {
         $presented = CertificateFingerprint::ofCertificate($certificate);
         if ($presented === null) {
             throw new CertificateException('The server certificate is no X.509 certificate a fingerprint can be taken of.');
         }
-        if (!hash_equals($fingerprint, $presented)) {
-            throw new CertificateException(\sprintf("The server certificate's fingerprint is %s, not the %s the connection trusts.", strtoupper(bin2hex($presented)), strtoupper(bin2hex($fingerprint))));
+        if (!\in_array($presented, $trusted, true)) {
+            throw new CertificateException(\sprintf(
+                "The server certificate's fingerprint is %s, not the %s the connection trusts.",
+                CertificateFingerprint::canonical($presented),
+                implode(' or the ', array_map(CertificateFingerprint::canonical(...), $trusted)),
+            ));
         }
         self::checkValidity($certificate);
     }

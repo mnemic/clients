@@ -132,7 +132,8 @@ final class SessionFeaturesTest extends EngineTestCase
         $this->connect()->close();
         $this->engine->predatesFeatures = true;
         $connection = $this->connect();
-        self::assertSame([Feature::READ, Feature::READ, 0], array_column($this->engine->asked, 'features'));
+        $asked = Feature::READ | Feature::ServedHere->value;
+        self::assertSame([$asked, $asked, 0], array_column($this->engine->asked, 'features'));
         self::assertSame(1, $connection->execute('INSERT')->affectedCount);
         $connection->close();
     }

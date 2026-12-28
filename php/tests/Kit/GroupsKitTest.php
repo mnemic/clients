@@ -1,0 +1,209 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Tests\Kit;
+
+use Mnemic\CancelHandle;
+use Mnemic\ConnectionOptions;
+use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\ConnectionException;
+use Mnemic\Exception\NoServerException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Exception\ValueException;
+use Mnemic\Pool;
+use Mnemic\PoolOptions;
+use Mnemic\Protocol\RequestOptions;
+use Mnemic\Tests\Support\GroupWaiter;
+use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\ScriptedGroup;
+use Mnemic\Transaction;
+use Mnemic\Transport\Waiter;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+
+/**
+ * Every scenario of `groups.json`: up to three scripted servers on the loopback, one pool, and what each server received.
+ * Each is played on an event loop, where the pool keeps a watch on every server, and without one, where it learns only
+ * from its answers and its own checks.
+ */
+final class GroupsKitTest extends TestCase
+{
+    /** Without an event loop a client checks one server at a time, so a silent one takes the time of its check. */
+    private const string NEEDS_LOOP = 'a dead and a silent address delay nothing';
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool}>
+     */
+    public static function scenarios(): iterable
+    {
+        foreach (Kit::list(Kit::load('groups.json')['scenarios']) as $scenario) {
+            $scenario = Kit::object($scenario);
+            $name = Kit::string($scenario['name']);
+            yield $name . ', on an event loop' => [$scenario, true];
+            if ($name !== self::NEEDS_LOOP) {
+                yield $name . ', blocking' => [$scenario, false];
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $scenario
+     */
+    #[DataProvider('scenarios')]
+    public function testScenario(array $scenario, bool $loop): void
+    {
+        ScriptedGroup::play(new ScriptedGroup(Kit::load('groups.json'), $scenario, !$loop), $loop, fn(ScriptedGroup $group, Waiter $waiter) => $this->play($group, $scenario, $waiter));
+    }
+
+    /**
+     * @param array<string, mixed> $scenario
+     */
+    private function play(ScriptedGroup $group, array $scenario, Waiter $waiter): void
+    {
+        $url = preg_replace_callback('/\{([a-z])\}/', static fn(array $match): string => '127.0.0.1:' . $group->servers[$match[1]]->port, Kit::string($scenario['url']));
+        $pool = new Pool((string) $url, new PoolOptions(
+            new ConnectionOptions(heartbeatInterval: 0.0, cancelGrace: 0.5, waiter: $waiter, selectTimeout: ScriptedGroup::timers()->selectMs / 1000),
+            ownWrites: ($scenario['ownWrites'] ?? true) === true,
+            settleTimeout: ScriptedGroup::timers()->settleMs / 1000,
+            timers: ScriptedGroup::timers(),
+        ));
+        try {
+            foreach (Kit::list($scenario['run']) as $place => $step) {
+                $this->step($group, $pool, $waiter, Kit::object($step), \sprintf('step %d', $place + 1));
+            }
+        } finally {
+            $pool->close();
+        }
+        $then = Kit::object($scenario['then']);
+        $received = [];
+        $declared = [];
+        foreach (array_keys(Kit::object($then['received'])) as $who) {
+            $servers = explode(' or ', $who);
+            $of = array_values(array_filter($group->order, static fn(array $statement): bool => \in_array($statement[0], $servers, true)));
+            $received[$who] = array_column($of, 1);
+            $declared[$who] = array_map(static fn(array $statement): ?array => $statement[2], $of);
+        }
+        self::assertSame(Kit::object($then['received']), $received, 'what the servers received');
+        if (isset($then['declared'])) {
+            $expected = Kit::object($then['declared']);
+            self::assertEquals($expected, array_intersect_key($declared, $expected), 'what the reads declared');
+        }
+        $until = $waiter->now() + 1.0;
+        while ($group->open() > 0 && $waiter->now() < $until) {
+            $waiter->wait(null, 0, $waiter->now() + 0.005);
+        }
+        self::assertSame(0, $group->open(), 'connections open after the pool closed');
+    }
+
+    /**
+     * @param array<string, mixed> $step
+     */
+    private function step(ScriptedGroup $group, Pool $pool, Waiter $waiter, array $step, string $where): void
+    {
+        $then = Kit::object($step['then'] ?? []);
+        if (isset($step['change'])) {
+            $group->change(Kit::object($step['change']));
+        }
+        if (isset($step['during'])) {
+            $during = Kit::object($step['during']);
+            $group->changeAfter(Kit::int($during['afterMs']), Kit::object($during['change']));
+        }
+        $cancel = new CancelHandle();
+        $began = $waiter->now();
+        if (isset($step['cancelAfterMs'])) {
+            $at = $began + Kit::int($step['cancelAfterMs']) / 1000;
+            if ($waiter instanceof GroupWaiter) {
+                $waiter->onWait = static function () use ($waiter, $at, $cancel): void {
+                    if ($waiter->now() >= $at) {
+                        $cancel->cancel();
+                    }
+                };
+            } else {
+                EventLoop::delay($at - $began, $cancel->cancel(...));
+            }
+        }
+        $read = Kit::object($step['read'] ?? []);
+        $options = $read === [] ? null : static fn(): RequestOptions => new RequestOptions(
+            reads: isset($read['reads']) ? Kit::string($read['reads']) : null,
+            staleness: isset($read['stalenessMs']) ? Kit::int($read['stalenessMs']) / 1000 : null,
+            after: isset($read['after']) ? Kit::string($read['after']) : null,
+        );
+        $rows = 0;
+        $runs = 0;
+        $error = null;
+        try {
+            if (isset($step['execute'])) {
+                $pool->execute(Kit::string($step['execute']), options: $options === null ? null : $options(), cancel: $cancel);
+            } elseif (isset($step['query'])) {
+                foreach ($pool->query(Kit::string($step['query']), options: $options === null ? null : $options(), cancel: $cancel) as $_) {
+                    $rows++;
+                }
+            } elseif (isset($step['transaction'])) {
+                $pool->runTransaction(static function (Transaction $transaction) use ($step, &$runs): void {
+                    $runs++;
+                    foreach (Kit::list($step['transaction']) as $statement) {
+                        $transaction->execute(Kit::string($statement));
+                    }
+                }, cancel: $cancel);
+            }
+        } catch (\Throwable $thrown) {
+            $error = $thrown;
+        }
+        $took = $waiter->now() - $began;
+        if ($waiter instanceof GroupWaiter) {
+            $waiter->onWait = null;
+        }
+        $told = $where . ($error === null ? '' : ': ' . $error::class . ': ' . $error->getMessage());
+        if (isset($then['outcome'])) {
+            self::assertSame($then['outcome'], self::outcome($error), $told);
+        }
+        if (isset($then['runs'])) {
+            self::assertSame($then['runs'], $runs, $told);
+        }
+        if (isset($then['rows'])) {
+            self::assertSame($then['rows'], $rows, $told);
+        }
+        if (isset($then['position'])) {
+            self::assertSame($then['position'], $pool->position(), $told);
+        }
+        if (isset($then['writable']) && !$waiter instanceof GroupWaiter) {
+            $until = $waiter->now() + 1.0;
+            while ($then['writable'] !== self::writable($pool) && $waiter->now() < $until) {
+                $waiter->wait(null, 0, $waiter->now() + 0.005);
+            }
+            self::assertSame($then['writable'], self::writable($pool), $told);
+        }
+        if (isset($step['withinMs'])) {
+            self::assertLessThanOrEqual(Kit::int($step['withinMs']), (int) ($took * 1000), $told . ' took too long');
+        }
+    }
+
+    private static function writable(Pool $pool): ?string
+    {
+        foreach ($pool->servers() as $server) {
+            if ($server->takesWrites) {
+                return $server->id;
+            }
+        }
+        return null;
+    }
+
+    private static function outcome(?\Throwable $error): string
+    {
+        return match (true) {
+            $error === null => 'success',
+            $error instanceof CancelledException => 'cancelled',
+            $error instanceof TransactionOutcomeUnknownException => 'unknown',
+            $error instanceof NoServerException => $error->errorCode,
+            $error instanceof ServerException => $error->errorClass->name . '/' . $error->errorCode,
+            $error instanceof ConnectionException => 'connection',
+            $error instanceof ValueException => 'refused',
+            default => $error::class,
+        };
+    }
+}

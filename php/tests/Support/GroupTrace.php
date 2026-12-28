@@ -81,6 +81,18 @@ final class GroupTrace
         return Uuid::parse(\sprintf('00000000-0000-4000-8000-%012d', $number));
     }
 
+    /** The bit of a flag the kit names. */
+    public static function flag(mixed $name): int
+    {
+        return match ($name) {
+            'writes' => ServerGroup::TAKES_WRITES,
+            'reads' => ServerGroup::CURRENT_READS,
+            'staleReads' => ServerGroup::STALE_READS,
+            'outcomes' => ServerGroup::OUTCOMES,
+            default => Assert::fail('No such flag.'),
+        };
+    }
+
     public static function address(string $letter): ServerAddress
     {
         return new ServerAddress($letter . '.test', self::PORT);
@@ -248,13 +260,7 @@ final class GroupTrace
         $self = \array_key_exists('self', $body) ? $body['self'] : $from;
         $flags = 0;
         foreach (Kit::list($body['flags']) as $flag) {
-            $flags |= match ($flag) {
-                'writes' => ServerGroup::TAKES_WRITES,
-                'reads' => ServerGroup::CURRENT_READS,
-                'staleReads' => ServerGroup::STALE_READS,
-                'outcomes' => ServerGroup::OUTCOMES,
-                default => Assert::fail('No such flag.'),
-            };
+            $flags |= self::flag($flag);
         }
         // Every start of every server has an instance of its own on the wire.
         $instance = pack('NN', Kit::int($body['instance'] ?? 1), \ord(\is_string($self) ? $self : $from));

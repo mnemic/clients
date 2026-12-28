@@ -1,0 +1,476 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Tests\Unit;
+
+use Mnemic\CancelHandle;
+use Mnemic\Connection;
+use Mnemic\ConnectionOptions;
+use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\InvalidOperationException;
+use Mnemic\Exception\NoServerException;
+use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Exception\UrlException;
+use Mnemic\Exception\UserException;
+use Mnemic\Exception\ValueException;
+use Mnemic\Pool;
+use Mnemic\PoolOptions;
+use Mnemic\Protocol\RequestOptions;
+use Mnemic\ServerInfo;
+use Mnemic\ServerState;
+use Mnemic\Tests\Support\Certificates;
+use Mnemic\Tests\Support\GroupTrace;
+use Mnemic\Tests\Support\GroupWaiter;
+use Mnemic\Tests\Support\Harness;
+use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\ScriptedGroup;
+use Mnemic\TlsOptions;
+use Mnemic\Transport\Waiter;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+
+/**
+ * What a pool and a single connection do with several servers beside what the scenarios of the kit show: what they keep
+ * open and leave behind, how a caller gives up, what they tell of the servers, and whom they trust.
+ */
+final class ServerGroupTest extends TestCase
+{
+    private const array WRITES = ['epoch' => 7, 'flags' => ['writes', 'reads', 'staleReads', 'outcomes']];
+    private const array READS = ['epoch' => 7, 'flags' => ['reads', 'staleReads'], 'writable' => 'a'];
+    private const array NOBODY = ['epoch' => 7, 'flags' => ['reads']];
+
+    public static function tearDownAfterClass(): void
+    {
+        Certificates::remove();
+    }
+
+    /** @return array<string, array{bool}> */
+    public static function waiters(): array
+    {
+        return ['on an event loop' => [true], 'blocking' => [false]];
+    }
+
+    #[DataProvider('waiters')]
+    public function testAConnectionToSeveralServersIsOneToTheServerThatTakesWritesAndNothingElseStaysOpen(bool $loop): void
+    {
+        self::play(['b' => ['tells' => self::READS], 'a' => ['tells' => self::WRITES]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $before = $group->others();
+            $connection = Connection::connect(self::url($group, 'b'), self::options($waiter));
+            $connection->execute('WORK');
+            self::assertSame(['WORK'], $group->servers['a']->received);
+            self::settle($waiter);
+            self::assertSame([1, 0], [\count($group->servers['a']->connections), \count($group->servers['b']->connections)]);
+            self::assertSame([], array_diff($group->others(), $before), 'a connection watches nothing');
+            $connection->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testAConnectionThatReadsElsewhereDeclaresItsQueriesAndSendsAnExecuteAsItIs(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $connection = Connection::connect(self::url($group, 'a') . '?reads=read-only&staleness=5s', self::options($waiter));
+            self::assertCount(1, $connection->query('ROWS')->toList());
+            $connection->execute('WORK');
+            $connection->execute('WORK', options: new RequestOptions(reads: 'nearest'));
+            $connection->close();
+            self::assertSame([], $group->servers['a']->received);
+            self::assertSame([['maxStalenessMs' => 5_000, 'minPosition' => null], null, ['maxStalenessMs' => 5_000, 'minPosition' => null]], $group->servers['b']->declared);
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testOneServerOfNoGroupIsSignedInToOnceAndNothingWatchesIt(bool $loop): void
+    {
+        self::play(['a' => []], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $connection = Connection::connect(self::url($group, 'a'), self::options($waiter));
+            self::assertSame(1, $group->servers['a']->connects);
+            $connection->close();
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $before = $group->others();
+            $pool->execute('WORK');
+            $pool->execute('WORK');
+            self::assertSame(2, $group->servers['a']->connects);
+            self::assertSame([], array_diff($group->others(), $before));
+            [$server] = $pool->servers();
+            self::assertSame([null, ServerState::Up, null], [$server->id, $server->state, $server->epoch]);
+            self::assertNull($pool->position());
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testNothingOfAPoolIsLeftOnceItClosedOrNobodyHoldsIt(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS], 'c' => ['silent' => true]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            foreach ([true, false] as $closes) {
+                $before = $group->others();
+                $pool = new Pool(self::url($group, 'a', 'b', 'c'), self::poolOptions($waiter));
+                $pool->execute('WORK');
+                self::assertGreaterThan(0, $group->open());
+                if ($closes) {
+                    $pool->close();
+                }
+                unset($pool);
+                gc_collect_cycles();
+                self::until($waiter, static fn(): bool => $group->open() === 0, 'a connection is left');
+                self::settle($waiter);
+                self::assertSame([], array_diff($group->others(), $before), $closes ? 'closed' : 'dropped');
+            }
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testACallThatWaitsForAServerFailsWhenThePoolCloses(bool $loop): void
+    {
+        if (!$loop) {
+            // Nothing else runs while a call waits.
+            $this->expectNotToPerformAssertions();
+            return;
+        }
+        self::play(['a' => ['tells' => self::NOBODY]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            EventLoop::delay(0.1, $pool->close(...));
+            $began = $waiter->now();
+            self::assertInstanceOf(InvalidOperationException::class, self::failure(static fn() => $pool->execute('WORK')));
+            self::assertLessThan(1.0, $waiter->now() - $began);
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testTheCallersTimeCoversTheChoiceOfAServer(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::NOBODY]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            foreach ([static fn() => $pool->execute('WORK', timeout: 0.2), static fn() => $pool->query('ROWS', timeout: 0.2), static fn() => $pool->batch(['WORK'], timeout: 0.2)] as $call) {
+                $began = $waiter->now();
+                self::assertInstanceOf(RequestTimeoutException::class, self::failure($call));
+                self::assertLessThan(1.0, $waiter->now() - $began);
+            }
+            self::assertSame([], $group->servers['a']->received);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testACallIsGivenUpWhileAServerThatNeverAnswersIsOpened(bool $loop): void
+    {
+        self::play(['a' => ['silent' => true], 'b' => ['silent' => true]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter));
+            $cancel = new CancelHandle();
+            self::later($waiter, 0.1, $cancel->cancel(...));
+            $began = $waiter->now();
+            self::assertInstanceOf(CancelledException::class, self::failure(static fn() => $pool->execute('WORK', cancel: $cancel)));
+            self::assertLessThan(1.0, $waiter->now() - $began);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testALeaseStaysOnTheServerItsReadsChose(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $lease = $pool->acquire(options: new RequestOptions(reads: 'read-only'));
+            self::assertCount(1, $lease->query('ROWS')->toList());
+            $lease->execute('WORK');
+            $lease->release();
+            $lease = $pool->acquire();
+            self::assertCount(1, $lease->query('ROWS')->toList());
+            $lease->release();
+            self::assertSame([['b', 'ROWS', ['maxStalenessMs' => 0, 'minPosition' => null]], ['b', 'WORK', null], ['a', 'ROWS', null]], $group->order);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testTheServersAreToldWithWhatTheClientKnowsOfThem(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => ['reason' => 'MAINTENANCE'] + self::READS], 'c' => ['dead' => true]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($loop): void {
+            $views = [];
+            $running = 0;
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, onServersChanged: static function (array $servers) use (&$views, &$running): void {
+                $running++;
+                $views[] = [$running, $servers];
+                $running--;
+                throw new \LogicException('What an application throws here is its own.');
+            }));
+            $pool->execute('WORK');
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only'))->toList());
+            if ($loop) {
+                self::until($waiter, static fn(): bool => $pool->servers()[2]->state === ServerState::Down, 'c is down');
+                self::settle($waiter);
+            }
+            $servers = $pool->servers();
+            self::assertSame(['a', 'b', 'c'], array_map(static fn(ServerInfo $server): ?string => $server->id, $servers));
+            self::assertSame([true, false, false], array_map(static fn(ServerInfo $server): bool => $server->takesWrites, $servers));
+            self::assertSame([7, 0.0, 'MAINTENANCE'], [$servers[1]->epoch, $servers[1]->staleness, $servers[1]->reason]);
+            self::assertSame($group->servers['b']->port, $servers[1]->address->port);
+            if ($loop) {
+                self::assertNotNull($servers[0]->roundTrip);
+                self::assertStringContainsString('refused', (string) $servers[2]->lastFailure);
+            }
+            $last = end($views);
+            self::assertIsArray($last);
+            self::assertEquals(array_column($servers, 'state'), array_column($last[1], 'state'));
+            self::assertSame([1], array_values(array_unique(array_column($views, 0))), 'one view at a time');
+            self::assertCount(\count($views), array_unique(array_map(serialize(...), $views)), 'no view is told twice');
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testAServerGoneFromTheListIsUsedNoMoreAndALeaseOnItEndsItsWork(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $read = new RequestOptions(reads: 'prefer-read-only');
+            $lease = $pool->acquire(options: new RequestOptions(reads: 'read-only'));
+            self::assertCount(1, $pool->query('ROWS', options: $read)->toList());
+            $group->servers['a']->change(['servers' => ['a'], 'revision' => 2] + self::WRITES);
+            $pool->execute('WORK');
+            self::until($waiter, static fn(): bool => \count($group->servers['b']->connections) === 1, 'only the lease is left');
+            $lease->execute('WORK');
+            $lease->release();
+            self::until($waiter, static fn(): bool => $group->servers['b']->connections === [], 'nothing is left');
+            self::assertCount(1, $pool->query('ROWS', options: $read)->toList());
+            self::assertSame(['WORK', 'ROWS'], $group->servers['a']->received);
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testWhatBecameOfATransactionIsAskedOfTheServerThatTakesWrites(bool $loop): void
+    {
+        self::play(['b' => ['tells' => self::READS], 'a' => ['tells' => self::WRITES, 'answers' => ['SHOW' => [['schema of an outcome', 'committed', 'end of rows'], ['schema of an outcome', 'unknown', 'end of rows']]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'b'), self::poolOptions($waiter));
+            $id = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
+            $outcome = $pool->transactionOutcome($id, age: 2.0, wait: 1.0);
+            self::assertSame(['committed', '00000000-0000-4000-8000-000000000001:42:shop', null], [$outcome->state, $outcome->position, $outcome->reason]);
+            self::assertSame('unknown', $pool->transactionOutcome($id, age: 2.0, wait: 1.0)->state);
+            self::assertInstanceOf(ValueException::class, self::failure(static fn() => $pool->transactionOutcome($id, age: 90_000.0)));
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testAFullPoolOfOneServerHoldsNoCallOfAnother(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, maxConnections: 1, acquireTimeout: 0.1));
+            $lease = $pool->acquire();
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only'))->toList());
+            $error = self::failure(static fn() => $pool->execute('WORK'));
+            self::assertSame('PoolExhaustedException', (new \ReflectionClass($error))->getShortName());
+            $lease->release();
+            $pool->execute('WORK');
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testAServerThatRefusesTheDatabaseSaysNothingOfItsHealth(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES, 'refuses' => ['session' => Harness::error(0, 'DATABASE_NOT_FOUND')]], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter));
+            foreach ([1, 2] as $_) {
+                self::assertInstanceOf(UserException::class, self::failure(static fn() => $pool->execute('WORK')));
+            }
+            self::assertSame(ServerState::Up, $pool->servers()[0]->state);
+            $pool->close();
+        });
+    }
+
+    public function testWhatIsGivenTwiceIsTheSameOrRefused(): void
+    {
+        $two = 'tcp://app@a.test,b.test/shop?reads=read-only&staleness=5s';
+        $same = new ConnectionOptions(addresses: ['b.test', 'a.test:5150'], reads: 'read-only', staleness: 5.0);
+        self::assertCount(2, (new Pool($two, new PoolOptions($same)))->servers());
+        self::assertCount(2, (new Pool('tcp://app@a.test/shop', new PoolOptions(new ConnectionOptions(addresses: ['a.test', 'b.test']))))->servers());
+        foreach ([
+            [$two, new ConnectionOptions(reads: 'nearest')],
+            [$two, new ConnectionOptions(staleness: 6.0)],
+            [$two, new ConnectionOptions(addresses: ['a.test', 'c.test'])],
+            [$two, new ConnectionOptions(direct: true)],
+            ['tcp://app@a.test/shop', new ConnectionOptions(addresses: ['b.test'])],
+            ['tcp://app@a.test/shop?direct=true', new ConnectionOptions(direct: false)],
+            ['tcp://app@a.test/shop?group=00000000-0000-4000-8000-000000000001', new ConnectionOptions(group: '00000000-0000-4000-8000-000000000002')],
+        ] as [$url, $options]) {
+            self::assertInstanceOf(ValueException::class, self::failure(static fn() => new Pool($url, new PoolOptions($options))));
+            self::assertInstanceOf(ValueException::class, self::failure(static fn() => Connection::connect($url, $options)));
+        }
+        foreach ([
+            static fn() => new ConnectionOptions(reads: 'sometimes'),
+            static fn() => new ConnectionOptions(staleness: 0.0),
+            static fn() => new ConnectionOptions(staleness: 3601.0),
+            static fn() => new ConnectionOptions(selectTimeout: 0.0),
+            static fn() => new ConnectionOptions(group: '00000000-0000-0000-0000-000000000000'),
+        ] as $wrong) {
+            self::assertInstanceOf(ValueException::class, self::failure($wrong));
+        }
+        self::assertInstanceOf(UrlException::class, self::failure(static fn() => new ConnectionOptions(addresses: ['a.test/shop'])));
+    }
+
+    #[DataProvider('waiters')]
+    public function testTheErrorOfACallThatFoundNoServerTellsOfEachAndHoldsNoPassword(bool $loop): void
+    {
+        self::play(['a' => ['tells' => ['reason' => 'MAINTENANCE'] + self::NOBODY], 'b' => ['dead' => true]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, selectTimeout: 0.3));
+            $error = self::failure(static fn() => $pool->execute('WORK'));
+            self::assertInstanceOf(NoServerException::class, $error);
+            self::assertSame(['NO_WRITABLE_SERVER', true, true], [$error->errorCode, $error->isRetryable(), $error->nothingSent]);
+            self::assertEqualsWithDelta(0.3, $error->waited, 0.2);
+            self::assertMatchesRegularExpression('/\ANo server takes writes: 127\.0\.0\.1:[0-9]+ reads only \(MAINTENANCE\), 127\.0\.0\.1:[0-9]+ did not answer \(connection refused, 0 s ago\)\. Waited 0\.[0-9] s\. Nothing was sent\.\z/', $error->getMessage());
+            ob_start();
+            // The blocking waiter holds the scripted servers, which received the password.
+            $shown = $waiter instanceof GroupWaiter ? null : $pool;
+            var_dump($shown, $error, $pool->servers());
+            foreach ([(string) ob_get_clean(), print_r($shown, true), print_r($error, true), (string) $error] as $view) {
+                self::assertStringNotContainsString('kit-hush', $view);
+            }
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testOneFingerprintIsEnoughForAGroupWhoseServersTellOfTheOthers(bool $loop): void
+    {
+        $certificates = Certificates::get();
+        $private = openssl_pkey_get_private((string) file_get_contents($certificates->clientKey));
+        $key = $private === false ? false : openssl_pkey_get_details($private);
+        $pem = \is_array($key) ? Kit::string($key['key']) : self::fail('The key cannot be read.');
+        $der = base64_decode((string) preg_replace('/-----[A-Z ]+-----|[\r\n]+/', '', $pem), true);
+        $other = hash('sha256', (string) $der, true);
+        $servers = [
+            'b' => ['tells' => self::READS, 'tls' => ['local_cert' => $certificates->server, 'local_pk' => $certificates->serverKey]],
+            'a' => ['tells' => self::WRITES, 'tls' => ['local_cert' => $certificates->client, 'local_pk' => $certificates->clientKey]],
+        ];
+        $url = static fn(ScriptedGroup $group): string => str_replace('tcp:', 'tcps:', self::url($group, 'b'));
+        self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($certificates, $other, $url): void {
+            $group->servers['b']->fingerprints = $group->servers['a']->fingerprints = ['a' => $other];
+            $pool = new Pool($url($group) . '?fingerprint=' . $certificates->serverFingerprint, self::poolOptions($waiter));
+            $pool->execute('WORK');
+            self::assertSame(['WORK'], $group->servers['a']->received);
+            $pool->close();
+        });
+        // The one told for a server is of that server alone, and nothing where an authority vouches for the certificates.
+        foreach ([['a' => hash('sha256', 'another key', true)], ['b' => $other], []] as $told) {
+            self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($certificates, $told, $url): void {
+                $group->servers['b']->fingerprints = $told;
+                $pool = new Pool($url($group) . '?fingerprint=' . $certificates->serverFingerprint, self::poolOptions($waiter, selectTimeout: 0.5));
+                // Another server is asked to carry the call on to the one the client does not trust.
+                $pool->execute('WORK');
+                self::assertSame(['WORK'], $group->servers['b']->received);
+                self::assertSame(0, $group->servers['a']->connects, 'the password was sent');
+                self::assertSame(ServerState::Refused, $pool->servers()[1]->state);
+                $pool->close();
+            });
+        }
+        self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($certificates, $other, $url): void {
+            $group->servers['b']->fingerprints = ['a' => $other];
+            $pool = new Pool($url($group), self::poolOptions($waiter, selectTimeout: 0.5, tls: new TlsOptions(caFile: $certificates->authority)));
+            $pool->execute('WORK');
+            self::assertSame(['WORK'], $group->servers['b']->received);
+            self::assertSame(0, $group->servers['a']->connects, 'the password was sent');
+            $pool->close();
+        });
+    }
+
+    #[DataProvider('waiters')]
+    public function testAPositionToReadAfterIsOfTheGroupAndTheDatabase(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $read = static fn(string $after) => $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 5.0, after: $after))->toList();
+            $of = GroupTrace::group(1)->toString();
+            self::assertCount(1, $read($of . ':9007199254740993:SHOP'));
+            self::assertSame(9_007_199_254_740_993, $group->servers['b']->declared[0]['minPosition'] ?? null);
+            foreach ([$of . ':1:other', GroupTrace::group(2)->toString() . ':1:shop', 'somewhere', $of . ':01:shop'] as $wrong) {
+                self::assertInstanceOf(ValueException::class, self::failure(static fn() => $read($wrong)), $wrong);
+            }
+            self::assertCount(1, $group->servers['b']->received);
+            $pool->close();
+        });
+        self::play(['a' => []], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            self::assertInstanceOf(ValueException::class, self::failure(static fn() => $pool->query('ROWS', options: new RequestOptions(after: GroupTrace::group(1)->toString() . ':1:shop'))));
+            self::assertSame([], $group->servers['a']->received);
+            $pool->close();
+        });
+    }
+
+    /**
+     * @param array<string, array<string, mixed>>        $servers
+     * @param \Closure(ScriptedGroup, Waiter): void $body
+     */
+    private static function play(array $servers, bool $loop, \Closure $body): void
+    {
+        ScriptedGroup::play(new ScriptedGroup(Kit::load('groups.json'), ['servers' => $servers], !$loop), $loop, $body);
+    }
+
+    private static function url(ScriptedGroup $group, string ...$given): string
+    {
+        return 'tcp://app:kit-hush@' . implode(',', array_map(static fn(string $id): string => '127.0.0.1:' . $group->servers[$id]->port, $given)) . '/shop';
+    }
+
+    private static function options(Waiter $waiter, float $selectTimeout = 2.0, ?TlsOptions $tls = null): ConnectionOptions
+    {
+        return new ConnectionOptions(tls: $tls, heartbeatInterval: 0.0, waiter: $waiter, selectTimeout: $selectTimeout);
+    }
+
+    /** @param ?\Closure(list<ServerInfo>): void $onServersChanged */
+    private static function poolOptions(Waiter $waiter, int $maxConnections = 16, float $acquireTimeout = 5.0, float $selectTimeout = 2.0, ?TlsOptions $tls = null, ?\Closure $onServersChanged = null): PoolOptions
+    {
+        return new PoolOptions(
+            self::options($waiter, $selectTimeout, $tls),
+            maxConnections: $maxConnections,
+            acquireTimeout: $acquireTimeout,
+            settleTimeout: 1.0,
+            onServersChanged: $onServersChanged,
+            timers: ScriptedGroup::timers(),
+        );
+    }
+
+    private static function failure(\Closure $call): \Throwable
+    {
+        try {
+            $call();
+        } catch (\Throwable $error) {
+            return $error;
+        }
+        self::fail('The call succeeded.');
+    }
+
+    private static function settle(Waiter $waiter): void
+    {
+        $waiter->wait(null, 0, $waiter->now() + 0.05);
+    }
+
+    /** @param \Closure(): bool $holds */
+    private static function until(Waiter $waiter, \Closure $holds, string $what): void
+    {
+        $until = $waiter->now() + 2.0;
+        while (!$holds()) {
+            self::assertLessThan($until, $waiter->now(), $what);
+            $waiter->wait(null, 0, $waiter->now() + 0.005);
+        }
+    }
+
+    private static function later(Waiter $waiter, float $seconds, \Closure $task): void
+    {
+        if ($waiter instanceof GroupWaiter) {
+            $at = $waiter->now() + $seconds;
+            $waiter->onWait = static function () use ($waiter, $at, $task): void {
+                if ($waiter->now() >= $at) {
+                    $task();
+                }
+            };
+            return;
+        }
+        EventLoop::delay($seconds, $task);
+    }
+}

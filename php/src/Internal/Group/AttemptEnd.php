@@ -7,6 +7,12 @@ declare(strict_types=1);
 namespace Mnemic\Internal\Group;
 
 use Mnemic\ErrorClass;
+use Mnemic\Exception\BatchException;
+use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Internal\Failures;
+use Mnemic\Internal\Pending;
 
 /**
  * How one attempt ended, with what decides whether its work is sent again.
@@ -28,4 +34,63 @@ final readonly class AttemptEnd
         /** Whether a server that only reads refused the user. */
         public bool $refusedUser = false,
     ) {}
+
+    /**
+     * How the attempt of a statement ended that failed with `$error`, or null when nothing is sent again whatever the table
+     * says: the caller gave it up, or the failure is the client's own refusal. `$onlyReads` tells whether its server only
+     * reads.
+     */
+    public static function of(\Throwable $error, ?Pending $statement, bool $onlyReads): ?self
+    {
+        if ($error instanceof CancelledException) {
+            return null;
+        }
+        if ($statement === null || !$statement->wasSent()) {
+            return Failures::endedSession($error) ? new self(EndKind::NotWritten) : null;
+        }
+        $rows = !$statement->discard && $statement->rowCount > 0;
+        $answer = $statement->serverError();
+        return match (true) {
+            $answer !== null => new self(EndKind::Answered, $answer->errorClass, $answer->inDoubt, $rows, refusedUser: $onlyReads && \in_array($answer->errorCode, ['AUTHENTICATION_FAILED', 'INSUFFICIENT_PRIVILEGE'], true)),
+            $statement->failure instanceof ServerException => new self(EndKind::NotRun, rows: $rows),
+            $statement->failure !== null => new self(EndKind::Lost, rows: $rows),
+            default => null,
+        };
+    }
+
+    /**
+     * How the attempt of a batch ended, which is one transaction and, for the table, one statement: until its `COMMIT` was
+     * written, nothing of it can have taken effect.
+     */
+    public static function ofBatch(\Throwable $error, bool $committed): ?self
+    {
+        $end = self::ofTransaction($error instanceof BatchException ? $error->getPrevious() ?? $error : $error, false, $committed);
+        return match (true) {
+            $end === null => null,
+            $end->kind === EndKind::Lost && !$committed => new self(EndKind::NotRun),
+            $end->kind === EndKind::Answered && $end->outcome === null && !$committed => new self(EndKind::Answered, $end->class, false),
+            default => $end,
+        };
+    }
+
+    /**
+     * How the attempt of a transaction ended, decided by `$error`, or null when nothing runs again whatever the table says:
+     * the caller gave it up, or the work failed by itself. `$ended` tells that the work met the end of the session.
+     */
+    public static function ofTransaction(\Throwable $error, bool $ended, bool $commitWritten): ?self
+    {
+        for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
+            if ($cause instanceof CancelledException) {
+                return null;
+            }
+        }
+        if ($error instanceof TransactionOutcomeUnknownException && $error->getPrevious() !== null) {
+            return new self(EndKind::Lost, commitWritten: $commitWritten);
+        }
+        $server = Failures::server($error);
+        if ($ended || Failures::endedSession($error)) {
+            return new self($server === null ? EndKind::Lost : EndKind::NotRun, commitWritten: $commitWritten);
+        }
+        return $server === null ? null : new self(EndKind::Answered, $server->errorClass, $server->inDoubt, commitWritten: $commitWritten);
+    }
 }

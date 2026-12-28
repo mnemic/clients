@@ -6,18 +6,21 @@ declare(strict_types=1);
 
 namespace Mnemic;
 
-use Mnemic\Exception\CancelledException;
-use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
-use Mnemic\Exception\PoolExhaustedException;
+use Mnemic\Exception\ValueException;
 use Mnemic\Internal\ConnectPlan;
+use Mnemic\Internal\Group\AttemptEnd;
+use Mnemic\Internal\Group\Attempts;
+use Mnemic\Internal\Group\Member;
+use Mnemic\Internal\Group\Reads;
+use Mnemic\Internal\Group\Servers;
+use Mnemic\Internal\Group\Settling;
+use Mnemic\Internal\Group\Staleness;
+use Mnemic\Internal\Group\Work;
 use Mnemic\Internal\Pending;
-use Mnemic\Internal\PoolWait;
 use Mnemic\Internal\Socket;
-use Mnemic\Internal\TlsTrust;
 use Mnemic\Internal\TransactionRunner;
 use Mnemic\Protocol\RequestOptions;
-use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\Text;
 use Mnemic\Telemetry\Operation;
 use Mnemic\Telemetry\PoolInfo;
@@ -39,27 +42,26 @@ use Mnemic\Telemetry\PoolTelemetry;
  * as the pool is used and, on a waiter with timers, every eviction interval. An acquire that finds every connection
  * leased waits in arrival order for one to come back under a waiter that runs other fibers, and fails at once under
  * one that runs none, which nothing could give a connection back meanwhile.
+ *
+ * Where several servers hold the same data, a server group, the pool finds them from the addresses given, by what each
+ * tells of itself and of the others, and keeps connections to each. A write and a transaction go to the server that takes
+ * writes, and a query goes where `reads` lets it. When another server takes over, the pool follows, and sends again what
+ * certainly had no effect. On an event loop it keeps a watch on each server between the calls; without one it learns from
+ * the answers it reads, and asks a server that said nothing for ten seconds before it is used again.
  */
 final class Pool
 {
-    /** @var list<array{Connection, float}> idle connections, the most recently given back last */
-    private array $idle = [];
-    /** @var \SplObjectStorage<Connection, float> leased connections, and when each was leased */
-    private readonly \SplObjectStorage $leased;
-    private int $opening = 0;
-    /** @var \SplObjectStorage<Connection, Pending> connections given back with session state, and the reset each waits for */
-    private readonly \SplObjectStorage $resetting;
-    /** @var list<PoolWait> */
-    private array $waiters = [];
     /** @var \SplObjectStorage<Lease, Subscription> */
     private readonly \SplObjectStorage $subscriptions;
     private bool $closed = false;
     private float $evicted;
+    private readonly Servers $servers;
+    private readonly Reads $reads;
+    private readonly ?int $stalenessMs;
     private ?string $evictionTimer = null;
     private readonly ?PoolTelemetry $telemetry;
     private readonly ConnectionUrl $url;
     private readonly PoolOptions $options;
-    private readonly object $drained;
 
     /**
      * A pool of a URL's connections; it opens nothing until an acquire needs a connection, and refuses at once the TLS
@@ -69,22 +71,22 @@ final class Pool
     {
         $this->url = \is_string($url) ? ConnectionUrl::parse($url) : $url;
         $this->options = $options ?? new PoolOptions();
-        TlsTrust::resolve($this->url, $this->options->connection->tls);
         ConnectPlan::resolve($this->url, $this->options->connection);
-        $this->leased = new \SplObjectStorage();
-        $this->resetting = new \SplObjectStorage();
+        $this->reads = $this->options->connection->readsOf($this->url);
+        $this->stalenessMs = $this->options->connection->stalenessMsOf($this->url);
         $this->subscriptions = new \SplObjectStorage();
-        $this->drained = new \stdClass();
         $waiter = $this->options->connection->waiter;
         $this->evicted = $waiter->now();
         $pool = \WeakReference::create($this);
         $this->evictionTimer = $waiter->repeat($this->options->evictionInterval, static function () use ($pool): void {
             $pool->get()?->evict();
         });
+        $this->servers = new Servers($this->url, $this->options);
         $this->telemetry = $this->options->connection->telemetry?->pool(
             new PoolInfo($this->name(), $this->namespace(), $this->url->host, $this->url->port),
             fn(): PoolStats => $this->stats(),
         );
+        $this->servers->measuredBy($this->telemetry);
     }
 
     public function __destruct()
@@ -92,28 +94,56 @@ final class Pool
         if ($this->evictionTimer !== null) {
             $this->options->connection->waiter->cancelRepeat($this->evictionTimer);
         }
+        // Nothing of a pool nobody holds goes on: no watch, no timer and no idle connection.
+        $this->servers->end();
     }
 
-    /** A snapshot of the pool's connections. */
+    /** A snapshot of the pool's connections, to every server together. */
     public function stats(): PoolStats
     {
-        return new PoolStats(\count($this->idle), \count($this->leased), $this->opening, \count($this->resetting), \count($this->waiters), $this->options->maxConnections);
+        [$idle, $leased, $opening, $resetting, $waiting] = $this->servers->counts();
+        return new PoolStats($idle, $leased, $opening, $resetting, $waiting, $this->options->maxConnections);
+    }
+
+    /**
+     * What the pool knows of its servers now: of one server alone, that one.
+     *
+     * @return list<ServerInfo>
+     */
+    public function servers(): array
+    {
+        return $this->servers->view();
+    }
+
+    /**
+     * The position of what the pool's calls wrote, as text, for a read in another process to go after; null while no
+     * answer told one, as on a server alone.
+     */
+    public function position(): ?string
+    {
+        return $this->servers->position();
     }
 
     /**
      * Lease a connection to the caller alone until it releases the lease: an idle one, the most recently given back
      * first, probed unless the server spoke recently, or a new one while the pool has room; otherwise wait, in arrival order, up to `$timeout` seconds, the
-     * acquire timeout by default, and then fail with a `PoolExhaustedException`.
+     * acquire timeout by default, and then fail with a `PoolExhaustedException`. Of several servers it is one to the server
+     * that takes writes, or, by the `reads`, `staleness` and `after` of `$options`, one its queries may read from; it stays
+     * there, and nothing on it is sent again.
      *
      * @throws MnemicException
      */
-    public function acquire(?float $timeout = null, ?CancelHandle $cancel = null): Lease
+    public function acquire(?float $timeout = null, ?CancelHandle $cancel = null, ?RequestOptions $options = null): Lease
     {
-        return $this->lease($timeout, $cancel)[0];
+        [$reads, $stalenessMs, $after] = $this->reading($options, false);
+        [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, $reads, $stalenessMs, $after, $timeout, null, $cancel));
+        $connection->readsBy($reads, $stalenessMs);
+        return $lease;
     }
 
     /**
-     * Run a statement on a leased connection and give it back.
+     * Run a statement on a leased connection and give it back. Of several servers it goes to the one that takes writes,
+     * unless the `reads` of `$options` lets it go elsewhere, and is sent again after a failure that left no effect.
      *
      * @param array<array-key, mixed> $parameters
      *
@@ -121,17 +151,24 @@ final class Pool
      */
     public function execute(string|Statement $statement, array $parameters = [], ?RequestOptions $options = null, ?float $timeout = null, ?CancelHandle $cancel = null): Outcome
     {
-        [$lease] = $this->leaseFor($statement, $cancel);
-        try {
-            return $lease->execute($statement, $parameters, $options, $timeout, $cancel);
-        } finally {
-            $lease->release();
-        }
+        return $this->send(
+            $statement,
+            $options,
+            false,
+            $timeout,
+            $cancel,
+            static function (Lease $lease, Connection $connection, ?RequestOptions $options, ?float $timeout, ?Pending &$pending) use ($statement, $parameters, $cancel): Outcome {
+                $outcome = $connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending);
+                $lease->release();
+                return $outcome;
+            },
+        );
     }
 
     /**
      * Run a statement on a leased connection and stream its rows; the connection goes back to the pool once the
-     * answer ended, read to its end, closed or dropped.
+     * answer ended, read to its end, closed or dropped. Of several servers it goes where `reads` lets it, of `$options` or
+     * else of the pool, and is sent again after a failure that left no effect, as long as no row was handed out.
      *
      * @param array<array-key, mixed> $parameters
      *
@@ -139,22 +176,34 @@ final class Pool
      */
     public function query(string|Statement $statement, array $parameters = [], ?RequestOptions $options = null, ?float $timeout = null, ?CancelHandle $cancel = null): Rows
     {
-        [$lease, $connection] = $this->leaseFor($statement, $cancel);
-        try {
-            $pending = null;
-            return $connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending, static function () use ($lease): void {
-                $lease->release();
-            });
-        } catch (\Throwable $error) {
-            $lease->release();
-            throw $error;
-        }
+        return $this->send(
+            $statement,
+            $options,
+            true,
+            $timeout,
+            $cancel,
+            fn(Lease $lease, Connection $connection, ?RequestOptions $options, ?float $timeout, ?Pending &$pending): Rows => $connection->rows(
+                $statement,
+                $parameters,
+                $options,
+                $timeout,
+                $cancel,
+                $pending,
+                static function () use ($lease): void {
+                    $lease->release();
+                },
+                // A failure before the first row can still be cured by another server.
+                firstRow: $this->servers->follows(),
+            ),
+        );
     }
 
     /**
      * Run `$work` inside one transaction on a leased connection and commit it, running it again as the failure that
      * decides each attempt says: after one of a retryable class on the same lease, or on a fresh lease once its
-     * connection ended, and on a fresh lease after the session's end before `COMMIT` was written.
+     * connection ended, and on a fresh lease after the session's end before `COMMIT` was written. Of several servers it runs
+     * on the one that takes writes, each attempt on a fresh lease, and when the answer to its `COMMIT` is lost the pool asks
+     * what became of the transaction.
      *
      * @template T
      *
@@ -168,20 +217,53 @@ final class Pool
     {
         $options ??= new TransactionOptions();
         $begin = Isolation::beginText($options->isolation);
-        return TransactionRunner::run(
-            $options,
-            true,
-            function () use ($cancel): array {
-                [$lease, $connection] = $this->lease(null, $cancel);
-                return [$connection, static function () use ($lease): void {
-                    $lease->release();
-                }];
-            },
-            $work,
-            $cancel,
-            $this->options->connection->waiter,
-            fn(\Throwable $error): \Throwable => $this->failedOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, $begin), $error),
-        );
+        $waiter = $this->options->connection->waiter;
+        $attempts = $this->attempts(Work::Transaction, Reads::Writable, null, null, null, null, $cancel, $options->retry);
+        /** @var ?array{Lease, Connection} $first */
+        $first = null;
+        $open = function () use ($attempts, &$first): array {
+            $leased = $first ?? $this->lease($attempts);
+            $first = null;
+            [$lease, $connection] = $leased;
+            return [$connection, static function () use ($lease): void {
+                $lease->release();
+            }];
+        };
+        $unbegun = fn(\Throwable $error): \Throwable => $this->failedOperation($this->operation($begin), $error);
+        if ($cancel?->isCancelled() !== true) {
+            try {
+                $first = $this->lease($attempts);
+            } catch (\Throwable $error) {
+                throw $unbegun($error);
+            }
+            if ($this->servers->follows()) {
+                $settling = new Settling($this->servers, $waiter, $options->retry, $this->options->acquireTimeout, $cancel);
+                return TransactionRunner::follow($options, $attempts, $open, $work, $cancel, $waiter, $unbegun, $settling);
+            }
+        }
+        return TransactionRunner::run($options, true, $open, $work, $cancel, $waiter, $unbegun);
+    }
+
+    /**
+     * What became of the transaction `$transactionId`, as a `TransactionOutcomeUnknownException` names it, asked of the
+     * server that takes writes. `$age` is how many seconds ago the transaction began, never less than it was: without it
+     * the answer is `unknown` for one the servers have no trace of. `$wait` is how long, up to 60 seconds, the server may
+     * wait for a transaction that still runs. A server of no group remembers none and refuses the question.
+     *
+     * @throws MnemicException
+     */
+    public function transactionOutcome(string|Uuid $transactionId, ?float $age = null, float $wait = 5.0, ?CancelHandle $cancel = null): TransactionOutcome
+    {
+        $id = \is_string($transactionId) ? Uuid::parse($transactionId) : $transactionId;
+        if (($age !== null && (!($age >= 0) || $age > 86_400)) || !($wait >= 0) || $wait > 60) {
+            throw new ValueException('The age of a transaction is 0 to 86400 seconds, and the wait for its outcome 0 to 60.');
+        }
+        [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+        try {
+            return $connection->transactionOutcome($id, $age === null ? null : (int) ceil($age * 1000), (int) floor($wait * 1000), null, $cancel);
+        } finally {
+            $lease->release();
+        }
     }
 
     /**
@@ -197,18 +279,29 @@ final class Pool
     {
         $texts = array_map(static fn(string|Statement $statement): string => \is_string($statement) ? $statement : $statement->text, $statements);
         if ($statements === []) {
-            $this->failedOperation(Operation::batch($this->namespace(), $this->url->host, $this->url->port, $texts), null);
+            $this->failedOperation($this->batchOperation($texts), null);
             return [];
         }
-        try {
-            $lease = $this->acquire(null, $cancel);
-        } catch (\Throwable $error) {
-            throw $this->failedOperation(Operation::batch($this->namespace(), $this->url->host, $this->url->port, $texts), $error);
-        }
-        try {
-            return $lease->batch($statements, $isolation, $timeout, $cancel);
-        } finally {
-            $lease->release();
+        $deadline = $this->deadline($timeout);
+        $attempts = $this->attempts(Work::Statement, Reads::Writable, null, null, null, $deadline, $cancel);
+        while (true) {
+            try {
+                [$lease, $connection] = $this->lease($attempts);
+            } catch (\Throwable $error) {
+                throw $this->failedOperation($this->batchOperation($texts), $error);
+            }
+            $follows = $this->servers->follows();
+            $committed = false;
+            try {
+                return $connection->batchOn($lease, $statements, $isolation, $this->left($deadline, $timeout), $cancel, $committed);
+            } catch (\Throwable $error) {
+                $end = $follows ? AttemptEnd::ofBatch($error, $committed) : null;
+            } finally {
+                $lease->release();
+            }
+            if ($end === null || !$attempts->after($end)->isAnother()) {
+                throw $error;
+            }
         }
     }
 
@@ -224,8 +317,12 @@ final class Pool
     public function subscribe(string|Statement $statement, array $parameters = [], ?float $timeout = null, ?CancelHandle $cancel = null): Subscription
     {
         $text = \is_string($statement) ? $statement : $statement->text;
-        Connection::checkSubscribe($text, fn(\Throwable $error): \Throwable => $this->failedOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, $text), $error));
-        [$lease] = $this->leaseFor($statement, $cancel);
+        Connection::checkSubscribe($text, fn(\Throwable $error): \Throwable => $this->failedOperation($this->operation($text), $error));
+        try {
+            [$lease] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+        } catch (\Throwable $error) {
+            throw $this->failedOperation($this->operation($text), $error);
+        }
         try {
             $subscription = $lease->subscribe($statement, $parameters, $timeout, $cancel);
         } catch (\Throwable $error) {
@@ -257,19 +354,6 @@ final class Pool
             $waiter->cancelRepeat($this->evictionTimer);
             $this->evictionTimer = null;
         }
-        $waiters = $this->waiters;
-        $this->waiters = [];
-        foreach ($waiters as $wait) {
-            $wait->error = new InvalidOperationException('The pool is closed.');
-            $waiter->notify($wait);
-        }
-        foreach ($this->idle as [$connection]) {
-            $connection->close();
-        }
-        $this->idle = [];
-        foreach ($this->returningConnections() as [$connection]) {
-            $connection->close();
-        }
         $leases = [];
         foreach ($this->subscriptions as $lease) {
             $leases[] = $lease;
@@ -277,20 +361,7 @@ final class Pool
         foreach ($leases as $lease) {
             $lease->release();
         }
-        if ($waiter->isConcurrent()) {
-            $deadline = $waiter->now() + $this->options->closeTimeout;
-            while ((\count($this->leased) + $this->opening + \count($this->resetting)) > 0 && $waiter->now() < $deadline) {
-                try {
-                    $waiter->wait(null, 0, $deadline, null, $this->drained);
-                } catch (\FiberError) {
-                    // A destructor on PHP 8.3, where no fiber may switch, so none could give a lease back meanwhile.
-                    break;
-                }
-            }
-        }
-        foreach ($this->leased as $connection) {
-            $connection->close();
-        }
+        $this->servers->close($this->options->closeTimeout);
         $this->telemetry?->close();
     }
 
@@ -303,22 +374,8 @@ final class Pool
      */
     public function giveBack(Connection $connection): void
     {
-        if (!isset($this->leased[$connection])) {
-            return;
-        }
-        $waiter = $this->options->connection->waiter;
-        $since = $this->leased[$connection];
-        unset($this->leased[$connection]);
-        $this->telemetry?->used($waiter->now() - $since);
-        if ($this->closed || !$this->reusable($connection) || $connection->link()->isBusy()) {
-            $connection->close();
-        } elseif ($connection->link()->core->isSessionDirty()) {
-            $this->resetOnReturn($connection);
-        } else {
-            $this->idle[] = [$connection, $waiter->now()];
-        }
-        $this->serve();
-        $waiter->notify($this->drained);
+        $connection->readsBy(Reads::Writable, null);
+        $this->servers->giveBack($connection);
     }
 
     /**
@@ -328,20 +385,81 @@ final class Pool
      */
     public function evict(): void
     {
-        $waiter = $this->options->connection->waiter;
-        $now = $waiter->now();
-        $this->evicted = $now;
-        $kept = [];
-        foreach ($this->idle as [$connection, $since]) {
-            $expired = $this->options->idleTimeout > 0 && $now - $since >= $this->options->idleTimeout;
-            if ($expired || !$this->reusable($connection)) {
-                $connection->close();
-                continue;
-            }
-            $kept[] = [$connection, $since];
+        $this->evicted = $this->options->connection->waiter->now();
+        $this->servers->evict();
+    }
+
+    /**
+     * Run one of the pool's own statements on the server its reads let it go to, and again where the failure of an attempt
+     * says that nothing took effect.
+     *
+     * @template T
+     *
+     * @param \Closure(Lease, Connection, ?RequestOptions, ?float, ?Pending&): T $send
+     *
+     * @return T
+     */
+    private function send(string|Statement $statement, ?RequestOptions $options, bool $query, ?float $timeout, ?CancelHandle $cancel, \Closure $send): mixed
+    {
+        $text = \is_string($statement) ? $statement : $statement->text;
+        try {
+            [$reads, $stalenessMs, $after] = $this->reading($options, $query);
+            $deadline = $this->deadline($timeout);
+            $attempts = $this->attempts($reads === Reads::Writable ? Work::Statement : Work::DeclaredRead, $reads, $stalenessMs, $after, null, $deadline, $cancel);
+        } catch (\Throwable $error) {
+            throw $this->failedOperation($this->operation($text), $error);
         }
-        $this->idle = $kept;
-        $this->serve();
+        while (true) {
+            try {
+                [$lease, $connection] = $this->lease($attempts);
+            } catch (\Throwable $error) {
+                throw $this->failedOperation($this->operation($text), $error);
+            }
+            $follows = $this->servers->follows();
+            $member = $connection->link()->observer();
+            $onlyReads = $member instanceof Member && !$member->takesWrites();
+            $pending = null;
+            try {
+                return $send($lease, $connection, $options?->declared($attempts->bounds()) ?? RequestOptions::declaring($attempts->bounds()), $this->left($deadline, $timeout), $pending);
+            } catch (\Throwable $error) {
+                $lease->release();
+                /** @var ?Pending $pending */
+                $end = $follows ? AttemptEnd::of($error, $pending, $onlyReads) : null;
+            }
+            if ($end === null || !$attempts->after($end)->isAnother()) {
+                throw $error;
+            }
+        }
+    }
+
+    /**
+     * Where a statement may read, how old its data may be, and the position it goes after: what the call says, and for a
+     * query what the pool says otherwise.
+     *
+     * @return array{Reads, ?int, ?string}
+     */
+    private function reading(?RequestOptions $options, bool $query): array
+    {
+        $reads = $options?->reads !== null ? Reads::of($options->reads) : ($query ? $this->reads : Reads::Writable);
+        $stalenessMs = $options?->staleness !== null ? Staleness::of($options->staleness) : $this->stalenessMs;
+        return [$reads, $reads === Reads::Writable ? null : $stalenessMs, $options?->after];
+    }
+
+    private function attempts(Work $work, Reads $reads, ?int $stalenessMs, ?string $after, ?float $acquire, ?float $deadline, ?CancelHandle $cancel, ?RetryPolicy $retry = null): Attempts
+    {
+        return new Attempts($this->servers, $this->options->connection->waiter, $work, $reads, $stalenessMs, $after, $acquire ?? $this->options->acquireTimeout, $deadline, $cancel, $retry);
+    }
+
+    /** When the time a caller gave ends, or null when it gave none, or one the statement is to refuse. */
+    private function deadline(?float $timeout): ?float
+    {
+        return $timeout === null || !($timeout > 0) ? null : $this->options->connection->waiter->now() + $timeout;
+    }
+
+    /** What the statement has of that time: of several servers what the choice, the pauses and earlier attempts left. */
+    private function left(?float $deadline, ?float $timeout): ?float
+    {
+        return $deadline === null || !$this->servers->follows() ? $timeout : max(0.001, $deadline - $this->options->connection->waiter->now());
     }
 
     /**
@@ -349,267 +467,27 @@ final class Pool
      *
      * @return array{Lease, Connection}
      */
-    private function lease(?float $timeout, ?CancelHandle $cancel): array
+    private function lease(Attempts $attempts): array
     {
         $waiter = $this->options->connection->waiter;
         $started = $waiter->now();
-        $deadline = $started + ($timeout ?? $this->options->acquireTimeout);
-        $first = true;
-        while (true) {
-            try {
-                [$connection, $fresh] = $this->take($started, $deadline, $cancel, $first);
-            } catch (PoolExhaustedException $error) {
-                $this->telemetry?->timedOut();
-                throw $error;
-            }
-            $first = false;
-            if ($fresh || $this->healthy($connection)) {
-                $this->leased[$connection] = $waiter->now();
-                $this->telemetry?->waited($waiter->now() - $started);
-                return [new Lease($this, $connection), $connection];
-            }
-            unset($this->leased[$connection]);
-            $connection->close();
-            $this->serve();
-        }
-    }
-
-    /**
-     * A reserved connection, an idle one or room to open one, or a place in the queue: acquires queued earlier come
-     * first, so a new one takes no idle connection, and opens none, ahead of them.
-     *
-     * @return array{Connection, bool} the connection, and whether it was opened for this acquire
-     */
-    private function take(float $started, float $deadline, ?CancelHandle $cancel, bool $first): array
-    {
-        $waiter = $this->options->connection->waiter;
-        $this->readResets();
-        if ($waiter->now() - $this->evicted >= $this->options->evictionInterval) {
+        if ($started - $this->evicted >= $this->options->evictionInterval) {
             $this->evict();
         }
-        if ($this->closed) {
-            throw new InvalidOperationException('The pool is closed.');
-        }
-        if ($cancel?->isCancelled() === true) {
-            throw new CancelledException('The acquire was cancelled before a connection was leased.', false);
-        }
-        if ($this->waiters === [] || !$first) {
-            $idle = array_pop($this->idle);
-            if ($idle !== null) {
-                $this->leased[$idle[0]] = $waiter->now();
-                return [$idle[0], false];
-            }
-            if ($this->size() < $this->options->maxConnections) {
-                $this->opening++;
-                return [$this->open(), true];
-            }
-        }
-        if (!$waiter->isConcurrent() || $waiter->now() >= $deadline) {
-            throw $this->exhausted($started);
-        }
-        $wait = new PoolWait();
-        $this->waiters[] = $wait;
-        $blocked = false;
-        while (!$wait->handed && $wait->error === null) {
-            // @phpstan-ignore identical.alwaysFalse (another fiber, a timer or a signal handler cancels the handle while a call waits)
-            if ($blocked || $waiter->now() >= $deadline || $cancel?->isCancelled() === true) {
-                $this->withdraw($wait);
-                if ($wait->handed) {
-                    $this->handBack($wait);
-                }
-                if ($cancel?->isCancelled() === true) {
-                    throw new CancelledException('The acquire was cancelled before a connection was leased.', false);
-                }
-                throw $this->exhausted($started);
-            }
-            try {
-                $waiter->wait(null, 0, $deadline, $cancel, $wait);
-            } catch (\FiberError) {
-                // A destructor on PHP 8.3, where no fiber may switch, so none could give a connection back meanwhile.
-                $blocked = true;
-            }
-        }
-        if ($wait->error !== null) {
-            throw $wait->error;
-        }
-        if ($wait->connection !== null) {
-            return [$wait->connection, false];
-        }
-        return [$this->open(), true];
+        $connection = $attempts->connection();
+        $this->telemetry?->waited($waiter->now() - $started);
+        return [new Lease($this, $connection), $connection];
     }
 
-    private function open(): Connection
+    private function operation(string $text): Operation
     {
-        $waiter = $this->options->connection->waiter;
-        $started = $waiter->now();
-        try {
-            $connection = Connection::connect($this->url, $this->options->connection);
-        } catch (\Throwable $error) {
-            $this->opening--;
-            $this->serve();
-            $waiter->notify($this->drained);
-            throw $error;
-        }
-        $this->opening--;
-        $this->telemetry?->created($waiter->now() - $started);
-        if ($this->closed) {
-            $connection->close();
-            $waiter->notify($this->drained);
-            throw new InvalidOperationException('The pool is closed.');
-        }
-        $this->leased[$connection] = $waiter->now();
-        return $connection;
+        return Operation::statement($this->namespace(), $this->url->host, $this->url->port, $text);
     }
 
-    /** Whether an idle connection may be leased: it is reusable, and it answers a Ping unless the server spoke within the bypass. */
-    private function healthy(Connection $connection): bool
+    /** @param list<string> $texts */
+    private function batchOperation(array $texts): Operation
     {
-        if (!$this->reusable($connection)) {
-            return false;
-        }
-        $bypass = $this->options->healthCheckBypass;
-        if (!$this->options->healthCheck || ($bypass > 0 && $connection->link()->quietFor() < $bypass)) {
-            return true;
-        }
-        try {
-            $connection->ping($this->options->healthCheckTimeout);
-            return true;
-        } catch (\Throwable) {
-            return false;
-        }
-    }
-
-    private function reusable(Connection $connection): bool
-    {
-        return !$connection->isEnded() && !$connection->link()->core->isExhausted();
-    }
-
-    /** Hand idle connections, or room for new ones, to the acquires waiting, in the order they came. */
-    private function serve(): void
-    {
-        $waiter = $this->options->connection->waiter;
-        while ($this->waiters !== [] && !$this->closed) {
-            $idle = array_pop($this->idle);
-            $wait = $this->waiters[0];
-            if ($idle !== null) {
-                $this->leased[$idle[0]] = $waiter->now();
-                $wait->connection = $idle[0];
-            } elseif ($this->size() < $this->options->maxConnections) {
-                // Room for one more, reserved now so the next waiter cannot be counted into the same room.
-                $this->opening++;
-            } else {
-                return;
-            }
-            array_shift($this->waiters);
-            $wait->handed = true;
-            $waiter->notify($wait);
-        }
-    }
-
-    private function withdraw(PoolWait $wait): void
-    {
-        $this->waiters = array_values(array_filter($this->waiters, static fn(PoolWait $other): bool => $other !== $wait));
-    }
-
-    /** Give back what an acquire was handed after it gave up. */
-    private function handBack(PoolWait $wait): void
-    {
-        if ($wait->connection !== null) {
-            unset($this->leased[$wait->connection]);
-            $this->idle[] = [$wait->connection, $this->options->connection->waiter->now()];
-        } else {
-            $this->opening--;
-        }
-        $this->serve();
-    }
-
-    private function size(): int
-    {
-        return \count($this->idle) + \count($this->leased) + $this->opening + \count($this->resetting);
-    }
-
-    /**
-     * Write the ResetSession of a connection given back with session state, reading nothing: the connection comes back
-     * once its answer was read and succeeded, under a waiter with a loop at once, and by the next acquire otherwise,
-     * within the reset timeout from then, and a reset that fails or does not answer in time closes it.
-     */
-    private function resetOnReturn(Connection $connection): void
-    {
-        $pending = $connection->leaveReset($this->options->resetTimeout);
-        if ($pending === null) {
-            $connection->close();
-            return;
-        }
-        $this->resetting[$connection] = $pending;
-        $pending->whenSettled = function (Pending $pending) use ($connection): void {
-            $this->returned($connection, $pending);
-        };
-        $this->options->connection->waiter->defer(static function () use ($connection, $pending): void {
-            $connection->link()->await(static fn(): bool => $pending->isSettled());
-        });
-    }
-
-    /** A reset on return answered: the connection is leasable again once it succeeded, and closed otherwise. */
-    private function returned(Connection $connection, Pending $pending): void
-    {
-        if (!isset($this->resetting[$connection])) {
-            return;
-        }
-        unset($this->resetting[$connection]);
-        $waiter = $this->options->connection->waiter;
-        if ($pending->terminal instanceof ResetOk && !$this->closed && $this->reusable($connection)) {
-            $this->idle[] = [$connection, $waiter->now()];
-        } else {
-            $connection->close();
-        }
-        $this->serve();
-        $waiter->notify($this->drained);
-    }
-
-    /** Read the answers of the resets on return still pending, so that no lease meets one. */
-    private function readResets(): void
-    {
-        foreach ($this->returningConnections() as [$connection, $pending]) {
-            try {
-                $connection->link()->await(static fn(): bool => $pending->isSettled());
-            } catch (\Throwable) {
-                $connection->close();
-            }
-        }
-    }
-
-    /** @return list<array{Connection, Pending}> */
-    private function returningConnections(): array
-    {
-        $returning = [];
-        foreach ($this->resetting as $connection) {
-            $returning[] = [$connection, $this->resetting[$connection]];
-        }
-        return $returning;
-    }
-
-    private function exhausted(float $started): PoolExhaustedException
-    {
-        return new PoolExhaustedException(
-            Socket::authority($this->url->host, $this->url->port),
-            $this->options->connection->database ?? $this->url->database,
-            $this->options->maxConnections,
-            $this->options->connection->waiter->now() - $started,
-        );
-    }
-
-    /**
-     * A lease and its connection for one of the pool's own statements, whose failure to lease is the statement's.
-     *
-     * @return array{Lease, Connection}
-     */
-    private function leaseFor(string|Statement $statement, ?CancelHandle $cancel): array
-    {
-        try {
-            return $this->lease(null, $cancel);
-        } catch (\Throwable $error) {
-            throw $this->failedOperation(Operation::statement($this->namespace(), $this->url->host, $this->url->port, \is_string($statement) ? $statement : $statement->text), $error);
-        }
+        return Operation::batch($this->namespace(), $this->url->host, $this->url->port, $texts);
     }
 
     /**

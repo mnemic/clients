@@ -32,7 +32,7 @@ final class TransactionOutcomeUnknownException extends ServerException
         ?SessionState $sessionState = null,
         ?\Throwable $previous = null,
     ) {
-        parent::__construct($message, $errorClass, $errorCode, $sessionState, $previous);
+        parent::__construct($message, $errorClass, $errorCode, $sessionState, $previous, true);
     }
 
     /**

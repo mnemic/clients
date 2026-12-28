@@ -303,6 +303,20 @@ final readonly class ConnectionUrl
         }
     }
 
+    /**
+     * The URL of one of the servers this one leads to, at `$address`, with what else it says of a session. It names no
+     * fingerprint, since this one's are those of all its servers together.
+     *
+     * @internal
+     */
+    public function at(ServerAddress $address): self
+    {
+        if (\count($this->addresses) === 1 && $address->key() === $this->addresses[0]->key()) {
+            return $this;
+        }
+        return new self($this->tls, $address->host, $address->port, $this->user, $this->password, $this->database, null, $this->sessionParameters);
+    }
+
     /** `tcps` for TLS, `tcp` for plain TCP. */
     public function scheme(): string
     {

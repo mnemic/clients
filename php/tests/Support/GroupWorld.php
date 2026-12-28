@@ -138,6 +138,10 @@ final class GroupWorld
             if ($this->chance(4)) {
                 $this->write();
             }
+            $known = $this->rules->known->servers;
+            if (!$this->settings->watches && $known !== [] && $this->chance(3)) {
+                $this->rules->unheard($this->now, $known[$this->random->getInt(0, \count($known) - 1)]);
+            }
             if ($this->chance(3)) {
                 $this->change();
             } else {

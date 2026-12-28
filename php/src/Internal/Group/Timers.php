@@ -32,4 +32,26 @@ final readonly class Timers
         public int $pauseMostMs = 1_000,
         public int $attempts = 5,
     ) {}
+
+    /** These, with the times an application gives, in seconds. */
+    public function within(float $select, float $settle): self
+    {
+        return new self(
+            heartbeatMs: $this->heartbeatMs,
+            pongMs: $this->pongMs,
+            checkMs: $this->checkMs,
+            signInMs: $this->signInMs,
+            checkGapMs: $this->checkGapMs,
+            downFirstMs: $this->downFirstMs,
+            downMostMs: $this->downMostMs,
+            refusedMs: $this->refusedMs,
+            selectMs: max(1, (int) round($select * 1000)),
+            settleMs: max(1, (int) round($settle * 1000)),
+            latencyWindowMs: $this->latencyWindowMs,
+            staleFloorMs: $this->staleFloorMs,
+            pauseFirstMs: $this->pauseFirstMs,
+            pauseMostMs: $this->pauseMostMs,
+            attempts: $this->attempts,
+        );
+    }
 }

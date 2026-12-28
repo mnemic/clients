@@ -6,6 +6,9 @@ declare(strict_types=1);
 
 namespace Mnemic\Internal;
 
+use Mnemic\Internal\Group\AttemptEnd;
+use Mnemic\Uuid;
+
 /**
  * One attempt of a transaction function: the work's value, or the failure and what it allows.
  *
@@ -25,6 +28,10 @@ final readonly class Attempt
         public bool $sessionEnded,
         /** Whether nothing may run again, as after a failed `ROLLBACK`. */
         public bool $final,
+        /** How it ended for a pool that follows several servers, or null when nothing runs again whatever its table says. */
+        public ?AttemptEnd $end = null,
+        /** Its transaction, once it began. */
+        public ?Uuid $transaction = null,
     ) {}
 
     public static function succeeded(mixed $value): self
@@ -35,5 +42,11 @@ final readonly class Attempt
     public static function failed(\Throwable $error, bool $committedNothing, bool $retryable, bool $sessionEnded, bool $final): self
     {
         return new self(false, null, $error, $committedNothing, $retryable, $sessionEnded, $final);
+    }
+
+    /** This attempt, with how it ended, and with what its work returned when only its `COMMIT` failed. */
+    public function ending(?AttemptEnd $end, ?Uuid $transaction, mixed $value = null): self
+    {
+        return new self($this->succeeded, $value, $this->error, $this->committedNothing, $this->retryable, $this->sessionEnded, $this->final, $this->final ? null : $end, $transaction);
     }
 }

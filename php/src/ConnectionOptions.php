@@ -7,6 +7,8 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\Group\Reads;
+use Mnemic\Internal\Group\Staleness;
 use Mnemic\Internal\HoldsSecret;
 use Mnemic\Telemetry\Telemetry;
 use Mnemic\Transport\SelectWaiter;
@@ -33,14 +35,20 @@ final readonly class ConnectionOptions
     public const float DEFAULT_CANCEL_GRACE = 5.0;
     public const int DEFAULT_CANCELLED_ROW_BYTES = 1_048_576;
     public const int DEFAULT_SUBSCRIPTION_BUFFER = 1024;
+    public const float DEFAULT_SELECT_TIMEOUT = 15.0;
 
     public Waiter $waiter;
+    /** @var list<ServerAddress> the addresses given */
+    public array $addresses;
+    /** The only server group the client accepts. */
+    public ?Uuid $group;
     /** @var list<SessionParameter> the session parameters given, in the order of their names */
     public array $sessionParameters;
 
     /**
      * @param ?\Closure(StatementAnswer): void  $onStatementAnswered
      * @param array<array-key, SessionParameter> $sessionParameters
+     * @param list<string|ServerAddress>         $addresses
      */
     public function __construct(
         /** The user name the Connect carries, in place of the URL's. */
@@ -94,6 +102,24 @@ final readonly class ConnectionOptions
          * reported so too, since the client never reads a statement's text to decide.
          */
         public bool $reportUnknownCommitOutcomes = false,
+        /**
+         * The servers that hold the same data, the URL's among them, each `host` or `host:port`, where the URL does not
+         * name them all.
+         */
+        array $addresses = [],
+        /**
+         * Which server a query may go to, when the servers are of one group: `writable`, the one that takes writes, by
+         * default, `prefer-writable`, `read-only`, `prefer-read-only` or `nearest`.
+         */
+        public ?string $reads = null,
+        /** Seconds the data of such a query may be behind, 0.001 to 3600 in whole milliseconds; null for current data. */
+        public ?float $staleness = null,
+        /** Whether the client stays on its one address, whatever that server tells of a group. */
+        public ?bool $direct = null,
+        /** The only server group the client accepts. */
+        Uuid|string|null $group = null,
+        /** Seconds a call waits for a server it may go to, every opening of a connection in them. */
+        public float $selectTimeout = self::DEFAULT_SELECT_TIMEOUT,
     ) {
         $this->secret = self::hidden($password);
         $this->waiter = $waiter ?? new SelectWaiter();
@@ -112,6 +138,111 @@ final readonly class ConnectionOptions
         if ($user === '') {
             throw new ValueException('A user name is never empty.');
         }
+        $this->addresses = array_map(static fn(string|ServerAddress $address): ServerAddress => \is_string($address) ? ServerAddress::parse($address) : $address, $addresses);
+        $this->group = \is_string($group) ? Uuid::parse($group) : $group;
+        if ($this->group?->isNil() === true) {
+            throw new ValueException('A server group is never the all-zero GUID.');
+        }
+        if ($reads !== null) {
+            Reads::of($reads);
+        }
+        if ($staleness !== null) {
+            Staleness::of($staleness);
+        }
+        if (!($selectTimeout > 0) || is_infinite($selectTimeout)) {
+            throw new ValueException('The time to choose a server is a number of seconds above zero.');
+        }
+    }
+
+    /**
+     * The addresses a client of `$url` begins at: the URL's, and those given beside it, which name the URL's again.
+     *
+     * @internal
+     *
+     * @return non-empty-list<ServerAddress>
+     */
+    public function addressesOf(ConnectionUrl $url): array
+    {
+        $keys = array_map(static fn(ServerAddress $address): string => $address->key(), $this->addresses);
+        $named = array_map(static fn(ServerAddress $address): string => $address->key(), $url->addresses);
+        if ($keys === []) {
+            return $url->addresses;
+        }
+        if (\count(array_unique($keys)) !== \count($keys) || \count($keys) > ConnectionUrl::MAX_ADDRESSES) {
+            throw new ValueException(\sprintf('The addresses of several servers are each given once, and %d at most.', ConnectionUrl::MAX_ADDRESSES));
+        }
+        if (array_diff($named, $keys) !== [] || (\count($named) > 1 && \count($named) !== \count($keys))) {
+            throw new ValueException('The URL and the options name different addresses: give them once, or the same ones in both.');
+        }
+        return [...$url->addresses, ...array_values(array_filter($this->addresses, static fn(ServerAddress $address): bool => !\in_array($address->key(), $named, true)))];
+    }
+
+    /** @internal */
+    public function directOf(ConnectionUrl $url): bool
+    {
+        $direct = self::once($url->direct, $this->direct, 'direct') ?? false;
+        if ($direct && \count($this->addressesOf($url)) > 1) {
+            throw new ValueException('A client stays on one address, so direct is given with one alone.');
+        }
+        return $direct;
+    }
+
+    /** @internal */
+    public function groupOf(ConnectionUrl $url): ?Uuid
+    {
+        $group = self::once($url->group?->toString(), $this->group?->toString(), 'group');
+        return $group === null ? null : Uuid::parse($group);
+    }
+
+    /** @internal */
+    public function readsOf(ConnectionUrl $url): Reads
+    {
+        return Reads::of(self::once($url->reads, $this->reads, 'reads') ?? Reads::Writable->value);
+    }
+
+    /** @internal */
+    public function stalenessMsOf(ConnectionUrl $url): ?int
+    {
+        $staleness = self::once($url->staleness === null ? null : Staleness::of($url->staleness), $this->staleness === null ? null : Staleness::of($this->staleness), 'staleness');
+        return $staleness;
+    }
+
+    /**
+     * The options of a pool's watch, which runs no statement: who signs in and how fast, with `$answer` seconds for the
+     * server to answer its Connect.
+     *
+     * @internal
+     */
+    public function forWatch(float $answer): self
+    {
+        return new self(
+            user: $this->user,
+            password: $this->password,
+            tls: $this->tls,
+            connectTimeout: $this->connectTimeout,
+            tlsHandshakeTimeout: $this->tlsHandshakeTimeout,
+            connectAnswerTimeout: $answer,
+            heartbeatInterval: 0.0,
+            waiter: $this->waiter,
+        );
+    }
+
+    /**
+     * What the URL or the options give, or both the same.
+     *
+     * @template T of string|int|bool
+     *
+     * @param ?T $url
+     * @param ?T $option
+     *
+     * @return ?T
+     */
+    private static function once(string|int|bool|null $url, string|int|bool|null $option, string $what): string|int|bool|null
+    {
+        if ($url !== null && $option !== null && $url !== $option) {
+            throw new ValueException(\sprintf('The URL and the options give a different %s: give it once, or the same in both.', $what));
+        }
+        return $option ?? $url;
     }
 
     /** @return array<string, mixed> */

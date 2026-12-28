@@ -68,6 +68,30 @@ final class GroupRulesTest extends TestCase
      * A database made a moment ago may be missing on a server that only reads. A read goes on to the next, each once, and
      * then to the one that takes writes, whatever its `reads`; only that one's refusal is final, as a write's always is.
      */
+    public function testAServerThatCannotPushWhatChangesIsAskedOnceMoreWhileACallWaits(): void
+    {
+        $rules = new GroupRules(new GroupSettings([new ServerAddress('a.test')], watches: false));
+        $rules->start(0);
+        $write = new GroupCall();
+        $rules->choose(0, $write);
+        $machine = new GroupMachine('a', 1);
+        [$machine->epoch, $machine->revision, $machine->writable, $machine->members] = [1, str_repeat("\1", 16), 'nobody', ['a']];
+        $a = $rules->known->servers[0];
+        $rules->reported(1, new Opened($a, $a->address()), $machine->tell());
+        self::assertSame([ServerState::Up, null], [$a->state(), $write->server]);
+        $rules->take();
+        $rules->unheard(10, $a);
+        self::assertSame([Action::Check], array_column($rules->take(), 'action'));
+        $machine->writable = 'a';
+        $machine->number++;
+        $rules->reported(20, new Opened($a, $a->address(), $a->check), $machine->tell());
+        self::assertSame($a, $write->server);
+        $rules->leave(20, $write);
+        $rules->take();
+        $rules->unheard(600, $a);
+        self::assertSame([], $rules->take(), 'nobody waits');
+    }
+
     public function testAReadThatServersThatOnlyReadWouldNotServeGoesOnToTheOneThatTakesWrites(): void
     {
         $rules = new GroupRules(new GroupSettings([new ServerAddress('a.test'), new ServerAddress('b.test'), new ServerAddress('e.test')]));

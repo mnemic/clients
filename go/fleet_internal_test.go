@@ -112,6 +112,32 @@ func clientGoroutines() []string {
 	return left
 }
 
+// countingSockets is cfg with a dialer that counts the sockets that are open.
+func countingSockets(cfg *PoolConfig, open *atomic.Int32) *PoolConfig {
+	own := *cfg
+	own.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		nc, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		open.Add(1)
+		return &countedConn{Conn: nc, open: open}, nil
+	}
+	return &own
+}
+
+type countedConn struct {
+	net.Conn
+	open *atomic.Int32
+	once sync.Once
+}
+
+func (c *countedConn) Close() error {
+	// Counted first, since the client's reader ends, and Close may return, as soon as the socket is closed.
+	c.once.Do(func() { c.open.Add(-1) })
+	return c.Conn.Close()
+}
+
 func TestAClosedPoolLeavesNoGoroutineAndNoConnection(t *testing.T) {
 	for name, work := range map[string]func(ctx context.Context, p *groupPlayer, pool *Pool){
 		"after statements": func(ctx context.Context, p *groupPlayer, pool *Pool) {
@@ -145,6 +171,15 @@ func TestAClosedPoolLeavesNoGoroutineAndNoConnection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, pool := following(t, "{a},{b},{c}/shop", `"a": {`+takesWrites+`, "answers": {"COMMIT": ["(close)"], "SHOW": [], "SUBSCRIBE": ["subscribed"]}},
 				"b": {`+onlyReads+`}, "c": {"silent": true}`, nil)
+			_ = pool.Close()
+			p.asksAtOnce = true
+			var open atomic.Int32
+			cfg := countingSockets(pool.cfg, &open)
+			cfg.SettleTimeout = 30 * time.Second
+			pool, err := NewPoolConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 			soon(t, "the servers", func() bool { return pool.Servers()[0].State == ServerNew || pool.Servers()[0].State == ServerUp })
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -152,8 +187,15 @@ func TestAClosedPoolLeavesNoGoroutineAndNoConnection(t *testing.T) {
 				t.Fatal(err)
 			}
 			work(ctx, p, pool)
+			began := time.Now()
 			if err := pool.Close(); err != nil {
 				t.Error(err)
+			}
+			if took := time.Since(began); took > time.Second {
+				t.Errorf("Close took %v", took)
+			}
+			if n := open.Load(); n != 0 {
+				t.Errorf("%d sockets are open once Close returned", n)
 			}
 			for name, s := range p.servers {
 				if n := s.openAfter(time.Second); n != 0 {
@@ -191,6 +233,23 @@ func TestAContextThatEndsUnderACommitLeavesItsOutcomeInDoubt(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("%v does not say that the context ended", err)
+	}
+}
+
+func TestAContextThatEndsWhileACommitIsSettledLeavesItsOutcomeInDoubt(t *testing.T) {
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"COMMIT": ["(close)"], "SHOW": []}}`, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for !slices.Contains(p.servers["a"].words(), "SHOW") {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+	}()
+	err := pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil })
+	var unknown *TxOutcomeUnknownError
+	if !errors.As(err, &unknown) || unknown.TxID == (UUID{}) || !errors.Is(err, context.Canceled) {
+		t.Errorf("RunTx returned %v", err)
 	}
 }
 
@@ -656,6 +715,20 @@ func TestOneServerWithoutAGroupIsLeftAlone(t *testing.T) {
 	}
 }
 
+func TestNothingIsSentAgainToOneServerWithoutAGroup(t *testing.T) {
+	p, pool := following(t, "{a}/shop", `"a": {"answers": {"ROWS": ["(close)"]}}`, nil)
+	if rows, err := pool.Query(context.Background(), "ROWS", RequestOptions{Reads: ReadsNearest}); err == nil {
+		for rows.Next() {
+		}
+		if rows.Err() == nil {
+			t.Error("a query cut before its first row succeeded")
+		}
+	}
+	if words := p.servers["a"].words(); len(words) != 1 {
+		t.Errorf("the server received %v", words)
+	}
+}
+
 func TestACallIsCarriedOnToAServerTheClientCannotReach(t *testing.T) {
 	// b names a, which the client cannot reach, and takes a session there when it is not asked to be served by b.
 	p, pool := following(t, "{b}/shop", `"a": {"dead": true}, "b": {`+onlyReads+`}`, nil)
@@ -877,5 +950,49 @@ func TestEachSendingIsAnOperation(t *testing.T) {
 	}
 	if want := []string{"WORK NoServer"}; !slices.Equal(seen.all, want) {
 		t.Errorf("the operations are %q, want %q", seen.all, want)
+	}
+}
+
+func TestWhatTheEndOfAWatchSays(t *testing.T) {
+	// A server that says it ends a session is about to stop. A watch that just ends may have met an idle limit on its
+	// way, so its server stays as it was until a check says otherwise.
+	for name, c := range map[string]struct {
+		last []byte
+		want ServerState
+	}{
+		"with SessionEnded":      {kit.SessionEnded("SERVER_STOPPING"), ServerSuspect},
+		"with SessionTerminated": {kit.SessionTerminated(), ServerSuspect},
+		"without a word":         {nil, ServerUp},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)
+			if _, err := pool.Exec(context.Background(), "WORK"); err != nil {
+				t.Fatal(err)
+			}
+			a := p.servers["a"]
+			var watch *scriptedConn
+			soon(t, "the watch", func() bool {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				for c := range a.conns {
+					if c.watch && c.reads {
+						watch = c
+					}
+				}
+				return watch != nil && pool.Servers()[0].RoundTrip > 0
+			})
+			a.mu.Lock()
+			a.quiet = true
+			before := a.signIns
+			a.mu.Unlock()
+			if c.last != nil {
+				watch.write(c.last)
+			}
+			_ = watch.nc.Close()
+			soon(t, "a check", func() bool { return a.signedIn() > before })
+			if got := pool.Servers()[0].State; got != c.want {
+				t.Errorf("the server is %v, want %v", got, c.want)
+			}
+		})
 	}
 }

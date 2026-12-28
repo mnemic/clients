@@ -305,7 +305,7 @@ func (f *fleet) check(d group.Decision) {
 		}()
 		cfg := *f.configAt(d.Server, d.Address)
 		cfg.ConnectAnswerTimeout, cfg.HeartbeatInterval = f.times.signIn, -1
-		request := protocol.ConnectRequest{User: cfg.User, Password: cfg.password(), Features: protocol.FeatureServerGroup | protocol.FeatureServedHere}
+		request := protocol.ConnectRequest{User: cfg.User, Password: cfg.password(), Features: protocol.FeaturesRead}
 		l := &link{f: f, at: group.Link{Server: d.Server, Address: d.Address, Check: d.Check}}
 		c, err := open(ctx, &cfg, request, l, f.times.check)
 		if err != nil {
@@ -337,7 +337,7 @@ func openingCause(err error, through bool) group.Cause {
 		return group.Opening
 	case untrusted(err):
 		return group.Certificate
-	case !errors.As(err, &server) || server.Class == ClassTransient || server.Class == ClassResourcePressure:
+	case endNotice(err) != nil, !errors.As(err, &server) || server.Class == ClassTransient || server.Class == ClassResourcePressure:
 		return group.Opening
 	case server.Code == "AUTHENTICATION_FAILED":
 		return group.Credentials
@@ -492,12 +492,11 @@ func (l *link) failedLocked(now time.Duration, cause group.Cause) {
 }
 
 // ended is told that the connection ended, before any of its requests is. An idle one says nothing about its server,
-// and neither does a watch, since an idle limit may have ended it, unless the server ended it with SessionEnded.
+// and neither does a watch, since an idle limit may have ended it, unless the server ended it with a notice.
 func (l *link) ended(reason error) {
 	l.f.tell(func(now time.Duration) {
-		notice := endNotice(reason)
 		switch {
-		case l.watch && (notice == nil || notice.Code != "SESSION_ENDED"):
+		case l.watch && endNotice(reason) == nil:
 			l.failedLocked(now, group.WatchEnded)
 		case l.watch || l.leased:
 			if l.server != nil && !l.over {

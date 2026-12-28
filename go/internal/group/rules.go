@@ -313,8 +313,12 @@ func (r *Rules) report(on Link, report *protocol.GroupReport) (*Server, bool) {
 		}
 		return nil, false
 	}
-	if p := r.placeAt(on.Address); p != nil && p.server == s {
-		p.belonged, p.foreign = true, false
+	for _, p := range r.places {
+		if p.server == s {
+			// Its server is reached now, whichever of its addresses told of another group before.
+			p.foreign = false
+			p.belonged = p.belonged || p.address.Same(on.Address)
+		}
 	}
 	newer := s.isNewer(report)
 	if newer {
@@ -649,7 +653,6 @@ func (r *Rules) settle() {
 		if r.startAgain() {
 			r.applyList()
 		}
-		r.detach()
 	}
 	r.believe()
 	r.moveCalls()
@@ -691,14 +694,14 @@ func (r *Rules) applyList() {
 		told := Address{entry.Host, int(entry.Port)}
 		s := r.byID(entry.ID)
 		// A given address where nobody named itself is the listed server's at once, unless the one there said so later than
-		// the list, or is of another group while the listed one can be reached elsewhere.
-		if p := r.placeAt(told); p != nil && p.server.ID == "" && p.server.arrived <= r.heldSince && (!p.splits() || s == nil || len(s.given) == 0) {
+		// the list. What it told of another group counts no more when the listed one answers elsewhere.
+		if p := r.placeAt(told); p != nil && p.server.ID == "" && p.server.arrived <= r.heldSince {
 			if s == nil {
 				s = p.server
 				s.ID = entry.ID
 			} else {
 				from := p.server
-				p.server = s
+				p.server, p.foreign = s, p.foreign && s.state != Up
 				s.given = append(s.given, p.address)
 				r.forget(from)
 			}
@@ -737,19 +740,6 @@ func (r *Rules) applyList() {
 		}
 		if s.state == Up {
 			r.decide(Decision{Action: CloseIdle, Server: s})
-		}
-	}
-}
-
-// detach has an address that splits the group asked for itself, while its server can be reached at another: once that
-// one works, nobody would learn that the mistake is mended.
-func (r *Rules) detach() {
-	for _, p := range r.places {
-		if p.splits() && len(p.server.ring()) > 1 {
-			other := r.learn(p.address)
-			r.move(p, other)
-			other.state, other.refusal, other.refusedAt = Refused, anotherGroup, r.now
-			other.failure, other.failedAt, other.due = anotherGroup, r.now, r.now+r.timers.Refused
 		}
 	}
 }

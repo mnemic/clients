@@ -138,6 +138,7 @@ type reportStep struct {
 	Self        optional  `json:"self"`
 	Writable    string    `json:"writable"`
 	Over        string    `json:"over"`
+	OpenedFor   string    `json:"openedFor"`
 }
 
 // optional tells a member that is null from one that is left out.
@@ -406,7 +407,11 @@ func (p *player) step(step *step) map[string]any {
 	case step.Report != nil:
 		p.advance(now)
 		report := p.report(step.Report)
-		r.Report(now, p.link(step.Report.From, step.Report.Over), report)
+		on := p.link(step.Report.From, step.Report.Over)
+		if step.Report.OpenedFor != "" {
+			on.Server = p.named(step.Report.OpenedFor)
+		}
+		r.Report(now, on, report)
 	case step.None != nil:
 		p.advance(now)
 		r.Report(now, p.link(step.None.From, ""), nil)
@@ -566,7 +571,9 @@ func (p *player) each(step *step, member string, of func(*Server) any) map[strin
 	for name := range maps.Keys(wanted) {
 		got[name] = nil
 		for _, s := range p.rules.servers {
-			if s.ID == name || (p.rules.byID(name) == nil && has(s.ring(), address(name))) {
+			// An address names a server until it has an id. An older kit names one by it still, and then tells its state.
+			byAddress := p.rules.byID(name) == nil && has(s.ring(), address(name)) && (s.ID == "" || wanted[name] != nil)
+			if s.ID == name || byAddress {
 				got[name] = of(s)
 			}
 		}

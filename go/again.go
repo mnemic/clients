@@ -637,7 +637,10 @@ func (p *Pool) settled(ctx context.Context, tx UUID, hasID bool, began moment) (
 			var answer transactionAnswer
 			var tried group.Attempt
 			asking = p.f.now()
+			// The question changes nothing, so a pool that closes waits for no answer to it.
+			answering := context.AfterFunc(p.f.ending, func() { _ = l.c.closeWith(ErrPoolClosed) })
 			answer, tried, err = l.c.askOutcome(settling, tx, age, max(0, min(wait, time.Until(ends))), l)
+			answering()
 			l.Release()
 			if err == nil {
 				next, position = group.SettledBy(answer.outcome), answer.position

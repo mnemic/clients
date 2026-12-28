@@ -379,6 +379,8 @@ type scriptedServer struct {
 	// asked are the features each session asked for, and signIns how many Connects there were, those of watches too.
 	asked   []protocol.Features
 	signIns int
+	// quiet leaves every Connect without an answer.
+	quiet bool
 }
 
 func (p *groupPlayer) listen(name string, about *groupServer) *scriptedServer {
@@ -454,9 +456,10 @@ type scriptedConn struct {
 	nc         net.Conn
 	writeMu    sync.Mutex
 	statements chan statementRead
-	// reads is set once the Connect asked for reports, and deaf once the connection answers no Ping; s.mu guards both.
-	reads, deaf bool
-	inside      bool
+	// reads is set once the Connect asked for reports, deaf once the connection answers no Ping, and watch when the
+	// Connect named no database; s.mu guards them.
+	reads, deaf, watch bool
+	inside             bool
 }
 
 func (c *scriptedConn) write(frames ...[]byte) {
@@ -536,7 +539,12 @@ func (c *scriptedConn) connect(body []byte) {
 	}
 	c.s.mu.Lock()
 	c.s.signIns++
+	c.watch = kind == "watch"
+	quiet := c.s.quiet
 	c.s.mu.Unlock()
+	if quiet {
+		return
+	}
 	if refusal := c.s.about.Refuses[kind]; refusal != "" {
 		c.write(c.s.p.frame(refusal, id))
 		return

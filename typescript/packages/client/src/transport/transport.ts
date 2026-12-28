@@ -28,6 +28,11 @@ export interface TlsOptions {
    * certificate over the same key, so the fingerprint stays until the operator rotates to a new key.
    */
   readonly fingerprint?: string;
+  /**
+   * The fingerprints of several servers, up to 64, for a client given several addresses: a server's certificate must have one of them,
+   * or the one of `fingerprint`. A URL gives them separated by commas.
+   */
+  readonly fingerprints?: readonly string[];
   /** Certificate authorities to trust instead of the operating system's, as PEM text or DER bytes; never beside a fingerprint. */
   readonly ca?: string | Uint8Array | readonly (string | Uint8Array)[];
   /** The certificate the client presents when the server asks for one (mutual TLS). */
@@ -42,7 +47,7 @@ export interface TransportTarget {
   readonly port: number;
   /**
    * TLS settings for `tcps://`, or `null` for plain TCP. Their `fingerprint` is the one the URL or the options gave, as its 64
-   * digits in upper case.
+   * digits in upper case; `fingerprints` stands beside it only when the server may have one of several, and then holds them all.
    */
   readonly tls: TlsOptions | null;
   /** The most milliseconds opening the TCP connection may take, resolving the host's name and trying each address included. */

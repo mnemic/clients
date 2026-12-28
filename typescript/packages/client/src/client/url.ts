@@ -247,7 +247,7 @@ function addressOf(text: string): ServerAddress {
     }
     host = text.slice(1, close);
     if (!isIPv6(host)) {
-      refuse('ipv6', `[${host}] is no IPv6 address without a zone.`);
+      refuse('ipv6', 'its bracketed host is no IPv6 address without a zone.');
     }
     const after = text.slice(close + 1);
     if (after !== '' && !after.startsWith(':')) {
@@ -259,7 +259,7 @@ function addressOf(text: string): ServerAddress {
     host = colon < 0 ? text : text.slice(0, colon);
     portText = colon < 0 ? null : text.slice(colon + 1);
     if (/[[\]%]/u.test(host)) {
-      refuse('host', `the host '${host}' holds a character a host does not; an IPv6 address goes in brackets.`);
+      refuse('host', 'its host holds a character a host does not; an IPv6 address goes in brackets.');
     }
   }
   if (host === '') {
@@ -269,7 +269,8 @@ function addressOf(text: string): ServerAddress {
     return { host, port: DEFAULT_PORT };
   }
   if (!/^[0-9]{1,5}$/u.test(portText) || Number(portText) < 1 || Number(portText) > 65_535) {
-    refuse('port', `the port '${portText}' is not 1 to 5 ASCII digits naming 1 to 65535.`);
+    // A / or ? the password holds unencoded ends the authority there, and what stands in the port's place is the password's beginning.
+    refuse('port', 'its port is not 1 to 5 ASCII digits naming 1 to 65535; percent-encode a / or ? in the user information.');
   }
   return { host, port: Number(portText) };
 }

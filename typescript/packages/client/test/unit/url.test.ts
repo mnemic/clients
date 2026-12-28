@@ -163,3 +163,18 @@ describe('the fingerprint of a tcps:// URL', () => {
     expect(() => parseConnectionUrl(url)).toThrow(expect.objectContaining({ rule }) as Error);
   });
 });
+
+describe('a refused URL', () => {
+  it.each([
+    ['a / in the password', 'tcp://app:hunter2/tail@db1,db2/shop'],
+    ['a ? in the password', 'tcp://app:hunter2?tail@db1/shop'],
+    ['a # in the password', 'tcp://app:hunter2#tail@db1/shop'],
+    ['an @ in the password', 'tcp://app:hunter2@tail@db1/shop'],
+    ['a % in the password', 'tcp://app:hunter2%tail@db1/shop'],
+    ['a [ in the password', 'tcp://hunter2[/tail@db1/shop'],
+    ['a password in brackets', 'tcp://[hunter2]/tail@db1/shop'],
+  ])('says nothing of it, since it may be a password not encoded: %s', (_, url) => {
+    expect(() => parseConnectionUrl(url)).toThrow(MnemicUrlError);
+    expect(() => parseConnectionUrl(url)).not.toThrow(/hunter2|tail/u);
+  });
+});

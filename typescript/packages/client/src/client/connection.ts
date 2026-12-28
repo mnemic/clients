@@ -6,7 +6,7 @@ import type { ServerReport } from '../protocol/server-group.ts';
 import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
 import { foldCase } from '../protocol/fold.ts';
-import { normalizeFingerprint } from '../transport/fingerprint.ts';
+import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, Transport, TransportFactory } from '../transport/transport.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf } from './abort.ts';
@@ -29,7 +29,7 @@ import {
   type TransactionOptions,
 } from './transaction.ts';
 import { resolveTelemetry, type Operation, type Telemetry, type TelemetryOptions } from './telemetry.ts';
-import { parseConnectionUrl, type ConnectionUrl } from './url.ts';
+import { MAX_ADDRESSES, parseConnectionUrl, type ConnectionUrl } from './url.ts';
 
 /** How `connect` opens a connection. */
 export interface ConnectOptions {
@@ -298,28 +298,38 @@ function joinParameters(target: ConnectionUrl, own: readonly SessionParameter[])
 }
 
 /**
- * The TLS options a `tcps://` connection opens with: the application's, with the one fingerprint the URL and the options give as
- * its 64 digits in upper case (conventions.md#certificate-fingerprints). A fingerprint in both must name the same bytes, and a
- * fingerprint stands beside no `ca`, since each would decide alone which certificate to trust; either is refused before a socket
- * opens.
+ * The TLS options a `tcps://` connection opens with: the application's, with the fingerprints the URL and the options give as their 64
+ * digits in upper case (conventions.md#certificate-fingerprints): one, or several beside several addresses. Fingerprints in both must
+ * name the same keys, and a fingerprint stands beside no `ca`, since each would decide alone which certificate to trust; either is
+ * refused before a socket opens.
  */
 function trustOf(target: ConnectionUrl, tls: TlsOptions): TlsOptions {
-  const own = tls.fingerprint === undefined ? null : normalizeFingerprint(tls.fingerprint);
-  if (own !== null && target.fingerprint !== null && own !== target.fingerprint) {
+  const own = trustedFingerprints(tls);
+  const { fingerprints: named } = target;
+  if (own.length > 0 && named.length > 0 && !sameMembers(own, named)) {
     throw new TypeError(
       "The connection URL's fingerprint and tls.fingerprint name different keys; give the fingerprint once, or the same one in both.",
     );
   }
-  const fingerprint = target.fingerprint ?? own;
-  if (fingerprint === null) {
+  const trusted = named.length > 0 ? named : own;
+  const [fingerprint] = trusted;
+  if (fingerprint === undefined) {
     return tls;
+  }
+  if (trusted.length > (target.addresses.length > 1 ? MAX_ADDRESSES : 1)) {
+    throw new TypeError(`More than one fingerprint stands beside a single address, or more than ${MAX_ADDRESSES} beside several.`);
   }
   if (tls.ca !== undefined) {
     throw new TypeError(
       'A certificate fingerprint, from the connection URL or tls.fingerprint, cannot stand beside tls.ca: each decides alone which certificate to trust, so give one of them.',
     );
   }
-  return { ...tls, fingerprint };
+  return { ...tls, fingerprint, ...(trusted.length > 1 ? { fingerprints: trusted } : {}) };
+}
+
+/** Whether two lists, each without a member twice, name the same, in whatever order. */
+function sameMembers(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((member) => b.includes(member));
 }
 
 /** Opens one connection with resolved settings, settling once the server accepted the `Connect`. */

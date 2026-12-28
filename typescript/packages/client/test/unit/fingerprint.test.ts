@@ -5,7 +5,8 @@
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 import { connect, createClient, normalizeFingerprint, type TransportTarget } from '../../src/index.ts';
-import { subjectPublicKeyInfoOf } from '../../src/transport/fingerprint.ts';
+import { fingerprintBytes, subjectPublicKeyInfoOf } from '../../src/transport/fingerprint.ts';
+import { checkFingerprint } from '../../src/transport/node.ts';
 import { FakeServer } from '../support/fake-server.ts';
 import { readKit } from '../support/kit.ts';
 
@@ -166,6 +167,21 @@ function recording(): { open: (target: TransportTarget) => Promise<FakeServer>; 
   };
 }
 
+describe('the certificate a server presents', () => {
+  const kit = readKit('fingerprints.json') as { certificates: { name: string; fingerprint: string }[] };
+  const presented = certificate('ecdsa-p256');
+  const own = fingerprintBytes(kit.certificates.find(({ name }) => name === 'ecdsa-p256')!.fingerprint);
+  const other = fingerprintBytes(OTHER);
+
+  it('is trusted by any one of the fingerprints given, and by no other', () => {
+    expect(checkFingerprint(presented, [own])?.reason ?? 'trusted').not.toBe('certificate-fingerprint-mismatch');
+    expect(checkFingerprint(presented, [other, own])?.reason ?? 'trusted').not.toBe('certificate-fingerprint-mismatch');
+    expect(checkFingerprint(presented, [other])).toMatchObject({ reason: 'certificate-fingerprint-mismatch' });
+    expect(checkFingerprint(presented, [other, other])?.message).toMatch(/not one of those the client was given/u);
+    expect(checkFingerprint(undefined, [own])).toMatchObject({ reason: 'certificate-fingerprint-mismatch' });
+  });
+});
+
 describe("a URL's fingerprint and the options'", () => {
   it.each([
     ['in the URL alone', `tcps://sa:x@fake/kit?fingerprint=${pairs(FINGERPRINT).join(':')}`, {}],
@@ -196,6 +212,7 @@ describe("a URL's fingerprint and the options'", () => {
     ['in the options, malformed', 'tcps://sa:x@fake/kit', { fingerprint: pairs(FINGERPRINT).join(' ') }, /fingerprint/u],
     ['in the options, of a type no fingerprint has', 'tcps://sa:x@fake/kit', { fingerprint: 7 as unknown as string }, /fingerprint/u],
     ['in the options of a tcp:// URL', 'tcp://sa:x@fake/kit', { fingerprint: FINGERPRINT }, /tcp:\/\//u],
+    ['of two servers beside one address', 'tcps://sa:x@fake/kit', { fingerprints: [FINGERPRINT, OTHER] }, /single address/u],
   ])('refuse fingerprints %s before a socket opens', async (_, url, tls, message) => {
     const transport = vi.fn<(target: TransportTarget) => Promise<FakeServer>>();
     await expect(connect(url, { transport, tls })).rejects.toThrow(TypeError);

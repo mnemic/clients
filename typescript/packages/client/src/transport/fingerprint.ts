@@ -31,6 +31,12 @@ export function normalizeFingerprint(fingerprint: string): string {
   return canonical;
 }
 
+/** The fingerprints TLS options trust a server by, each once as its 64 digits in upper case; none when an authority decides. */
+export function trustedFingerprints(tls: { readonly fingerprint?: string; readonly fingerprints?: readonly string[] }): readonly string[] {
+  const given = [...(tls.fingerprint === undefined ? [] : [tls.fingerprint]), ...(tls.fingerprints ?? [])];
+  return [...new Set(given.map(normalizeFingerprint))];
+}
+
 /** The 32 bytes the canonical text of a fingerprint names. */
 export function fingerprintBytes(canonical: string): Uint8Array {
   const bytes = new Uint8Array(32);

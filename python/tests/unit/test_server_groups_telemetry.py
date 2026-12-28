@@ -8,6 +8,7 @@ import contextlib
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -198,20 +199,22 @@ def test_a_call_nobody_knows_the_outcome_of_is_counted_once(kind: str, what: str
 def test_each_attempt_is_one_operation_and_the_failure_they_end_in_none(
     kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # With the kit's times a busy machine is a silent server, and the call would end while it opens a new connection.
-    monkeypatch.setattr(group_servers, "TIMERS", group_servers.Timers())
+    # The second pause outlasts the call by far. Were it over just before, the call would end while it gets the next
+    # connection, which is a failure of its own.
+    pauses = replace(group_servers.Timers(), pause_first_ms=1000, pause_most_ms=60_000)
+    monkeypatch.setattr(group_servers, "TIMERS", pauses)
     with (
         _servers({"WORK": ["Transient/BUSY, nothing in doubt"]}) as group,
-        pool_of(kind, url=_url(group), select_timeout=2) as pool,
+        pool_of(kind, url=_url(group), select_timeout=2.5) as pool,
     ):
+        getattr(pool, "_target", pool)._servers.fleet.rules._random = lambda: 1.0
         pool.execute("ROWS")
         SPANS.clear()
         with pytest.raises(mnemic.TransientError):
             pool.execute("WORK")
-        sent = [each.word for each in group.received("a")].count("WORK")
-        assert sent > 1
+        assert [each.word for each in group.received("a")] == ["ROWS", "WORK", "WORK"]
         spans = [span for span in SPANS.get_finished_spans() if span.name == "WORK shop"]
-        assert [(span.attributes or {})["error.type"] for span in spans] == ["Transient/BUSY"] * sent
+        assert [(span.attributes or {})["error.type"] for span in spans] == ["Transient/BUSY"] * 2
 
 
 @both

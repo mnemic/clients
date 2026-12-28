@@ -159,6 +159,11 @@ fn a_pools_metrics_carry_its_name_and_its_connections_attributes() {
     record.lease_waited(Duration::from_millis(1));
     record.lease_used(Duration::from_millis(9));
     record.lease_timed_out();
+    record.server_waited(Duration::from_millis(2), true, true);
+    record.server_waited(Duration::from_secs(15), false, false);
+    record.server_moved();
+    record.writable_changed();
+    record.outcome_unknown();
     p.meter.force_flush().unwrap();
 
     let mut found = BTreeMap::new();
@@ -195,6 +200,10 @@ fn a_pools_metrics_carry_its_name_and_its_connections_attributes() {
             ("db.client.connection.timeouts", "{timeout}"),
             ("db.client.connection.use_time", "s"),
             ("db.client.connection.wait_time", "s"),
+            ("mnemic.client.server.moves", "{move}"),
+            ("mnemic.client.server.wait_time", "s"),
+            ("mnemic.client.server.writable_changes", "{change}"),
+            ("mnemic.client.unknown_outcomes", "{call}"),
         ])
     );
     let by_state: BTreeMap<String, String> = found["db.client.connection.count"]
@@ -206,6 +215,19 @@ fn a_pools_metrics_carry_its_name_and_its_connections_attributes() {
     assert_eq!(found["db.client.connection.limit"].1[0].1, "16");
     assert_eq!(found["db.client.connection.pending_requests"].1[0].1, "4");
     assert_eq!(found["db.client.connection.timeouts"].1[0].1, "1");
+    // These name no server and no database.
+    let named = |more: &[(&str, &str)]| -> BTreeMap<String, String> {
+        let all = [("db.system.name", "mnemic")];
+        all.iter().chain(more).map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    };
+    for name in ["server.moves", "server.writable_changes", "unknown_outcomes"] {
+        assert_eq!(found[&format!("mnemic.client.{name}")].1, [(named(&[]), "1".to_owned())], "{name}");
+    }
+    let waits: Vec<_> = found["mnemic.client.server.wait_time"].1.iter().map(|(attributes, _)| attributes).collect();
+    assert_eq!(waits.len(), 2);
+    assert!(waits.contains(&&named(&[("mnemic.client.access", "read")])), "{waits:?}");
+    let none = named(&[("mnemic.client.access", "write"), ("error.type", "NoServer")]);
+    assert!(waits.contains(&&none), "{waits:?}");
     let shared = &found["db.client.connection.create_time"].1[0].0;
     for (key, value) in [
         ("db.client.connection.pool.name", "shop"),

@@ -87,6 +87,21 @@ final class ServerGroupTakeoverTest extends TestCase
         });
     }
 
+    /** The list that tells who took over may be the first without the server before, whose leased connections still await answers. */
+    public function testAServerThatAnotherTookOverFromIsGivenUpSoonThoughTheGroupNamesItNoMore(): void
+    {
+        $leaves = [['change' => ['b' => ['epoch' => 8, 'flags' => ['writes', 'reads', 'outcomes'], 'servers' => ['b'], 'revision' => 2]]], '(silent)'];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => $leaves]], 'b' => ['tells' => self::READS]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter, timers: ScriptedGroup::timers(others: ['heartbeatMs' => 10_000, 'pongMs' => 5_000])));
+            $began = $waiter->now();
+            self::assertInstanceOf(TransactionOutcomeUnknownException::class, self::failure(static fn() => $pool->execute('WORK')));
+            self::assertLessThan(3.0, $waiter->now() - $began);
+            self::assertSame([], $group->servers['b']->received);
+            $group->servers['a']->frozen = false;
+            $pool->close();
+        });
+    }
+
     /** The time to ask ends the question, whatever the last answer was and also while one is on its way. */
     #[DataProvider('waiters')]
     public function testAQuestionWhoseTimeIsOverEndsAsUnknown(bool $loop): void

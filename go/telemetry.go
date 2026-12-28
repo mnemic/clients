@@ -88,6 +88,16 @@ type PoolTelemetry interface {
 	Used(time.Duration)
 	// TimedOut records an acquire that found no connection within its timeout.
 	TimedOut()
+	// ServerWaited records how long a call waited until a server fitted it, without opening the connection, for a
+	// declared read or for anything else. found is false for one that failed with a *NoServerError.
+	ServerWaited(d time.Duration, read, found bool)
+	// ServerMoved records a call that went on at another server than its attempt before.
+	ServerMoved()
+	// WritableServerChanged records that another server took over the writes.
+	WritableServerChanged()
+	// OutcomeUnknown records a call that failed with an unknown outcome, a *TxOutcomeUnknownError. A lost COMMIT the pool
+	// settled is none.
+	OutcomeUnknown()
 	// Close stops reporting the pool.
 	Close()
 }

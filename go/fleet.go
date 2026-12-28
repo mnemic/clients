@@ -58,6 +58,8 @@ type fleet struct {
 	retired []*serverPool
 	// failures are what the servers known last failed with.
 	failures map[*group.Server]error
+	// writable is the last server that took writes, for what is measured.
+	writable *group.Server
 
 	// ending ends the checks and Pings under way, and running is every goroutine the fleet started, the closing of
 	// connections included.
@@ -203,9 +205,37 @@ func (f *fleet) carryOut(d group.Decision) {
 			call.give(d)
 		}
 	case group.Changed:
+		f.noteWritable()
 		if f.changed != nil {
 			f.changed()
 		}
+	}
+}
+
+// noteWritable measures that another server than the last one took over the writes.
+func (f *fleet) noteWritable() {
+	f.mu.Lock()
+	before, now := f.writable, f.rules.Writable()
+	if now != nil {
+		f.writable = now
+	}
+	f.mu.Unlock()
+	if f.telemetry != nil && before != nil && now != nil && before != now {
+		f.telemetry.WritableServerChanged()
+	}
+}
+
+// measureOutcome measures a call of the application that ended with err when nobody knows whether its work took effect.
+func (f *fleet) measureOutcome(err error) {
+	if f.telemetry != nil && errors.As(err, new(*TxOutcomeUnknownError)) {
+		f.telemetry.OutcomeUnknown()
+	}
+}
+
+// moved measures a call whose attempt before was at the server before, or nil, and that goes on with l.
+func (f *fleet) moved(before *group.Server, l *Lease) {
+	if f.telemetry != nil && before != nil && before != l.p.server {
+		f.telemetry.ServerMoved()
 	}
 }
 

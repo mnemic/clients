@@ -238,8 +238,13 @@ func (f *fleet) lease(ctx context.Context, c *call) (*Lease, error) {
 			return nil, c.full.exhausted(started)
 		}
 		c.full = nil
+		waited, read := time.Since(started), c.Reads != group.Writable
 		if given.End != group.None {
-			return nil, f.refusal(given, c, time.Since(started))
+			err := f.refusal(given, c, waited)
+			if f.telemetry != nil && errors.As(err, new(*NoServerError)) {
+				f.telemetry.ServerWaited(waited, read, false)
+			}
+			return nil, err
 		}
 		if given.Server == nil {
 			continue
@@ -250,6 +255,7 @@ func (f *fleet) lease(ctx context.Context, c *call) (*Lease, error) {
 		}
 		if l != nil {
 			if f.telemetry != nil {
+				f.telemetry.ServerWaited(waited, read, true)
 				f.telemetry.Waited(time.Since(started))
 			}
 			return l, nil
@@ -441,10 +447,13 @@ func (p *Pool) statement(ctx context.Context, mql string, args []any, query bool
 
 // run runs attempts until one succeeds or its failure may not be cured by another. An attempt gives its lease back
 // unless it succeeded, and says how it ended.
-func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group.Attempt, error)) error {
+func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group.Attempt, error)) (failure error) {
 	f := w.p.f
+	defer func() { f.measureOutcome(failure) }()
 	c := f.newCall(w.asks)
 	written := false
+	// server is the one of the attempt before, or nil.
+	var server *group.Server
 	// last is what ended the attempt before, and refusal the refusal of a server that only reads, which stands when none
 	// takes writes.
 	var last, refusal error
@@ -463,7 +472,9 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 			w.p.cfg.failedOperation(ctx, w.op(&w.p.cfg.Config), err)
 			return err
 		}
-		server, follows := l.p.server, l.follows
+		f.moved(server, l)
+		server = l.p.server
+		follows := l.follows
 		tried, err := attempt(l, &c.Call)
 		if err == nil {
 			return nil
@@ -663,6 +674,7 @@ func (p *Pool) learn(ctx context.Context, tx UUID, put inquiry, settles bool) (i
 	defer cancel()
 	ends, _ := settling.Deadline()
 	limits := p.f.times.Limits()
+	var server *group.Server
 	for number := 1; ; number++ {
 		is.next = group.Ask
 		l, err := p.f.lease(settling, p.f.newCall(asked{reads: ReadsWritable}))
@@ -672,6 +684,10 @@ func (p *Pool) learn(ctx context.Context, tx UUID, put inquiry, settles bool) (i
 			}
 		} else {
 			follows := l.follows
+			if !settles {
+				p.f.moved(server, l)
+			}
+			server = l.p.server
 			age, wait, ask := put(l, time.Until(ends))
 			if !ask {
 				l.Release()

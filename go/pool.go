@@ -312,6 +312,12 @@ func (p *Pool) Query(ctx context.Context, mql string, args ...any) (*Rows, error
 		}
 		// Released from its own goroutine: the answer settles on the connection's reader, which a reset must not wait on.
 		r.whenFinished(func() { go l.Release() })
+		r.whenFinished(func() {
+			r.mu.Lock()
+			_, err := r.outcome()
+			r.mu.Unlock()
+			p.f.measureOutcome(err)
+		})
 		return group.Attempt{}, nil
 	})
 	return rows, err

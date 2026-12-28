@@ -488,6 +488,11 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 				return errors.New("the function's own")
 			}))
 		}, false},
+		"a function cancelled at its COMMIT": {silent, func(pool *Pool) error {
+			ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			return fails(nil, pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil }))
+		}, false},
 		"a write behind the function's own COMMIT": {`, "COMMIT": ["position 7, current", "done, no transaction"]`, func(pool *Pool) error {
 			return pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error {
 				_, err := tx.Exec(ctx, "COMMIT")

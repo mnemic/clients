@@ -5,6 +5,8 @@ package mnemic
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -326,13 +328,160 @@ func TestAWatchAnswersInTheShortTimeOnceAnotherServerTookOver(t *testing.T) {
 		return slices.ContainsFunc(pool.Servers(), func(s Server) bool { return s.Address == address && s.State == ServerUp })
 	}
 	a, b := p.servers["a"], p.servers["b"]
+	// Each watch has sent its first Ping and has its Pong, so that no Ping is on its way when b takes over.
 	soon(t, "the watch of both", func() bool {
+		if slices.ContainsFunc(pool.Servers(), func(s Server) bool { return s.RoundTrip == 0 }) {
+			return false
+		}
 		pool.f.mu.Lock()
 		defer pool.f.mu.Unlock()
-		return len(pool.f.watches) == 2 && len(pool.f.rules.Servers()) == 2
+		for _, watch := range pool.f.watches {
+			if watch.link.pinged {
+				return false
+			}
+		}
+		return len(pool.f.watches) == 2
 	})
 	soon(t, "both servers", func() bool { return up(a.address) && up(b.address) })
 	a.silent.Store(true)
 	p.change(map[string]*groupTells{"b": {Epoch: 8, Flags: []string{"writes", "reads"}}})
 	soon(t, "the end of the silent server", func() bool { return !up(a.address) })
+}
+
+// serverMeasures keeps what a pool measures of its servers.
+type serverMeasures struct {
+	spans
+	mu     sync.Mutex
+	waits  []string
+	counts map[string]int
+}
+
+func (m *serverMeasures) Pool(PoolInfo, func() PoolStats) PoolTelemetry { return m }
+
+func (m *serverMeasures) count(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts == nil {
+		m.counts = map[string]int{}
+	}
+	m.counts[name]++
+}
+
+func (m *serverMeasures) taken() (waits []string, counts map[string]int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	waits, counts = m.waits, m.counts
+	m.waits, m.counts = nil, nil
+	return waits, counts
+}
+
+func (m *serverMeasures) Created(time.Duration) {}
+func (m *serverMeasures) Waited(time.Duration)  {}
+func (m *serverMeasures) Used(time.Duration)    {}
+func (m *serverMeasures) TimedOut()             {}
+func (m *serverMeasures) Close()                {}
+
+func (m *serverMeasures) ServerWaited(d time.Duration, read, found bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.waits = append(m.waits, fmt.Sprintf("read %t, found %t", read, found))
+	if !found && d < 150*time.Millisecond {
+		m.waits = append(m.waits, "too short")
+	}
+}
+
+func (m *serverMeasures) ServerMoved()           { m.count("moves") }
+func (m *serverMeasures) WritableServerChanged() { m.count("changes") }
+func (m *serverMeasures) OutcomeUnknown()        { m.count("unknown") }
+
+// What a pool measures of its servers: how long each call waited for one, when it went on at another, when another took
+// over the writes, and each call that ended with an unknown outcome, once.
+func TestWhatAPoolMeasuresOfItsServers(t *testing.T) {
+	ctx := t.Context()
+	seen := &serverMeasures{}
+	const reads = `"READ": ["schema", "row", "end of rows"]`
+	servers := `"a": {"tells": {"epoch": 7, "flags": ["writes", "reads", "outcomes"]}, "answers": {` + reads + `, "WORK": [{"change": {"b": {"epoch": 8, "flags": ["writes", "reads", "outcomes"]}}}, {"push": {"epoch": 8, "flags": ["reads"], "writable": "b"}}, "Transient/BUSY, nothing in doubt"]}},
+		"b": {"tells": {"epoch": 7, "flags": ["reads", "outcomes"], "writable": "a"}, "answers": {"LOST": ["(close)"], "ROWS": ["schema", "row", "(close)"], "COMMIT": [["(close)"], ["(close)"], ["done, no transaction"]],
+			"SHOW": [["schema of an outcome", "committed", "end of rows"], ["schema of an outcome", "unknown", "end of rows"]], ` + reads + `}}`
+	_, pool := following(t, "{a},{b}/shop", servers, func(cfg *PoolConfig) { cfg.Telemetry = seen })
+	lease, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	soon(t, "both servers", func() bool {
+		return len(pool.Servers()) == 2 && !slices.ContainsFunc(pool.Servers(), func(s Server) bool { return s.State != ServerUp })
+	})
+	seen.taken()
+	expect := func(what string, waits []string, counts map[string]int) {
+		t.Helper()
+		// Another goroutine may tell of the change of servers.
+		soon(t, fmt.Sprintf("%q and %v for %s", waits, counts, what), func() bool {
+			seen.mu.Lock()
+			defer seen.mu.Unlock()
+			return slices.Equal(seen.waits, waits) && maps.Equal(seen.counts, counts)
+		})
+		seen.taken()
+	}
+	const write, read = "read false, found true", "read true, found true"
+	if _, err := pool.Exec(ctx, "WORK"); err != nil {
+		t.Fatal(err)
+	}
+	expect("a write that another server took over", []string{write, write}, map[string]int{"moves": 1, "changes": 1})
+	if _, err := pool.Exec(ctx, "LOST"); !errors.As(err, new(*TxOutcomeUnknownError)) {
+		t.Fatal(err)
+	}
+	expect("a write whose answer was lost", []string{write}, map[string]int{"unknown": 1})
+	rows, err := pool.Query(ctx, "ROWS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	if !errors.As(rows.Err(), new(*TxOutcomeUnknownError)) {
+		t.Fatal(rows.Err())
+	}
+	soon(t, "the end of the rows", func() bool { return pool.Stats().Leased == 0 })
+	expect("rows that broke off", []string{write}, map[string]int{"unknown": 1})
+	if rows, err = pool.Query(ctx, "READ", RequestOptions{Reads: ReadsNearest}); err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+	expect("a declared read", []string{read}, nil)
+	nothing := func(*Tx) error { return nil }
+	if err := pool.RunTx(ctx, TxOptions{}, nothing); err != nil {
+		t.Fatal(err)
+	}
+	if waits, counts := seen.taken(); len(waits) < 2 || len(counts) != 0 {
+		t.Errorf("a lost COMMIT that was settled was measured as %q and %v", waits, counts)
+	}
+	if err := pool.RunTx(ctx, TxOptions{}, nothing); !errors.As(err, new(*TxOutcomeUnknownError)) {
+		t.Fatal(err)
+	}
+	if _, counts := seen.taken(); !maps.Equal(counts, map[string]int{"unknown": 1}) {
+		t.Errorf("a lost COMMIT that nobody knew was measured as %v", counts)
+	}
+}
+
+// A call that finds no server is measured with its whole wait, and an unknown outcome of one server alone too.
+func TestWhatAPoolMeasuresWithoutAServerAndWithOne(t *testing.T) {
+	seen := &serverMeasures{}
+	_, none := following(t, "{a}/shop", `"a": {"tells": {"epoch": 7, "flags": []}}`, func(cfg *PoolConfig) { cfg.Telemetry, cfg.SelectTimeout = seen, 200*time.Millisecond })
+	if _, err := none.Exec(t.Context(), "WORK"); outcomeOf(err) != NoWritableServer {
+		t.Fatal(err)
+	}
+	if _, err := none.Query(t.Context(), "WORK", RequestOptions{Reads: ReadsNearest}); outcomeOf(err) != NoReadableServer {
+		t.Fatal(err)
+	}
+	waits, counts := seen.taken()
+	if want := []string{"read false, found false", "read true, found false"}; !slices.Equal(waits, want) || len(counts) != 0 {
+		t.Errorf("calls without a server were measured as %q and %v, want %q", waits, counts, want)
+	}
+	_, one := following(t, "{a}/shop?direct=true", `"a": {`+takesWrites+`, "answers": {"COMMIT": ["(close)"]}}`, func(cfg *PoolConfig) { cfg.Telemetry, cfg.ReportUnknownCommitOutcomes = seen, true })
+	if err := one.RunTx(t.Context(), TxOptions{}, func(*Tx) error { return nil }); !errors.As(err, new(*TxOutcomeUnknownError)) {
+		t.Fatal(err)
+	}
+	if waits, counts := seen.taken(); !slices.Equal(waits, []string{"read false, found true"}) || !maps.Equal(counts, map[string]int{"unknown": 1}) {
+		t.Errorf("a lost COMMIT at one server was measured as %q and %v", waits, counts)
+	}
 }

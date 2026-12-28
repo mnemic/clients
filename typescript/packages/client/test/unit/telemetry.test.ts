@@ -10,6 +10,7 @@ import {
   createClient,
   mql,
   MnemicNoServerError,
+  MnemicTransactionOutcomeUnknownError,
   MnemicPoolExhaustedError,
   type Client,
   type Connection,
@@ -797,6 +798,58 @@ describe('a client of several servers', () => {
     expect(refused).toBeGreaterThan(1);
     expect(spans.getFinishedSpans()).toHaveLength(refused);
     await client.close();
+  });
+});
+
+describe('the metrics of the servers', () => {
+  it('count the choices, the moves, the takeovers and the outcomes nobody knows, and name no server', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = createClient('tcp://sa:secret@a.test,b.test/kit', {
+      heartbeatInterval: 0,
+      selectTimeoutMs: 500,
+      telemetry: { api },
+      transport: network.transport,
+    });
+    const system = { 'db.system.name': 'mnemic' };
+    // The values of the tests before this one stay in the reader.
+    const now = async (): Promise<Record<string, number>> => {
+      const values: Record<string, number> = {};
+      for (const name of ['server.wait_time', 'server.moves', 'server.writable_changes', 'unknown_outcomes']) {
+        for (const { attributes, value } of await metric(`mnemic.client.${name}`)) {
+          const { 'mnemic.client.access': access, 'error.type': type, ...rest } = attributes;
+          expect(rest).toEqual(system);
+          values[[name, access, type].filter((part) => part !== undefined).join(' ')] =
+            typeof value === 'number' ? value : (value as Histogram).count;
+        }
+      }
+      return values;
+    };
+    const before = await now();
+    let first = true;
+    network.script = (text) => {
+      if (text === 'INSERT' && first) {
+        first = false;
+        network.takeOver('b');
+        return { kind: 'error', errorClass: 'Transient', code: 'SHUTTING_DOWN', outcome: 0 };
+      }
+      return text === 'UPDATE' ? { kind: 'close' } : undefined;
+    };
+    await client.execute('INSERT');
+    await client.query('FROM [Kit].[Ids]', undefined, { reads: 'nearest' }).all();
+    await expect(client.execute('UPDATE')).rejects.toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    network.machine('a').die();
+    network.machine('b').die();
+    await expect(client.execute('DELETE')).rejects.toBeInstanceOf(MnemicNoServerError);
+    await client.close();
+    const grew = Object.entries(await now()).map(([name, value]) => [name, value - (before[name] ?? 0)]);
+    expect(Object.fromEntries(grew)).toMatchObject({
+      'server.wait_time write': 3,
+      'server.wait_time read': 1,
+      'server.wait_time write NoServer': 1,
+      'server.moves': 1,
+      'server.writable_changes': 1,
+      unknown_outcomes: 1,
+    });
   });
 });
 

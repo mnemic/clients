@@ -155,6 +155,7 @@ export class Telemetry {
   readonly #meter: OtelMeter;
   readonly #duration: { record(value: number, attributes?: Attributes): void };
   readonly poolName: string | undefined;
+  #servers: ServersTelemetry | null = null;
 
   constructor(api: OpenTelemetryApi, options: TelemetryOptions) {
     this.#api = api;
@@ -167,6 +168,46 @@ export class Telemetry {
       unit: 's',
       advice: { explicitBucketBoundaries: DURATION_BUCKETS },
     });
+  }
+
+  /** What a client measures of its servers. It names none of them, since they come and go and each address would be a series of its own. */
+  get servers(): ServersTelemetry {
+    if (this.#servers === null) {
+      const system = { 'db.system.name': 'mnemic' };
+      const waitTime = this.#meter.createHistogram('mnemic.client.server.wait_time', {
+        description: 'The time a call waited until a server fitted it.',
+        unit: 's',
+        advice: { explicitBucketBoundaries: DURATION_BUCKETS },
+      });
+      const moves = this.#meter.createCounter('mnemic.client.server.moves', {
+        description: 'The number of times a call went on at another server than its attempt before.',
+        unit: '{move}',
+      });
+      const changes = this.#meter.createCounter('mnemic.client.server.writable_changes', {
+        description: 'The number of times a pool saw another server take over the writes.',
+        unit: '{change}',
+      });
+      const unknown = this.#meter.createCounter('mnemic.client.unknown_outcomes', {
+        description: 'The number of calls that failed without anybody knowing whether their work took effect.',
+        unit: '{call}',
+      });
+      this.#servers = {
+        chose: (milliseconds, reads, found) => {
+          const access = { ...system, 'mnemic.client.access': reads ? 'read' : 'write' };
+          waitTime.record(milliseconds / 1000, found ? access : { ...access, 'error.type': 'NoServer' });
+        },
+        moved: () => {
+          moves.add(1, system);
+        },
+        changedWritable: () => {
+          changes.add(1, system);
+        },
+        outcomeUnknown: () => {
+          unknown.add(1, system);
+        },
+      };
+    }
+    return this.#servers;
   }
 
   /** Starts the span and the clock of one statement, as a child of the active context. */
@@ -320,6 +361,18 @@ export class Telemetry {
       },
     };
   }
+}
+
+/** What a client reports of the servers of its group. */
+export interface ServersTelemetry {
+  /** A call waited until a server fitted it, without the opening of a connection, or found none in its time. */
+  chose(milliseconds: number, reads: boolean, found: boolean): void;
+  /** A call went on at another server than its attempt before. */
+  moved(): void;
+  /** Another server took over the writes. */
+  changedWritable(): void;
+  /** A call failed, and nobody knows whether its work took effect. */
+  outcomeUnknown(): void;
 }
 
 /** What a pool reports. */

@@ -155,6 +155,13 @@ type Timer = ReturnType<typeof setTimeout>;
 /** In how many steps the silence of a server is counted. */
 const SILENCE_STEPS = 10;
 
+/** @internal The wait for a sign of life of a server that was asked for one. */
+export interface Silence {
+  stop(): void;
+  /** Gives the server no more than so many milliseconds from now on, where it had longer. */
+  within(milliseconds: number): void;
+}
+
 /**
  * The most bytes the system may hold that count as left, Linux's own bound for what a socket sends, and how many of them leave in a
  * millisecond at least, 256 KiB in a second. No runtime tells either.
@@ -471,8 +478,8 @@ export class Connection implements AsyncDisposable {
   /** How often a connection that awaits an answer asks whether its server lives, and how long it waits for that; `null` for never. */
   #liveness: { readonly everyMs: number; readonly withinMs: number } | null = null;
   #livenessTimer: Timer | null = null;
-  /** Ends the wait for an answer to the `Ping` that asks whether its server lives, while one is on its way. */
-  #stopWaiting: (() => void) | null = null;
+  /** The wait for an answer to the `Ping` that asks whether its server lives, while one is on its way. */
+  #awaitsSign: Silence | null = null;
 
   /** @internal Use `connect`. */
   constructor(transport: Transport, settings: ConnectionSettings, telemetry: Telemetry | null = null) {
@@ -797,38 +804,45 @@ export class Connection implements AsyncDisposable {
     this.#liveness = { everyMs, withinMs };
   }
 
-  /** @internal Sends a `Ping` at once if the connection awaits an answer, and closes it when nothing comes in time. */
-  probe(): void {
-    if (this.#liveness === null || this.closed || this.#core.phase !== 'ready' || this.#requests.size === 0 || this.#stopWaiting !== null) {
+  /**
+   * @internal Sends a `Ping` at once if the connection awaits an answer, and closes it when nothing comes in time, which is `withinMs`
+   * where that is given. A `Ping` that waits already is enough, and has no more than that from now on.
+   */
+  probe(withinMs: number | undefined = this.#liveness?.withinMs): void {
+    if (withinMs === undefined || this.#liveness === null || this.closed || this.#core.phase !== 'ready' || this.#requests.size === 0) {
       return;
     }
-    const { withinMs } = this.#liveness;
+    if (this.#awaitsSign !== null) {
+      this.#awaitsSign.within(withinMs);
+      return;
+    }
     const answered = (): void => {
-      this.#stopWaiting?.();
-      this.#stopWaiting = null;
+      this.#awaitsSign?.stop();
+      this.#awaitsSign = null;
     };
     this.#sendPing({ started: performance.now(), resolve: answered, reject: answered });
-    this.#stopWaiting = this.onSilence(withinMs, () => {
+    this.#awaitsSign = this.onSilence(withinMs, () => {
       this.#abandon(new MnemicConnectionError('The server answered no Ping in time.', 'timeout'));
     });
   }
 
   /**
-   * @internal Calls `silent` once nothing has arrived for `withinMs` after a `Ping` just sent, unless the function it returns is called
-   * first. Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
+   * @internal Calls `silent` once nothing has arrived for `withinMs` after a `Ping` just sent, unless what it returns is stopped first,
+   * which also shortens the time, from then on. Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
    * since that waits behind the statement being sent; what leaves behind it says nothing of the server. What has left may lie in the
    * system for longer, megabytes of it, so the time is longer by what those need that the server is not known to have read. Time in
    * which a slow reader keeps the connection from reading does not count. It counts in steps, each one step however long it took: a
    * process that stood still finds its timers due before it has read what arrived meanwhile.
    */
-  onSilence(withinMs: number, silent: () => void): () => void {
+  onSilence(withinMs: number, silent: (withinMs: number) => void): Silence {
     let quiet = 0;
     let heard = this.#lastReceived;
     const pinged = this.#given;
-    const stepMs = withinMs / SILENCE_STEPS;
-    const steps = SILENCE_STEPS + Math.floor(Math.min(pinged - this.#readByServer, MOST_HELD) / LEAST_PER_MS / stepMs);
+    let patience = withinMs;
     let left = this.#transport.sent ?? pinged;
     const step = (): void => {
+      const stepMs = patience / SILENCE_STEPS;
+      const steps = SILENCE_STEPS + Math.floor(Math.min(pinged - this.#readByServer, MOST_HELD) / LEAST_PER_MS / stepMs);
       const sent = this.#transport.sent ?? pinged;
       const moves = left < pinged && sent > left;
       quiet = this.#resume === null && this.#lastReceived === heard && !moves ? quiet + 1 : 0;
@@ -837,12 +851,22 @@ export class Connection implements AsyncDisposable {
       if (quiet < steps) {
         timer = unref(setTimeout(step, stepMs));
       } else {
-        silent();
+        silent(patience);
       }
     };
-    let timer = unref(setTimeout(step, stepMs));
-    return () => {
-      clearTimeout(timer);
+    let timer = unref(setTimeout(step, patience / SILENCE_STEPS));
+    return {
+      stop: () => {
+        clearTimeout(timer);
+      },
+      within: (shorterMs) => {
+        if (shorterMs < patience) {
+          clearTimeout(timer);
+          patience = shorterMs;
+          quiet = 0;
+          timer = unref(setTimeout(step, patience / SILENCE_STEPS));
+        }
+      },
     };
   }
 
@@ -1160,8 +1184,8 @@ export class Connection implements AsyncDisposable {
       }
     }
     this.#heartbeat = this.#livenessTimer = null;
-    this.#stopWaiting?.();
-    this.#stopWaiting = null;
+    this.#awaitsSign?.stop();
+    this.#awaitsSign = null;
   }
 
   #failPings(error: Error): void {

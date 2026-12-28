@@ -317,6 +317,7 @@ export class TracePlayer {
       closeCheck: did('closeCheck'),
       ping: did('ping'),
       probe: did('probe'),
+      probeShort: did('probeShort'),
       close: did('closeIdle'),
       closeThrough: did('closeCarrying'),
       forget: did('forget'),

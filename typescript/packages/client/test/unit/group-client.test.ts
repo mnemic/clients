@@ -1034,6 +1034,45 @@ describe('a call that waits', () => {
   });
 });
 
+describe('a call beside a server that changes', () => {
+  it('opens a new connection when the client gave its opening up and the server is well again at once', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    await using lease = await client.acquire();
+    await lease.execute('INSERT [T] { Id = 1 }');
+    const a = network.machine('a');
+    const used = a.engines.find(({ statements }) => statements.length > 0);
+    // Nobody answers the sign-in of the connection the next call has to open.
+    a.mood = 'silent';
+    const opened = a.engines.length;
+    const call = client.execute('DELETE FROM [T]');
+    await until(() => a.engines.length > opened, 'the call opens a connection');
+    a.mood = 'well';
+    // A connection to it ends, so it is suspect, and the check that follows at once finds it well.
+    used?.server.end();
+    await call;
+    expect(sent(network, 'DELETE')).toEqual(['a DELETE FROM [T]']);
+    expect(a.engines.length).toBeGreaterThan(opened + 2);
+  });
+
+  it('is not left with a silent server that another took over from, though the group names it no more', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, {}, { heartbeatMs: 60_000, pongMs: 60_000, shortPongMs: 100, settleMs: 200 });
+    network.script = (mql, engine) =>
+      mql.startsWith('DELETE') && engine === network.machine('a').engines.at(-1) ? { kind: 'hold' } : undefined;
+    const call = failed(client.execute('DELETE FROM [T]'));
+    await until(() => sent(network, 'DELETE').length > 0, 'the statement arrives');
+    network.machine('a').mood = 'silent';
+    network.hosts.delete('a');
+    network.revision++;
+    const began = performance.now();
+    network.takeOver('b');
+    expect(await call).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    expect(performance.now() - began).toBeLessThan(5_000);
+    expect(sent(network, 'DELETE')).toEqual(['a DELETE FROM [T]']);
+  });
+});
+
 describe('an address that leads to another server than before', () => {
   it('ends in the server that takes writes, by whichever connection finds it', async () => {
     const network = new GroupNetwork('a', 'b');

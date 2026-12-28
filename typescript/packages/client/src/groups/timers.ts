@@ -5,6 +5,8 @@ export interface GroupTimers {
   readonly heartbeatMs: number;
   /** For the Pong. */
   readonly pongMs: number;
+  /** For a sign of life of a server that another took over from. */
+  readonly shortPongMs: number;
   /** For a check until its `Connect` is written, and then for the answer. */
   readonly checkMs: number;
   readonly signInMs: number;
@@ -33,6 +35,7 @@ export interface GroupTimers {
 export const GROUP_TIMERS: GroupTimers = {
   heartbeatMs: 10_000,
   pongMs: 5_000,
+  shortPongMs: 2_000,
   checkMs: 5_000,
   signInMs: 30_000,
   checkGapMs: 500,

@@ -221,9 +221,17 @@ const NEXT_CHECK_MS = 100;
 /** The client gives no function a connection without a transaction, whose statements commit one by one (server-groups.md). */
 const NEEDS_FUNCTIONS = new Set(['a function whose failure comes from elsewhere', 'a function whose own write is refused']);
 
+/** A client without background work sends no Ping to a server that another took over from (conformance.md#groupsjson). */
+const NEEDS_WATCHES = new Set([
+  'a transaction at a server that falls silent as another takes over',
+  'a write at a server that falls silent as another takes over',
+  'a read at a server that falls silent as another takes over',
+  'a Ping that waits already as another server takes over',
+]);
+
 const PLAYS = [true, false].flatMap((watches) =>
   KIT.scenarios
-    .filter(({ name }) => !NEEDS_FUNCTIONS.has(name))
+    .filter(({ name }) => !NEEDS_FUNCTIONS.has(name) && (watches || !NEEDS_WATCHES.has(name)))
     .map((scenario) => [watches ? scenario.name : `${scenario.name}, without background work`, watches, scenario] as const),
 );
 
@@ -238,7 +246,7 @@ describe('the kit of groups.json', () => {
         {
           transport: openNodeTransport,
           loadTelemetry: null,
-          timers: { ...GROUP_TIMERS, nextCheckMs: NEXT_CHECK_MS, ...(KIT.times as Partial<GroupTimers>) },
+          timers: { ...GROUP_TIMERS, nextCheckMs: NEXT_CHECK_MS, ...({ ...KIT.times, ...scenario.times } as Partial<GroupTimers>) },
           watches,
         },
       );

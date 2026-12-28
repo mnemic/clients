@@ -59,6 +59,8 @@ export type Decision =
   | { readonly do: 'ping'; readonly server: GroupServer }
   /** Sends a Ping on every connection to the server that awaits an answer. */
   | { readonly do: 'probe'; readonly server: GroupServer }
+  /** Does both, with the short time for a sign of life, since another server took over from this one. */
+  | { readonly do: 'probeShort'; readonly server: GroupServer }
   | { readonly do: 'closeIdle'; readonly server: GroupServer }
   /** Closes the connections the server carries on to another once they are given back, the idle ones now. */
   | { readonly do: 'closeCarrying'; readonly server: GroupServer }
@@ -116,6 +118,8 @@ export class GroupRules {
   #anotherEpochSince: number | null = null;
   #listUnsaidSince: number | null = null;
   #writable: GroupServer | null = null;
+  /** The server that took writes last and the epoch it did in, until another is known to have taken over. */
+  #tookWrites: { readonly server: GroupServer; readonly epoch: bigint } | null = null;
   #learned = 0;
   #reports = 0;
   #checks = 0;
@@ -659,6 +663,7 @@ export class GroupRules {
     if (newer || byCheck) {
       this.#take(server, newer);
     }
+    this.#askTheOneBefore(server);
     if (!byCheck) {
       return server;
     }
@@ -671,6 +676,26 @@ export class GroupRules {
       this.#ping(server);
     }
     return server;
+  }
+
+  /**
+   * When a report names another server as taking writes, in a higher epoch than the one that took them before did, that one is asked
+   * whether it still answers: it may have frozen or been cut off, and what is under way there would otherwise wait for the next Ping of
+   * its watch. When `teller` is that one itself, it has just answered.
+   */
+  #askTheOneBefore(teller: GroupServer): void {
+    if (this.#tookWrites === null || this.#epoch <= this.#tookWrites.epoch) {
+      return;
+    }
+    const before = isNow(this.#tookWrites.server);
+    const next = this.#namedWritable();
+    if (next === null || next === before) {
+      return;
+    }
+    this.#tookWrites = null;
+    if (teller !== before && (before.state === 'Up' || before.state === 'Suspect')) {
+      this.#decisions.push({ do: 'probeShort', server: before });
+    }
   }
 
   /** The server that wrote a report read where `expected` was reached, `null` when a list alone gave the address and another answered. */
@@ -1042,6 +1067,9 @@ export class GroupRules {
     if (!this.alone) {
       this.#startAgain();
       this.#believe();
+      if (this.#watches && this.#writable !== null) {
+        this.#tookWrites = { server: this.#writable, epoch: this.#epoch };
+      }
       for (const server of this.#servers) {
         // A server that has neither a watch nor a check to come is checked too, whatever took its watch away.
         const watched = this.#watches ? server.pingDue !== null : server.state === 'Up';

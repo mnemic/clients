@@ -491,10 +491,10 @@ export class ServerPool {
     }
   }
 
-  /** Has every connection that awaits an answer ask whether its server still lives. */
-  probe(): void {
+  /** Has every connection that awaits an answer ask whether its server still lives, for which that has `withinMs` where it is given. */
+  probe(withinMs?: number): void {
     for (const connection of [...this.#leased.keys(), ...this.#returning.keys()]) {
-      connection.probe();
+      connection.probe(withinMs);
     }
   }
 

@@ -57,6 +57,8 @@ export interface Scenario {
   readonly url: string;
   readonly ownWrites?: boolean;
   readonly countsAnswersAcross?: readonly string[];
+  /** Its own times, in place of the file's. */
+  readonly times?: Readonly<Record<string, number>>;
   readonly servers: Readonly<Record<string, Script | Leading>>;
 }
 
@@ -82,6 +84,8 @@ class Session {
   /** Whether it asked to be told of statements that a server ends as it stops. */
   drains = false;
   deaf = false;
+  /** Whether its server fell silent and sends nothing any more. */
+  mute = false;
   inTransaction = false;
   /** The frames read and not yet answered, one after another. */
   work: Promise<void> = Promise.resolve();
@@ -95,7 +99,7 @@ class Session {
   }
 
   writeBytes(bytes: Uint8Array): void {
-    if (!this.socket.destroyed) {
+    if (!this.socket.destroyed && !this.mute) {
       this.socket.write(bytes);
     }
   }
@@ -115,6 +119,8 @@ export class ScriptedServer {
   #tells: Tells | null;
   #number = 1n;
   #sessionConnects = 0;
+  /** Whether it answers nothing any more, on any connection, though it still accepts them. */
+  #silent = false;
 
   constructor(name: string, script: Script, kit: GroupKit, group: ScriptedGroup) {
     this.name = name;
@@ -193,6 +199,7 @@ export class ScriptedServer {
   /** Serves a connection, which may have come by an address that leads here. */
   accept(socket: net.Socket): void {
     const session = new Session(socket);
+    session.mute = this.#silent;
     this.sessions.add(session);
     socket.on('error', () => undefined);
     socket.on('close', () => {
@@ -274,6 +281,12 @@ export class ScriptedServer {
         return;
       } else if (entry === '(deaf)') {
         session.deaf = true;
+      } else if (entry === '(silent)') {
+        this.#silent = true;
+        for (const one of this.sessions) {
+          one.mute = true;
+        }
+        return;
       } else if (session.drains || !entry.includes('STATEMENT_DRAINED')) {
         this.#send(session, entry === 'done' ? `done, ${session.inTransaction ? 'in the' : 'no'} transaction` : entry, requestId);
       }

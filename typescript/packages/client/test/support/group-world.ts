@@ -199,6 +199,13 @@ export class GroupWorld {
         this.#must(this.#calls.size === 0, 'a check was closed while a call has no connection');
         this.#openings = this.#openings.filter(({ route }) => route.check === null || route.server !== decision.server);
         break;
+      case 'probeShort': {
+        const { server } = decision;
+        this.#must(this.#watches, `${server.name} was asked as one that another took over from, though nothing has a watch`);
+        this.#must(server !== this.#rules.writable, `${server.name} takes writes and was asked as one that another took over from`);
+        this.#must(server.state === 'Up' || server.state === 'Suspect', `${server.name} is ${server.state} and was asked all the same`);
+        break;
+      }
       case 'forget':
         this.#watchesOpen.delete(decision.server);
         break;

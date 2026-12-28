@@ -10,7 +10,8 @@ import { Feature } from '../protocol/connect.ts';
 import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, TransportFactory } from '../transport/transport.ts';
 import { abortReason } from './abort.ts';
-import { openConnection, unref, type Connection, type ConnectionSettings } from './connection.ts';
+import { openConnection, unref, type Connection, type ConnectionSettings, type Silence } from './connection.ts';
+import type { ServersTelemetry } from './telemetry.ts';
 import { MnemicPoolExhaustedError, TIME_IS_OVER, within } from './server-pool.ts';
 
 /** Where a call opens its connection; `through` when that server carries it on to the one that takes writes. */
@@ -22,8 +23,8 @@ export interface Given {
 
 /** What the rules leave to the pool, which holds the connections calls run on. None of it may throw. */
 export interface ServersHost {
-  /** Sends a Ping on every connection to the server that awaits an answer. */
-  probe(server: GroupServer): void;
+  /** Sends a Ping on every connection to the server that awaits an answer, for which that has `withinMs` where it is given. */
+  probe(server: GroupServer, withinMs?: number): void;
   closeIdle(server: GroupServer): void;
   /** Closes the connections the server carries on to another once they are given back, the idle ones now. */
   closeCarrying(server: GroupServer): void;
@@ -153,6 +154,8 @@ interface Watch {
   server: GroupServer;
   readonly stop: AbortController;
   connection: Connection | null;
+  /** The wait for the Pong of the Ping under way. */
+  pong: Silence | null;
 }
 
 /** What wakes a call: a change of its answer gives up the connection it opens and ends its wait. */
@@ -173,6 +176,8 @@ export class Servers {
   /** The timer the rules need next, when it is due, and whether a call waits for it, which then keeps the process alive. */
   #timer: { readonly handle: ReturnType<typeof setTimeout>; readonly due: number; readonly awaited: boolean } | null = null;
   #waiting = 0;
+  /** The last server that took writes, as far as it was measured. */
+  #tookWrites: GroupServer | null = null;
   #carryingOut = false;
   #started = false;
   #closed = false;
@@ -255,7 +260,7 @@ export class Servers {
       return openConnection(settings, signal);
     }
     signal?.throwIfAborted();
-    const watch: Watch = { server: given.server, stop: new AbortController(), connection: null };
+    const watch: Watch = { server: given.server, stop: new AbortController(), connection: null, pong: null };
     const giveUp = (): void => {
       watch.stop.abort(signal?.reason);
     };
@@ -336,6 +341,17 @@ export class Servers {
       this.rules.start(began);
     }
     const call = this.rules.choose(began, ask, [Math.random(), Math.random()], [], goesOnFrom);
+    const reads = ask.reads !== null;
+    const found = (value: T, server: GroupServer, chosen: number): Found<T> => {
+      const before = goesOnFrom?.given?.server ?? null;
+      this.measure((measures) => {
+        measures.chose(chosen - began, reads, true);
+        if (before !== null && before !== server) {
+          measures.moved();
+        }
+      });
+      return { value, server, call };
+    };
     const caller: Caller = { moved: null, wake: null };
     this.#callers.set(call, caller);
     this.carryOut();
@@ -358,12 +374,23 @@ export class Servers {
           continue;
         }
         if ('failure' in answer) {
-          throw exhausted ?? this.#errorOf(answer.failure, performance.now() - began, sentBefore, last, failure);
+          const waited = performance.now() - began;
+          if (exhausted !== null) {
+            throw exhausted;
+          }
+          const refused = this.#errorOf(answer.failure, waited, sentBefore, last, failure);
+          if (refused instanceof MnemicNoServerError) {
+            this.measure((measures) => {
+              measures.chose(waited, reads, false);
+            });
+          }
+          throw refused;
         }
         last = answer.address;
+        const chosen = performance.now();
         const atHand = ready?.(answer) ?? null;
         if (atHand !== null) {
-          return { value: atHand, server: call.given?.server ?? answer.server, call };
+          return found(atHand, call.given?.server ?? answer.server, chosen);
         }
         const moved = new AbortController();
         caller.moved = moved;
@@ -390,7 +417,7 @@ export class Servers {
           signal?.throwIfAborted();
           continue;
         }
-        return { value, server: call.given?.server ?? answer.server, call };
+        return found(value, call.given?.server ?? answer.server, chosen);
       }
     } catch (error) {
       throw signal?.aborted === true ? abortReason(signal) : error;
@@ -417,7 +444,27 @@ export class Servers {
     } finally {
       this.#carryingOut = false;
     }
+    const { writable } = this.rules;
+    if (writable !== null && writable !== this.#tookWrites) {
+      if (this.#tookWrites !== null) {
+        this.measure((measures) => {
+          measures.changedWritable();
+        });
+      }
+      this.#tookWrites = writable;
+    }
     this.#setTimer();
+  }
+
+  /** Measures what a call or the group did, when telemetry is on and there is a group. */
+  measure(what: (measures: ServersTelemetry) => void): void {
+    if (this.rules.state === 'Following') {
+      void this.#settings.telemetry.then((telemetry) => {
+        if (telemetry !== null) {
+          what(telemetry.servers);
+        }
+      });
+    }
   }
 
   /** What the rules decided. Without watches, a server that nothing would be heard of is asked again while a call waits. */
@@ -479,7 +526,7 @@ export class Servers {
         if (before !== undefined) {
           this.#end(before);
         }
-        const watch: Watch = { server, stop: new AbortController(), connection: null };
+        const watch: Watch = { server, stop: new AbortController(), connection: null, pong: null };
         this.#open.set(server, watch);
         this.#run(this.#check(watch, { server, address, check, through: false }));
         break;
@@ -491,14 +538,13 @@ export class Servers {
         }
         break;
       }
-      case 'ping': {
-        const watch = this.#open.get(decision.server);
-        const connection = watch?.connection ?? null;
-        if (watch !== undefined && connection !== null) {
-          this.#run(this.#ping(watch, connection));
-        }
+      case 'ping':
+        this.#ask(decision.server, this.#timers.pongMs);
         break;
-      }
+      case 'probeShort':
+        this.#ask(decision.server, this.#timers.shortPongMs);
+        this.#host.probe(decision.server, this.#timers.shortPongMs);
+        break;
       case 'forget': {
         const watch = this.#open.get(decision.server);
         if (watch !== undefined) {
@@ -648,29 +694,45 @@ export class Servers {
     }
   }
 
-  async #ping(watch: Watch, connection: Connection): Promise<void> {
-    const late = new MnemicConnectionError(`The server answered no Ping within ${this.#timers.pongMs} ms.`, 'timeout');
-    const { promise, reject } = Promise.withResolvers<never>();
+  /** Sends a Ping on the server's watch. One that waits for its Pong already is enough, and has no more than `withinMs` from now on. */
+  #ask(server: GroupServer, withinMs: number): void {
+    const watch = this.#open.get(server);
+    const connection = watch?.connection ?? null;
+    if (watch === undefined || connection === null) {
+      return;
+    }
+    if (watch.pong === null) {
+      this.#run(this.#ping(watch, connection, withinMs));
+    } else {
+      watch.pong.within(withinMs);
+    }
+  }
+
+  async #ping(watch: Watch, connection: Connection, withinMs: number): Promise<void> {
+    const { promise: silence, resolve } = Promise.withResolvers<MnemicConnectionError>();
     const answer = connection.ping();
-    const stop = connection.onSilence(this.#timers.pongMs, () => {
-      reject(late);
+    const pong = connection.onSilence(withinMs, (ms) => {
+      resolve(new MnemicConnectionError(`The server answered no Ping within ${ms} ms.`, 'timeout'));
     });
+    watch.pong = pong;
     try {
-      const roundTripMs = await Promise.race([answer, promise]);
-      if (this.#open.get(watch.server) === watch) {
-        this.rules.pong(performance.now(), watch.server, roundTripMs);
-        this.carryOut();
+      const result = await Promise.race([answer, silence]);
+      const { server } = watch;
+      if (this.#open.get(server) !== watch) {
+        return;
       }
-    } catch (error) {
-      // A connection that ended is told of where it is waited for.
-      if (error === late && this.#open.get(watch.server) === watch) {
-        const { server } = watch;
+      if (typeof result === 'number') {
+        this.rules.pong(performance.now(), server, result);
+      } else {
         this.#end(watch);
-        this.rules.watchEnded(performance.now(), server, true, late);
-        this.carryOut();
+        this.rules.watchEnded(performance.now(), server, true, result);
       }
+      this.carryOut();
+    } catch {
+      // A connection that ended is told of where it is waited for.
     } finally {
-      stop();
+      pong.stop();
+      watch.pong = null;
     }
   }
 

@@ -113,7 +113,7 @@ export class Client implements AsyncDisposable {
   readonly #servers: Servers;
   readonly #pools = new Map<GroupServer, ServerPool>();
   /** The pools of servers the client knows no more, until the last connection leased from each is closed. */
-  readonly #leaving = new Set<Promise<void>>();
+  readonly #leaving = new Map<Promise<void>, { readonly of: GroupServer; readonly pool: ServerPool }>();
   /** The leases the client's own subscriptions hold, which closing the client gives back, ending the subscriptions. */
   readonly #subscriptionLeases = new Set<Lease>();
   readonly #closed = new AbortController();
@@ -136,7 +136,15 @@ export class Client implements AsyncDisposable {
     this.#servers = new Servers(
       settings,
       {
-        probe: (server) => this.#pools.get(server)?.probe(),
+        probe: (server, withinMs) => {
+          this.#pools.get(server)?.probe(withinMs);
+          // One the next list names no more is forgotten already, and its leased connections still finish their work.
+          for (const { of, pool } of this.#leaving.values()) {
+            if (of === server) {
+              pool.probe(withinMs);
+            }
+          }
+        },
         closeIdle: (server) => this.#pools.get(server)?.closeIdle(),
         closeCarrying: (server) => this.#pools.get(server)?.closeCarrying(),
         retire: (server, connection) => this.#pools.get(server)?.retire(connection),
@@ -295,7 +303,7 @@ export class Client implements AsyncDisposable {
     const left = pool.close(Servers.elsewhere(server)).finally(() => {
       this.#leaving.delete(left);
     });
-    this.#leaving.add(left);
+    this.#leaving.set(left, { of: server, pool });
   }
 
   #opening(given: Given): Opening {
@@ -454,6 +462,7 @@ export class Client implements AsyncDisposable {
   ): Promise<boolean> {
     const ending = endingOf(error, sent);
     if (ending === null) {
+      this.#measure(error);
       return false;
     }
     const refusedUser = ask.reads !== null && attempts.refusedUser(error, lease.server);
@@ -474,9 +483,24 @@ export class Client implements AsyncDisposable {
   ): Promise<boolean> {
     const next = whatFollows({ work, ending, rows, refusedUser, commitWritten: false });
     if (next === 'unknown' && txId !== undefined && !(error instanceof MnemicTransactionOutcomeUnknownError)) {
-      throw inDoubt(error, txId);
+      const unknown = inDoubt(error, txId);
+      this.#measure(unknown);
+      throw unknown;
     }
-    return attempts.goOn(next, ending, lease, error);
+    const goesOn = await attempts.goOn(next, ending, lease, error);
+    if (!goesOn) {
+      this.#measure(error);
+    }
+    return goesOn;
+  }
+
+  /** Measures a call that failed with an outcome nobody knows. */
+  #measure(error: unknown): void {
+    if (error instanceof MnemicTransactionOutcomeUnknownError) {
+      this.#servers.measure((measures) => {
+        measures.outcomeUnknown();
+      });
+    }
   }
 
   /**
@@ -571,7 +595,12 @@ export class Client implements AsyncDisposable {
     const open = (): Promise<ClientLease> => this.#leaseFor(begin, signal, () => this.#lease(this.#writes, signal));
     let first: ClientLease | null = await open();
     if (this.#servers.rules.state === 'Following') {
-      return followTransaction(this.#host, first, work, options);
+      try {
+        return await followTransaction(this.#host, first, work, options);
+      } catch (error) {
+        this.#measure(error);
+        throw error;
+      }
     }
     return retryTransaction(
       () => {
@@ -611,7 +640,11 @@ export class Client implements AsyncDisposable {
         const used = lease as GroupLease | null;
         const how = ending as Ending | null;
         const follows = this.#servers.rules.state === 'Following' && used !== null && how !== null;
-        if (!follows || !(await this.#goOn(attempts, 'statement', { error, ending: how, lease: used }))) {
+        if (!follows) {
+          this.#measure(error);
+          throw error;
+        }
+        if (!(await this.#goOn(attempts, 'statement', { error, ending: how, lease: used }))) {
           throw error;
         }
       }
@@ -766,7 +799,7 @@ export class Client implements AsyncDisposable {
     for (const lease of [...this.#subscriptionLeases]) {
       void lease.release();
     }
-    await Promise.all([...closing, ...this.#leaving]);
+    await Promise.all([...closing, ...this.#leaving.keys()]);
   }
 }
 

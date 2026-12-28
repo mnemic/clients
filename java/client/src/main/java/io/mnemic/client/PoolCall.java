@@ -53,6 +53,9 @@ final class PoolCall {
 
     private @Nullable RuntimeException refusal;
 
+    /** The end of the pool, when it closed while the call asked what became of its {@code COMMIT}. */
+    private @Nullable IllegalStateException closed;
+
     private PoolCall(
             ConnectionPool pool,
             SentAgain.Work work,
@@ -353,6 +356,9 @@ final class PoolCall {
                 continue;
             } catch (RuntimeException given) {
                 // The caller gave up, the time ended, or the pool closed.
+                if (given instanceof IllegalStateException ended) {
+                    closed = ended;
+                }
                 connections.settled(null, 0);
                 return SentAgain.Next.UNKNOWN;
             }
@@ -383,24 +389,42 @@ final class PoolCall {
         }
     }
 
+    /** The failure of a {@code COMMIT} that {@link #settle} could not settle, which says so when the pool closed meanwhile. */
+    TransactionOutcomeUnknownException unsettled(MnemicException lost, UUID transaction) {
+        IllegalStateException ended = closed;
+        if (ended == null) {
+            return TransactionOutcomeUnknownException.unsettled(lost, transaction);
+        }
+        ended.addSuppressed(lost);
+        return TransactionOutcomeUnknownException.closed(ended, transaction);
+    }
+
     /** Asks for the application, which may give the age of the transaction at its call. */
     static PoolTransactionOutcome outcome(ConnectionPool pool, UUID transaction, @Nullable Duration age) {
+        if (pool.connections().isClosed()) {
+            throw new IllegalStateException("The pool is closed.");
+        }
         long called = System.nanoTime();
         long deadline = called + pool.options().settleTimeout().toNanos();
         PoolCall asking = writing(pool, SentAgain.Work.DECLARED_READ, ServerConnections.Limits.NONE);
         for (int asked = 1; ; asked++) {
-            Answer answer = asking.ask(
-                    transaction,
-                    () -> false,
-                    () -> {
-                        if (age == null) {
-                            return null;
-                        }
-                        Duration grown =
-                                age.plusNanos(System.nanoTime() - called).plusNanos(999_999);
-                        return grown.compareTo(OLDEST) > 0 ? null : grown;
-                    },
-                    deadline);
+            Answer answer;
+            try {
+                answer = asking.ask(
+                        transaction,
+                        () -> false,
+                        () -> {
+                            if (age == null) {
+                                return null;
+                            }
+                            Duration grown =
+                                    age.plusNanos(System.nanoTime() - called).plusNanos(999_999);
+                            return grown.compareTo(OLDEST) > 0 ? null : grown;
+                        },
+                        deadline);
+            } catch (IllegalStateException ended) {
+                throw TransactionOutcomeUnknownException.closed(ended, transaction);
+            }
             if (answer.failure() == null) {
                 Long position = answer.position();
                 UUID group = pool.connections().group();
@@ -477,6 +501,7 @@ final class PoolCall {
                     + (old == null ? "" : "AGE '" + Math.max(1, old.toMillis()) + "ms', ") + "WAIT '"
                     + Math.max(1, wait.toMillis()) + "ms')";
             WireConnection.Delivery delivery = WireConnection.Delivery.settled(null);
+            Runnable detach = connections.onClose(() -> connections.endQuestion(member.connection));
             long askedAt = System.nanoTime();
             try {
                 Duration time = limits.left();
@@ -508,6 +533,8 @@ final class PoolCall {
                 boolean refused = failure instanceof ServerException && !WireConnection.endsSession(failure);
                 ErrorClass refusedBy = refused ? ((ServerException) failure).errorClass() : null;
                 return Answer.none(refused ? SentAgain.settledByRefusal(refusedBy) : SentAgain.Next.ASK, failure);
+            } finally {
+                detach.run();
             }
         } finally {
             connections.giveBack(member, leasedAt);

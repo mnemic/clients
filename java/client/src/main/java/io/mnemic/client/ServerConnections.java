@@ -1029,7 +1029,7 @@ final class ServerConnections {
             decide();
             if (server != null) {
                 if (following) {
-                    connection.askOutcomes();
+                    connection.followServers();
                 }
                 if (here != null
                         && here.given() instanceof GroupCall.Chosen chosen
@@ -1457,7 +1457,7 @@ final class ServerConnections {
         GroupRules.Decisions decisions = rules.decisions();
         boolean follows = !settings.direct() && rules.toldGroup() != null;
         if (follows && !following) {
-            pools.forEach(pool -> pool.members.forEach(member -> member.connection.askOutcomes()));
+            pools.forEach(pool -> pool.members.forEach(member -> member.connection.followServers()));
         }
         following = follows;
         for (GroupRules.Check check : decisions.checks()) {
@@ -1655,6 +1655,24 @@ final class ServerConnections {
     /** Closes a connection on a thread of its own, since closing waits for the thread that reads it. */
     private void closeLater(WireConnection connection) {
         start("mnemic-closing", false, connection::close);
+    }
+
+    /** Whether the pool was closed. */
+    boolean isClosed() {
+        lock.lock();
+        try {
+            return closed;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Ends a connection that only asks a question, on a thread of its own, since the pool closed. */
+    void endQuestion(WireConnection connection) {
+        start(
+                "mnemic-closing",
+                false,
+                () -> connection.giveUp(new IllegalStateException("The pool closed while a question was under way.")));
     }
 
     /** Runs something short once the pool closes, or at once when it did, until what this returns takes it back. */

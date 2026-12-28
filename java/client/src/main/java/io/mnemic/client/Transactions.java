@@ -245,7 +245,7 @@ final class Transactions {
                 return next;
             }
             if (next != SentAgain.Next.AGAIN) {
-                throw TransactionOutcomeUnknownException.unsettled(lost, transaction);
+                throw call.unsettled(lost, transaction);
             }
             reported = TransactionOutcomeUnknownException.notCommitted(lost);
         } else if (next == SentAgain.Next.AGAIN && failed.next == Next.NONE) {

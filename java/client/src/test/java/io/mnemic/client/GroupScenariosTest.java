@@ -2,12 +2,10 @@
 package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.internal.groups.GroupTimers;
-import io.mnemic.client.internal.transport.SmallSendBuffers;
 import io.mnemic.client.testing.Kit;
 import io.mnemic.client.testing.ScriptedServer;
 import java.io.IOException;
@@ -78,9 +76,7 @@ class GroupScenariosTest {
     }
 
     private static void play(Map<String, Object> scenario, GivesUp givesUp) throws Exception {
-        try (ScriptedServer.Scenario servers = new ScriptedServer.Scenario(FILE, scenario);
-                SmallSendBuffers buffers = SmallSendBuffers.begin()) {
-            assertNotNull(buffers);
+        try (ScriptedServer.Scenario servers = new ScriptedServer.Scenario(FILE, scenario)) {
             ConnectionPool pool = Mnemic.pool(
                     servers.url(Kit.string(scenario, "url")),
                     PoolOptions.builder()

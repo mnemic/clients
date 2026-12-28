@@ -17,6 +17,7 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
@@ -81,6 +82,9 @@ final class WireConnection implements Connection {
     private final Map<Long, Pending> pending = new HashMap<>();
     /** How much is written at once, so that what leaves of a long statement is seen to. */
     private static final int PART = 64 * 1024;
+
+    /** The most the system is asked to hold of what is written, once the silence of the server counts. */
+    private static final int SEND_BUFFER = 128 * 1024;
 
     private final ArrayDeque<PingWaiter> pings = new ArrayDeque<>();
     private final ScheduledThreadPoolExecutor timers;
@@ -297,11 +301,17 @@ final class WireConnection implements Connection {
 
     /**
      * From now on each statement asks what a failure left of its commit and a lone one names its transaction, since the
-     * pool works with several servers.
+     * pool works with several servers, and the system holds little of what is written, since the pool counts the silence of
+     * its servers from the Ping behind it.
      */
-    void askOutcomes() {
+    void followServers() {
         asks = true;
         severalServers = true;
+        try {
+            socket.setSendBufferSize(SEND_BUFFER);
+        } catch (SocketException ended) {
+            // The reader finds that out.
+        }
     }
 
     /** Leaves the pool that opened it: the connection stands for itself from now on. */

@@ -105,6 +105,17 @@ public final class TransactionOutcomeUnknownException extends ServerException {
                 failure);
     }
 
+    /** The failure of a call that asked what became of a transaction when the pool closed. */
+    static TransactionOutcomeUnknownException closed(IllegalStateException closed, UUID transactionId) {
+        return new TransactionOutcomeUnknownException(
+                ErrorClass.CANCELLATION,
+                Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN,
+                "The pool closed before a server said what became of the transaction, which may have committed.",
+                null,
+                transactionId,
+                closed);
+    }
+
     /** The failure of a {@code COMMIT} once a server told that the transaction did not commit. */
     static MnemicException notCommitted(MnemicException failure) {
         if (!(failure instanceof TransactionOutcomeUnknownException unknown)) {

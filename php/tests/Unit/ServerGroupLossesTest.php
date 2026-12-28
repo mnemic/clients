@@ -16,6 +16,7 @@ use Mnemic\Pool;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\RetryPolicy;
 use Mnemic\Rows;
+use Mnemic\ServerState;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
 use Mnemic\Tests\Support\PlaysServers;
@@ -457,6 +458,25 @@ final class ServerGroupLossesTest extends TestCase
             self::assertSame(0, $succeeded);
             self::assertLessThan(1.5, $waiter->now() - $began);
             self::assertLessThan(100, $group->servers['a']->connects);
+            $pool->close();
+        });
+    }
+
+    /** The end of a watch may arrive with the answer to its Connect, before anything listens for it. */
+    public function testAWatchThatEndsAsItBeginsFailsNoCall(): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $group->servers['a']->endsWatches = $group->servers['b']->endsWatches = true;
+            $pool = new Pool(self::url($group, 'a', 'b'), self::poolOptions($waiter));
+            $began = $waiter->now();
+            while ($waiter->now() < $began + 1.0) {
+                $pool->execute('WORK');
+                $waiter->wait(null, 0, $waiter->now() + 0.01);
+            }
+            // At most one for each check, which begin 20 ms apart here.
+            self::assertLessThan(120, $group->servers['a']->connects + $group->servers['b']->connects);
+            $group->servers['a']->endsWatches = $group->servers['b']->endsWatches = false;
+            self::until($waiter, static fn(): bool => $pool->servers()[0]->state === ServerState::Up && $pool->servers()[1]->state === ServerState::Up, 'both are up');
             $pool->close();
         });
     }

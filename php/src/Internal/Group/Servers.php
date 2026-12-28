@@ -631,6 +631,13 @@ final class Servers
             $connection->close();
             return;
         }
+        if ($connection->isEnded()) {
+            // Its end came with the answer to its Connect, before anybody listened for it.
+            $this->failed($kept, $connection->link()->end());
+            $this->note(static fn(GroupRules $rules, int $now) => $rules->failed($now, new Opened($kept, $at->address), Failure::WatchEnded));
+            $connection->close();
+            return;
+        }
         ($this->watches[$kept] ?? null)?->close();
         $this->watches[$kept] = new Watch($this, $this->loop, $kept, $at->address, $connection, $this->settings->timers->pongMs / 1000);
     }

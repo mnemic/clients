@@ -49,7 +49,7 @@ final class Watch implements Observer
     /** Send a Ping, unless one still awaits its Pong. */
     public function ping(): void
     {
-        if ($this->closed || $this->ping !== null) {
+        if ($this->closed || $this->ping !== null || $this->connection->isEnded()) {
             return;
         }
         $this->ping = $this->connection->link()->ping();

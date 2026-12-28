@@ -52,6 +52,8 @@ final class ScriptedServer
     public bool $stands = false;
     /** Whether it ends each session as soon as it began. */
     public bool $hangsUp = false;
+    /** Whether it ends each connection without a session as soon as it answered its Connect. */
+    public bool $endsWatches = false;
     private int $number = 0;
 
     /**

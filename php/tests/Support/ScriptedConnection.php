@@ -231,7 +231,7 @@ final class ScriptedConnection
             return [$refused];
         }
         $report = $this->follows ? $this->server->report() : null;
-        return [ClientFrames::frame(Opcode::Ok->value, pack('VVvv', 0, 0, 1, 5) . '1.2.0' . ($report ?? '')), ...($this->server->hangsUp && $this->session ? ['(close)'] : [])];
+        return [ClientFrames::frame(Opcode::Ok->value, pack('VVvv', 0, 0, 1, 5) . '1.2.0' . ($report ?? '')), ...(($this->session ? $this->server->hangsUp : $this->server->endsWatches) ? ['(close)'] : [])];
     }
 
     private function entry(mixed $entry): void

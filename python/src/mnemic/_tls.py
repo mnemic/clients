@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from mnemic._certificate import certificate_fingerprint, certificate_validity, fingerprint_text, parse_fingerprint
+from mnemic._secret import Secret
 from mnemic.errors import ConnectionFailedError
 
 __all__ = ["DEFAULT_TLS_HANDSHAKE_TIMEOUT", "TlsOptions", "build_context", "trusted", "verify_peer"]
@@ -21,7 +22,7 @@ DEFAULT_TLS_HANDSHAKE_TIMEOUT: Final = 10.0
 """Seconds a TLS handshake may take before the connection fails."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class TlsOptions:
     """How a `tcps://` connection trusts its server, and the certificate it presents for mutual TLS.
 
@@ -34,13 +35,15 @@ class TlsOptions:
     certificate chain) and `client_key` are presented when the server asks for a client certificate. `context`
     replaces the whole configuration with an `ssl.SSLContext` of your own, which must still refuse anything below TLS
     1.2. `handshake_timeout` bounds the TLS handshake, which fails with `ConnectionFailedError` past it.
+    `client_key_password` is kept so that no view or copy of the options shows it, and options that hold one are not
+    pickled.
     """
 
     fingerprint: str | None = None
     ca_file: str | os.PathLike[str] | None = None
     client_certificate: str | os.PathLike[str] | None = None
     client_key: str | os.PathLike[str] | None = None
-    client_key_password: str | bytes | None = field(default=None, repr=False)
+    client_key_password: Secret | None = field(default=None, repr=False)
     server_name: str | None = None
     """The name sent as SNI and checked against the certificate, when it is not the URL's host."""
     context: ssl.SSLContext | None = None
@@ -48,7 +51,32 @@ class TlsOptions:
     """Seconds the TLS handshake may take before the connection fails."""
     _digest: bytes | None = field(default=None, init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
+    def __init__(
+        self,
+        fingerprint: str | None = None,
+        ca_file: str | os.PathLike[str] | None = None,
+        client_certificate: str | os.PathLike[str] | None = None,
+        client_key: str | os.PathLike[str] | None = None,
+        client_key_password: str | bytes | Secret | None = None,
+        server_name: str | None = None,
+        context: ssl.SSLContext | None = None,
+        handshake_timeout: float = DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+    ) -> None:
+        kept = None if client_key_password is None else Secret(client_key_password)
+        # A refusal's traceback shows the variables of this frame.
+        del client_key_password
+        object.__setattr__(self, "fingerprint", fingerprint)
+        object.__setattr__(self, "ca_file", ca_file)
+        object.__setattr__(self, "client_certificate", client_certificate)
+        object.__setattr__(self, "client_key", client_key)
+        object.__setattr__(self, "client_key_password", kept)
+        object.__setattr__(self, "server_name", server_name)
+        object.__setattr__(self, "context", context)
+        object.__setattr__(self, "handshake_timeout", handshake_timeout)
+        object.__setattr__(self, "_digest", None)
+        self._check()
+
+    def _check(self) -> None:
         if not self.handshake_timeout > 0:
             raise ValueError("A TLS handshake timeout is a positive number of seconds.")
         if self.fingerprint is not None:
@@ -116,7 +144,11 @@ def build_context(options: TlsOptions) -> ssl.SSLContext:
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.maximum_version = ssl.TLSVersion.TLSv1_3
     if options.client_certificate is not None:
-        context.load_cert_chain(options.client_certificate, options.client_key, options.client_key_password)
+        password = options.client_key_password
+        # Handed over as a function, so that no frame of a failure holds it.
+        context.load_cert_chain(
+            options.client_certificate, options.client_key, None if password is None else password.reveal
+        )
     return context
 
 

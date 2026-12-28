@@ -29,7 +29,9 @@ from mnemic._options import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_MAX_UNREAD_NOTIFICATIONS,
     ConnectOptions,
+    address_of,
 )
+from mnemic._secret import Secret
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
 from mnemic._sync import (
     DEFAULT_RETRY,
@@ -37,7 +39,6 @@ from mnemic._sync import (
     Rows,
     Subscription,
     Transaction,
-    _address,
 )
 from mnemic._telemetry import AVAILABLE, Instrumentation, PoolInstrumentation
 from mnemic._tls import TlsOptions
@@ -328,6 +329,9 @@ class ConnectionPool:
         report_unknown_commit_outcomes: bool = False,
         name: str | None = None,
     ) -> None:
+        target = Secret(url), user, None if password is None else Secret(password)
+        # The traceback of a failure shows the variables of this frame.
+        del url, password
         self.options = PoolOptions(
             max_size,
             acquire_timeout,
@@ -339,7 +343,7 @@ class ConnectionPool:
             eviction_interval,
         )
         self._connect = ConnectOptions(
-            _address(url, user, password, tls),
+            address_of(*target, tls),
             tls,
             connect_timeout,
             heartbeat_interval,

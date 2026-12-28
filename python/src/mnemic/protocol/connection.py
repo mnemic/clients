@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Final
 
+from mnemic._secret import Secret
 from mnemic.errors import (
     ConnectionClosedError,
     ConnectionLostError,
@@ -151,7 +152,7 @@ class _Connect:
 
     db_name: str
     user: str
-    password: str = field(repr=False)
+    password: Secret = field(repr=False)
     features: int
     parameters: tuple[SessionParameter, ...]
 
@@ -291,7 +292,7 @@ class ClientProtocol:
         server does not know is sent again without it, as the event `ConnectRepeated` says.
         """
         self._check_open()
-        asked = _Connect(db_name, user, password, features, order_session_parameters(parameters))
+        asked = _Connect(db_name, user, Secret(password), features, order_session_parameters(parameters))
         return self._submit(self._connect_request(asked))
 
     def _connect_request(self, asked: _Connect) -> _Request:
@@ -300,7 +301,9 @@ class ClientProtocol:
             request_id,
             RequestKind.CONNECT,
             Opcode.CONNECT_WITH_SESSION_PARAMETERS if asked.parameters else Opcode.CONNECT,
-            encode_connect(request_id, asked.db_name, asked.user, asked.password, asked.features, asked.parameters),
+            encode_connect(
+                request_id, asked.db_name, asked.user, asked.password.text, asked.features, asked.parameters
+            ),
         )
         request.connect = asked
         return request

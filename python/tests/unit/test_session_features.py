@@ -27,6 +27,7 @@ from mnemic import (
 )
 from mnemic._client import CancelReason, PendingAnswer, Session, failure, first_answer
 from mnemic._options import ConnectOptions
+from mnemic._secret import Secret
 from mnemic._transaction import RetryPolicy, commit_failure, reports_the_end
 from mnemic._url import parse_url
 from mnemic.errors import (
@@ -55,7 +56,7 @@ def _options(url: str = "tcp://app@h/shop?set.slow_query_threshold=250ms", **giv
 
 def _connected(**given: Any) -> Session:
     session = Session(**given)
-    answer = session.connect("shop", "app", "secret")
+    answer = session.connect("shop", "app", Secret("secret"))
     session.protocol.data_to_send()
     session.receive(session.protocol.receive_data(harness.connect_ok(answer.request_id)))
     return session
@@ -234,7 +235,7 @@ def test_a_connect_that_fits_no_frame_is_refused_before_a_socket_opens() -> None
 def test_a_connect_asks_for_what_the_client_reads_and_follows_its_repetition() -> None:
     session = Session()
     parameter = SessionParameter("kit.p", "x", optional=True)
-    answer = session.connect("shop", "app", "secret", [parameter])
+    answer = session.connect("shop", "app", Secret("secret"), [parameter])
     sent = encode_connect(1, "shop", "app", "secret", FEATURES_READ, [parameter])
     assert session.protocol.data_to_send() == frame(Opcode.CONNECT_WITH_SESSION_PARAMETERS, sent)
     _server(session, harness.error(1, "UNKNOWN_OPCODE"))

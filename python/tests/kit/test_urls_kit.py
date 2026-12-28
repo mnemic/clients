@@ -27,7 +27,8 @@ def _ids(entry: dict[str, Any]) -> str:
 def test_accepted_url_reads_to_its_parts(entry: dict[str, Any]) -> None:
     address = parse_url(entry["url"])
     assert ("tcps" if address.tls else "tcp") == entry["scheme"]
-    assert (address.user, address.password) == (entry["user"], entry["password"])
+    password = None if address.password is None else address.password.reveal()
+    assert (address.user, password) == (entry["user"], entry["password"])
     if ":" in entry["host"]:
         assert ipaddress.IPv6Address(address.host) == ipaddress.IPv6Address(entry["host"])
     else:

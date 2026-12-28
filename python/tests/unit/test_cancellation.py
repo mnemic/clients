@@ -18,6 +18,7 @@ import pytest
 
 import mnemic
 from mnemic._client import CancelReason, PendingAnswer, Session
+from mnemic._secret import Secret
 from mnemic.protocol.events import RequestFailed, RowReceived
 from support import harness
 from support.fake_engine import FakeEngine
@@ -139,7 +140,7 @@ def _cancelled_answer(rows_before: int) -> tuple[Session, PendingAnswer]:
     """A session bound by 2000 bytes of held rows, and a query's answer cancelled once its schema and `rows_before`
     rows arrived unread: the rows held at its cancel."""
     session = Session(cancel_row_bytes=2000)
-    opened = session.connect("shop", "app", "secret")
+    opened = session.connect("shop", "app", Secret("secret"))
     session.protocol.data_to_send()
     session.receive(session.protocol.receive_data(harness.connect_ok(opened.request_id)))
     answer = session.execute("FROM [Kit].[Ids]", None, None)

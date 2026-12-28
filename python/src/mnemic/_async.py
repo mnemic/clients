@@ -46,9 +46,11 @@ from mnemic._options import (
     DEFAULT_MAX_UNREAD_NOTIFICATIONS,
     OPEN_FAILURES,
     ConnectOptions,
+    address_of,
 )
+from mnemic._secret import Secret
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
-from mnemic._sync import DEFAULT_RETRY, _address
+from mnemic._sync import DEFAULT_RETRY
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
 from mnemic._tls import TlsOptions, build_context, verify_peer
 from mnemic._transaction import (
@@ -569,9 +571,12 @@ class AsyncConnection:
         and trying its addresses in all, `tls.handshake_timeout` the TLS handshake and `connect_answer_timeout` the
         server's answer to the Connect.
         """
+        target = Secret(url), user, None if password is None else Secret(password)
+        # The traceback of a failure shows the variables of this frame.
+        del url, password
         return await cls._open(
             ConnectOptions(
-                _address(url, user, password, tls),
+                address_of(*target, tls),
                 tls,
                 connect_timeout,
                 heartbeat_interval,
@@ -1147,9 +1152,7 @@ class AsyncConnection:
 
     async def _authenticate(self) -> None:
         address = self._address
-        answer = self._session.connect(
-            address.db_name, address.user or "", address.password or "", self._session_parameters
-        )
+        answer = self._session.connect(address.db_name, address.user or "", address.password, self._session_parameters)
         self._flush()
         event = await self._wait(answer)
         if not isinstance(event, ConnectOk):
@@ -1366,7 +1369,9 @@ class AsyncConnection:
 
     def _ended(self, error: Exception | None) -> None:
         protocol = self._session.protocol
-        self._dispatch(protocol.receive_eof() if error is None else protocol.connection_lost(error))
+        # Without its frames, one of which holds what was sent, a password when it was the Connect.
+        lost = None if error is None else error.with_traceback(None)
+        self._dispatch(protocol.receive_eof() if lost is None else protocol.connection_lost(lost))
 
     def _dispatch(self, events: list[Event]) -> None:
         """Report the statements that ended, then let their callers see it."""

@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import Final, NoReturn
 
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
+from mnemic._secret import Secret
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     CancellationError,
@@ -422,10 +423,11 @@ class Session:
         raise ConnectionClosedError("The connection is closed.") from error
 
     def connect(
-        self, db_name: str, user: str, password: str, parameters: Iterable[SessionParameter] = ()
+        self, db_name: str, user: str, password: Secret | None, parameters: Iterable[SessionParameter] = ()
     ) -> PendingAnswer:
         """A Connect that asks for every answer the client reads and gives the session `parameters` to start with."""
-        return self._track(self.protocol.connect(db_name, user, password, FEATURES_READ, parameters))
+        text = "" if password is None else password.text
+        return self._track(self.protocol.connect(db_name, user, text, FEATURES_READ, parameters))
 
     def reset_session(self) -> PendingAnswer:
         return self._track(self.protocol.reset_session())

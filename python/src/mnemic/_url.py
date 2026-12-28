@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal, NamedTuple, cast, get_args
 
 from mnemic._certificate import read_fingerprint
+from mnemic._secret import Secret
 from mnemic.protocol.connect import SessionParameter, order_session_parameters
 from mnemic.protocol.group import MAX_SERVERS, address_key
 
@@ -77,7 +78,7 @@ class Address:
     port: int
     user: str | None
     """The user name, or `None` when the URL has no user information."""
-    password: str | None = field(repr=False)
+    password: Secret | None = field(repr=False)
     """The password, `""` when the user information ends with its `:`, or `None` when it has no `:`."""
     db_name: str
     """The database the connection binds; empty, or only white space, for a server-level connection."""
@@ -354,7 +355,7 @@ def parse_url(url: str) -> Address:
         first.host,
         first.port,
         user,
-        password,
+        None if password is None else Secret(password),
         database,
         named.fingerprints[0] if named.fingerprints else None,
         named.parameters,

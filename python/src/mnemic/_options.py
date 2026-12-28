@@ -11,11 +11,12 @@ request waits 5 seconds for its terminal frame and holds 1 MiB of row frames unt
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final
 
+from mnemic._secret import Secret, bare
 from mnemic._tls import TlsOptions, trusted
-from mnemic._url import Address
+from mnemic._url import Address, parse_url
 from mnemic.protocol.connect import FEATURES_READ, SessionParameter, order_session_parameters
 from mnemic.protocol.frames import encode_connect
 from mnemic.protocol.framing import MAX_UNAUTHENTICATED_FRAME_LENGTH
@@ -33,6 +34,7 @@ __all__ = [
     "DEFAULT_MAX_UNREAD_NOTIFICATIONS",
     "OPEN_FAILURES",
     "ConnectOptions",
+    "address_of",
 ]
 
 DEFAULT_CONNECT_TIMEOUT: Final = 5.0
@@ -51,6 +53,36 @@ OPEN_FAILURES: Final = (OSError, UnicodeError)
 """What opening the TCP connection raises when the server cannot be reached: an `OSError`, or the `UnicodeError` of a
 host name the URL grammar accepts and the resolver's IDNA encoding refuses, with an empty label or a label longer than
 63 characters. Both transports report either as `ConnectionFailedError`, its cause the failure."""
+
+
+def address_of(url: Secret, user: str | None, password: Secret | None, tls: TlsOptions | None) -> Address:
+    """Where a connection goes and as whom, by its URL and the user and the password that take the place of the URL's. A
+    refusal carries no frame that read the URL or the password, so no traceback shows them."""
+    refusal: Exception
+    try:
+        parsed = parse_url(url.text)
+        given = Secret("") if parsed.password is None else parsed.password
+        password = given if password is None else Secret(password.text)
+    except (TypeError, ValueError) as error:
+        refusal = bare(error)
+    else:
+        if tls is not None and not parsed.tls:
+            raise ValueError("TLS options apply to a tcps:// URL.")
+        return replace(parsed, user=(parsed.user or "") if user is None else user, password=password)
+    raise refusal
+
+
+def _connect_length(address: Address, parameters: tuple[SessionParameter, ...]) -> int:
+    """The length of the frame of the largest Connect the options lead to, refusing text no frame holds."""
+    refusal: Exception
+    try:
+        password = "" if address.password is None else address.password.text
+        body = encode_connect(1, address.db_name, address.user or "", password, FEATURES_READ, parameters)
+    except (TypeError, ValueError) as error:
+        refusal = bare(error)
+    else:
+        return len(body) + 1
+    raise refusal
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,8 +141,7 @@ class ConnectOptions:
                     "value in both, required in both, or give it once."
                 )
         parameters = order_session_parameters(named.values())
-        body = encode_connect(1, address.db_name, address.user or "", address.password or "", FEATURES_READ, parameters)
-        if len(body) + 1 > MAX_UNAUTHENTICATED_FRAME_LENGTH:
+        if _connect_length(address, parameters) > MAX_UNAUTHENTICATED_FRAME_LENGTH:
             raise ValueError(
                 "The database, the credentials and the session parameters do not fit the frame of a connect together."
             )

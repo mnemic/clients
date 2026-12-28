@@ -10,7 +10,6 @@ writes stay independent and every TLS record is written in the order it was made
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import errno
 import ipaddress
 import os
@@ -53,7 +52,9 @@ from mnemic._options import (
     DEFAULT_MAX_UNREAD_NOTIFICATIONS,
     OPEN_FAILURES,
     ConnectOptions,
+    address_of,
 )
+from mnemic._secret import Secret
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
 from mnemic._tls import TlsOptions, build_context, verify_peer
@@ -78,7 +79,7 @@ from mnemic._transaction import (
     note_rollback,
     transaction_not_active,
 )
-from mnemic._url import Address, parse_url
+from mnemic._url import Address
 from mnemic.errors import (
     CancellationError,
     ConnectionFailedError,
@@ -707,9 +708,12 @@ class Connection:
         sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse with
         `MALFORMED_REQUEST`; a read is reported so too, since the client never reads a statement's text.
         """
+        target = Secret(url), user, None if password is None else Secret(password)
+        # The traceback of a failure shows the variables of this frame.
+        del url, password
         return cls._open(
             ConnectOptions(
-                _address(url, user, password, tls),
+                address_of(*target, tls),
                 tls,
                 connect_timeout,
                 heartbeat_interval,
@@ -1344,7 +1348,7 @@ class Connection:
         address = self._address
         with self._cond:
             answer = self._session.connect(
-                address.db_name, address.user or "", address.password or "", self._session_parameters
+                address.db_name, address.user or "", address.password, self._session_parameters
             )
         self._flush()
         try:
@@ -1483,8 +1487,9 @@ class Connection:
             try:
                 self._transport.send(data)
             except (OSError, ssl.SSLError) as error:
+                # Without its frames, one of which holds what was sent, a password when it was the Connect.
                 with self._cond:
-                    self._dispatch(self._session.protocol.connection_lost(error))
+                    self._dispatch(self._session.protocol.connection_lost(error.with_traceback(None)))
                     self._cond.notify_all()
                 self._close_transport()
                 return
@@ -1692,17 +1697,6 @@ def _heartbeat(reference: weakref.ref[Connection], interval: float, stop: thread
             del connection
 
 
-def _address(url: str, user: str | None, password: str | None, tls: TlsOptions | None) -> Address:
-    parsed = parse_url(url)
-    if tls is not None and not parsed.tls:
-        raise ValueError("TLS options apply to a tcps:// URL.")
-    return dataclasses.replace(
-        parsed,
-        user=(parsed.user or "") if user is None else user,
-        password=(parsed.password or "") if password is None else password,
-    )
-
-
 def _resolve(host: str, port: int, timeout: float | None) -> list[tuple[Any, ...]]:
     """The addresses a host resolves to, in the resolver's order, within `timeout`.
 
@@ -1859,37 +1853,5 @@ def _configure(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
 
-def connect(
-    url: str,
-    *,
-    user: str | None = None,
-    password: str | None = None,
-    tls: TlsOptions | None = None,
-    connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT,
-    heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
-    cancel_grace: float = DEFAULT_CANCEL_GRACE,
-    trace_query_text: bool = False,
-    cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
-    max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
-    connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
-    session_parameters: Iterable[SessionParameter] = (),
-    on_statement_answered: Callable[[StatementAnswer], None] | None = None,
-    report_unknown_commit_outcomes: bool = False,
-) -> Connection:
-    """Open a `Connection` from a `tcps://` or `tcp://` URL; see `Connection.connect`."""
-    return Connection.connect(
-        url,
-        user=user,
-        password=password,
-        tls=tls,
-        connect_timeout=connect_timeout,
-        heartbeat_interval=heartbeat_interval,
-        cancel_grace=cancel_grace,
-        trace_query_text=trace_query_text,
-        cancel_row_bytes=cancel_row_bytes,
-        max_unread_notifications=max_unread_notifications,
-        connect_answer_timeout=connect_answer_timeout,
-        session_parameters=session_parameters,
-        on_statement_answered=on_statement_answered,
-        report_unknown_commit_outcomes=report_unknown_commit_outcomes,
-    )
+connect = Connection.connect
+"""Open a `Connection` from a `tcps://` or `tcp://` URL."""

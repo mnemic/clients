@@ -24,6 +24,7 @@ from mnemic._certificate import (
     read_fingerprint,
     subject_public_key_info,
 )
+from mnemic._secret import Secret
 from mnemic._statement import compile_statement
 from mnemic._tls import TlsOptions, build_context, trusted, verify_peer
 from mnemic._url import UrlError, parse_url, with_database
@@ -92,13 +93,13 @@ def test_url_decodes_every_part() -> None:
     address = parse_url("TCPS://al%40ice:p%3Ass%20w@db.example.com:5150/My%20Shop")
     assert address.tls
     assert (address.host, address.port) == ("db.example.com", 5150)
-    assert (address.user, address.password, address.db_name) == ("al@ice", "p:ss w", "My Shop")
+    assert (address.user, address.password, address.db_name) == ("al@ice", Secret("p:ss w"), "My Shop")
 
 
 def test_credentials_absent_from_the_url_are_none() -> None:
     assert (parse_url("tcp://h:1/db").user, parse_url("tcp://h:1/db").password) == (None, None)
     assert (parse_url("tcp://u@h:1/db").user, parse_url("tcp://u@h:1/db").password) == ("u", None)
-    assert parse_url("tcp://u:@h/db").password == ""
+    assert parse_url("tcp://u:@h/db").password == Secret("")
 
 
 def test_a_refused_url_is_a_value_error_naming_its_rule() -> None:

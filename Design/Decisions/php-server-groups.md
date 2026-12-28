@@ -46,7 +46,11 @@ A server's certificate is checked for the host of the address it is reached at, 
 
 `NoServerException` is the one new public exception. It carries the manual's code, whether a retry may help, the time waited, and what the client knew of each server as `ServerInfo`. The text of a server's failure is a few words of the client's own or the server's error code, never the server's message, which may hold a value.
 
-`TransactionOutcomeUnknownException` keeps its class and now also reports any statement whose answer says that its outcome is in doubt.
+`TransactionOutcomeUnknownException` keeps its class and now also reports any statement whose answer says that its outcome is in doubt. `transactionOutcome` throws it too when the answer to its question stays lost until `settleTimeout` ends, with the id that was asked about.
+
+A connection whose call waits for a silent server is closed after a Ping without a Pong. Two things are no silence. A statement that takes long to send holds the Ping back, so bytes that leave count like bytes that arrive until the Ping left. And a process that stood still decides too late: a decision more than half a second after its time gives the Pong its time once more.
+
+A transaction function runs again for an error of a retryable class it throws itself, whoever answered with it, as the [retry rule](../../spec/Clients/conventions.md#retrying-transactions) says. The transaction was rolled back, so no write of it happens twice. The end of another connection, or an unknown commit elsewhere, runs nothing again.
 
 ## Consequences
 

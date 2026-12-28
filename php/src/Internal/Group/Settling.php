@@ -74,6 +74,13 @@ final readonly class Settling
         }
     }
 
+    /** The transaction may have written, and nobody will tell where: the pool's next read waits for nothing older. */
+    public function nobodyKnows(): void
+    {
+        $database = $this->servers->database();
+        $this->servers->note(static fn(GroupRules $rules, int $now) => $rules->ownWrites->lost($now, $database));
+    }
+
     /** Ask once; null when the server does not answer such questions. */
     private function ask(Uuid $transaction, Since $since, float $until): ?TransactionOutcome
     {
@@ -93,13 +100,13 @@ final readonly class Settling
     private function remember(TransactionOutcome $answer): void
     {
         $position = $answer->position === null ? null : Position::tryParse($answer->position);
+        if ($position === null) {
+            $this->nobodyKnows();
+            return;
+        }
         $database = $this->servers->database();
         $this->servers->note(static function (GroupRules $rules, int $now) use ($position, $database): void {
-            if ($position === null) {
-                $rules->ownWrites->lost($now, $database);
-            } else {
-                $rules->ownWrites->told($database, $position->value, false, $rules->ownWrites->stamp($now));
-            }
+            $rules->ownWrites->told($database, $position->value, false, $rules->ownWrites->stamp($now));
         });
     }
 

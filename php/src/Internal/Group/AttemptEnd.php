@@ -74,6 +74,15 @@ final readonly class AttemptEnd
     }
 
     /**
+     * How the attempt of a transaction ended whose work failed with `$error` while none of its statements did, or null when
+     * nothing runs again: the end of a connection or an unknown commit is somebody else's then, whom the work asked too.
+     */
+    public static function ofWork(\Throwable $error): ?self
+    {
+        return Failures::retryable($error) ? new self(EndKind::Answered, Failures::server($error)?->errorClass, false) : null;
+    }
+
+    /**
      * How the attempt of a transaction ended, decided by `$error`, or null when nothing runs again whatever the table says:
      * the caller gave it up, or the work failed by itself. `$ended` tells that the work met the end of the session.
      */

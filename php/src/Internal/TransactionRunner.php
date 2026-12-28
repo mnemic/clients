@@ -145,7 +145,11 @@ final class TransactionRunner
             if ($next->isAnother()) {
                 continue;
             }
-            if ($next !== Next::Settle || $attempt->transaction === null) {
+            if ($next !== Next::Settle) {
+                throw $attempt->error;
+            }
+            if ($attempt->transaction === null) {
+                $settling->nobodyKnows();
                 throw $attempt->error;
             }
             switch ($settling->of($attempt->transaction, $since)) {
@@ -158,6 +162,7 @@ final class TransactionRunner
                     }
                     break;
                 default:
+                    $settling->nobodyKnows();
                     throw self::inDoubt($attempt->error, $attempt->transaction);
             }
         }
@@ -216,7 +221,7 @@ final class TransactionRunner
                 ? [$statement, Failures::endedSession($statement)]
                 : [$failure, $transaction->reportsEnd($failure)];
             return self::failed($failure, $decisive, $sessionEnded, $transaction->rollbackIfHeld(), true, $transaction->cleanupFailed() || $transaction->isFinal())
-                ->ending(AttemptEnd::ofTransaction($decisive, $sessionEnded, false), $transaction->id());
+                ->ending($statement !== null || $sessionEnded ? AttemptEnd::ofTransaction($decisive, $sessionEnded, false) : AttemptEnd::ofWork($decisive), $transaction->id());
         }
         try {
             // The work gave its lease back: the pool's reset rolled the transaction back.

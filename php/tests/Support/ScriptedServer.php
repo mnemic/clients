@@ -41,6 +41,10 @@ final class ScriptedServer
     public int $connects = 0;
     /** @var ?\Closure(\Closure(): void): void what a Ping runs in place of its answer, which its argument sends */
     public ?\Closure $onPing = null;
+    /** The server its address leads to, as a balancer's does, or null for itself. */
+    public ?self $leadsTo = null;
+    /** How many of the bytes to come it reads slowly, 32 KiB each 5 ms. */
+    public int $slowly = 0;
     private int $number = 0;
 
     /**
@@ -89,6 +93,12 @@ final class ScriptedServer
         foreach ($this->connections as $connection) {
             $connection->close();
         }
+        $this->listensNoMore();
+    }
+
+    /** Nothing listens at its address any more, and the connections it has go on. */
+    public function listensNoMore(): void
+    {
         if (\is_resource($this->listener)) {
             $this->group->unwatch($this->listener);
             fclose($this->listener);
@@ -109,7 +119,8 @@ final class ScriptedServer
     {
         while (\is_resource($this->listener) && \is_resource($stream = @stream_socket_accept($this->listener, 0))) {
             stream_set_blocking($stream, false);
-            $this->connections[] = $connection = new ScriptedConnection($this, $stream);
+            $server = $this->leadsTo ?? $this;
+            $server->connections[] = $connection = new ScriptedConnection($server, $stream);
             $this->group->attach($connection);
         }
     }

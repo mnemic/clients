@@ -1,0 +1,328 @@
+<?php
+
+// SPDX-License-Identifier: Apache-2.0
+
+declare(strict_types=1);
+
+namespace Mnemic\Tests\Unit;
+
+use Mnemic\ErrorClass;
+use Mnemic\Exception\ConnectionLostException;
+use Mnemic\Exception\InvalidOperationException;
+use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Pool;
+use Mnemic\Protocol\RequestOptions;
+use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\PlaysServers;
+use Mnemic\Tests\Support\ScriptedGroup;
+use Mnemic\Transaction;
+use Mnemic\TransactionOutcome;
+use Mnemic\Transport\Waiter;
+use Mnemic\Uuid;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+
+/**
+ * What the pools of the clients got wrong while every trace and scenario of the kit passed: a loss nobody notes, work that
+ * runs again after an error of somebody else, a call that never ends, and one that goes round without a wait.
+ */
+final class ServerGroupLossesTest extends TestCase
+{
+    use PlaysServers;
+
+    private const string ID = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
+
+    /** The connection of somebody else ended, or their commit is unknown: that says nothing of this transaction. */
+    #[DataProvider('waiters')]
+    public function testAFunctionThatFailsByWhatAnotherPoolToldItDoesNotRunAgain(bool $loop): void
+    {
+        $lost = new ConnectionLostException('The connection of another pool ended.');
+        $foreign = [
+            $lost,
+            TransactionOutcomeUnknownException::unanswered(Uuid::parse(self::ID), $lost),
+            ServerException::of('Another session ended.', ErrorClass::Cancellation, 'SESSION_TERMINATED', null, null),
+            new \RuntimeException('Wrapped.', 0, $lost),
+        ];
+        foreach ([['tells' => self::WRITES], []] as $server) {
+            self::play(['a' => $server], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($foreign): void {
+                $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+                foreach ($foreign as $error) {
+                    $group->servers['a']->received = [];
+                    self::assertSame($error, self::failure(static fn() => $pool->runTransaction(static function (Transaction $transaction) use ($error): never {
+                        $transaction->execute('WORK');
+                        throw $error;
+                    })));
+                    self::assertSame(['BEGIN', 'WORK'], $group->servers['a']->received, $error::class);
+                }
+                $pool->close();
+            });
+        }
+    }
+
+    /** An error that may pass runs it again, whoever answered with it, since its transaction was rolled back. */
+    #[DataProvider('waiters')]
+    public function testAFunctionThatThrowsAnErrorThatMayPassRunsAgain(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $runs = 0;
+            $pool->runTransaction(static function (Transaction $transaction) use (&$runs): void {
+                $transaction->execute('WORK');
+                if (++$runs === 1) {
+                    throw ServerException::of('Another server is busy.', ErrorClass::Transient, 'BUSY', null, null);
+                }
+            });
+            self::assertSame(['BEGIN', 'WORK', 'BEGIN', 'WORK', 'COMMIT'], $group->servers['a']->received);
+            self::assertSame(2, $runs);
+            $pool->close();
+        });
+    }
+
+    /** Whoever sent the write, and however its answer was lost: a read right after it waits for nothing older. */
+    #[DataProvider('losses')]
+    public function testAWriteWhoseAnswerIsLostIsNoOldDataToTheNextRead(bool $loop, bool $direct, string $way): void
+    {
+        $answers = ['OTHER' => ['position 7, current', 'done'], 'WORK' => match ($way) {
+            'a lease, in doubt' => ['Transient/BUSY, in doubt'],
+            'a lease, no answer in time', 'the pool, no answer in time' => ['(deaf)', ['waitMs' => 60_000]],
+            'the pool, answered without a position' => ['done'],
+            'a lease, COMMIT as text', 'a transaction by hand', 'a function that sends its COMMIT', 'a function, never settled', 'a batch' => ['done'],
+            default => ['(close)'],
+        }, 'COMMIT' => ['(close)'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
+        $servers = ['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]];
+        self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($direct, $way): void {
+            $pool = new Pool(self::url($group, 'a') . ($direct ? '?direct=true' : ''), self::poolOptions($waiter, cancelGrace: 0.1));
+            $pool->execute('OTHER');
+            $read = static fn() => $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 5.0))->toList();
+            $read();
+            self::assertSame(['maxStalenessMs' => 5000, 'minPosition' => 7], self::lastOrder($group)[2]);
+            $lease = str_starts_with($way, 'a lease') || $way === 'a transaction by hand' ? $pool->acquire() : null;
+            $error = self::failureOrNull(static fn() => match ($way) {
+                'a lease', 'a lease, in doubt' => $lease?->execute('WORK'),
+                'a lease, no answer in time' => $lease?->execute('WORK', timeout: 0.05),
+                'a lease, rows' => $lease?->query('GONE')->toList(),
+                'a lease, COMMIT as text' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('COMMIT')],
+                'a transaction by hand' => $lease?->begin()->commit(),
+                'a function that sends its COMMIT' => $pool->runTransaction(static function (Transaction $transaction): void {
+                    try {
+                        $transaction->execute('WORK');
+                        $transaction->execute('COMMIT');
+                    } catch (\Throwable) {
+                        // It asks nobody what became of it.
+                    }
+                }),
+                'a function, never settled' => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute('WORK')),
+                'a batch' => $pool->batch(['WORK']),
+                'the pool, rows' => $pool->query('GONE')->toList(),
+                'the pool, no answer in time' => $pool->execute('WORK', timeout: 0.05),
+                default => $pool->execute('WORK'),
+            });
+            self::assertSame($way === 'the pool, answered without a position', $error === null, $way . ': ' . $error?->getMessage());
+            $lease?->release();
+            $read();
+            self::assertSame(['ROWS', ['maxStalenessMs' => 0, 'minPosition' => null]], \array_slice(self::lastOrder($group), 1));
+            $pool->close();
+        });
+    }
+
+    /** @return \Generator<string, array{bool, bool, string}> */
+    public static function losses(): \Generator
+    {
+        $ways = [
+            'a lease', 'a lease, in doubt', 'a lease, no answer in time', 'a lease, rows', 'a lease, COMMIT as text', 'a transaction by hand',
+            'a function that sends its COMMIT', 'a function, never settled', 'a batch', 'the pool', 'the pool, rows', 'the pool, no answer in time',
+            'the pool, answered without a position',
+        ];
+        foreach ($ways as $way) {
+            foreach (['on an event loop' => true, 'blocking' => false] as $name => $loop) {
+                yield $way . ', ' . $name => [$loop, false, $way];
+                yield $way . ', direct, ' . $name => [$loop, true, $way];
+            }
+        }
+    }
+
+    /** Whether rows were handed out or not, the application is told which transaction it is. */
+    #[DataProvider('waiters')]
+    public function testRowsOfAWriteThatEndWithTheConnectionNameItsTransaction(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['GONE' => ['schema', 'row', '(close)']]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $lease = $pool->acquire();
+            foreach ([static fn() => $pool->query('GONE')->toList(), static fn() => $lease->query('GONE')->toList()] as $rows) {
+                $error = self::failure($rows);
+                self::assertInstanceOf(TransactionOutcomeUnknownException::class, $error);
+            }
+            $lease->release();
+            $pool->close();
+        });
+    }
+
+    /** The question changes nothing, so it is asked again, and nobody has to doubt what the question itself did. */
+    #[DataProvider('waiters')]
+    public function testAQuestionWhoseAnswerIsLostIsAskedAgainAndNamesTheTransactionItAsksOf(bool $loop): void
+    {
+        $committed = ['schema of an outcome', 'committed', 'end of rows'];
+        $rows = ['schema', 'row', 'end of rows'];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['SHOW' => [['(close)'], ['Transient/BUSY, nothing in doubt'], $committed, ['(close)']], 'ROWS' => $rows]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            self::assertSame(TransactionOutcome::COMMITTED, $pool->transactionOutcome(self::ID, 1.0, 1.0)->state);
+            $began = $waiter->now();
+            $error = self::failure(static fn() => $pool->transactionOutcome(self::ID, 1.0, 1.0));
+            self::assertInstanceOf(TransactionOutcomeUnknownException::class, $error);
+            self::assertSame(self::ID, $error->transactionId->toString());
+            self::assertLessThan(3.0, $waiter->now() - $began);
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'prefer-read-only', staleness: 5.0))->toList());
+            self::assertSame(['maxStalenessMs' => 5000, 'minPosition' => null], self::lastOrder($group)[2]);
+            $pool->close();
+        });
+    }
+
+    /** Calls that wait for a place, for their turn to open a connection and for a server that takes writes. */
+    public function testEveryCallThatWaitsEndsWhenThePoolCloses(): void
+    {
+        foreach (['a place' => self::WRITES, 'a server' => self::NOBODY] as $what => $tells) {
+            self::play(['a' => ['tells' => $tells], 'b' => ['tells' => self::READS]], true, static function (ScriptedGroup $group, Waiter $waiter) use ($what): void {
+                for ($round = 0; $round < 50; $round++) {
+                    $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, maxConnections: 1 + $round % 2, acquireTimeout: 30.0, selectTimeout: 30.0, closeTimeout: 0.02));
+                    $lease = $what === 'a place' ? $pool->acquire() : null;
+                    [$ended, $errors] = [0, []];
+                    for ($call = 0; $call < 100; $call++) {
+                        EventLoop::queue(static function () use ($pool, &$ended, &$errors): void {
+                            try {
+                                $pool->execute('WORK');
+                            } catch (\Throwable $error) {
+                                $errors[$error::class] = ($errors[$error::class] ?? 0) + 1;
+                            }
+                            $ended++;
+                        });
+                    }
+                    if ($round % 5 !== 0) {
+                        $waiter->wait(null, 0, $waiter->now() + ($round % 5) / 1000);
+                    }
+                    EventLoop::queue($pool->close(...));
+                    $lease === null ? null : EventLoop::queue($lease->release(...));
+                    $until = $waiter->now() + 2.0;
+                    while ($ended < 100 && $waiter->now() < $until) {
+                        $waiter->wait(null, 0, $waiter->now() + 0.001);
+                    }
+                    self::assertSame(100, $ended, $what . ', round ' . $round);
+                    self::assertSame([], array_diff(array_keys($errors), [InvalidOperationException::class]), $what . ', round ' . $round);
+                }
+            });
+        }
+    }
+
+    /** A balancer, or a floating address: the connections it led to once stay those of their server. */
+    #[DataProvider('addresses')]
+    public function testAnAddressThatLeadsToAnotherServerSendsNoCallRoundInCircles(bool $loop, bool $toldAnswers): void
+    {
+        $two = static fn(array $tells): array => ['tells' => ['servers' => ['a', 'b']] + $tells];
+        self::play(['a' => $two(self::WRITES), 'b' => $two(self::READS), 'x' => []], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($toldAnswers): void {
+            [$a, $b, $x] = [$group->servers['a'], $group->servers['b'], $group->servers['x']];
+            $x->leadsTo = $a;
+            if (!$toldAnswers) {
+                $a->listensNoMore();
+                $b->listensNoMore();
+            }
+            $pool = new Pool(self::url($group, 'x'), self::poolOptions($waiter, selectTimeout: 1.0));
+            $leases = [$pool->acquire(), $pool->acquire()];
+            $leases[0]->release();
+            $x->leadsTo = $b;
+            [$connects, $began, $used] = [$a->connects + $b->connects, $waiter->now(), self::processorTime()];
+            $results = [];
+            for ($call = 0; $call < 6; $call++) {
+                $results[] = self::failureOrNull(static fn() => $pool->execute('WORK'))?->getMessage();
+                $results[] = self::failureOrNull(static fn() => $pool->query('ROWS', options: new RequestOptions(reads: 'nearest'))->toList())?->getMessage();
+                if ($call === 2) {
+                    // The connection the first server had goes, too.
+                    $leases[1]->release();
+                    foreach ($a->connections as $connection) {
+                        $connection->close();
+                    }
+                }
+            }
+            self::assertSame([null], array_values(array_unique($results)));
+            self::assertLessThan(5, $a->connects + $b->connects - $connects);
+            self::assertLessThan(1.0, $waiter->now() - $began);
+            self::assertLessThan(0.5, self::processorTime() - $used);
+            $pool->close();
+        });
+    }
+
+    /** @return array<string, array{bool, bool}> */
+    public static function addresses(): array
+    {
+        return [
+            'on an event loop, their own addresses answer' => [true, true],
+            'on an event loop, only the balancer answers' => [true, false],
+            'blocking, their own addresses answer' => [false, true],
+            'blocking, only the balancer answers' => [false, false],
+        ];
+    }
+
+    /** A Ping waits behind the bytes before it, so a statement that takes long to send is no silence of the server. */
+    #[DataProvider('waiters')]
+    public function testAStatementThatTakesLongToSendCutsNoConnection(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $pool->execute('WORK');
+            $connects = $group->servers['a']->connects;
+            $began = $waiter->now();
+            // More than the sockets hold is left when it reads the rest at once.
+            $group->servers['a']->slowly = 8_000_000;
+            $pool->execute('WORK @p', ['p' => str_repeat('x', 15_000_000)]);
+            self::assertGreaterThan(1.0, $waiter->now() - $began, 'longer than the wait for a Pong');
+            self::assertSame($connects, $group->servers['a']->connects);
+            $pool->close();
+        });
+    }
+
+    /** Two calls wait for connections a server signs nobody in to; the third takes the one that comes back. */
+    public function testAConnectionGivenBackEndsTheWaitForATurnToOpenOne(): void
+    {
+        self::play(['a' => ['tells' => self::WRITES]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $lease = $pool->acquire();
+            $group->servers['a']->refuses = ['session' => '(deaf)'];
+            $done = 0;
+            for ($call = 0; $call < 3; $call++) {
+                EventLoop::queue(static function () use ($pool, &$done): void {
+                    if (self::failureOrNull(static fn() => $pool->execute('WORK')) === null) {
+                        $done++;
+                    }
+                });
+            }
+            $waiter->wait(null, 0, $waiter->now() + 0.05);
+            $lease->release();
+            $waiter->wait(null, 0, $waiter->now() + 0.2);
+            self::assertGreaterThan(0, $done);
+            $pool->close();
+        });
+    }
+
+    private static function failureOrNull(\Closure $call): ?\Throwable
+    {
+        try {
+            $call();
+            return null;
+        } catch (\Throwable $error) {
+            return $error;
+        }
+    }
+
+    /** @return array{string, string, array{maxStalenessMs: int, minPosition: ?int}|null} what reached a server last */
+    private static function lastOrder(ScriptedGroup $group): array
+    {
+        return $group->order[\count($group->order) - 1] ?? self::fail('No statement reached a server.');
+    }
+
+    /** The processor time the process used, in seconds. */
+    private static function processorTime(): float
+    {
+        $used = Kit::object(getrusage());
+        return Kit::int($used['ru_utime.tv_sec']) + Kit::int($used['ru_utime.tv_usec']) / 1e6;
+    }
+}

@@ -107,6 +107,9 @@ final class Link
     private ?float $probedAt = null;
     /** When the connection last began to await an answer. */
     private float $awaitsSince = 0.0;
+    /** The bytes the stream took, and how many of them it takes until the Ping a silent server is asked with has left. */
+    private int $taken = 0;
+    private int $probeLeaves = 0;
 
     public function __construct(
         private readonly Socket $socket,
@@ -248,7 +251,9 @@ final class Link
     {
         if ($this->open && $this->pongWithin > 0.0 && $this->probedAt === null && $this->isBusy() && $this->core->state() === ConnectionState::Open) {
             $this->probedAt = $this->waiter->now();
+            $this->probeLeaves = \PHP_INT_MAX;
             $this->ping();
+            $this->probeLeaves = $this->taken + \strlen($this->out) - $this->outOffset;
             $this->waiter->notify($this->runner);
         }
     }
@@ -604,6 +609,11 @@ final class Link
             }
             $this->outOffset += $written;
             $this->lastSend = $this->waiter->now();
+            if ($this->probedAt !== null && $this->taken < $this->probeLeaves) {
+                // The time for its Pong runs from when the last of the Ping left.
+                $this->probedAt = $this->lastSend;
+            }
+            $this->taken += $written;
         }
         if (!$this->hasOutput()) {
             $this->out = '';
@@ -680,9 +690,11 @@ final class Link
         if ($this->pongWithin <= 0.0 || !$this->isBusy()) {
             return null;
         }
-        return $this->probedAt !== null
-            ? max($this->probedAt, $this->lastReceive) + $this->pongWithin
-            : max($this->awaitsSince, $this->lastReceive) + $this->pingEvery;
+        if ($this->probedAt === null) {
+            return max($this->awaitsSince, $this->lastReceive) + $this->pingEvery;
+        }
+        // While the Ping waits behind a statement that is being sent, bytes that leave show as much as bytes that arrive.
+        return max($this->probedAt, $this->lastReceive) + $this->pongWithin + ($this->taken < $this->probeLeaves ? $this->pingEvery : 0.0);
     }
 
     private function askWhetherItAnswers(): void

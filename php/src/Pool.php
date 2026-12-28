@@ -6,9 +6,12 @@ declare(strict_types=1);
 
 namespace Mnemic;
 
+use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\ConnectPlan;
+use Mnemic\Internal\Failures;
 use Mnemic\Internal\Group\AttemptEnd;
 use Mnemic\Internal\Group\Attempts;
 use Mnemic\Internal\Group\Member;
@@ -263,13 +266,28 @@ final class Pool
         }
         $waiter = $this->options->connection->waiter;
         $asked = $waiter->now();
-        [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
-        try {
-            // It grew older while the question waited for a server.
-            $ageMs = $age === null ? \INF : ceil(($age + $waiter->now() - $asked) * 1000);
-            return $connection->transactionOutcome($id, $ageMs > self::OLDEST_MS ? null : (int) $ageMs, (int) floor($wait * 1000), null, $cancel);
-        } finally {
-            $lease->release();
+        $until = $asked + $this->servers->settings->timers->settleMs / 1000;
+        $retry = new RetryPolicy();
+        for ($number = 1;; $number++) {
+            [$lease, $connection] = $this->lease($this->attempts(Work::Pinned, Reads::Writable, null, null, null, null, $cancel));
+            try {
+                // It grew older while the question waited for a server.
+                $ageMs = $age === null ? \INF : ceil(($age + $waiter->now() - $asked) * 1000);
+                return $connection->transactionOutcome($id, $ageMs > self::OLDEST_MS ? null : (int) $ageMs, (int) floor($wait * 1000), null, $cancel);
+            } catch (MnemicException $error) {
+                $lost = !$error instanceof CancelledException && Failures::endedSession($error);
+                if (!$this->servers->follows() || !($lost || Failures::server($error)?->errorClass === ErrorClass::Transient)) {
+                    throw $error;
+                }
+            } finally {
+                $lease->release();
+            }
+            // The question changes nothing, so it is asked again.
+            $next = $waiter->now() + $retry->delay($number);
+            if ($next >= $until) {
+                throw $lost ? TransactionOutcomeUnknownException::unanswered($id, $error) : $error;
+            }
+            $waiter->wait(null, 0, $next, $cancel);
         }
     }
 

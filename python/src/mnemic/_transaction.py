@@ -203,6 +203,12 @@ def reached_the_session(error: BaseException) -> bool:
     return isinstance(error, MnemicError) and reports_the_end(error)
 
 
+def went_with_the_session(rollback_error: BaseException) -> bool:
+    """Whether a written `ROLLBACK` was lost with its connection rather than answered with an error. No `COMMIT` was
+    written, and the end of the session rolls the transaction back, whether the `ROLLBACK` ran or not."""
+    return reports_the_end(rollback_error) or not isinstance(rollback_error, ServerError)
+
+
 def note_rollback(error: BaseException, rollback: Exception | None) -> None:
     """Note on `error` the failure of the ROLLBACK written after it, where no `RollbackFailedError` holds the two: a
     batch's, and an exception that is no `Exception`, which no group holds."""
@@ -264,7 +270,8 @@ class Attempt:
         self._failed_in: int | None = None
         """The request of the statement `inside` is the failure of."""
         self.rollback_error: BaseException | None = None
-        """The failure of the written `ROLLBACK` that ended the attempt, whose connection was then closed."""
+        """The error the server answered the `ROLLBACK` with that ended the attempt, whose connection was then
+        closed; `None` for one lost with its connection, which is no failed one."""
 
     @property
     def ended_by_work(self) -> bool:
@@ -337,7 +344,7 @@ class Attempt:
         failure of a statement its caller had cancelled is one, whatever answered it, and also when nothing did and the
         client closed the connection. Nothing runs it again once the function ended the transaction itself
         (`ended_by_work`), once its `COMMIT` was written and the connection ended before its answer (`commit_unknown`),
-        since that `COMMIT` may have committed, once its written `ROLLBACK` failed, or once it met
+        since that `COMMIT` may have committed, once its `ROLLBACK` was answered with an error, or once it met
         `ROLLBACK_CLEANUP_FAILED`.
         """
         if self.ended_by_work or commit_unknown or self.commit_unknown or self.cancelled or self._final(error):
@@ -350,8 +357,8 @@ class Attempt:
         return Rerun.NOTHING
 
     def report(self, error: Exception) -> Exception:
-        """What the attempt raises: its failure, or, when its `ROLLBACK` failed too, a `RollbackFailedError` of both,
-        which answers as the attempt's failure; a `COMMIT` that raised one already holds the rollback's failure."""
+        """What the attempt raises: its failure, or, when its `ROLLBACK` was refused too, a `RollbackFailedError` of
+        both, which answers as the attempt's failure; a `COMMIT` that raised one already holds the rollback's."""
         rollback = self.rollback_error
         if rollback is None or not isinstance(rollback, Exception):
             return error

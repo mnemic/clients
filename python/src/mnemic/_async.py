@@ -84,6 +84,7 @@ from mnemic._transaction import (
     holds_transaction,
     note_rollback,
     transaction_not_active,
+    went_with_the_session,
 )
 from mnemic._url import Reads
 from mnemic.errors import (
@@ -215,7 +216,6 @@ class AsyncRows:
             self._finish()
         else:
             self.schema = first
-            answer.streamed = answer.only_reads or not connection._session.rows_in_doubt
             self._finalizer = self._collects(connection, answer)
 
     @property
@@ -521,7 +521,7 @@ class AsyncTransaction:
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
             # because its answer never came has no connection left to roll back on.
-            rollback_error = await connection._end_transaction()
+            rollback_error = await connection._end_transaction(by_hand=True)
             if rollback_error is not None:
                 raise RollbackFailedError(failed, rollback_error) from None
             if failed is not answered:
@@ -548,7 +548,7 @@ class AsyncTransaction:
         if self._given_back:
             return None
         if isinstance(error, Exception):
-            return await self._connection._end_transaction()
+            return await self._connection._end_transaction(by_hand=True)
         self._connection._roll_back_behind()
         return None
 
@@ -1199,7 +1199,7 @@ class AsyncConnection:
             self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
             self._flush()
 
-    async def _end_transaction(self, *, instrument: bool = True) -> Exception | None:
+    async def _end_transaction(self, *, instrument: bool = True, by_hand: bool = False) -> Exception | None:
         """After a failure, roll back the transaction the session still holds, and return the failure of a ROLLBACK
         that was written and failed, or `None`; see `Connection._end_transaction`."""
         if self.closed or not holds_transaction(self.session_state):
@@ -1219,9 +1219,11 @@ class AsyncConnection:
                 await self.close()
                 return None
             attempt = self._attempt
+            await self.close()
+            if went_with_the_session(rollback_error):
+                return rollback_error if by_hand and attempt is None else None
             if attempt is not None:
                 attempt.rollback_error = rollback_error
-            await self.close()
             return rollback_error
         return None
 

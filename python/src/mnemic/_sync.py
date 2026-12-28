@@ -89,6 +89,7 @@ from mnemic._transaction import (
     holds_transaction,
     note_rollback,
     transaction_not_active,
+    went_with_the_session,
 )
 from mnemic._url import Address, Reads
 from mnemic.errors import (
@@ -376,7 +377,6 @@ class Rows:
             self._finish()
         else:
             self.schema = first
-            answer.streamed = answer.only_reads or not connection._session.rows_in_doubt
             self._finished = False
             self._finalizer = self._collects(connection, answer)
 
@@ -709,7 +709,7 @@ class Transaction:
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
             # because its answer never came has no connection left to roll back on.
-            rollback_error = connection._end_transaction(via=self._lease)
+            rollback_error = connection._end_transaction(via=self._lease, by_hand=True)
             if rollback_error is not None:
                 raise RollbackFailedError(failed, rollback_error) from None
             if failed is not answered:
@@ -743,7 +743,7 @@ class Transaction:
         self._open = False
         if self._given_back:
             return None
-        return self._connection._end_transaction(via=self._lease)
+        return self._connection._end_transaction(via=self._lease, by_hand=True)
 
     def __enter__(self) -> Self:
         self.begin()
@@ -1478,17 +1478,19 @@ class Connection:
             self._arm_grace(answer)
         self._flush()
 
-    def _end_transaction(self, *, instrument: bool = True, via: Lease | None = None) -> Exception | None:
+    def _end_transaction(
+        self, *, instrument: bool = True, via: Lease | None = None, by_hand: bool = False
+    ) -> Exception | None:
         """After a failure, roll back the transaction the session still holds, as the session state of the answer read
         last reports it, and return the failure of a ROLLBACK that was written and failed, or `None`.
 
         A session that ended before a ROLLBACK was written, its connection closed or a SessionTerminated notice read,
-        rolled the transaction back itself: no ROLLBACK is sent then, and none failed. A written rollback that fails
-        closes the connection, since the session may still hold the transaction and its end rolls it back; inside a
-        retried transaction its failure is also kept for the attempt's report, which stops the retries however the
-        rollback failed, the connection ending under it included, as the conventions page says. A ROLLBACK made
-        through the lease `via` once it was given back is refused unsent, and the connection, which may already be the
-        next holder's, is left as it is: the pool's reset rolled the transaction back.
+        rolled the transaction back itself: no ROLLBACK is sent then, and none failed. One lost with its connection is
+        no failed one either, but of a transaction the application ran `by_hand`, which hears of it. A ROLLBACK
+        answered with an error closes the connection, since the session may still hold the transaction and its end rolls
+        it back; inside a retried transaction that error is also kept for the attempt's report, which stops the retries.
+        A ROLLBACK made through the lease `via` once it was given back is refused unsent, and the connection, which may
+        already be the next holder's, is left as it is: the pool's reset rolled the transaction back.
         """
         if self.closed or not holds_transaction(self.session_state):
             return None
@@ -1509,9 +1511,11 @@ class Connection:
                 self.close()
                 return None
             attempt = self._attempt
+            self.close()
+            if went_with_the_session(rollback_error):
+                return rollback_error if by_hand and attempt is None else None
             if attempt is not None:
                 attempt.rollback_error = rollback_error
-            self.close()
             return rollback_error
         return None
 

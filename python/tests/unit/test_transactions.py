@@ -309,6 +309,72 @@ def test_an_async_failed_rollback_raises_an_error_that_answers_as_the_attempts_f
     assert engine.log.texts().count("BEGIN TRANSACTION") == 1
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("notice", [False, True], ids=["the connection ends", "a SessionTerminated notice"])
+def test_a_rollback_lost_with_its_connection_is_reported_only_by_hand(
+    engine: FakeEngine, notice: bool, asynchronous: bool
+) -> None:
+    """The end of the session rolled the transaction back. A function and a batch end as what failed them says, and a
+    transaction begun by hand says that its ROLLBACK was never answered."""
+    engine.terminate_rollbacks, engine.end_rollbacks = notice, not notice
+    lost: type[Exception] = mnemic.SessionTerminatedError if notice else mnemic.ConnectionLostError
+    batch = ["INSERT A", "FAIL USER UNKNOWN_FIELD"]
+
+    async def concurrent(how: str) -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, heartbeat_interval=None) as connection:
+            if how == "batch":
+                await connection.batch(batch)
+            elif how == "function":
+                await connection.run_transaction(lambda transaction: transaction.execute(batch[1]), retry=FAST)
+            else:
+                async with connection.transaction() as transaction:
+                    await transaction.execute(batch[1])
+
+    def run(how: str) -> BaseException:
+        with pytest.raises((mnemic.MnemicError, ExceptionGroup)) as failed:
+            if asynchronous:
+                asyncio.run(concurrent(how))
+                return failed.value
+            with _connect(engine) as connection:
+                if how == "batch":
+                    connection.batch(batch)
+                elif how == "function":
+                    connection.run_transaction(lambda transaction: transaction.execute(batch[1]), retry=FAST)
+                else:
+                    with connection.transaction() as transaction:
+                        transaction.execute(batch[1])
+        return failed.value
+
+    for how, kind in (("batch", mnemic.BatchError), ("function", mnemic.UserError)):
+        error = run(how)
+        assert type(error) is kind
+        assert not getattr(error, "__notes__", [])
+    by_hand = run("by hand")
+    assert isinstance(by_hand, mnemic.RollbackFailedError)
+    assert isinstance(by_hand.failure, mnemic.UserError)
+    assert isinstance(by_hand.rollback, lost)
+    assert engine.log.texts().count("ROLLBACK") == 3
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_connection_with_no_other_reports_the_failure_whose_rollback_was_lost(
+    engine: FakeEngine, asynchronous: bool
+) -> None:
+    engine.end_rollbacks = True
+
+    async def concurrent() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, heartbeat_interval=None) as connection:
+            await connection.run_transaction(lambda transaction: transaction.execute("CONFLICT lost 9"), retry=FAST)
+
+    with pytest.raises(mnemic.ConflictError):
+        if asynchronous:
+            asyncio.run(concurrent())
+        else:
+            with _connect(engine) as connection:
+                connection.run_transaction(lambda transaction: transaction.execute("CONFLICT lost 9"), retry=FAST)
+    assert engine.log.texts() == ["BEGIN TRANSACTION", "CONFLICT lost 9", "ROLLBACK"]
+
+
 def test_a_refusal_the_function_catches_decides_nothing(engine: FakeEngine) -> None:
     attempts = []
 

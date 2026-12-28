@@ -212,7 +212,6 @@ class PendingAnswer:
         "sent_at",
         "settled_later",
         "settler",
-        "streamed",
         "terminal",
         "timer",
         "unsent",
@@ -250,8 +249,6 @@ class PendingAnswer:
         self.commits: uuid.UUID | None = None
         """The transaction whose commit is of unknown outcome when the request is written and never answered, on a
         connection that reports it: the one the request named, or a `COMMIT`'s; `None` for any other request."""
-        self.streamed = False
-        """Whether the caller reads the answer's rows, which began: a connection that ends then cut its rows short."""
 
         self.annotations: Mapping[str, str | int | bool] = {}
         """The values the server's plugins set on the answer."""
@@ -408,8 +405,6 @@ class Session:
         report_unknown_commit_outcomes: bool = False,
     ) -> None:
         self._report_unknown = report_unknown_commit_outcomes
-        self.rows_in_doubt = False
-        """Whether rows that were cut short leave in doubt what their statement did, unless it only read."""
         self._on_statement_answered = on_statement_answered
         self._annotations: dict[int, Mapping[str, str | int | bool]] = {}
         """The values of a StatementAnnotations, until the terminal frame right behind it."""
@@ -485,7 +480,7 @@ class Session:
         held, awaits = bool(self.protocol.session_state & HOLDS), bool(self.protocol.pending_requests)
         if self._report_unknown:
             options = self._asking(options, own)
-            commits = commits or options.tx_id
+            commits = commits or (options.tx_id if options.read is None else None)
         else:
             commits = None
         answer = self._track(self.protocol.execute(mql, parameters, options))
@@ -515,11 +510,10 @@ class Session:
             named = uuid.uuid4()
         return replace(options, report_commit_outcome=True, tx_id=named)
 
-    def reports_unknown(self, always: bool, rows_too: bool = False) -> None:
+    def reports_unknown(self, always: bool) -> None:
         """Whether each request asks for the outcome of its commit, which a pool that follows a server group does
         whatever its options say."""
         self._report_unknown = always
-        self.rows_in_doubt = rows_too
 
     def subscribe(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
@@ -833,15 +827,14 @@ def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | 
 
 def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
     """The exception an answer's failure is reported as: an error that answers the request's cancellation is one, never
-    an error to retry, a cancellation its timeout caused is a timeout, and a request written and never answered whose
-    commit the connection reports on is of unknown outcome, cancelled or not."""
+    an error to retry, a cancellation its timeout caused is a timeout, and a request written and never answered to the
+    end whose commit the connection reports on is of unknown outcome, cancelled or not, however its rows are read."""
     if isinstance(event, (ErrorFrame, RequestFailed)):
         error = event.to_exception() if isinstance(event, ErrorFrame) else event.error
         if (
             isinstance(event, RequestFailed)
             and event.written
             and answer.commits is not None
-            and not answer.streamed
             # The notice that ends a session fails only requests that never ran.
             and not isinstance(error, (SessionTerminatedError, SessionEndedError))
         ):
@@ -862,8 +855,8 @@ def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
 def _unanswered(tx_id: uuid.UUID, cause: MnemicError) -> MnemicError:
     """The unknown outcome of `tx_id`'s commit, whose request was written and never answered."""
     error = outcome_unknown(
-        "The connection ended after the request was written and before its answer arrived, so its transaction may have "
-        "committed.",
+        "The connection ended after the request was written and before its whole answer arrived, so its transaction "
+        "may have committed.",
         ErrorClass.CANCELLATION,
         COMMIT_OUTCOME_UNKNOWN,
         tx_id,

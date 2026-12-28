@@ -519,14 +519,43 @@ def test_a_transaction_whose_begin_was_never_answered_runs_again(engine: FakeEng
     assert engine.log.texts() == ["BEGIN TRANSACTION", "BEGIN TRANSACTION", "INSERT", "COMMIT"]
 
 
-@pytest.mark.parametrize("executed", [False, True], ids=["query", "execute"])
-def test_rows_cut_short_are_unknown_only_where_the_client_kept_them(executed: bool) -> None:
-    """Rows already on their way to the caller end in the connection's failure; those `execute` drops are an answer
-    that never came."""
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("ask", [False, True], ids=["not asked for", "asked for"])
+def test_a_write_whose_rows_break_off_is_unknown_when_asked(engine: FakeEngine, ask: bool, asynchronous: bool) -> None:
+    """Its commit may have taken effect, and the rows the caller has stay handed over."""
+    options: Any = {"heartbeat_interval": None, "report_unknown_commit_outcomes": ask}
+    seen: list[mnemic.Row] = []
+
+    async def concurrent() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, **options) as connection:
+            async for row in await connection.query("ROWS 1000 5"):
+                if not seen:
+                    engine.drop_all()
+                seen.append(row)
+
+    def run() -> None:
+        if asynchronous:
+            asyncio.run(concurrent())
+            return
+        with mnemic.connect(engine.url, **options) as connection:
+            for row in connection.query("ROWS 1000 5"):
+                if not seen:
+                    engine.drop_all()
+                seen.append(row)
+
+    with pytest.raises(TransactionOutcomeUnknownError if ask else ConnectionLostError) as raised:
+        run()
+    assert 0 < len(seen) < 1000
+    if ask:
+        assert isinstance(raised.value, TransactionOutcomeUnknownError)
+        assert raised.value.tx_id == engine.log.named[-1][1]
+        assert isinstance(raised.value.__cause__, ConnectionLostError)
+
+
+def test_rows_that_break_off_are_an_answer_that_never_came() -> None:
     session = _connected(report_unknown_commit_outcomes=True)
     answer = session.execute("INSERT RETURNING", None, None)
     session.protocol.data_to_send()
     _server(session, harness.result_schema(answer.request_id, harness.INT32_ID_SCHEMA))
     first_answer(answer, answer.take())
-    answer.streamed = not executed
-    assert isinstance(_unanswered(session, answer), TransactionOutcomeUnknownError) is executed
+    assert isinstance(_unanswered(session, answer), TransactionOutcomeUnknownError)

@@ -345,14 +345,12 @@ _Steps = tuple[tuple[str, ...], ...]
 @dataclass(frozen=True)
 class _Case:
     """What the first attempt of a work does, step by step, and what follows: the attempts that run, every later one
-    writing and returning, the ROLLBACKs written, the class of the failed ROLLBACK's error the attempt reports with
-    its own, when one failed, the COMMITs written, by default one when an attempt succeeds and none otherwise, and the
-    code of the server's error the transaction raises, when it raises one the work caught."""
+    writing and returning, the ROLLBACKs written, the COMMITs written, by default one when an attempt succeeds and none
+    otherwise, and the code of the server's error the transaction raises, when it raises one the work caught."""
 
     steps: _Steps
     attempts: int
     rollbacks: int = 0
-    rollback_error: type[Exception] | None = None
     commits: int | None = None
     code: str | None = None
 
@@ -430,14 +428,14 @@ _CASES = {
     "a statement the connection's end kept from being written, caught, then the work's own failure": _Case(
         (("drop", "before writing"), ("catch", "INSERT B"), ("raise",)), 1
     ),
-    "a Conflict whose ROLLBACK the connection's end failed": _Case(
-        (("end rollbacks",), ("run", "CONFLICT ended 9")), 1, rollbacks=1, rollback_error=mnemic.TransportError
+    "a Conflict whose ROLLBACK was lost with the connection": _Case(
+        (("end rollbacks",), ("run", "CONFLICT ended 9")), 2, rollbacks=1
     ),
     "a Conflict whose ROLLBACK a SessionTerminated notice failed": _Case(
-        (("terminate rollbacks",), ("run", "CONFLICT terminated 9")),
-        1,
-        rollbacks=1,
-        rollback_error=mnemic.SessionTerminatedError,
+        (("terminate rollbacks",), ("run", "CONFLICT terminated 9")), 2, rollbacks=1
+    ),
+    "a User error whose ROLLBACK was lost with the connection": _Case(
+        (("end rollbacks",), ("run", "FAIL USER UNKNOWN_FIELD")), 1, rollbacks=1, code="UNKNOWN_FIELD"
     ),
 }
 """The conventions page's retrying transactions: the first failure, in sending order, of a statement the client sent
@@ -604,14 +602,7 @@ def test_pool_runs_a_transaction_again_only_as_its_deciding_failure_says(
     if expected.attempts == 1:
         with pytest.raises((mnemic.MnemicError, _OwnFailure, TypeError, ExceptionGroup)) as failed:
             run()
-        if expected.rollback_error is None:
-            assert not isinstance(failed.value, ExceptionGroup)
-        else:
-            assert isinstance(failed.value, mnemic.RollbackFailedError)
-            attempt_error, rollback_error = failed.value.exceptions
-            assert isinstance(attempt_error, mnemic.ConflictError)
-            assert isinstance(rollback_error, expected.rollback_error)
-            assert (failed.value.error_class, failed.value.code) == (attempt_error.error_class, attempt_error.code)
+        assert not isinstance(failed.value, ExceptionGroup)
         if expected.code is not None:
             assert isinstance(failed.value, mnemic.ServerError)
             assert failed.value.code == expected.code

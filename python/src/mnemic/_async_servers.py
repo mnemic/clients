@@ -252,7 +252,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     now = time.monotonic()
                     fleet.used[id(got)].leased_at = now
                 follows = self.follows_group
-                got._session.reports_unknown(follows or self.options.report_unknown_commit_outcomes, follows)
+                got._session.reports_unknown(follows or self.options.report_unknown_commit_outcomes)
                 if follows:
                     got._show_sending()
                 if self._metrics is not None:

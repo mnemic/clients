@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
 
+/// The status a program ends with that the system could not start and the call that starts one had not noticed, which POSIX
+/// allows `posix_spawn` and which an emulated machine does, or a shell that did not find its command.
+const NOT_FOUND: i32 = 127;
+
 /// `source` formatted by rustfmt, the one the process environment's `RUSTFMT` names, used as given, or, when it is
 /// unset, the one on the `PATH`; an empty `RUSTFMT` names none and is refused.
 pub fn rustfmt(source: &str) -> Result<String, Error> {
@@ -77,6 +81,9 @@ impl Rustfmt {
             None => Ok(()),
         };
         let output = child.wait_with_output().map_err(|e| Error::new(format!("rustfmt: {e}")))?;
+        if output.status.code() == Some(NOT_FOUND) {
+            return Err(self.not_started(&"it ended with status 127, as a program that is not there does"));
+        }
         if !output.status.success() {
             return Err(Error::new(format!(
                 "rustfmt refused the generated source: {}",
@@ -88,7 +95,7 @@ impl Rustfmt {
     }
 
     /// Why this rustfmt did not start, with what makes it start.
-    fn not_started(&self, e: &std::io::Error) -> Error {
+    fn not_started(&self, e: &dyn std::fmt::Display) -> Error {
         if self.named {
             Error::new(format!(
                 "RUSTFMT names {}, which did not start ({e}): name a rustfmt in it, or unset it to run the rustfmt on \
@@ -140,6 +147,25 @@ mod tests {
         assert_eq!(after_refused, Vec::<PathBuf>::new(), "a rustfmt that did not start");
         assert_eq!(formatted.unwrap(), "fn main() {}\n");
         assert_eq!(after_formatted, Vec::<PathBuf>::new(), "a rustfmt that formatted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rustfmt_that_ends_as_a_program_not_found_did_not_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = std::env::temp_dir().join(format!("mnemic-codegen-unit-not-found-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let program = temp.join("rustfmt-in-a-script");
+        std::fs::write(&program, "#!/bin/sh\nno-rustfmt-is-here \"$@\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = Rustfmt::named_by(Some(program.into_os_string())).unwrap().format_in(&temp, "fn main(){}\n");
+        let _ = std::fs::remove_dir_all(&temp);
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.message().starts_with("RUSTFMT names ") && refused.message().contains("did not start"),
+            "{refused}"
+        );
     }
 
     #[test]

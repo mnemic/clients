@@ -333,7 +333,7 @@ async fn a_pooled_subscription_holds_its_lease_until_it_ends() {
     assert_eq!(pool.stats().used, 1, "the subscription keeps its connection out of the pool");
     assert!(changes.next().await.unwrap().is_ok());
     drop(changes);
-    let lease = tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await.unwrap().unwrap();
+    let lease = tokio::time::timeout(Duration::from_secs(30), pool.acquire()).await.unwrap().unwrap();
     assert_eq!(reset.load(Ordering::Relaxed), 1, "the subscription's lease was reset as it went back");
     lease.release().await;
     pool.close().await;

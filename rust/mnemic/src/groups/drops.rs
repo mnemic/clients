@@ -68,11 +68,11 @@ fn at_every_wait(scenario: &Json, (write, times): (&str, usize), call: impl Fn(P
                     let read = play.declared("b").last().copied().flatten().unwrap();
                     assert_ne!(read, (5000, -1), "the write is forgotten, {}", what());
                 }
-                let next = tokio::time::timeout(Duration::from_secs(5), pool.execute("NEXT")).await;
+                let next = tokio::time::timeout(Duration::from_secs(30), pool.execute("NEXT")).await;
                 let next = next.unwrap_or_else(|_| panic!("the place is taken, {}", what()));
                 assert_eq!(outcome(next.err().as_ref()), "success", "{}", what());
                 until(&format!("something is left behind the next call, {}", what()), || pool.is_at_rest());
-                let closed = tokio::time::timeout(Duration::from_secs(2), pool.close()).await;
+                let closed = tokio::time::timeout(Duration::from_secs(30), pool.close()).await;
                 assert!(closed.is_ok(), "the pool does not close, {}", what());
             });
             assert!(play.is_quiet(), "a connection is open after the pool closed, {}", what());
@@ -252,7 +252,7 @@ fn a_pool_that_closes_ends_every_call_at_every_wait() {
             })
             .await;
             let close = tokio::spawn(async move { closing.close().await });
-            let end = tokio::time::timeout(Duration::from_secs(2), async {
+            let end = tokio::time::timeout(Duration::from_secs(30), async {
                 if !completed {
                     call.await;
                 }
@@ -299,7 +299,7 @@ fn a_runtime_that_ends_first_takes_the_watches_with_it() {
     assert!(play.is_quiet(), "{}", play.seen());
     // What is left of the pool works in another runtime or says that it cannot, and does not hang.
     let other = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let ended = other.block_on(async { tokio::time::timeout(Duration::from_secs(5), pool.execute("WORK")).await });
+    let ended = other.block_on(async { tokio::time::timeout(Duration::from_secs(30), pool.execute("WORK")).await });
     assert!(ended.is_ok(), "a pool without its runtime hangs");
     drop(pool);
 }

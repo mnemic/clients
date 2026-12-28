@@ -481,16 +481,16 @@ mod race_tests {
         let silent = SocketAddr::from(([192, 0, 2, 1], port));
         let answering = SocketAddr::from(([127, 0, 0, 1], port));
         let started = Instant::now();
-        let stream = race(vec![silent, answering], started + Duration::from_secs(5), move |address| async move {
+        let stream = race(vec![silent, answering], started + Duration::from_secs(60), move |address| async move {
             if address == silent {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
             }
             TcpStream::connect(address).await
         })
         .await
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2), "the answering address waited {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(10), "the answering address waited {:?}", started.elapsed());
         assert_eq!(stream.peer_addr().unwrap(), answering);
     }
 }

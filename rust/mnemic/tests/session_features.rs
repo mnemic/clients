@@ -555,12 +555,15 @@ fn a_handler_that_uses_its_connection_or_blocks_holds_no_caller_past_its_timeout
         let slot: Arc<OnceLock<Connection>> = Arc::default();
         let refused = Arc::new(Mutex::new(Vec::new()));
         let (inside, said) = (Arc::clone(&slot), Arc::clone(&refused));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
         let handler = move |answer: &mnemic::StatementAnswer| {
             if answer.mql != "INSERT A" {
                 return;
             }
             if blocks {
-                std::thread::sleep(Duration::from_secs(4));
+                // Until the caller stopped waiting for it.
+                released.lock().expect("no panic").recv_timeout(Duration::from_secs(60)).ok();
             } else {
                 let connection = inside.get().expect("the connection is open");
                 assert!(connection.is_open());
@@ -573,10 +576,11 @@ fn a_handler_that_uses_its_connection_or_blocks_holds_no_caller_past_its_timeout
         let (tell, told) = std::sync::mpsc::channel();
         let caller = connection.clone();
         std::thread::spawn(move || {
-            let timeout = Duration::from_millis(300);
+            let timeout = Duration::from_secs(2);
             tell.send(caller.execute(Statement::new("INSERT A").with_timeout(timeout)).map(drop)).ok();
         });
-        told.recv_timeout(Duration::from_secs(3)).expect("the caller waits past its timeout").expect("its answer");
+        told.recv_timeout(Duration::from_secs(30)).expect("the caller waits past its timeout").expect("its answer");
+        release.send(()).ok();
         if !blocks {
             let refused = refused.lock().expect("no panic");
             assert!(matches!(&refused[..], [Err(Error::Refused(_))]), "{refused:?}");

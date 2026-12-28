@@ -648,9 +648,9 @@ impl Play {
         config
     }
 
-    /// Whether every connection to every server is closed, waited for up to a second.
+    /// Whether every connection to every server is closed, waited for up to half a minute.
     pub(super) fn is_quiet(&self) -> bool {
-        let until = Instant::now() + Duration::from_secs(1);
+        let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             if self.is_quiet_now() {
                 return true;

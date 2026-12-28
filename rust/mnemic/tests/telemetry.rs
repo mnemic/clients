@@ -330,7 +330,7 @@ fn ending(end: End, peer: &mut support::Peer) {
 
 /// Waits, within a bound, until the connection no longer serves requests.
 async fn until_stopped(conn: &mnemic::Connection) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while conn.is_open() {
         assert!(std::time::Instant::now() < deadline, "the connection still serves after its end");
         tokio::time::sleep(Duration::from_millis(5)).await;

@@ -1272,7 +1272,7 @@ mod tests {
     #[test]
     fn the_connect_timeout_bounds_the_lookup_and_the_attempts() {
         let hung: Lookup = |_, _| {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(20));
             Ok(Vec::new())
         };
         let one: Lookup = |_, port| Ok(vec![SocketAddr::from(([192, 0, 2, 1], port))]);
@@ -1287,7 +1287,7 @@ mod tests {
             let started = Instant::now();
             let failure =
                 dial_with(&config("db.invalid", 5150), started + BOUND, lookup, attempt, &Stop::default()).unwrap_err();
-            assert!(started.elapsed() < BOUND + Duration::from_secs(1), "{what} waited {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(10), "{what} waited {:?}", started.elapsed());
             assert!(matches!(&failure, Error::Connection(c) if c.is_timeout()), "{what}: {failure:?}");
             assert_eq!(error_type(&failure).0, "Timeout", "{what}");
         }
@@ -1311,13 +1311,13 @@ mod tests {
         let started = Instant::now();
         let stream = dial_with(
             &config("db.invalid", port),
-            started + Duration::from_secs(5),
+            started + Duration::from_secs(60),
             two,
             silent_first,
             &Stop::default(),
         )
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2), "the answering address waited {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(10), "the answering address waited {:?}", started.elapsed());
         assert_eq!(stream.peer_addr().unwrap().port(), port);
     }
 

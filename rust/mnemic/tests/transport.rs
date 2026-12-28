@@ -338,27 +338,31 @@ fn blocking_faults_ends_and_termination_fail_the_pending_request() {
 }
 
 /// The heartbeat sends a Ping after an interval without sending anything; a caller's Ping is answered by its Pong.
-fn pings(peer: &mut Peer) {
-    peer.accept_connect();
-    let started = Instant::now();
-    let (opcode, payload) = peer.read().unwrap();
-    assert_eq!(opcode, PING, "the heartbeat's Ping");
-    assert!(started.elapsed() >= Duration::from_millis(150), "the heartbeat waited for its interval");
-    peer.send(0x71, &payload);
-    let (opcode, payload) = peer.read().unwrap();
-    assert_eq!(opcode, PING, "the caller's Ping");
-    peer.send(0x71, &payload);
-    peer.drain();
+/// Tells when the first one came.
+fn pings(tell: std::sync::mpsc::Sender<Instant>) -> impl FnOnce(&mut Peer) + Send {
+    move |peer| {
+        peer.accept_connect();
+        let (opcode, payload) = peer.read().unwrap();
+        assert_eq!(opcode, PING, "the heartbeat's Ping");
+        tell.send(Instant::now()).unwrap();
+        peer.send(0x71, &payload);
+        let (opcode, payload) = peer.read().unwrap();
+        assert_eq!(opcode, PING, "the caller's Ping, or the next of the heartbeat");
+        peer.send(0x71, &payload);
+        peer.drain();
+    }
 }
+
+const HEARTBEAT: Duration = Duration::from_millis(200);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn async_the_heartbeat_and_pings() {
-    let (url, server) = serve(pings);
-    let conn =
-        mnemic::Connection::connect_with(&config(&url).with_heartbeat_interval(Some(Duration::from_millis(200))))
-            .await
-            .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (tell, told) = std::sync::mpsc::channel();
+    let (url, server) = serve(pings(tell));
+    let began = Instant::now();
+    let conn = mnemic::Connection::connect_with(&config(&url).with_heartbeat_interval(Some(HEARTBEAT))).await.unwrap();
+    let first = tokio::task::block_in_place(|| told.recv_timeout(Duration::from_secs(30))).unwrap();
+    assert!(first.duration_since(began) >= HEARTBEAT, "the heartbeat waited for its interval");
     conn.ping().await.unwrap();
     drop(conn);
     server.join().unwrap();
@@ -366,12 +370,13 @@ async fn async_the_heartbeat_and_pings() {
 
 #[test]
 fn blocking_the_heartbeat_and_pings() {
-    let (url, server) = serve(pings);
-    let conn = mnemic::blocking::Connection::connect_with(
-        &config(&url).with_heartbeat_interval(Some(Duration::from_millis(200))),
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    let (tell, told) = std::sync::mpsc::channel();
+    let (url, server) = serve(pings(tell));
+    let began = Instant::now();
+    let conn =
+        mnemic::blocking::Connection::connect_with(&config(&url).with_heartbeat_interval(Some(HEARTBEAT))).unwrap();
+    let first = told.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(first.duration_since(began) >= HEARTBEAT, "the heartbeat waited for its interval");
     conn.ping().unwrap();
     drop(conn);
     server.join().unwrap();

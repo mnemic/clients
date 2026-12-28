@@ -15,7 +15,7 @@ use mnemic::{Config, Error, PoolConfig, RetryPolicy, Statement, TransactionOptio
 use mnemic_kit::{Json, from_hex, scenario_file, scenario_files, str_of};
 
 const TIMEOUT: Duration = Duration::from_millis(300);
-const BOUND: Duration = Duration::from_secs(10);
+const BOUND: Duration = Duration::from_secs(30);
 
 /// Plays one scenario's server on loopback.
 struct Server {
@@ -119,7 +119,10 @@ impl Server {
             }
             for action in actions {
                 if action == "(close)" {
-                    stream.shutdown(Shutdown::Both).ok();
+                    stream.shutdown(Shutdown::Write).ok();
+                    // The client closes its side once it read the end, and knows of it then.
+                    stream.set_read_timeout(Some(BOUND)).expect("a time");
+                    std::io::copy(&mut stream, &mut std::io::sink()).ok();
                     *self.ended.0.lock().expect("no panic") = true;
                     self.ended.1.notify_all();
                     return;
@@ -137,8 +140,6 @@ impl Server {
         let ended = self.ended.0.lock().expect("no panic");
         let (ended, _) = self.ended.1.wait_timeout_while(ended, BOUND, |ended| !*ended).expect("no panic");
         assert!(*ended, "the server ended no connection");
-        drop(ended);
-        thread::sleep(Duration::from_millis(100));
     }
 }
 

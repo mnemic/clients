@@ -77,8 +77,9 @@ func (p RetryPolicy) resolved() RetryPolicy {
 	return p
 }
 
-// backoff is a full-jitter wait: a random time below a ceiling that doubles with each attempt up to MaxDelay.
-func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
+// backoff is a full-jitter wait: a random time below a ceiling that doubles with each attempt up to MaxDelay. It ends
+// early, without an error, when closing closes, unless that is nil.
+func (p RetryPolicy) backoff(ctx context.Context, attempt int, closing <-chan struct{}) error {
 	ceiling := p.InitialDelay << min(attempt-1, 30)
 	if ceiling <= 0 || ceiling > p.MaxDelay {
 		ceiling = p.MaxDelay
@@ -87,6 +88,8 @@ func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		return nil
+	case <-closing:
 		return nil
 	case <-ctx.Done():
 		return context.Cause(ctx)
@@ -700,7 +703,7 @@ func runTx(ctx context.Context, cfg *Config, opts TxOptions, reconnects bool, op
 			release()
 			release = func() {}
 		}
-		if err := policy.backoff(ctx, number); err != nil {
+		if err := policy.backoff(ctx, number, nil); err != nil {
 			return failure.err
 		}
 		if elsewhere {
@@ -840,6 +843,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	if err := c.admitLocked(lease); err != nil && len(statements) > 0 {
 		failedAt, failure, statements, tried = 0, err, nil, begun(attemptOf(nil, err))
 	}
+	sentAt := c.link.f.now()
 	for i, req := range statements {
 		c.askOutcomeLocked(&req, true, false)
 		id, err := c.core.Execute(req)
@@ -847,8 +851,8 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 			failedAt, failure, tried = i, err, begun(attemptOf(nil, err))
 			break
 		}
-		r := c.track(id, protocol.RequestExecute, true)
-		r.mql, r.inside = req.MQL, true
+		r := c.trackStatement(id, req.MQL, true)
+		r.inTx, r.sentAt = true, sentAt
 		requests = append(requests, r)
 	}
 	c.flushLocked()

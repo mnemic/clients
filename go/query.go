@@ -169,17 +169,15 @@ func (c *Conn) submitCompiled(ctx context.Context, req protocol.ExecuteMql, opts
 		req.Options.Read = opts.read
 	}
 	named := c.askOutcomeLocked(&req, opts.inTx, opts.question)
-	inside := opts.inTx || c.core.SessionState()&insideTransaction != 0
 	sentAt := c.link.f.now()
 	id, err := c.core.Execute(req)
 	var r *request
 	if err == nil {
-		r = c.track(id, protocol.RequestExecute, opts.discard)
+		r = c.trackStatement(id, req.MQL, opts.discard)
 		r.subscribe = opts.subscribe
 		r.measured = measured
-		r.mql = req.MQL
 		r.named = named
-		r.sentAt, r.inside, r.declared, r.question, r.settles = sentAt, inside, opts.read != nil, opts.question, opts.settles
+		r.sentAt, r.inTx, r.declared, r.question, r.settles = sentAt, opts.inTx, opts.read != nil, opts.question, opts.settles
 		c.flushLocked()
 	}
 	events := c.core.TakeEvents()
@@ -264,7 +262,7 @@ func (r *request) outcome() (Result, error) {
 	case r.cancelling && endNotice(r.failure) != nil:
 		// The notice fails only requests the session never started, so the statement stopped without an outcome.
 		return result, &CanceledError{Cause: r.cause, Server: stopping(endNotice(r.failure))}
-	case r.named != nil && r.written && endNotice(r.failure) == nil && (r.schema == nil || r.discard || r.c.followed.Load()):
+	case r.named != nil && r.written && endNotice(r.failure) == nil && (r.schema == nil || r.discard || r.followed):
 		// Rows already on their way to the caller end in the connection's failure, as in every client. A pool that follows
 		// a server group says more: the statement may have committed though its rows were cut.
 		return result, unanswered(*r.named, "the statement", r.failure)
@@ -405,6 +403,7 @@ func queried(r *request, err error, firstRow bool) (*Rows, *request, error) {
 			return newRows(r, schema, result), r, nil
 		case r.schema != nil && (!firstRow || len(r.queue) > 0):
 			schema := r.schema
+			r.given = true
 			r.mu.Unlock()
 			return newRows(r, schema, Result{}), r, nil
 		}

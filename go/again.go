@@ -153,9 +153,14 @@ func (f *fleet) newCall(a asked) *call {
 	return c
 }
 
-// give tells the call what the rules decided for it, and ends what it does with the server it had.
+// give tells the call what the rules decided for it, and ends what it does with the server it had. Nothing follows the end
+// of the pool, which overtakes a decision that is being carried out.
 func (c *call) give(d group.Decision) {
 	c.mu.Lock()
+	if c.last.End == group.Closed {
+		c.mu.Unlock()
+		return
+	}
 	c.last = d
 	c.n++
 	move := c.move
@@ -400,6 +405,8 @@ type work struct {
 	asks  asked
 	op    func(*Config) Operation
 	retry RetryPolicy
+	// until, unless it is zero, bounds the attempts by a time instead of by their number.
+	until time.Time
 	// settle, of a transaction function, finds out what became of the transaction whose COMMIT ended an attempt.
 	settle func(err error) (group.Next, error)
 }
@@ -436,6 +443,8 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 	f := w.p.f
 	c := f.newCall(w.asks)
 	written := false
+	// unwritten counts the attempts in a row of which nothing was written.
+	unwritten := 0
 	var refusal error
 	for number := 1; ; {
 		l, err := f.lease(ctx, c)
@@ -482,16 +491,29 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 		switch next {
 		case group.Uncounted:
 			c.GoesOnFrom, before.GoesOnFrom = &before.Call, nil
+			// The connection it was given had ended. When the next one has too, the server may end each as it begins.
+			if unwritten++; unwritten > 1 && w.retry.backoff(ctx, unwritten-1, f.ending.Done()) != nil {
+				return err
+			}
 		case group.Again, group.OnWritable:
-			if number >= w.retry.MaxAttempts {
+			if w.isLast(number) {
 				return err
 			}
 			if next == group.Again && w.pause(ctx, c, number) != nil {
 				return err
 			}
 			number++
+			unwritten = 0
 		}
 	}
+}
+
+// isLast reports whether nothing follows the attempt numbered number.
+func (w *work) isLast(number int) bool {
+	if !w.until.IsZero() {
+		return !time.Now().Before(w.until)
+	}
+	return number >= w.retry.MaxAttempts
 }
 
 // elsewhere is the call of the attempt after one that failed on a server, nil when that says nothing about it.
@@ -506,14 +528,14 @@ func (f *fleet) elsewhere(asks asked, before *call, failedOn *group.Server, onWr
 }
 
 // pause waits before the attempt after the one numbered number, which none does after the first when another server
-// that fits is known.
+// that fits is known, nor once the pool closes.
 func (w *work) pause(ctx context.Context, next *call, number int) error {
 	atOnce := false
 	w.p.f.tell(func(now time.Duration) { atOnce = w.p.f.rules.GoesOnAtOnce(now, &next.Call, number) })
 	if atOnce {
 		return nil
 	}
-	return w.retry.backoff(ctx, number)
+	return w.retry.backoff(ctx, number, w.p.f.ending.Done())
 }
 
 // runTx is RunTx, whose isolation is one there is.
@@ -662,7 +684,7 @@ func (p *Pool) settled(ctx context.Context, tx UUID, hasID bool, began moment) (
 		if next != group.Ask {
 			return next, position, asking
 		}
-		if settling.Err() != nil || retry.backoff(settling, number) != nil {
+		if settling.Err() != nil || retry.backoff(settling, number, p.f.ending.Done()) != nil {
 			return group.Unknown, nil, 0
 		}
 	}
@@ -708,15 +730,20 @@ type TransactionOutcome struct {
 // carries. age is how long ago the application began it, at most a day, and never too short: the server takes a
 // transaction it forgot for one that never reached it when age says it is younger than it is. With 0, it answers unknown
 // for a transaction it has no trace of. A server without a server group refuses with FEATURE_NOT_SUPPORTED.
+//
+// Where the pool follows a server group, a question whose answer was lost, or that a server refused for a moment, is asked
+// again within SettleTimeout. When its answer stays lost, it fails with a *TxOutcomeUnknownError that names id.
 func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duration) (TransactionOutcome, error) {
 	op := statement(outcomeQuestion)
 	if age < 0 || age > mostAge {
 		return TransactionOutcome{}, p.cfg.refuse(ctx, op(&p.cfg.Config), errors.New("mnemic: the age of a transaction is 0 to 24 hours"))
 	}
 	var answer transactionAnswer
-	// The question writes nothing, so it is sent again as a read is.
+	// The question writes nothing, so it is sent again as a read is, and as often as that of a lost COMMIT.
 	w := p.newWork(group.DeclaredRead, asked{reads: ReadsWritable}, op)
+	w.until = time.Now().Add(p.f.times.settle)
 	began := p.f.moment()
+	var lost error
 	err := w.run(ctx, func(l *Lease, _ *group.Call) (tried group.Attempt, err error) {
 		defer l.Release()
 		aged := age
@@ -728,8 +755,14 @@ func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duratio
 			aged = 0
 		}
 		answer, tried, err = l.c.askOutcome(ctx, id, aged, 0, l)
+		if tried.End == group.Lost {
+			lost = err
+		}
 		return tried, err
 	})
+	if err != nil && err == lost {
+		err = unanswered(id, "the question about the transaction", err)
+	}
 	if err != nil {
 		return TransactionOutcome{}, err
 	}

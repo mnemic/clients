@@ -509,6 +509,14 @@ func (l *link) ended(reason error) {
 	})
 }
 
+// givenUp takes that the caller stopped waiting for the end of an answer whose first rows it was handed, and goes on before
+// that end says anything of positions.
+func (l *link) givenUp(r *request) {
+	if l.f.told.Load() && r.mayWrite() {
+		l.f.writeLost()
+	}
+}
+
 // answered takes what the answer to a statement tells of positions, before its caller sees the answer.
 func (l *link) answered(r *request) {
 	if r.kind != protocol.RequestExecute || !l.f.told.Load() {

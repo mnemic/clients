@@ -345,9 +345,10 @@ func TestAServerThatFallsSilentUnderAStatementIsFoundOut(t *testing.T) {
 // A process that stood still finds its timers due and its socket unread, and says nothing of the server before its reader
 // had time to run.
 func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
+	left := int64(0)
 	ticks := func(s *silence, from, reading int64, n int) (over int) {
 		for i := 1; i <= n; i++ {
-			if s.over(from+int64(i)*s.step, reading) {
+			if s.over(from+int64(i)*s.step, reading, left) {
 				return i
 			}
 		}
@@ -358,7 +359,7 @@ func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
 		t.Errorf("a server that sends nothing is silent after %d steps", n)
 	}
 	s = &silence{step: 100, last: 1000}
-	if s.over(1100, 900) || s.over(60_000, 900) {
+	if s.over(1100, 900, 0) || s.over(60_000, 900, 0) {
 		t.Error("a pause of a minute made the server silent")
 	}
 	if n := ticks(s, 60_000, 900, 20); n != silenceSteps-2 {
@@ -369,8 +370,16 @@ func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
 		t.Error("what arrived did not begin the silence anew")
 	}
 	s = &silence{step: 100, last: 1000}
-	if ticks(s, 1000, 900, 8) != 0 || s.over(1900, notReading) || ticks(s, 1900, 1950, 9) != 0 {
+	if ticks(s, 1000, 900, 8) != 0 || s.over(1900, notReading, 0) || ticks(s, 1900, 1950, 9) != 0 {
 		t.Error("an application that took no rows made the server silent")
+	}
+	s = &silence{step: 100, last: 1000}
+	if ticks(s, 1000, 900, 8) != 0 {
+		t.Error("the server is silent too soon")
+	}
+	left = 1850
+	if ticks(s, 1800, 900, 9) != 0 {
+		t.Error("bytes that left did not begin the silence anew")
 	}
 }
 

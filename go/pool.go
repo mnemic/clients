@@ -53,8 +53,8 @@ type PoolConfig struct {
 	// IgnoreOwnWrites keeps declared reads from waiting until their server has what this pool wrote before, for a pool
 	// many unrelated users share who read more than they write (server-groups.md#read-your-own-writes).
 	IgnoreOwnWrites bool
-	// SettleTimeout is how long RunTx asks what became of a transaction whose COMMIT got no answer; DefaultSettleTimeout
-	// when 0.
+	// SettleTimeout is how long RunTx asks what became of a transaction whose COMMIT got no answer, and how long
+	// TransactionOutcome repeats a question whose answer is lost; DefaultSettleTimeout when 0.
 	SettleTimeout time.Duration
 	// OnServersChanged is told what the pool knows of its servers each time that changes. The pool runs one call at a
 	// time, on a goroutine of its own, and passes over what a newer change replaced.

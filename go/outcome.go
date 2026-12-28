@@ -84,7 +84,7 @@ func (c *Conn) commitFailure(err error, r *request, tx UUID, hasTx bool) error {
 			return answeredUnknown(server, tx)
 		}
 		return err
-	case c.asksOutcomes() && mayHaveCommitted(err, r.wasSent()):
+	case r != nil && (r.followed || c.cfg.ReportUnknownCommitOutcomes) && mayHaveCommitted(err, r.wasSent()):
 		if cause := r.gaveUpFor(); cause != nil {
 			// The caller stopped waiting, which is why the connection ended.
 			err = errors.Join(err, &CanceledError{Cause: cause, Outcome: OutcomeUnknown})
@@ -153,15 +153,24 @@ func (r *request) position() (value int64, current bool) {
 	return value, current
 }
 
-// losesPosition reports whether the statement, which settled and whose answer told a position when known is set, may
-// have written something whose position nobody knows (server-groups.md#own-writes).
-func (r *request) losesPosition(known bool) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// mayWrite reports whether the statement may have written something that lasts, as far as the client can know: it is no
+// declared read and not the client's own question, and inside a transaction only its COMMIT writes.
+func (r *request) mayWrite() bool {
 	if r.declared || r.question {
 		return false
 	}
-	commits := strings.EqualFold(leadingWord(r.mql), "COMMIT")
+	word := leadingWord(r.mql)
+	return strings.EqualFold(word, "COMMIT") || !r.inside && !(r.inTx && strings.EqualFold(word, "BEGIN"))
+}
+
+// losesPosition reports whether the statement, which settled and whose answer told a position when known is set, may
+// have written something whose position nobody knows (server-groups.md#own-writes).
+func (r *request) losesPosition(known bool) bool {
+	if !r.mayWrite() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var state SessionState
 	switch {
 	case r.ok != nil:
@@ -171,12 +180,11 @@ func (r *request) losesPosition(known bool) bool {
 	case r.settles:
 		return false
 	case r.serverErr != nil:
-		return r.serverErr.OutcomeUnknown
+		return r.serverErr.OutcomeUnknown || r.serverErr.Code == commitOutcomeUnknown
 	default:
-		return r.written && endNotice(r.failure) == nil && (commits || !r.inside)
+		return r.written && endNotice(r.failure) == nil
 	}
-	// Inside a transaction only its COMMIT writes.
-	return !known && state&insideTransaction == 0 && (commits || !r.inside)
+	return !known && state&insideTransaction == 0
 }
 
 // newUUID is a random UUID of version 4.

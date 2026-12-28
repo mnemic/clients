@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,10 @@ type Conn struct {
 	lastRecv atomic.Int64
 	// reading is since when the reader waits for the server, and notReading while it waits for the application instead.
 	reading atomic.Int64
+	// left is how many bytes the writer has handed to the socket, the last of them at lastSend, and queued, which mu guards,
+	// how many it was given.
+	left   atomic.Int64
+	queued int64
 	// link is the connection's tie to the pool whose it is, and asks what the queries sent on it alone ask of their data.
 	link *link
 	asks asked
@@ -44,8 +49,10 @@ type Conn struct {
 	core      *protocol.Conn
 	reqs      map[uint32]*request
 	requested chan struct{}
-	subs      map[string]*Subscription
-	pings     []chan error
+	// ending is the last statement that may end what the session holds.
+	ending *request
+	subs   map[string]*Subscription
+	pings  []chan error
 	// holder is the lease the connection is leased to, nil while it is not leased. A request made through a lease is
 	// handed to the core only while that lease holds the connection, which admitLocked decides under mu, where the
 	// request is handed over, and a release revokes the lease under mu before the pool looks at the connection: a
@@ -333,6 +340,7 @@ func (c *Conn) now() int64 {
 func (c *Conn) flushLocked() {
 	if out := c.core.TakeOutgoing(); len(out) > 0 {
 		c.pending = append(c.pending, out...)
+		c.queued += int64(len(out))
 		select {
 		case c.wake <- struct{}{}:
 		default:
@@ -355,13 +363,22 @@ func (c *Conn) writeLoop() {
 				return
 			}
 		}
-		if _, err := c.nc.Write(chunk); err != nil {
-			c.lost(err)
-			return
+		for len(chunk) > 0 {
+			n := min(len(chunk), writtenAtOnce)
+			if _, err := c.nc.Write(chunk[:n]); err != nil {
+				c.lost(err)
+				return
+			}
+			chunk = chunk[n:]
+			c.lastSend.Store(c.now())
+			c.left.Add(int64(n))
 		}
-		c.lastSend.Store(c.now())
 	}
 }
+
+// writtenAtOnce is how many bytes the socket is handed at once, few enough that those that leave show that a slow
+// connection lives.
+const writtenAtOnce = 16 << 10
 
 func (c *Conn) readLoop() {
 	defer c.wg.Done()
@@ -629,7 +646,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 // ping is Ping, made through the lease via when it is not nil, which refuses it with ErrLeaseReleased once via no
 // longer holds the connection.
 func (c *Conn) ping(ctx context.Context, via *Lease) error {
-	ch, err := c.sendPing(via)
+	ch, _, err := c.sendPing(via)
 	if err != nil {
 		return err
 	}
@@ -641,38 +658,42 @@ func (c *Conn) ping(ctx context.Context, via *Lease) error {
 	}
 }
 
-// sendPing sends a Ping, whose Pong or failure arrives on the channel it returns.
-func (c *Conn) sendPing(via *Lease) (<-chan error, error) {
+// sendPing sends a Ping, whose Pong or failure arrives on the channel it returns, and says after how many bytes of the
+// connection's it has left.
+func (c *Conn) sendPing(via *Lease) (pong <-chan error, end int64, err error) {
 	ch := make(chan error, 1)
 	var payload [8]byte
 	binary.LittleEndian.PutUint64(payload[:], uint64(c.now()))
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := c.admitLocked(via); err != nil {
-		c.mu.Unlock()
-		return nil, err
+		return nil, 0, err
 	}
-	err := c.core.Ping(payload[:])
-	if err == nil {
-		c.pings = append(c.pings, ch)
-		c.flushLocked()
+	if err := c.core.Ping(payload[:]); err != nil {
+		return nil, 0, err
 	}
-	c.mu.Unlock()
-	return ch, err
+	c.pings = append(c.pings, ch)
+	c.flushLocked()
+	return ch, c.queued, nil
 }
 
 // notReading is the time the reader waits since while it waits for the application, or hands on what it read.
 const notReading = -1
 
-// proveAlive sends a Ping and returns how long its Pong took, or an ErrTimeout once the server sent nothing for within.
-// Only the time the client waits for the server counts: a reader that waits for the application to take rows reads no
-// Pong either, and neither the time that takes nor the bytes of an answer in front of the Pong say that the server is gone.
+// proveAlive sends a Ping and returns how long its Pong took, or an ErrTimeout once the server gave no sign of life for
+// within. Only the time the client waits for the server counts: a reader that waits for the application to take rows reads
+// no Pong either, and neither the time that takes nor the bytes of an answer in front of the Pong say that the server is
+// gone. Nor do the bytes in front of the Ping: while they leave, the connection lives, and the Pong's time starts when the
+// Ping has left. What is sent behind it says nothing, since the system takes bytes for a server that is gone too.
 func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 	sent := c.now()
-	pong, err := c.sendPing(nil)
+	pong, end, err := c.sendPing(nil)
 	if err != nil {
 		return 0, err
 	}
 	silent := silence{step: int64(max(1, within/silenceSteps)), last: sent}
+	// left is when the last byte left, up to those of the Ping.
+	left, gone := sent, false
 	ticker := time.NewTicker(time.Duration(silent.step))
 	defer ticker.Stop()
 	for {
@@ -681,7 +702,11 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 			return time.Duration(c.now() - sent), err
 		case <-ticker.C:
 		}
-		if silent.over(c.now(), c.reading.Load()) {
+		if !gone {
+			gone = c.left.Load() >= end
+			left = c.lastSend.Load()
+		}
+		if silent.over(c.now(), c.reading.Load(), left) {
 			return 0, &ConnectionError{Message: fmt.Sprintf("the server answered no Ping within %s", within), Err: ErrTimeout}
 		}
 	}
@@ -696,14 +721,15 @@ type silence struct {
 	step, last, counted int64
 }
 
-// over counts the time up to now, given since when the reader waits for the server, and reports whether the silence has
-// lasted all its steps. Half a step less is enough, since a tick may come a little early after a late one.
-func (s *silence) over(now, reading int64) bool {
-	switch {
+// over counts the time up to now, given since when the reader waits for the server and when the last byte left, and reports
+// whether the silence has lasted all its steps. Half a step less is enough, since a tick may come a little early after a
+// late one.
+func (s *silence) over(now, reading, left int64) bool {
+	switch since := max(reading, left); {
 	case reading == notReading:
 		s.counted = 0
-	case reading > s.last:
-		s.counted = min(now-reading, s.step)
+	case since > s.last:
+		s.counted = min(now-since, s.step)
 	default:
 		s.counted += min(now-s.last, s.step)
 	}
@@ -763,7 +789,6 @@ func (c *Conn) heartbeatLoop(interval time.Duration) {
 			c.flushLocked()
 		}
 		c.mu.Unlock()
-		c.lastSend.Store(c.now())
 		timer.Reset(interval)
 	}
 }
@@ -775,6 +800,20 @@ func (c *Conn) track(id uint32, kind protocol.RequestKind, discard bool) *reques
 	r.discard = discard
 	c.reqs[id] = r
 	notify(c.requested)
+	return r
+}
+
+// trackStatement registers a statement the core accepted, with c.mu held, and notes whether it runs inside the
+// transaction or the migration the session holds: it does not when one on its way before it may end that.
+func (c *Conn) trackStatement(id uint32, mql string, discard bool) *request {
+	r := c.track(id, protocol.RequestExecute, discard)
+	r.mql, r.followed = mql, c.followed.Load()
+	if c.core.SessionState()&insideTransaction != 0 {
+		r.inside = c.ending == nil || c.reqs[c.ending.id] != c.ending
+		if word := leadingWord(mql); strings.EqualFold(word, "COMMIT") || strings.EqualFold(word, "ROLLBACK") {
+			c.ending = r
+		}
+	}
 	return r
 }
 
@@ -954,12 +993,13 @@ type request struct {
 	// written and never answered; nil for a statement that named none or whose client did not ask for unknown outcomes.
 	named *UUID
 	// sentAt is when the statement was handed over, by the pool's clock. declared is set for a declared read, question for
-	// the client's own question about a transaction, settles for a COMMIT whose lost answer the pool settles, and inside
-	// for a statement sent inside a transaction or a migration. saysOutcome is set when the server's error said whether a
-	// commit is in doubt.
-	sentAt                              time.Duration
-	declared, question, settles, inside bool
-	saysOutcome                         bool
+	// the client's own question about a transaction, settles for a COMMIT whose lost answer the pool settles, inTx for a
+	// statement of a transaction the client began, inside for one that runs inside a transaction or a migration, and followed
+	// for one sent while a pool that follows a server group had the connection in use. saysOutcome is set when the server's
+	// error said whether a commit is in doubt, and given when the caller was handed the rows before their end.
+	sentAt                                              time.Duration
+	declared, question, settles, inTx, inside, followed bool
+	saysOutcome, given                                  bool
 	// positionText is the position the answer told, as text, or empty.
 	positionText string
 	// measured ends the request's telemetry operation; onFinish run once it settled.
@@ -1132,10 +1172,14 @@ func (r *request) cancel(cause error) {
 	}
 	r.cancelling = true
 	r.cause = cause
+	given := r.given
 	r.mu.Unlock()
 	notify(r.signal)
 	notify(r.space)
 	c := r.c
+	if given {
+		c.link.givenUp(r)
+	}
 	c.mu.Lock()
 	sent, _ := c.core.Cancel(r.id)
 	events := c.core.TakeEvents()

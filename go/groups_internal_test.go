@@ -12,6 +12,7 @@ import (
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +50,7 @@ func readGroups(t *testing.T) *groupsFile {
 }
 
 func (file *groupsFile) player(t *testing.T, s *scenarioOfGroups) *groupPlayer {
-	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, arrivals: map[string]int{}}
+	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, arrivals: map[string]int{}, written: map[string]int{}}
 	p.times(file.Times)
 	return p
 }
@@ -129,6 +130,8 @@ type groupPlayer struct {
 	servers  map[string]*scriptedServer
 	mu       sync.Mutex
 	arrivals map[string]int
+	// written counts how often each WORK took effect, by its whole text.
+	written map[string]int
 	// asksAtOnce is set where the application asks about a transaction itself, with no time to wait and any age.
 	asksAtOnce bool
 	// prepare changes a server before it starts, unless it is nil.
@@ -367,7 +370,11 @@ func (p *groupPlayer) report(name string, tells *groupTells) *protocol.GroupRepo
 		if id == writable {
 			r.Writable = len(r.Servers)
 		}
-		listed := protocol.GroupServer{ID: id, Host: s.address.Host, Port: uint16(s.address.Port)}
+		at := s.address
+		if s.named != nil && id == name {
+			at = *s.named
+		}
+		listed := protocol.GroupServer{ID: id, Host: at.Host, Port: uint16(at.Port)}
 		if s.fingerprint != nil {
 			listed.HasFingerprint, listed.Fingerprint = true, *s.fingerprint
 		}
@@ -383,8 +390,12 @@ type scriptedServer struct {
 	about   *groupServer
 	address ServerAddress
 	ln      net.Listener
-	// fingerprint is the one the reports name for the server, nil for none.
+	// fingerprint is the one the reports name for the server, nil for none, and named the address its own
+	// report names instead of its own, unless that is nil. hangsUp ends each session as soon as it began, and mute leaves its Connect without an answer.
 	fingerprint *[32]byte
+	named       *ServerAddress
+	hangsUp     bool
+	mute        bool
 
 	mu       sync.Mutex
 	report   *protocol.GroupReport
@@ -466,9 +477,11 @@ func (s *scriptedServer) openAfter(within time.Duration) int {
 	}
 }
 
+// statementRead is a statement a session reads, or a ResetSession, which runs in its order among them.
 type statementRead struct {
-	id  uint32
-	mql string
+	id    uint32
+	mql   string
+	reset bool
 }
 
 type scriptedConn struct {
@@ -481,6 +494,8 @@ type scriptedConn struct {
 	reads, deaf, watch bool
 	features           protocol.Features
 	inside             bool
+	// works are the WORKs of the transaction the session holds.
+	works []string
 }
 
 func (c *scriptedConn) write(frames ...[]byte) {
@@ -536,7 +551,7 @@ func (c *scriptedConn) take(op protocol.Opcode, body []byte) {
 	case protocol.OpConnect:
 		c.connect(body)
 	case protocol.OpResetSession:
-		c.write(c.s.p.frame("reset", binary.LittleEndian.Uint32(body)))
+		c.statements <- statementRead{id: binary.LittleEndian.Uint32(body), reset: true}
 	case protocol.OpExecuteMql:
 		c.execute(body)
 	}
@@ -561,7 +576,7 @@ func (c *scriptedConn) connect(body []byte) {
 	c.s.mu.Lock()
 	c.s.signIns++
 	c.watch, c.features = kind == "watch", features
-	quiet, refusal := c.s.quiet, ""
+	quiet, refusal := c.s.quiet || c.s.mute && kind == "session", ""
 	if all := c.s.about.Refuses[kind]; len(all) != 0 && !quiet {
 		refusal = all[min(c.s.refused[kind], len(all)-1)]
 		c.s.refused[kind]++
@@ -589,6 +604,9 @@ func (c *scriptedConn) connect(body []byte) {
 		ok = protocol.AppendFrame(nil, protocol.OpOk, append(append([]byte{}, ok[5:]...), kit.Report(c.s.report)...))
 	}
 	c.write(ok)
+	if c.s.hangsUp && kind == "session" {
+		_ = c.nc.Close()
+	}
 }
 
 func (c *scriptedConn) execute(body []byte) {
@@ -616,7 +634,7 @@ func (c *scriptedConn) execute(body []byte) {
 		c.s.declared = append(c.s.declared, bounds)
 		c.s.mu.Unlock()
 	}
-	c.statements <- statementRead{id, mql}
+	c.statements <- statementRead{id: id, mql: mql}
 }
 
 // numeral is a number as the kit is read.
@@ -677,6 +695,11 @@ func (c *scriptedConn) askedFor(feature protocol.Features) bool {
 func (c *scriptedConn) answer() {
 	p := c.s.p
 	for statement := range c.statements {
+		if statement.reset {
+			c.inside, c.works = false, nil
+			c.write(p.frame("reset", statement.id))
+			continue
+		}
 		word := firstWord(statement.mql)
 		switch word {
 		case "BEGIN":
@@ -690,7 +713,9 @@ func (c *scriptedConn) answer() {
 				continue
 			}
 		}
-		for _, entry := range p.answerTo(c.s, word) {
+		answer := p.answerTo(c.s, word)
+		c.takeEffect(word, statement.mql, answer)
+		for _, entry := range answer {
 			if name, frame := entry.(string); frame {
 				if strings.Contains(name, "/STATEMENT_DRAINED") && !c.askedFor(protocol.FeatureStatementDrained) {
 					continue
@@ -734,6 +759,29 @@ func (c *scriptedConn) answer() {
 			time.Sleep(time.Duration(does.WaitMs) * time.Millisecond)
 		}
 	}
+}
+
+// takeEffect counts what a statement writes, which one that is refused does not.
+func (c *scriptedConn) takeEffect(word, mql string, answer []any) {
+	runs := slices.ContainsFunc(answer, func(entry any) bool {
+		name, _ := entry.(string)
+		return strings.HasPrefix(name, "done") || name == "(close)"
+	})
+	switch {
+	case word == "WORK" && runs:
+		c.works = append(c.works, mql)
+	case word == "COMMIT" && !runs, word == "ROLLBACK":
+		c.works = nil
+	}
+	if c.inside {
+		return
+	}
+	c.s.p.mu.Lock()
+	for _, work := range c.works {
+		c.s.p.written[work]++
+	}
+	c.s.p.mu.Unlock()
+	c.works = nil
 }
 
 var question = regexp.MustCompile(`^SHOW TRANSACTION OUTCOME '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13'(?: OPTION\(AGE '(\d+)(ms|s)'(?:, WAIT '(\d+)(ms|s)')?\))?$`)

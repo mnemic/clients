@@ -77,7 +77,7 @@ def _more(before: dict[Any, tuple[int, float]], key: tuple[str, str | None]) -> 
 def test_a_call_measures_how_long_it_waited_for_a_server_that_fits(kind: str) -> None:
     METRICS.collect()
     reads: Json = {"epoch": 7, "flags": ["reads"]}
-    with _servers(tells=reads) as group, pool_of(kind, url=_url(group), select_timeout=0.4) as pool:
+    with _servers(tells=reads) as group, pool_of(kind, url=_url(group), select_timeout=2) as pool:
         before = _waits()
         with pytest.raises(mnemic.NoServerError) as raised:
             pool.execute("WORK")
@@ -159,7 +159,10 @@ def test_another_server_that_takes_the_writes_over_is_one_change(kind: str) -> N
         pool.execute("WORK")
         assert _counted(CHANGES) == before
         group.change({"a": {**READS, "epoch": 10}, "b": {**WRITES, "epoch": 10}}, watched=True)
+        # The scripted server that took writes would still answer a call sent before its report arrived.
+        assert eventually(lambda: [server.takes_writes for server in pool.servers] == [False, True])
         pool.execute("WORK")
+        assert [each.word for each in group.received("b")] == ["WORK"]
         assert _counted(CHANGES) == before + 1
 
 
@@ -192,15 +195,20 @@ def test_a_call_nobody_knows_the_outcome_of_is_counted_once(kind: str, what: str
 
 
 @both
-def test_each_attempt_is_one_operation_and_the_failure_they_end_in_none(kind: str) -> None:
-    SPANS.clear()
+def test_each_attempt_is_one_operation_and_the_failure_they_end_in_none(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the kit's times a busy machine is a silent server, and the call would end while it opens a new connection.
+    monkeypatch.setattr(group_servers, "TIMERS", group_servers.Timers())
     with (
         _servers({"WORK": ["Transient/BUSY, nothing in doubt"]}) as group,
-        pool_of(kind, url=_url(group), select_timeout=0.4) as pool,
+        pool_of(kind, url=_url(group), select_timeout=2) as pool,
     ):
+        pool.execute("ROWS")
+        SPANS.clear()
         with pytest.raises(mnemic.TransientError):
             pool.execute("WORK")
-        sent = len(group.received("a"))
+        sent = [each.word for each in group.received("a")].count("WORK")
         assert sent > 1
         spans = [span for span in SPANS.get_finished_spans() if span.name == "WORK shop"]
         assert [(span.attributes or {})["error.type"] for span in spans] == ["Transient/BUSY"] * sent

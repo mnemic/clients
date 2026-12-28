@@ -72,6 +72,12 @@ DEFAULT_UNSUBSCRIBE_TIMEOUT: Final = 10.0
 """Seconds a subscription's `UNSUBSCRIBE` may take when it is closed."""
 
 
+def is_commit(answer: PendingAnswer) -> bool:
+    """Whether a statement is a `COMMIT` by its first word, whose letters are of either case."""
+    word = leading_word(answer.mql or "")
+    return word is not None and word.isascii() and word.upper() == COMMIT
+
+
 def holds_transaction(state: SessionState) -> bool:
     return bool(state & SessionState.TRANSACTION)
 
@@ -228,6 +234,7 @@ class Attempt:
         "cleanup_failed",
         "commit_unknown",
         "inside",
+        "raised",
         "rollback_error",
         "started",
         "working",
@@ -253,6 +260,8 @@ class Attempt:
         self.commit_unknown = False
         """Whether that statement is a `COMMIT` of the function's own, written and never answered, which may have
         committed."""
+        self.raised = False
+        """Whether the function raised the failure that ended the attempt."""
         self._ended_in: int | None = None
         """The first request the function sent whose answer is a success on a session that then held no transaction."""
         self._failed_in: int | None = None
@@ -313,9 +322,7 @@ class Attempt:
             if self.inside is None:
                 self.inside = error
                 self.cancelled = answer.reason is not None and not answer.collected
-                self.commit_unknown = isinstance(error, (ConnectionLostError, ProtocolError)) and (
-                    leading_word(answer.mql or "") == COMMIT
-                )
+                self.commit_unknown = isinstance(error, (ConnectionLostError, ProtocolError)) and is_commit(answer)
                 self._failed_in = answer.request_id
 
     def _final(self, error: BaseException) -> bool:

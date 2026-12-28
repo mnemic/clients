@@ -15,9 +15,10 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Final, NoReturn
+from typing import Any, Final, NoReturn, Protocol, TypeVar
 
 from mnemic._fork import INHERITED
+from mnemic._groups.position import Position
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
 from mnemic._secret import Secret
 from mnemic.errors import (
@@ -34,7 +35,7 @@ from mnemic.errors import (
     answers_cancellation,
     outcome_unknown,
 )
-from mnemic.protocol.connect import FEATURES_READ, SessionParameter
+from mnemic.protocol.connect import FEATURES_READ, Features, SessionParameter
 from mnemic.protocol.connection import ClientProtocol, ConnectionState
 from mnemic.protocol.events import (
     Answer,
@@ -49,6 +50,7 @@ from mnemic.protocol.events import (
 from mnemic.protocol.frames import (
     ChangeNotification,
     ConnectOk,
+    DeclaredRead,
     ErrorFrame,
     MqlOk,
     PluginNotification,
@@ -63,6 +65,7 @@ from mnemic.protocol.frames import (
     SubscriptionEnded,
     SubscriptionKind,
 )
+from mnemic.protocol.group import ServerGroup
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import ResultSchema
 from mnemic.types import SessionState
@@ -71,6 +74,7 @@ __all__ = [
     "CancelHandle",
     "CancelReason",
     "Feed",
+    "Follower",
     "Notification",
     "Outcome",
     "OutcomeKind",
@@ -84,7 +88,7 @@ Notification = ChangeNotification | PluginNotification
 
 _PING: Final = struct.Struct(">Q")
 
-_HOLDS: Final = SessionState.TRANSACTION | SessionState.JOINED_TRANSACTION | SessionState.MIGRATION
+HOLDS: Final = SessionState.TRANSACTION | SessionState.JOINED_TRANSACTION | SessionState.MIGRATION
 """What a session holds that refuses, and ends with, a statement that names a transaction."""
 
 TERMINAL: Final = (ConnectOk, ResetOk, ResultEnd, MqlOk, ErrorFrame, RequestFailed)
@@ -124,6 +128,9 @@ class Outcome:
     """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
     subscription_kind: SubscriptionKind | None = None
     """The kind of the subscription `SUBSCRIBE` created: what its identifier's pushes carry."""
+    position: str | None = None
+    """What the server's data has reached, as text to give another process that reads after it, when a server of a
+    group said so."""
 
     @classmethod
     def of_mql_ok(cls, ok: MqlOk) -> Outcome:
@@ -189,6 +196,7 @@ class PendingAnswer:
 
     __slots__ = (
         "abandoned",
+        "annotations",
         "collected",
         "commits",
         "deadline",
@@ -196,9 +204,13 @@ class PendingAnswer:
         "events",
         "held",
         "mql",
+        "only_reads",
         "operation",
+        "own",
         "reason",
         "request_id",
+        "sent_at",
+        "settled_later",
         "settler",
         "streamed",
         "terminal",
@@ -240,6 +252,17 @@ class PendingAnswer:
         connection that reports it: the one the request named, or a `COMMIT`'s; `None` for any other request."""
         self.streamed = False
         """Whether the caller reads the answer's rows, which began: a connection that ends then cut its rows short."""
+
+        self.annotations: Mapping[str, str | int | bool] = {}
+        """The values the server's plugins set on the answer."""
+        self.sent_at = 0.0
+        """When the statement was handed over to be sent, in milliseconds of the transport's clock."""
+        self.own = False
+        """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them."""
+        self.only_reads = False
+        """Whether it was sent as a declared read."""
+        self.settled_later = False
+        """Whether a pool asks what became of its commit when the answer does not say."""
 
     def take(self) -> Answer | Pong:
         """The answer's next event, which the caller reads, releasing what a row of it held."""
@@ -384,6 +407,8 @@ class Session:
         report_unknown_commit_outcomes: bool = False,
     ) -> None:
         self._report_unknown = report_unknown_commit_outcomes
+        self.rows_in_doubt = False
+        """Whether rows that were cut short leave in doubt what their statement did, unless it only read."""
         self._on_statement_answered = on_statement_answered
         self._annotations: dict[int, Mapping[str, str | int | bool]] = {}
         """The values of a StatementAnnotations, until the terminal frame right behind it."""
@@ -431,11 +456,16 @@ class Session:
         raise ConnectionClosedError("The connection is closed.") from error
 
     def connect(
-        self, db_name: str, user: str, password: Secret | None, parameters: Iterable[SessionParameter] = ()
+        self,
+        db_name: str,
+        user: str,
+        password: Secret | None,
+        parameters: Iterable[SessionParameter] = (),
+        features: Features = FEATURES_READ,
     ) -> PendingAnswer:
         """A Connect that asks for every answer the client reads and gives the session `parameters` to start with."""
         text = "" if password is None else password.text
-        return self._track(self.protocol.connect(db_name, user, text, FEATURES_READ, parameters))
+        return self._track(self.protocol.connect(db_name, user, text, features, parameters))
 
     def reset_session(self) -> PendingAnswer:
         return self._track(self.protocol.reset_session())
@@ -459,6 +489,8 @@ class Session:
         answer = self._track(self.protocol.execute(mql, parameters, options))
         answer.mql = mql
         answer.commits = commits
+        answer.own = own
+        answer.only_reads = options is not None and options.read is not None
         return answer
 
     def _asking(self, options: RequestOptions | None, own: bool) -> RequestOptions:
@@ -469,10 +501,17 @@ class Session:
         decides."""
         options = options or RequestOptions()
         named = options.tx_id
-        alone = not own and not self.protocol.session_state & _HOLDS and not self.protocol.pending_requests
-        if named is None and alone:
+        alone = not own and not self.protocol.session_state & HOLDS and not self.protocol.pending_requests
+        # A declared read commits nothing.
+        if named is None and alone and options.read is None:
             named = uuid.uuid4()
         return replace(options, report_commit_outcome=True, tx_id=named)
+
+    def reports_unknown(self, always: bool, rows_too: bool = False) -> None:
+        """Whether each request asks for the outcome of its commit, which a pool that follows a server group does
+        whatever its options say."""
+        self._report_unknown = always
+        self.rows_in_doubt = rows_too
 
     def subscribe(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
@@ -675,6 +714,8 @@ class Session:
             elif isinstance(event, TERMINAL):
                 annotations = self._annotations.pop(event.request_id, None)
                 answer = self.answers.get(event.request_id)
+                if answer is not None and annotations is not None:
+                    answer.annotations = annotations
                 if (
                     self._on_statement_answered is not None
                     and answer is not None
@@ -705,6 +746,72 @@ class Session:
         closed = ConnectionClosedError("The connection is closed.")
         closed.__cause__ = self.protocol.error
         return closed
+
+
+K_contra = TypeVar("K_contra", contravariant=True)
+
+
+class Follower(Protocol[K_contra]):
+    """What a connection tells whoever keeps it, a pool or a server's watch, without a lock of the connection's."""
+
+    def told(self, connection: K_contra, report: ServerGroup) -> None:
+        """The server told of its group, before any caller sees what came after that."""
+
+    def answered(self, connection: K_contra, answer: PendingAnswer) -> None:
+        """A statement ended, or its caller stopped reading it."""
+
+    def ended(self, connection: K_contra, error: BaseException) -> None:
+        """The connection ended, and not by the application's own close."""
+
+    def ponged(self, connection: K_contra) -> None:
+        """A Pong arrived, on a connection the event loop reads; the reader of a blocking one sees it by itself."""
+
+    def position(self, value: int, database: str) -> str | None:
+        """A position as text."""
+
+    @property
+    def dropped(self) -> deque[str]:
+        """The databases in which the rows of a statement that may have written were collected unread, by the garbage
+        collector, which may run anywhere, so it only appends."""
+
+
+def collected(abandoned: deque[int], request_id: int, dropped: deque[str] | None, database: str) -> None:
+    """A result was collected unread: note its request for abandoning, and its database for the follower when the
+    statement may have written there. It runs wherever the collector runs, so it only appends."""
+    abandoned.append(request_id)
+    if dropped is not None:
+        dropped.append(database)
+
+
+def dropped_of(answer: PendingAnswer, follower: Follower[Any] | None) -> deque[str] | None:
+    """Where a statement's database is noted when its rows are collected unread, if anywhere: a declared read writes
+    nothing, and in a transaction only the answer to its `COMMIT` tells of a write."""
+    return None if follower is None or answer.only_reads or answer.own else follower.dropped
+
+
+def declared(options: RequestOptions | None, read: DeclaredRead | None, state: SessionState) -> RequestOptions | None:
+    """The options of a statement that is a declared `read`, when there is one: outside a transaction, and unless the
+    options declare one of their own."""
+    if read is None or state & HOLDS or (options is not None and options.read is not None):
+        return options
+    return replace(options or RequestOptions(), read=read)
+
+
+def positioned(
+    answer: PendingAnswer,
+    outcome: Outcome,
+    database: str,
+    follower: Follower[Any] | None,
+    report: ServerGroup | None,
+) -> Outcome:
+    """The outcome with the position its answer told, as text: by the group the follower knows, or else by the one the
+    server told of on this very connection."""
+    value = answer.annotations.get("mnemic.position")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return outcome
+    if follower is not None:
+        return replace(outcome, position=follower.position(value, database))
+    return replace(outcome, position=None if report is None else str(Position(report.group_id, value, database)))
 
 
 def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | MqlOk:

@@ -10,26 +10,40 @@ never leased again, and so is one returned with a request still awaiting its ans
 
 from __future__ import annotations
 
-import collections
 import contextlib
+import math
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
 from types import TracebackType
-from typing import Final, Self, TypeVar
+from typing import Self, TypeVar, cast
 
-from mnemic._client import PROBE_UNANSWERED, CancelHandle, Outcome, StatementAnswer, lease_released
+from mnemic._client import CancelHandle, Outcome, PendingAnswer, StatementAnswer, declared, lease_released
 from mnemic._fork import follow_forks
+from mnemic._groups.again import Ending, Repeats, TransactionOutcome, settled_failure
+from mnemic._groups.repeats import Work
+from mnemic._groups.servers import Ask
+from mnemic._groups.settings import DEFAULT_SELECT_TIMEOUT, DEFAULT_SETTLE_TIMEOUT, GroupOptions, read_ask
+from mnemic._groups.view import ServerInfo
 from mnemic._options import (
+    DEFAULT_ACQUIRE_TIMEOUT,
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
+    DEFAULT_CLOSE_TIMEOUT,
     DEFAULT_CONNECT_ANSWER_TIMEOUT,
     DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_EVICTION_INTERVAL,
+    DEFAULT_HEALTH_CHECK_BYPASS,
+    DEFAULT_HEALTH_CHECK_TIMEOUT,
     DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_MAX_SIZE,
     DEFAULT_MAX_UNREAD_NOTIFICATIONS,
+    DEFAULT_RESET_TIMEOUT,
     ConnectOptions,
+    PoolOptions,
     address_of,
 )
 from mnemic._secret import Secret
@@ -41,11 +55,12 @@ from mnemic._sync import (
     Subscription,
     Transaction,
 )
+from mnemic._sync_servers import Servers
 from mnemic._telemetry import AVAILABLE, Instrumentation, PoolInstrumentation
 from mnemic._tls import TlsOptions
 from mnemic._transaction import NO_RETRY, BatchStatement, Isolation, RetryPolicy, batch_texts, begin_statement
-from mnemic._url import Address
-from mnemic.errors import InterfaceError, MnemicError, PoolExhaustedError
+from mnemic._url import Reads
+from mnemic.errors import InterfaceError, MnemicError
 from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.frames import RequestOptions
 from mnemic.types import SessionState
@@ -53,70 +68,6 @@ from mnemic.types import SessionState
 __all__ = ["ConnectionPool", "Lease", "PoolOptions"]
 
 T = TypeVar("T")
-
-DEFAULT_MAX_SIZE: Final = 16
-DEFAULT_ACQUIRE_TIMEOUT: Final = 10.0
-DEFAULT_IDLE_TIMEOUT: Final = 300.0
-DEFAULT_HEALTH_CHECK_BYPASS: Final = 0.5
-DEFAULT_HEALTH_CHECK_TIMEOUT: Final = 2.0
-DEFAULT_RESET_TIMEOUT: Final = 5.0
-DEFAULT_EVICTION_INTERVAL: Final = 60.0
-DEFAULT_CLOSE_TIMEOUT: Final = 5.0
-
-
-@dataclass(frozen=True, slots=True)
-class PoolOptions:
-    """How a pool sizes, probes, resets and evicts its connections; both pools take these as keyword arguments."""
-
-    max_size: int = DEFAULT_MAX_SIZE
-    """Connections the pool holds at most, leased and idle together."""
-    acquire_timeout: float = DEFAULT_ACQUIRE_TIMEOUT
-    """Seconds an acquire waits for a connection when all are leased; zero fails at once."""
-    idle_timeout: float = DEFAULT_IDLE_TIMEOUT
-    """Seconds a connection may sit idle before it is closed; zero keeps idle connections."""
-    health_check: bool = True
-    """Ping a reused connection before leasing it."""
-    health_check_bypass: float = DEFAULT_HEALTH_CHECK_BYPASS
-    """Skip the ping when the server sent something on the connection less than this many seconds ago."""
-    health_check_timeout: float = DEFAULT_HEALTH_CHECK_TIMEOUT
-    """Seconds the health check's Pong may take before the connection is replaced."""
-    reset_timeout: float = DEFAULT_RESET_TIMEOUT
-    """Seconds a reset may take before its connection is closed instead."""
-    eviction_interval: float = DEFAULT_EVICTION_INTERVAL
-    """Seconds between the checks that close idle connections past their time or ended by the server."""
-
-    def __post_init__(self) -> None:
-        if self.max_size < 1:
-            raise ValueError("A pool's max_size is a positive number of connections.")
-        for name in ("acquire_timeout", "idle_timeout", "health_check_bypass"):
-            if getattr(self, name) < 0:
-                raise ValueError(f"A pool's {name} is zero or a positive number of seconds.")
-        for name in ("health_check_timeout", "reset_timeout", "eviction_interval"):
-            if not getattr(self, name) > 0:
-                raise ValueError(f"A pool's {name} is a positive number of seconds.")
-
-
-class _Waiter:
-    __slots__ = ("capacity", "connection", "error", "event")
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.connection: Connection | None = None
-        self.capacity = False
-        """The waiter may open a connection: one was discarded, so the pool has room."""
-        self.error: MnemicError | None = None
-
-
-def exhausted(address: Address, max_size: int, waited: float) -> PoolExhaustedError:
-    where = f"{address.host}:{address.port}/{address.db_name}"
-    return PoolExhaustedError(
-        f"All {max_size} connections of the pool for {where} stayed leased for {waited:.3g} s.",
-        host=address.host,
-        port=address.port,
-        db_name=address.db_name,
-        max_size=max_size,
-        waited=waited,
-    )
 
 
 class Lease:
@@ -129,9 +80,11 @@ class Lease:
     session. Its transaction function runs every attempt on its one connection.
     """
 
-    def __init__(self, pool: ConnectionPool, connection: Connection) -> None:
+    def __init__(self, pool: ConnectionPool, connection: Connection, ask: Ask | None = None) -> None:
         self._pool = pool
         self._connection = connection
+        self._ask = ask
+        """What the lease was asked for, when its statements are declared reads."""
         self._released = False
         self._releasing = threading.RLock()
         connection._hold_for(self)
@@ -177,6 +130,12 @@ class Lease:
         """Whether the session holds state that the pool resets when the lease is given back."""
         return self._leased().needs_reset
 
+    def _asked(self, options: RequestOptions | None) -> RequestOptions | None:
+        """The options of a statement on a lease acquired to read, declared a read outside a transaction."""
+        if self._ask is None:
+            return options
+        return declared(options, self._pool._servers.bounds(self._ask), self._connection.session_state)
+
     def _refuse(self, statement: Statement) -> InterfaceError:
         """The refusal of a statement on the lease given back, recorded as an operation that failed."""
         error = lease_released()
@@ -195,7 +154,7 @@ class Lease:
         """Run a statement on the leased connection and stream its rows; see `Connection.query`."""
         if self._released:
             raise self._refuse(statement)
-        return self._connection._query(statement, parameters, options, timeout, cancel, via=self)
+        return self._connection._query(statement, parameters, self._asked(options), timeout, cancel, via=self)
 
     def execute(
         self,
@@ -209,7 +168,7 @@ class Lease:
         """Run a statement on the leased connection; see `Connection.execute`."""
         if self._released:
             raise self._refuse(statement)
-        return self._connection._execute(statement, parameters, options, timeout, cancel, via=self)
+        return self._connection._execute(statement, parameters, self._asked(options), timeout, cancel, via=self)
 
     def subscribe(
         self, statement: Statement, parameters: Parameters | None = None, *, timeout: float | None = None
@@ -283,7 +242,7 @@ class Lease:
             self._connection._revoke(self)
             # A transaction function the lease runs sends nothing more: the next holder's statements are not its own.
             self._connection._leave_attempt()
-            self._pool._release(self._connection)
+            self._pool._servers.release(self._connection)
 
     def __enter__(self) -> Self:
         return self
@@ -329,6 +288,15 @@ class ConnectionPool:
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
         report_unknown_commit_outcomes: bool = False,
         name: str | None = None,
+        addresses: Sequence[str] | None = None,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        direct: bool | None = None,
+        group: uuid.UUID | str | None = None,
+        own_writes: bool = True,
+        select_timeout: float = DEFAULT_SELECT_TIMEOUT,
+        settle_timeout: float = DEFAULT_SETTLE_TIMEOUT,
+        on_servers_changed: Callable[[tuple[ServerInfo, ...]], None] | None = None,
     ) -> None:
         target = Secret(url), user, None if password is None else Secret(password)
         # The traceback of a failure shows the variables of this frame.
@@ -356,244 +324,126 @@ class ConnectionPool:
             session_parameters,
             on_statement_answered,
             report_unknown_commit_outcomes,
+            GroupOptions(
+                addresses,
+                reads,
+                staleness,
+                direct,
+                group,
+                own_writes,
+                select_timeout,
+                settle_timeout,
+                on_servers_changed,
+            ),
         )
         self.name = self._connect.pool_name(name)
         """The pool's name in its `db.client.connection.*` metrics."""
         self._metrics = PoolInstrumentation(self.name, max_size, self._connect.address) if AVAILABLE else None
         self._telemetry = Instrumentation(self._connect.address, trace_query_text) if AVAILABLE else None
-        self._closed = False
-        self._begin()
+        self._servers = Servers(self._connect, self.options, self._metrics)
+        # The threads that follow a server group hold what the pool is made of, and not the pool.
+        weakref.finalize(self, self._servers.forsake).atexit = False
         follow_forks(self)
-
-    def _begin(self) -> None:
-        """Hold nothing yet."""
-        self._published = (0, 0, 0)
-        self._leased_at: dict[int, float] = {}
-        self._lock = threading.Lock()
-        self._changed = threading.Condition(self._lock)
-        self._idle: collections.deque[tuple[Connection, float]] = collections.deque()
-        self._leased: dict[int, Connection] = {}
-        self._opening = 0
-        self._waiters: collections.deque[_Waiter] = collections.deque()
-        self._stop = threading.Event()
-        self._evictor: threading.Thread | None = None
 
     def _forked(self) -> None:
         """In a child process: begin anew, since the connections are the parent's."""
-        self._begin()
+        self._servers.begin()
 
     # What the pool holds
 
     @property
     def size(self) -> int:
         """Connections open or opening, leased and idle together."""
-        with self._lock:
-            return self._size()
+        with self._servers.lock:
+            fleet = self._servers.fleet
+            return fleet.idle_count + len(fleet.used) + fleet.opening_count
 
     @property
     def idle_count(self) -> int:
-        with self._lock:
-            return len(self._idle)
+        with self._servers.lock:
+            return self._servers.fleet.idle_count
 
     @property
     def leased_count(self) -> int:
-        with self._lock:
-            return len(self._leased)
+        with self._servers.lock:
+            return len(self._servers.fleet.used)
 
     @property
     def waiting(self) -> int:
         """Acquires waiting for a connection."""
-        with self._lock:
-            return len(self._waiters)
+        with self._servers.lock:
+            return self._servers.fleet.waiting
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._servers.fleet.closed
 
-    def _size(self) -> int:
-        return len(self._idle) + len(self._leased) + self._opening
+    @property
+    def servers(self) -> tuple[ServerInfo, ...]:
+        """What the pool knows of its servers now, each with its state."""
+        with self._servers.lock:
+            return self._servers.fleet.servers()
 
-    def _publish(self) -> None:
-        """Under the lock: bring the connection-count metrics to the pool's state."""
-        metrics = self._metrics
-        if metrics is None:
-            return
-        idle, used, pending = len(self._idle), len(self._leased), len(self._waiters)
-        old_idle, old_used, old_pending = self._published
-        if idle != old_idle:
-            metrics.idle(idle - old_idle)
-        if used != old_used:
-            metrics.used(used - old_used)
-        if pending != old_pending:
-            metrics.pending(pending - old_pending)
-        self._published = (idle, used, pending)
+    @property
+    def position(self) -> str | None:
+        """The highest position of any answer, as text another process or pool reads `after`; `None` while no server of
+        a group told one."""
+        with self._servers.lock:
+            return self._servers.fleet.rules.position(self._connect.address.db_name)
 
-    def _leased_now(self, connection: Connection, started: float) -> Connection:
-        """An acquire is returning `connection`: start its use time and record the wait."""
-        now = time.monotonic()
-        with self._lock:
-            self._leased_at[id(connection)] = now
-            self._publish()
-        if self._metrics is not None:
-            self._metrics.waited(now - started)
-        return connection
+    def transaction_outcome(self, tx_id: uuid.UUID, age: float | None = None) -> TransactionOutcome:
+        """Ask the server that takes writes what became of a transaction, by the id a `TransactionOutcomeUnknownError`
+        carries.
+
+        `age` is how many seconds ago the transaction began, never less: with too short an age a server may take one it
+        forgot for one it never saw, and say that it did not commit. Without an age, the outcome of a transaction the
+        server has no trace of is `unknown`, and so it is past one day.
+        """
+        if age is not None and not age >= 0:
+            raise ValueError("The age of a transaction is zero or a positive number of seconds.")
+        age_ms = None if age is None else math.ceil(age * 1000)
+        return self._servers.transaction_outcome(tx_id, age_ms, self._connect.address.db_name)
 
     # Leases
 
-    def acquire(self, timeout: float | None = None) -> Lease:
+    def _reading(self, reads: Reads | None, staleness: float | None, after: str | None) -> Ask:
+        """What a statement asks for that is no read unless its call says so."""
+        database = self._connect.address.db_name
+        if reads is None and staleness is None and after is None:
+            return Ask(database=database)
+        return read_ask(self._connect.group, database, reads, staleness, after)
+
+    def acquire(
+        self,
+        timeout: float | None = None,
+        *,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        after: str | None = None,
+    ) -> Lease:
         """Lease a connection, waiting up to `timeout` (by default the pool's `acquire_timeout`) for one, until the
-        lease's `release` gives it back."""
-        return Lease(self, self._acquire(timeout))
+        lease's `release` gives it back.
 
-    def _acquire(self, timeout: float | None) -> Connection:
-        wait = self.options.acquire_timeout if timeout is None else timeout
-        started = time.monotonic()
-        deadline = started + wait
-        self._start_evictor()
-        while True:
-            connection: Connection | None = None
-            open_new = False
-            with self._lock:
-                if self._closed:
-                    raise InterfaceError("The pool is closed.")
-                if not self._waiters and self._idle:
-                    connection, _ = self._idle.pop()
-                    self._leased[id(connection)] = connection
-                elif not self._waiters and self._size() < self.options.max_size:
-                    self._opening += 1
-                    open_new = True
-                else:
-                    waiter = _Waiter()
-                    self._waiters.append(waiter)
-                self._publish()
-            if connection is None and not open_new:
-                connection, open_new = self._wait(waiter, deadline, started)
-            if open_new:
-                return self._leased_now(self._open(), started)
-            assert connection is not None
-            if self._ready(connection):
-                return self._leased_now(connection, started)
-            self._discard(connection)
-
-    def _wait(self, waiter: _Waiter, deadline: float, started: float) -> tuple[Connection | None, bool]:
-        if not waiter.event.wait(max(deadline - time.monotonic(), 0.0)):
-            with self._lock:
-                if not waiter.event.is_set():
-                    self._waiters.remove(waiter)
-                    self._publish()
-                    if self._metrics is not None:
-                        self._metrics.timed_out()
-                    raise exhausted(self._connect.address, self.options.max_size, time.monotonic() - started)
-        if waiter.error is not None:
-            raise waiter.error
-        return waiter.connection, waiter.capacity
-
-    def _open(self) -> Connection:
-        """Open a connection for a lease the pool counted as opening."""
-        options = self._connect
-        opening = time.monotonic()
-        try:
-            connection = Connection._open(options)
-        except BaseException:
-            with self._lock:
-                self._opening -= 1
-                self._hand_capacity()
-                self._publish()
-            raise
-        if self._metrics is not None:
-            self._metrics.created(time.monotonic() - opening)
-        with self._lock:
-            self._opening -= 1
-            if not self._closed:
-                self._leased[id(connection)] = connection
-                return connection
-            self._hand_capacity()
-            self._publish()
-        connection.close()
-        raise InterfaceError("The pool is closed.")
-
-    def _ready(self, connection: Connection) -> bool:
-        """Whether a reused connection may be leased: still open, and alive when probed."""
-        connection._poll()
-        if not connection._reusable:
-            return False
-        options = self.options
-        if options.health_check and time.monotonic() - connection._last_received >= options.health_check_bypass:
-            try:
-                connection.ping(options.health_check_timeout)
-            except TimeoutError:
-                # The probe's bound passed: the connection closes for it, which a later refusal on it reports.
-                connection._close(TimeoutError(PROBE_UNANSWERED))
-                return False
-            except MnemicError:
-                return False
-        return connection._reusable
-
-    def _release(self, connection: Connection) -> None:
-        """Take a lease's connection back: settled, reset when its session holds state, or closed when it cannot
-        serve."""
-        with self._lock:
-            if self._leased.get(id(connection)) is not connection:
-                if self._closed or connection.closed:
-                    # Closed under its holder with the pool, or left to a child process by its parent.
-                    return
-                raise InterfaceError("The connection was not leased from this pool.")
-            closed = self._closed
-        reusable = not closed and self._prepare(connection)
-        with self._lock:
-            del self._leased[id(connection)]
-            leased_at = self._leased_at.pop(id(connection), None)
-            if reusable and not self._closed:
-                if self._waiters:
-                    waiter = self._waiters.popleft()
-                    self._leased[id(connection)] = connection
-                    waiter.connection = connection
-                    waiter.event.set()
-                else:
-                    self._idle.append((connection, time.monotonic()))
-            else:
-                self._hand_capacity()
-                reusable = False
-            self._publish()
-            self._changed.notify_all()
-        if self._metrics is not None and leased_at is not None:
-            self._metrics.held(time.monotonic() - leased_at)
-        if not reusable:
-            connection.close()
-
-    def _prepare(self, connection: Connection) -> bool:
-        if not connection._reusable:
-            return False
-        if connection.busy:
-            # A request still awaiting its answer: nothing one holder sent may reach the next.
-            return False
-        if connection.needs_reset:
-            try:
-                connection.reset(self.options.reset_timeout)
-            except (MnemicError, TimeoutError):
-                return False
-        return connection._reusable
-
-    def _discard(self, connection: Connection) -> None:
-        with self._lock:
-            self._leased.pop(id(connection), None)
-            self._hand_capacity()
-            self._publish()
-            self._changed.notify_all()
-        connection.close()
-
-    def _hand_capacity(self) -> None:
-        """Under the lock: the pool has room for one more connection; the first waiter opens it."""
-        if self._waiters and not self._closed:
-            waiter = self._waiters.popleft()
-            self._opening += 1
-            waiter.capacity = True
-            waiter.event.set()
+        The connection goes to the server that takes writes. With `reads`, `staleness` or `after` it goes to one that
+        fits them, and each statement sent on its own on the lease is a declared read.
+        """
+        ask = self._reading(reads, staleness, after)
+        repeats = self._servers.repeats(ask, timeout)
+        repeats.leases = True
+        connection = self._servers.acquire(repeats, timeout)
+        return Lease(self, connection, None if ask.reads == "writable" else ask)
 
     @contextlib.contextmanager
-    def connection(self, timeout: float | None = None) -> Iterator[Lease]:
-        """Lease a connection for the `with` block, and give the lease back when the block ends."""
-        with self.acquire(timeout) as lease:
+    def connection(
+        self,
+        timeout: float | None = None,
+        *,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        after: str | None = None,
+    ) -> Iterator[Lease]:
+        """Lease a connection for the `with` block, and give the lease back when the block ends; see `acquire`."""
+        with self.acquire(timeout, reads=reads, staleness=staleness, after=after) as lease:
             yield lease
 
     # Statements on a lease
@@ -613,14 +463,53 @@ class ConnectionPool:
             raise
         return mql, bound
 
-    def _acquire_for(self, statement: Statement) -> Lease:
-        """Lease a connection for a statement, recording the statement's operation when no connection comes."""
-        try:
-            return self.acquire()
-        except BaseException as error:
-            if self._telemetry is not None:
-                self._telemetry.failed(statement_text(statement), error)
-            raise
+    def _attempts(
+        self,
+        ask: Ask,
+        run: Callable[[Lease, float | None], T],
+        failed: Callable[[BaseException], None],
+        timeout: float | None = None,
+        cancel: CancelHandle | None = None,
+        repeats: Repeats | None = None,
+        holds: bool = False,
+    ) -> T:
+        """Run work on a lease, and once more on another while it is known that nothing came of it. `failed` records the
+        operation when no connection comes. The result `holds` the lease or it is given back."""
+        servers = self._servers
+        repeats = repeats or servers.repeats(ask, timeout)
+        while True:
+            try:
+                lease = Lease(self, servers.acquire(repeats, cancel=cancel))
+            except BaseException as error:
+                if self._telemetry is not None:
+                    failed(error)
+                raise
+            keeps = False
+            try:
+                left = timeout
+                if repeats.until is not None and servers.follows_group:
+                    left = max(repeats.until - time.monotonic(), 0.001)
+                result = run(lease, left)
+                keeps = holds
+                return result
+            except MnemicError as error:
+                work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
+                pause = servers.follows(repeats, work, lease._connection._latest, error)
+                if pause is None:
+                    raise
+            finally:
+                if not keeps:
+                    lease.release()
+            servers.pause(pause, repeats, cancel)
+
+    def _failed(self, statement: Statement) -> Callable[[BaseException], None]:
+        """Records the operation of a statement no connection came for."""
+
+        def failed(error: BaseException) -> None:
+            assert self._telemetry is not None
+            self._telemetry.failed(statement_text(statement), error)
+
+        return failed
 
     def query(
         self,
@@ -630,18 +519,38 @@ class ConnectionPool:
         options: RequestOptions | None = None,
         timeout: float | None = None,
         cancel: CancelHandle | None = None,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        after: str | None = None,
     ) -> Rows:
         """Run a statement on a lease held until its rows run out or are closed; see `Connection.query`.
 
         Read the rows to their end, or close them, as `with` does: rows left unread keep their connection leased.
+
+        On a server group the statement is a declared read, unless `reads` is `writable`: it goes to a server that fits
+        `reads` and `staleness`, by default the pool's, which refuses a statement that writes. `after` is a position it
+        has to have reached.
         """
-        lease = self._acquire_for(statement)
-        try:
-            rows = lease.query(statement, parameters, options=options, timeout=timeout, cancel=cancel)
-        except BaseException:
-            lease.release()
-            raise
-        rows._hold(lease.release)
+        ask = read_ask(self._connect.group, self._connect.address.db_name, reads, staleness, after)
+        servers = self._servers
+        repeats = servers.repeats(ask, timeout)
+
+        def run(lease: Lease, left: float | None) -> Rows:
+            asked = declared(options, servers.bounds(ask), SessionState(0))
+            rows = lease.query(statement, parameters, options=asked, timeout=left, cancel=cancel)
+            rows._hold(lease.release)
+            return rows
+
+        def again(answer: PendingAnswer, error: BaseException) -> Rows | None:
+            work = Work.DECLARED_READ if answer.only_reads else Work.STATEMENT
+            pause = servers.follows(repeats, work, answer, error)
+            if pause is None:
+                return None
+            servers.pause(pause, repeats, cancel)
+            return self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)
+
+        rows = self._attempts(ask, run, self._failed(statement), timeout, cancel, repeats, holds=True)
+        rows._again = again
         return rows
 
     def subscribe(self, statement: Statement, parameters: Parameters | None = None) -> Subscription:
@@ -651,14 +560,13 @@ class ConnectionPool:
         returns to the pool, through a reset, once the subscription ended.
         """
         mql, bound = self._subscription_statement(statement, parameters)
-        lease = self._acquire_for(mql)
-        try:
+
+        def run(lease: Lease, left: float | None) -> Subscription:
             subscription = lease.subscribe(mql, bound)
-        except BaseException:
-            lease.release()
-            raise
-        subscription._hold(lease.release)
-        return subscription
+            subscription._hold(lease.release)
+            return subscription
+
+        return self._attempts(self._reading(None, None, None), run, self._failed(mql), holds=True)
 
     def execute(
         self,
@@ -668,10 +576,32 @@ class ConnectionPool:
         options: RequestOptions | None = None,
         timeout: float | None = None,
         cancel: CancelHandle | None = None,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        after: str | None = None,
     ) -> Outcome:
-        """Run one statement on a lease; see `Connection.execute`."""
-        with self._acquire_for(statement) as lease:
-            return lease.execute(statement, parameters, options=options, timeout=timeout, cancel=cancel)
+        """Run one statement on a lease; see `Connection.execute`.
+
+        On a server group it goes to the server that takes writes. With `reads`, `staleness` or `after` it is a declared
+        read, as `query` sends one.
+        """
+        ask = self._reading(reads, staleness, after)
+
+        def run(lease: Lease, left: float | None) -> Outcome:
+            asked = declared(options, self._servers.bounds(ask), SessionState(0))
+            return lease.execute(statement, parameters, options=asked, timeout=left, cancel=cancel)
+
+        return self._attempts(ask, run, self._failed(statement), timeout, cancel)
+
+    def _begins(self, isolation: Isolation | None, repeats: Repeats | None = None) -> Lease:
+        """Lease a connection for a transaction, whose operation is its `BEGIN TRANSACTION` when none comes."""
+        servers = self._servers
+        try:
+            return Lease(self, servers.acquire(repeats or servers.repeats(self._reading(None, None, None))))
+        except BaseException as error:
+            if self._telemetry is not None:
+                self._telemetry.failed(begin_statement(isolation), error)
+            raise
 
     @contextlib.contextmanager
     def transaction(self, isolation: Isolation | None = None) -> Iterator[Transaction]:
@@ -679,7 +609,7 @@ class ConnectionPool:
 
         When no lease comes, the transaction's operation is its `BEGIN TRANSACTION`, which it never sent.
         """
-        with self._acquire_for(begin_statement(isolation)) as lease, lease.transaction(isolation) as transaction:
+        with self._begins(isolation) as lease, lease.transaction(isolation) as transaction:
             yield transaction
 
     def run_transaction(
@@ -694,19 +624,46 @@ class ConnectionPool:
         When the lease's connection fails before the transaction's COMMIT was sent, the server rolled the transaction
         back with its session, and the work runs again on a fresh lease, within the policy's attempts. An attempt that
         gets no lease is an operation of its `BEGIN TRANSACTION`, which it never sent.
+
+        On a server group every attempt runs on the server that takes writes by then. When nobody said what became of a
+        `COMMIT`, the pool asks that server for up to `settle_timeout`: the function returns what its work returned when
+        it committed, runs it again when it did not, and raises `TransactionOutcomeUnknownError` when no server can
+        tell, also when the program is interrupted meanwhile.
         """
         policy = retry or NO_RETRY
+        servers = self._servers
+        repeats = servers.repeats(self._reading(None, None, None))
+        repeats.most = policy.attempts
         attempt = 1
         while True:
             lost: list[int] = []
+            lease = self._begins(isolation, repeats)
+            ending = Ending() if servers.follows_group else None
             try:
-                with self._acquire_for(begin_statement(isolation)) as lease:
-                    return lease._connection._run_transaction(work, isolation, policy, attempt, lost, lease)
-            except Exception:
-                if not lost or lost[0] >= policy.attempts:
-                    raise
-            time.sleep(policy.delay(lost[0]))
-            attempt = lost[0] + 1
+                with lease:
+                    return lease._connection._run_transaction(work, isolation, policy, attempt, lost, lease, ending)
+            except BaseException as error:
+                if ending is None:
+                    if not isinstance(error, Exception) or not lost or lost[0] >= policy.attempts:
+                        raise
+                    pause = policy.delay(lost[0])
+                    attempt = lost[0] + 1
+                else:
+                    failure = error
+                    if ending.in_doubt:
+                        assert ending.tx_id is not None
+                        if not isinstance(error, Exception):
+                            raise servers.stopped(ending.tx_id, repeats.ask.database) from error
+                        if servers.settle(ending.tx_id, ending.began, repeats.ask.database, error):
+                            return cast(T, ending.result)
+                        failure = settled_failure(error)
+                    follows = servers.after_transaction(repeats, ending, failure, policy)
+                    if follows is None:
+                        if failure is error:
+                            raise
+                        raise failure from None
+                    pause = follows
+            time.sleep(pause)
 
     def batch(
         self,
@@ -723,80 +680,24 @@ class ConnectionPool:
             if self._telemetry is not None:
                 self._telemetry.start_batch([]).end()
             return []
-        try:
-            lease = self.acquire()
-        except BaseException as error:
-            if self._telemetry is not None:
-                self._telemetry.failed_batch(batch_texts(statements), error)
-            raise
-        with lease:
-            return lease.batch(statements, timeout=timeout, cancel=cancel)
 
-    # Eviction and closing
+        def run(lease: Lease, left: float | None) -> list[Outcome]:
+            return lease.batch(statements, timeout=left, cancel=cancel)
 
-    def _start_evictor(self) -> None:
-        with self._lock:
-            if self._evictor is not None or self._closed:
-                return
-            self._evictor = threading.Thread(
-                target=_evict,
-                args=(weakref.ref(self), self.options.eviction_interval, self._stop),
-                name="mnemic-pool-eviction",
-                daemon=True,
-            )
-            self._evictor.start()
+        def failed(error: BaseException) -> None:
+            assert self._telemetry is not None
+            self._telemetry.failed_batch(batch_texts(statements), error)
 
-    def _evict(self) -> None:
-        with self._lock:
-            idle = list(self._idle)
-        for connection, _ in idle:
-            connection._poll()
-        now = time.monotonic()
-        limit = self.options.idle_timeout
-        with self._lock:
-            keep: collections.deque[tuple[Connection, float]] = collections.deque()
-            evicted = []
-            for connection, since in self._idle:
-                if not connection._reusable or (limit > 0 and now - since >= limit):
-                    evicted.append(connection)
-                    self._hand_capacity()
-                else:
-                    keep.append((connection, since))
-            self._idle = keep
-            self._publish()
-            if evicted:
-                self._changed.notify_all()
-        for connection in evicted:
-            connection.close()
+        return self._attempts(self._reading(None, None, None), run, failed, timeout, cancel)
+
+    # Closing
 
     def close(self, timeout: float | None = DEFAULT_CLOSE_TIMEOUT) -> None:
         """Close the pool: refuse new acquires, close idle connections, and wait up to `timeout` for leases to return.
 
         A lease still out when the time is up is closed under its holder.
         """
-        with self._lock:
-            if self._closed and not self._leased and not self._idle:
-                return
-            self._closed = True
-            self._stop.set()
-            idle = [connection for connection, _ in self._idle]
-            self._idle.clear()
-            while self._waiters:
-                waiter = self._waiters.popleft()
-                waiter.error = InterfaceError("The pool is closed.")
-                waiter.event.set()
-            self._publish()
-        for connection in idle:
-            connection.close()
-        with self._lock:
-            self._changed.wait_for(lambda: not self._leased, timeout)
-            leased = list(self._leased.values())
-            self._leased.clear()
-            self._publish()
-        if self._metrics is not None:
-            self._metrics.closed(self.options.max_size)
-        for connection in leased:
-            connection.close()
+        self._servers.close(timeout)
 
     def __enter__(self) -> Self:
         return self
@@ -805,14 +706,3 @@ class ConnectionPool:
         self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
     ) -> None:
         self.close()
-
-
-def _evict(reference: weakref.ref[ConnectionPool], interval: float, stop: threading.Event) -> None:
-    while not stop.wait(interval):
-        pool = reference()
-        if pool is None:
-            return
-        try:
-            pool._evict()
-        finally:
-            del pool

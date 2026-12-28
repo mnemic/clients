@@ -9,18 +9,22 @@ import gc
 import os
 import threading
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Final
 
 import pytest
 
 import mnemic
+from support.both import eventually
 from support.fake_engine import FakeEngine
+from support.kit import load
+from support.scripted_group import ScriptedGroup
 
 if not hasattr(os, "fork"):
     pytest.skip("The platform does not fork.", allow_module_level=True)
 
 SECONDS: Final = 20.0
+KIT: Final = load("groups.json")
 
 
 @pytest.fixture
@@ -84,7 +88,7 @@ def test_a_pool_whose_lock_another_thread_held_works_in_a_child(engine: FakeEngi
         held, go = threading.Event(), threading.Event()
 
         def hold() -> None:
-            with pool._lock:
+            with pool._servers.lock:
                 held.set()
                 go.wait(SECONDS)
 
@@ -176,6 +180,72 @@ def test_an_asyncio_pool_begins_anew_in_a_child(engine: FakeEngine) -> None:
             await connection.close()
 
     asyncio.run(run())
+
+
+def test_a_pool_that_follows_servers_finds_them_anew_in_a_child() -> None:
+    with _servers() as group, mnemic.ConnectionPool(_url(group)) as pool:
+        pool.execute("WORK")
+        assert eventually(lambda: _up(pool.servers) == 2)
+        connected = len(group.servers["b"].connects)
+
+        def work() -> object:
+            known = _up(pool.servers)
+            pool.execute("WORK")
+            found = eventually(lambda: _up(pool.servers) == 2)
+            pool.close()
+            return known, found, [thread.name for thread in threading.enumerate() if "mnemic" in thread.name]
+
+        assert _in_child(work) == "(0, True, [])"
+        assert len(group.servers["b"].connects) > connected
+        # The parent still has its watches and its connection.
+        assert _up(pool.servers) == 2
+        pool.execute("WORK")
+
+
+def test_an_asyncio_pool_that_follows_servers_finds_them_anew_in_a_child() -> None:
+    async def both_up(pool: mnemic.AsyncConnectionPool) -> bool:
+        for _ in range(1000):
+            if _up(pool.servers) == 2:
+                return True
+            await asyncio.sleep(0.005)
+        return False
+
+    async def anew(pool: mnemic.AsyncConnectionPool) -> object:
+        known = _up(pool.servers)
+        await pool.execute("WORK")
+        found = await both_up(pool)
+        await pool.close()
+        return known, found
+
+    async def run() -> None:
+        with _servers() as group:
+            async with mnemic.AsyncConnectionPool(_url(group)) as pool:
+                await pool.execute("WORK")
+                assert await both_up(pool)
+
+                def work() -> object:
+                    asyncio._set_running_loop(None)
+                    return asyncio.run(anew(pool))
+
+                assert _in_child(work) == "(0, True)"
+                assert _up(pool.servers) == 2
+                await pool.execute("WORK")
+
+    asyncio.run(run())
+
+
+def _servers() -> ScriptedGroup:
+    flags = ["reads", "staleReads", "outcomes"]
+    a = {"tells": {"epoch": 7, "flags": ["writes", *flags]}}
+    return ScriptedGroup({"servers": {"a": a, "b": {"tells": {"epoch": 7, "flags": flags, "writable": "a"}}}}, KIT)
+
+
+def _url(group: ScriptedGroup) -> str:
+    return f"tcp://app:secret@127.0.0.1:{group.servers['a'].port}/shop"
+
+
+def _up(servers: Sequence[mnemic.ServerInfo]) -> int:
+    return [server.state for server in servers].count(mnemic.ServerState.UP)
 
 
 async def _execute(connection: mnemic.AsyncConnection) -> object:

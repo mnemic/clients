@@ -39,7 +39,7 @@ from mnemic.errors import (
     RequestTimeoutError,
     server_error,
 )
-from mnemic.protocol.connect import FEATURES_READ
+from mnemic.protocol.connect import FEATURES_READ, Features
 from mnemic.protocol.frames import Opcode, RequestOptions, SessionEnded, encode_connect, frame
 from mnemic.types import SessionState
 from support import harness
@@ -115,7 +115,9 @@ def test_every_way_to_connect_sends_the_urls_session_parameters(open_one: Callab
             SessionParameter("kit.b", "1"),
             SessionParameter("kit.c", "2", optional=True),
         ]
-        body = encode_connect(1, "shop", "app", "secret", features=FEATURES_READ, parameters=parameters)
+        # Every way opens at the address it was given, whose own server is to serve the session.
+        asked = FEATURES_READ | Features.SERVED_HERE
+        body = encode_connect(1, "shop", "app", "secret", features=asked, parameters=parameters)
         assert received == [frame(Opcode.CONNECT_WITH_SESSION_PARAMETERS, body)]
         with pytest.raises(ValueError, match=r"kit\.a"):
             open_one(url, session_parameters=[SessionParameter("kit.a", "z")])

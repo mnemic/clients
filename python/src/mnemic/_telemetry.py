@@ -30,6 +30,7 @@ from mnemic.errors import (
     ConnectionClosedError,
     ConnectionLostError,
     InterfaceError,
+    NoServerError,
     PoolExhaustedError,
     ProtocolError,
     ServerError,
@@ -122,6 +123,8 @@ def error_type(error: BaseException, *, sent: bool = True) -> str:
         return "ProtocolFault"
     if isinstance(error, PoolExhaustedError):
         return "PoolExhausted"
+    if isinstance(error, NoServerError):
+        return "NoServer"
     if isinstance(error, ConnectionClosedError):
         return ended_as(error.__cause__)
     if isinstance(error, InterfaceError):

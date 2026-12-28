@@ -10,10 +10,10 @@ from dataclasses import replace
 import pytest
 
 from mnemic._groups.rules import Check, GroupRules, Route
-from mnemic._groups.servers import Ask, Failed, FailureCode, Given, GroupCall, GroupServer, ServerState
+from mnemic._groups.servers import TIMERS, Ask, Failed, FailureCode, Given, GroupCall, GroupServer, ServerState
 from mnemic._url import HostPort
 from mnemic.protocol.group import GroupFlags, ListedServer, ServerGroup
-from support.group_traces import address_of, group_of
+from support.group_traces import TracePlayer, address_of, group_of
 from support.group_world import World
 
 STEPS = int(os.environ.get("MNEMIC_GROUP_STEPS", "30000"))
@@ -145,6 +145,31 @@ def test_a_list_that_gives_an_address_to_a_server_that_answers_ends_the_split() 
     client.answers(3, "a", newer)
     assert client.state() == "Following"
     assert client.server("b").state is ServerState.UP
+
+
+def test_a_suspect_server_is_checked_at_once() -> None:
+    """A server without a place for its watch works on, and when a connection to it ends then, it is checked at once and
+    not when its watch was to be opened again."""
+    speaks = {"from": "a", "epoch": 7, "flags": ["writes", "reads", "staleReads"]}
+    reads = {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}
+    busy = {"server": "a", "by": "connectBusy"}
+    steps = [
+        {"at": 0, "start": True, "then": {"check": ["a", "b"]}},
+        {"at": 1, "report": speaks, "then": {"writable": "a"}},
+        {"at": 2, "report": reads, "then": {}},
+        {"at": 2000, "failed": {"server": "a", "by": "watchEnded"}, "then": {"check": ["a"]}},
+        {"at": 2003, "failed": busy, "then": {"states": {"a": "Up"}, "check": []}},
+        {"at": 2503, "wait": True, "then": {"check": ["a"]}},
+        {"at": 2504, "failed": busy, "then": {"states": {"a": "Up"}, "check": []}},
+        {
+            "at": 3100,
+            "failed": {"server": "a", "by": "ended"},
+            "then": {"states": {"a": "Suspect"}, "check": ["a"], "probe": ["a"]},
+        },
+        {"at": 3101, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}, "check": []}},
+        {"at": 3601, "wait": True, "then": {"check": ["a"]}},
+    ]
+    TracePlayer({"name": "", "given": ["a", "b"], "servers": ["a", "b"], "steps": steps}, TIMERS).play()
 
 
 def _asked(call: GroupCall) -> Route | None:

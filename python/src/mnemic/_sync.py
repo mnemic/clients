@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import ipaddress
+import math
 import os
 import select
 import selectors
@@ -21,6 +22,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
@@ -30,6 +32,7 @@ from mnemic._client import (
     CancelHandle,
     CancelReason,
     Feed,
+    Follower,
     Notification,
     Outcome,
     PendingAnswer,
@@ -37,13 +40,19 @@ from mnemic._client import (
     StatementAnswer,
     batch_cancelled,
     cancelled_before_sending,
+    collected,
+    declared,
+    dropped_of,
     first_answer,
     lease_released,
     nothing,
+    positioned,
     raise_for,
     row_of,
 )
 from mnemic._fork import descriptor_of, follow_forks, let_go
+from mnemic._groups.again import Began, Ending
+from mnemic._groups.settings import DEFAULT_SELECT_TIMEOUT, GroupOptions
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -56,6 +65,7 @@ from mnemic._options import (
     address_of,
 )
 from mnemic._secret import Secret
+from mnemic._sockets import unconfirmed
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
 from mnemic._tls import TlsOptions, build_context, verify_peer
@@ -80,7 +90,7 @@ from mnemic._transaction import (
     note_rollback,
     transaction_not_active,
 )
-from mnemic._url import Address
+from mnemic._url import Address, Reads
 from mnemic.errors import (
     CancellationError,
     ConnectionFailedError,
@@ -93,7 +103,17 @@ from mnemic.errors import (
 )
 from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.events import Answer, Event
-from mnemic.protocol.frames import ConnectOk, MqlOk, Pong, RequestOptions, ResetOk, ResultEnd, SubscriptionKind
+from mnemic.protocol.frames import (
+    ConnectOk,
+    DeclaredRead,
+    MqlOk,
+    Pong,
+    RequestOptions,
+    ResetOk,
+    ResultEnd,
+    SubscriptionKind,
+)
+from mnemic.protocol.group import ServerGroup
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import ResultSchema
 from mnemic.types import SessionState
@@ -109,6 +129,45 @@ _READ_SIZE: Final = 256 * 1024
 DEFAULT_RETRY: Final = RetryPolicy()
 
 
+_SEND_SIZE: Final = 1 << 16
+"""Bytes sent at once, after which the transport counts them."""
+
+
+class Opening:
+    """The opening of a connection, which another thread may end."""
+
+    def __init__(self, until: float | None = None) -> None:
+        self.until = until
+        """When its `Connect` has to be written, on the monotonic clock."""
+        self.gave_up = False
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+
+    def abort(self) -> None:
+        with self._lock:
+            self.gave_up = True
+            if self._sock is not None:
+                with contextlib.suppress(OSError):
+                    self._sock.shutdown(socket.SHUT_RDWR)
+
+    def check(self) -> None:
+        if self.gave_up:
+            raise ConnectionAbortedError("the client gave the opening up")
+
+    def goes_on(self, sock: socket.socket) -> None:
+        """The opening goes on over a socket, which `abort` ends."""
+        with self._lock:
+            self._sock = sock
+        self.check()
+
+    def left(self, timeout: float | None) -> float | None:
+        """A bound of the opening, cut to the time there is."""
+        if self.until is None:
+            return timeout
+        remaining = max(self.until - time.monotonic(), 0.001)
+        return remaining if timeout is None else min(timeout, remaining)
+
+
 def _close_socket(sock: socket.socket) -> None:
     """Closes sock so that a recv another thread is blocked in returns: on Linux close alone leaves that recv
     blocked until the peer sends or ends, while shutdown wakes it."""
@@ -117,14 +176,32 @@ def _close_socket(sock: socket.socket) -> None:
     sock.close()
 
 
+def _takes_more(sock: socket.socket) -> bool:
+    """Whether a few bytes more leave at once."""
+    try:
+        _, ready, _ = select.select([], [sock], [], 0)
+    except (OSError, ValueError):
+        return False
+    return bool(ready)
+
+
 class _SocketTransport:
     """Plain TCP."""
 
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
+        self._sent = 0
 
     def send(self, data: bytes) -> None:
-        self._sock.sendall(data)
+        for at in range(0, len(data), _SEND_SIZE):
+            part = data[at : at + _SEND_SIZE]
+            self._sock.sendall(part)
+            self._sent += len(part)
+
+    @property
+    def way_out(self) -> int:
+        """A mark that grows when bytes leave for the server."""
+        return self._sent - unconfirmed(self._sock)
 
     def receive(self) -> bytes:
         return self._sock.recv(_READ_SIZE)
@@ -132,6 +209,12 @@ class _SocketTransport:
     def readable(self, timeout: float) -> bool:
         ready, _, _ = select.select([self._sock], [], [], max(timeout, 0.0))
         return bool(ready)
+
+    def writable(self) -> bool:
+        return _takes_more(self._sock)
+
+    def confirmed(self) -> bool:
+        return not unconfirmed(self._sock)
 
     def close(self) -> None:
         _close_socket(self._sock)
@@ -154,6 +237,7 @@ class _TlsTransport:
         self._tls = context.wrap_bio(self._incoming, self._outgoing, server_hostname=server_name)
         self._tls_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._sent = 0
 
     def handshake(self, deadline: float) -> None:
         """Run the TLS handshake, failing with `TimeoutError` once `deadline` passes."""
@@ -195,7 +279,15 @@ class _TlsTransport:
                     written = self._tls.write(view)
                     view = view[written:]
                 records = self._outgoing.read()
-            self._sock.sendall(records)
+            for at in range(0, len(records), _SEND_SIZE):
+                part = records[at : at + _SEND_SIZE]
+                self._sock.sendall(part)
+                self._sent += len(part)
+
+    @property
+    def way_out(self) -> int:
+        """A mark that grows when bytes leave for the server."""
+        return self._sent - unconfirmed(self._sock)
 
     def receive(self) -> bytes:
         while True:
@@ -225,6 +317,12 @@ class _TlsTransport:
                 return True
         ready, _, _ = select.select([self._sock], [], [], max(timeout, 0.0))
         return bool(ready)
+
+    def writable(self) -> bool:
+        return _takes_more(self._sock)
+
+    def confirmed(self) -> bool:
+        return not unconfirmed(self._sock)
 
     def close(self) -> None:
         _close_socket(self._sock)
@@ -259,18 +357,20 @@ class Rows:
         self._count = 0
         self.outcome: Outcome | None = None
         """How the answer ended: set when the rows ran out, or at once for a statement answered without rows."""
-        self._finalizer: weakref.finalize[[int], Rows] | None = None
+        self._finalizer: weakref.finalize[[deque[int], int, deque[str] | None, str], Rows] | None = None
         self._release: Callable[[], None] | None = None
+        self._again: Callable[[PendingAnswer, BaseException], Rows | None] | None = None
+        """Runs the statement once more after a failure before its first row, when a pool may."""
         if isinstance(first, MqlOk):
             self.schema: ResultSchema | None = None
-            self.outcome = Outcome.of_mql_ok(first)
+            self.outcome = connection._positioned(answer, Outcome.of_mql_ok(first))
             self._finished = False
             self._finish()
         else:
             self.schema = first
-            answer.streamed = True
+            answer.streamed = answer.only_reads or not connection._session.rows_in_doubt
             self._finished = False
-            self._finalizer = weakref.finalize(self, connection._session.abandoned.append, answer.request_id)
+            self._finalizer = self._collects(connection, answer)
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -282,19 +382,51 @@ class Rows:
         """The statement's total row count, when the request asked for it, once the rows ran out."""
         return None if self.outcome is None else self.outcome.total_count
 
+    @property
+    def position(self) -> str | None:
+        """What the server's data had reached, as text to read after, once the rows ran out, when a server of a group
+        said so."""
+        return None if self.outcome is None else self.outcome.position
+
+    def _collects(
+        self, connection: Connection, answer: PendingAnswer
+    ) -> weakref.finalize[[deque[int], int, deque[str] | None, str], Rows]:
+        dropped = dropped_of(answer, connection._follower)
+        return weakref.finalize(
+            self, collected, connection._session.abandoned, answer.request_id, dropped, connection.db_name
+        )
+
+    def _go_on_as(self, other: Rows) -> None:
+        """Take the place of the rows of the same statement run once more."""
+        if other._finalizer is not None:
+            other._finalizer.detach()
+            self._finalizer = self._collects(other._connection, other._answer)
+        self._connection, self._answer, self._unregister = other._connection, other._answer, other._unregister
+        self.schema, self.outcome = other.schema, other.outcome
+        self._finished, other._finished = other._finished, True
+        self._release, other._release = other._release, None
+
     def __iter__(self) -> Iterator[Row]:
         return self
 
     def __next__(self) -> Row:
-        if self._finished:
-            raise StopIteration
-        try:
-            item = row_of(self._answer, self._connection._next(self._answer))
-        except BaseException as error:
-            self._finish(error)
-            raise
+        while True:
+            if self._finished:
+                raise StopIteration
+            answer = self._answer
+            try:
+                item = row_of(answer, self._connection._next(answer))
+                break
+            except BaseException as error:
+                self._finish(error)
+                rows = None
+                if self._again is not None and not self._count and isinstance(error, MnemicError):
+                    rows = self._again(answer, error)
+                if rows is None:
+                    raise
+            self._go_on_as(rows)
         if isinstance(item, ResultEnd):
-            self.outcome = Outcome.of_rows(item, self._count)
+            self.outcome = self._connection._positioned(self._answer, Outcome.of_rows(item, self._count))
             self._finish()
             raise StopIteration
         self._count += 1
@@ -473,6 +605,8 @@ class Transaction:
         """Whether the COMMIT was written and the connection ended before its answer, so it may have committed."""
         self._lease: Lease | None = None
         """The lease that made the transaction, whose release ends it."""
+        self._settles = False
+        """Whether a pool asks what became of its COMMIT when nobody says."""
 
     @property
     def active(self) -> bool:
@@ -556,7 +690,7 @@ class Transaction:
         connection = self._connection
         # A connection that had ended refuses the COMMIT unwritten, as every statement, by the end it reports.
         answer, unregister = connection._send(
-            COMMIT, None, None, None, None, own=True, commits=self.tx_id, via=self._lease
+            COMMIT, None, None, None, None, own=True, commits=self.tx_id, via=self._lease, settles=self._settles
         )
         try:
             return connection._finish(answer, unregister)
@@ -648,6 +782,14 @@ class Connection:
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
         self._attempt: Attempt | None = None
         """The attempt of a retried transaction running on the connection."""
+        self._features = options.features
+        self._follower: Follower[Connection] | None = None
+        self._latest: PendingAnswer | None = None
+        """The statement sent last, a `ROLLBACK` of the client's own left out."""
+        self._declares: DeclaredRead | None = None
+        """What each statement sent on its own says of its data, on a connection opened to read only."""
+        self._reads_since = 0.0
+        """When whoever reads now began to, on the monotonic clock: nothing is seen to arrive while nobody reads."""
         self._held: list[Event] = []
         """What was read last and waits for the handler of statement answers, before any caller sees it."""
         self._reporter: int | None = None
@@ -693,6 +835,12 @@ class Connection:
         session_parameters: Iterable[SessionParameter] = (),
         on_statement_answered: Callable[[StatementAnswer], None] | None = None,
         report_unknown_commit_outcomes: bool = False,
+        addresses: Sequence[str] | None = None,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        direct: bool | None = None,
+        group: uuid.UUID | str | None = None,
+        select_timeout: float = DEFAULT_SELECT_TIMEOUT,
     ) -> Connection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -715,11 +863,19 @@ class Connection:
         connection's failure, which is its cause. Every request then asks for its commit's outcome, and a statement
         sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse with
         `MALFORMED_REQUEST`; a read is reported so too, since the client never reads a statement's text.
+
+        `addresses`, `reads`, `staleness`, `direct` and `group` say of several servers what the URL's parameters of
+        these names do (see `ConnectionPool`). The connection goes to a server that fits them, found within
+        `select_timeout`, and stays there: its statements fail when that server does. With `reads` other than
+        `writable` each statement sent on its own is a declared read.
         """
         target = Secret(url), user, None if password is None else Secret(password)
         # The traceback of a failure shows the variables of this frame.
         del url, password
-        return cls._open(
+        from mnemic._sync_servers import connect_one  # noqa: PLC0415 - it builds on this module
+
+        return connect_one(
+            cls,
             ConnectOptions(
                 address_of(*target, tls),
                 tls,
@@ -733,13 +889,14 @@ class Connection:
                 session_parameters,
                 on_statement_answered,
                 report_unknown_commit_outcomes,
-            )
+                GroupOptions(addresses, reads, staleness, direct, group, select_timeout=select_timeout),
+            ),
         )
 
     @classmethod
-    def _open(cls, options: ConnectOptions) -> Connection:
+    def _open(cls, options: ConnectOptions, opening: Opening | None = None) -> Connection:
         address = options.address
-        transport = _open_transport(address, options.tls_options, options.connect_timeout)
+        transport = _open_transport(address, options.tls_options, options.connect_timeout, opening)
         connection = cls(transport, options)
         timeout = options.connect_answer_timeout
         try:
@@ -876,6 +1033,14 @@ class Connection:
         )
         return self._finish(answer, unregister)
 
+    def _asked(self, options: RequestOptions | None) -> RequestOptions | None:
+        """The options of a statement, declared a read on a connection opened to read only, outside a transaction."""
+        return declared(options, self._declares, self.session_state)
+
+    def _positioned(self, answer: PendingAnswer, outcome: Outcome) -> Outcome:
+        """The outcome with the position its answer told, as text."""
+        return positioned(answer, outcome, self.db_name, self._follower, self._group_report)
+
     def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
         """Read the answer of a statement `_send` sent to its end, and return how it ended."""
         try:
@@ -887,7 +1052,7 @@ class Connection:
         unregister()
         self._settled(answer)
         self._end(answer, None)
-        return outcome
+        return self._positioned(answer, outcome)
 
     def _end(self, answer: PendingAnswer, error: BaseException | None) -> None:
         """End a statement's operation, when it is instrumented, and tell a retried transaction how its reading ended.
@@ -898,6 +1063,8 @@ class Connection:
         attempt = self._attempt
         if attempt is not None:
             attempt.ended(answer, error)
+        if self._follower is not None and not answer.unsent:
+            self._follower.answered(self, answer)
         operation = answer.operation
         if operation is not None:
             answer.operation = None
@@ -1027,15 +1194,20 @@ class Connection:
         attempt: int,
         lost: list[int],
         lease: Lease | None = None,
+        ending: Ending | None = None,
     ) -> T:
         """`run_transaction` from attempt `attempt`; when the attempt's deciding failure runs it again on another
         connection, its own having ended, the failed attempt's number goes into `lost` before the failure is raised, so
         a pool can run the work again elsewhere, and a connection that has no other reports the failure. The
-        transactions of a `lease` end when it is given back, after which no attempt runs again."""
+        transactions of a `lease` end when it is given back, after which no attempt runs again. With an `ending`, which
+        says how the attempt ended, no attempt runs again here whatever the policy allows."""
         while True:
             transaction = Transaction(self, isolation)
             transaction._lease = lease
             record = self._attempt = Attempt()
+            if ending is not None:
+                ending.began = Began()
+                transaction._settles = True
             try:
                 transaction.begin()
                 record.working = True
@@ -1043,11 +1215,14 @@ class Connection:
                     result = work(transaction)
                 except Exception:
                     record.working = False
+                    record.raised = True
                     self._settle(record)
                     raise
                 finally:
                     record.working = False
                 self._settle(record)
+                if ending is not None:
+                    ending.result, ending.tx_id = result, transaction.tx_id
                 if record.ended_by_work:
                     # The function ended the transaction itself: no COMMIT follows, and what it returned is the result,
                     # whatever became of the connection or of its later statements, whose failures it saw.
@@ -1076,6 +1251,9 @@ class Connection:
                 # A session that ended rolled its transaction back, and a SessionTerminated notice fails only requests
                 # the session never started: nothing committed, unless a written COMMIT went unanswered.
                 rerun = record.follows(policy, error, ended=self.closed, commit_unknown=transaction._commit_unknown)
+                if ending is not None:
+                    ending.of(rerun, self._latest, error, record.inside, raised=record.raised)
+                    raise
                 if rerun is Rerun.NEW_CONNECTION:
                     lost.append(attempt)
                 if rerun is not Rerun.SAME_CONNECTION or attempt >= policy.attempts:
@@ -1083,6 +1261,10 @@ class Connection:
                 time.sleep(policy.delay(attempt))
                 attempt += 1
                 continue
+            except BaseException as error:
+                if ending is not None:
+                    ending.stopped(self._latest, error)
+                raise
             finally:
                 self._leave_attempt(record)
             return result
@@ -1209,8 +1391,10 @@ class Connection:
                 self._session.check_open()
                 for mql, bound in compiled:
                     answer = self._session.execute(mql, bound, None, own=True)
+                    answer.sent_at = time.monotonic() * 1000
                     answer.deadline = deadline
                     answers.append(answer)
+                    self._latest = answer
             self._flush()
             if cancel is not None:
                 unregister = cancel.register(lambda: self._cancel_all(answers))
@@ -1356,7 +1540,7 @@ class Connection:
         address = self._address
         with self._cond:
             answer = self._session.connect(
-                address.db_name, address.user or "", address.password, self._session_parameters
+                address.db_name, address.user or "", address.password, self._session_parameters, self._features
             )
         self._flush()
         try:
@@ -1391,11 +1575,17 @@ class Connection:
         own: bool = False,
         commits: uuid.UUID | None = None,
         via: Lease | None = None,
+        settles: bool = False,
     ) -> tuple[PendingAnswer, Callable[[], None]]:
         if timeout is not None and not timeout > 0:
             raise ValueError("A timeout is a positive number of seconds.")
         mql: str | None = None
         abandoned: list[PendingAnswer] = []
+        if statement is not ROLLBACK:
+            # What fails before it is sent has no answer.
+            self._latest = None
+        if not own and not subscribe:
+            options = self._asked(options)
         try:
             mql, bound = compile_statement(statement, parameters)
             if subscribe:
@@ -1410,8 +1600,13 @@ class Connection:
                     answer = self._session.subscribe(mql, bound, options)
                 else:
                     answer = self._session.execute(mql, bound, options, own=own, commits=commits)
+                now = time.monotonic()
+                answer.sent_at = now * 1000
+                answer.settled_later = settles
                 if timeout is not None:
-                    answer.deadline = time.monotonic() + timeout
+                    answer.deadline = now + timeout
+                if not (own and statement is ROLLBACK):
+                    self._latest = answer
                 attempt = self._attempt
                 if attempt is not None:
                     # Under the lock that numbers requests, so the attempt holds its statements in sending order.
@@ -1496,24 +1691,37 @@ class Connection:
                 return
             self._dispatch(events)
             self._cond.notify_all()
+        self._tell_end()
         self._close_transport()
 
     def _flush(self) -> None:
         with self._write_lock:
             with self._cond:
                 data = self._session.protocol.data_to_send()
-            if not data:
-                return
-            try:
-                self._transport.send(data)
-            except (OSError, ssl.SSLError) as error:
-                # Without its frames, one of which holds what was sent, a password when it was the Connect.
-                with self._cond:
-                    self._dispatch(self._session.protocol.connection_lost(error.with_traceback(None)))
-                    self._cond.notify_all()
-                self._close_transport()
-                return
-            self._last_send = time.monotonic()
+            if data:
+                self._put(data)
+
+    def _put(self, data: bytes) -> None:
+        """Send bytes, under the write lock."""
+        try:
+            self._transport.send(data)
+        except (OSError, ssl.SSLError) as error:
+            # Without its frames, one of which holds what was sent, a password when it was the Connect.
+            with self._cond:
+                self._dispatch(self._session.protocol.connection_lost(error.with_traceback(None)))
+                self._cond.notify_all()
+            self._tell_end()
+            self._close_transport()
+            return
+        self._last_send = time.monotonic()
+
+    def _tell_end(self) -> None:
+        """Tell the follower that the connection ended, unless the application closed it."""
+        if self._follower is None or self._closed:
+            return
+        session = self._session
+        error = session.terminated.to_exception() if session.terminated is not None else session.protocol.error
+        self._follower.ended(self, error or ConnectionLostError("The server closed the connection."))
 
     def _wait(self, answer: PendingAnswer, deadline: float | None = None) -> Answer | Pong:
         """The next event of an answer, reading frames until it arrives; past `deadline`, `TimeoutError`."""
@@ -1541,6 +1749,7 @@ class Connection:
                     self._cond.wait(remaining)
                     continue
                 self._reading = True
+                self._reads_since = time.monotonic()
             got = self._read_once(deadline)
             self._receive(got)
             if got is None and deadline is not None and time.monotonic() >= deadline:
@@ -1588,6 +1797,7 @@ class Connection:
                     self._cond.wait(remaining)
                     continue
                 self._reading = True
+                self._reads_since = time.monotonic()
             got = self._read_once(deadline)
             self._receive(got)
             if got is None and deadline is not None and time.monotonic() >= deadline:
@@ -1625,6 +1835,7 @@ class Connection:
                 events = protocol.receive_data(got)
             else:
                 events = protocol.receive_eof()
+            reports = [event for event in events if isinstance(event, ServerGroup)]
             answers = self._session.answered(events)
             if answers:
                 # The handler runs without the condition, and with nobody else reading: no caller sees its answer end
@@ -1632,6 +1843,9 @@ class Connection:
                 self._held, events = events, []
                 self._reporter = threading.get_ident()
         try:
+            if reports and self._follower is not None:
+                # Of several that came at once only the newest counts.
+                self._follower.told(self, reports[-1])
             if answers:
                 self._session.report(answers)
         finally:
@@ -1647,8 +1861,13 @@ class Connection:
             # terminal frame within the grace without waiting for the next statement (the conventions page's
             # cancellation).
             dropped = [] if close else self._session.release_abandoned()
-            self._cond.notify_all()
+            if not close:
+                self._cond.notify_all()
         if close:
+            # Whoever keeps the connection knows of its end before the callers do, who may turn to another server.
+            self._tell_end()
+            with self._cond:
+                self._cond.notify_all()
             self._close_transport()
         else:
             for answer in dropped:
@@ -1670,6 +1889,51 @@ class Connection:
     def _last_received(self) -> float:
         """When bytes last arrived from the server, on the monotonic clock."""
         return self._session.last_received
+
+    @property
+    def _way_out(self) -> float:
+        """A mark that grows when bytes leave for the server."""
+        return self._transport.way_out
+
+    def _unread(self) -> bool:
+        """Whether something waits that nobody reads now: an answer the caller has not taken, or bytes that arrived.
+        Never waits, and reads nothing itself, since what it read would wait in memory."""
+        with self._cond:
+            if self._reading or self._transport_closed:
+                return False
+            if any(answer.events for answer in self._session.answers.values()):
+                return True
+        try:
+            return self._transport.readable(0)
+        except (OSError, ValueError):
+            return False
+
+    @property
+    def _group_report(self) -> ServerGroup | None:
+        """The newest report the server told of its group on this connection, `None` when it told of none."""
+        return self._session.protocol.server_group
+
+    def _probe(self, waiter: PendingAnswer | None = None) -> bool:
+        """Send a Ping whose Pong nobody waits for, or `waiter` holds, without ever waiting: returns `False` and sends
+        nothing while other bytes are on their way out. A Ping nobody waits for says nothing either behind bytes the
+        server has not confirmed, which show by themselves whether it is there."""
+        if not self._write_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._cond:
+                session = self._session
+                if not session.usable or session.protocol.unsent or not self._transport.writable():
+                    return False
+                if waiter is None and not self._transport.confirmed():
+                    return False
+                payload = session.ping()
+                if waiter is not None:
+                    session.wait_for_pong(payload, waiter)
+                data = session.protocol.data_to_send()
+            self._put(data)
+        finally:
+            self._write_lock.release()
+        return True
 
     @property
     def _reusable(self) -> bool:
@@ -1717,7 +1981,7 @@ def _heartbeat(reference: weakref.ref[Connection], interval: float, stop: thread
             del connection
 
 
-def _resolve(host: str, port: int, timeout: float | None) -> list[tuple[Any, ...]]:
+def _resolve(host: str, port: int, timeout: float | None, opening: Opening | None = None) -> list[tuple[Any, ...]]:
     """The addresses a host resolves to, in the resolver's order, within `timeout`.
 
     `getaddrinfo` takes no timeout, so a name is resolved on a thread of its own that the caller stops waiting for
@@ -1733,7 +1997,7 @@ def _resolve(host: str, port: int, timeout: float | None) -> list[tuple[Any, ...
         pass
     else:
         return lookup()
-    if timeout is None:
+    if timeout is None and opening is None:
         return lookup()
     found: list[list[tuple[Any, ...]]] = []
     failed: list[BaseException] = []
@@ -1748,13 +2012,22 @@ def _resolve(host: str, port: int, timeout: float | None) -> list[tuple[Any, ...
 
     resolver = threading.Thread(target=run, name=f"mnemic-resolve-{host}", daemon=True)
     resolver.start()
-    resolver.join(timeout)
+    if opening is None:
+        resolver.join(timeout)
+    else:
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
+        while resolver.is_alive() and time.monotonic() < deadline:
+            opening.check()
+            resolver.join(_LOOKS_EVERY)
     if resolver.is_alive():
         raise TimeoutError(f"Resolving {host} took longer than the connect timeout.")
     if failed:
         raise failed[0]
     return found[0]
 
+
+_LOOKS_EVERY: Final = 0.02
+"""Seconds after which an opening another thread may end looks whether it did, while it has no socket."""
 
 # How long an attempt that has neither connected nor failed holds the next one back (RFC 8305, section 5).
 _ATTEMPT_DELAY: Final = 0.25
@@ -1776,13 +2049,17 @@ def _interleave(addresses: list[Any]) -> list[Any]:
     return ordered
 
 
-def _tcp_connect(address: Address, timeout: float | None) -> socket.socket:
+def _tcp_connect(address: Address, timeout: float | None, opening: Opening | None = None) -> socket.socket:
     """Open the TCP connection: resolve the host and race the addresses it resolves to, IPv6 and IPv4 alike, as RFC 8305
     (Happy Eyeballs v2) has it: the families interleaved, the next attempt started 250 milliseconds after the last or as
     soon as it fails, the first connection kept and every other attempt closed, all within `timeout` together (the
     conventions page's defaults)."""
     deadline = None if timeout is None else time.monotonic() + timeout
-    candidates = _interleave(list(_resolve(address.host, address.port, timeout)))
+    if opening is None:
+        resolved = _resolve(address.host, address.port, timeout)
+    else:
+        resolved = _resolve(address.host, address.port, timeout, opening)
+    candidates = _interleave(list(resolved))
     failure: OSError | None = None
     attempts = selectors.DefaultSelector()
     connecting: list[socket.socket] = []
@@ -1817,6 +2094,9 @@ def _tcp_connect(address: Address, timeout: float | None) -> socket.socket:
             bounds = [deadline - now] if deadline is not None else []
             if started < len(candidates):
                 bounds.append(next_start - now)
+            if opening is not None:
+                opening.check()
+                bounds.append(_LOOKS_EVERY)
             for key, _ in attempts.select(max(0.0, min(bounds)) if bounds else None):
                 ready = key.fileobj
                 assert isinstance(ready, socket.socket)
@@ -1843,26 +2123,36 @@ def _tcp_connect(address: Address, timeout: float | None) -> socket.socket:
     return winner
 
 
-def _open_transport(address: Address, tls: TlsOptions, connect_timeout: float | None) -> _Transport:
+def _open_transport(
+    address: Address, tls: TlsOptions, connect_timeout: float | None, opening: Opening | None = None
+) -> _Transport:
     """Open the TCP connection within `connect_timeout`, then, for `tcps://`, the TLS handshake within its own bound."""
     context = build_context(tls) if address.tls else None
     try:
-        sock = _tcp_connect(address, connect_timeout)
+        if opening is None:
+            sock = _tcp_connect(address, connect_timeout)
+        else:
+            sock = _tcp_connect(address, opening.left(connect_timeout), opening)
     except OPEN_FAILURES as error:
         raise ConnectionFailedError(f"Could not connect to {address.host}:{address.port}: {error}") from error
     try:
         _configure(sock)
+        if opening is not None:
+            opening.goes_on(sock)
         if context is None:
             sock.settimeout(None)
             return _SocketTransport(sock)
         transport = _TlsTransport(sock, context, tls.server_name or address.host)
-        transport.handshake(time.monotonic() + tls.handshake_timeout)
+        bound = tls.handshake_timeout if opening is None else opening.left(tls.handshake_timeout)
+        transport.handshake(time.monotonic() + (bound or tls.handshake_timeout))
         verify_peer(transport.peer_certificate(), tls)
         sock.settimeout(None)
         return transport
     except (OSError, ssl.SSLError) as error:
         sock.close()
-        raise ConnectionFailedError(f"The TLS handshake with {address.host}:{address.port} failed: {error}") from error
+        failed = ConnectionFailedError(f"The TLS handshake with {address.host}:{address.port} failed: {error}")
+        failed.untrusted_certificate = isinstance(error, ssl.SSLCertVerificationError)
+        raise failed from error
     except BaseException:
         sock.close()
         raise

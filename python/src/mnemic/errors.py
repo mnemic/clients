@@ -9,6 +9,7 @@ Every exception the client raises for a database reason derives from `MnemicErro
 - `TransportError` says the network or TLS failed: `ConnectionFailedError` while opening a connection,
   `ConnectionLostError` once it was open, when the outcome of a request still awaiting its answer is unknown.
 - `InterfaceError` says the client was asked for something it cannot do, such as a statement on a closed connection.
+- `NoServerError` says that no server of several was found for a call.
 - `RollbackFailedError` says the `ROLLBACK` after a transaction's failure failed too: an `ExceptionGroup` of both
   failures, which answers with the transaction's failure's class and code.
 
@@ -20,9 +21,12 @@ from __future__ import annotations
 
 import enum
 import uuid
-from typing import Final, Self
+from typing import TYPE_CHECKING, Final, Self
 
 from mnemic.types import SessionState
+
+if TYPE_CHECKING:
+    from mnemic._groups.view import ServerInfo
 
 __all__ = [
     "BatchError",
@@ -36,6 +40,7 @@ __all__ = [
     "InterfaceError",
     "InternalError",
     "MnemicError",
+    "NoServerError",
     "PluginFaultError",
     "PoolExhaustedError",
     "ProtocolError",
@@ -134,6 +139,9 @@ class TransportError(MnemicError):
 class ConnectionFailedError(TransportError):
     """A connection could not be opened: the server could not be reached, TLS failed, or its certificate was refused."""
 
+    untrusted_certificate = False
+    """Whether the server answered with a certificate the client does not trust."""
+
 
 class ConnectionLostError(TransportError):
     """The connection ended while a request awaited its answer.
@@ -165,6 +173,46 @@ def _rebuild_pool_error(
     message: str, host: str, port: int, db_name: str, max_size: int, waited: float
 ) -> PoolExhaustedError:
     return PoolExhaustedError(message, host=host, port=port, db_name=db_name, max_size=max_size, waited=waited)
+
+
+class NoServerError(MnemicError):
+    """No server was found for a call: none takes writes, none fits the read, none answered, or the addresses do not
+    lead to one server group.
+
+    The client makes it itself, so no server's error catalog lists its codes.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_class: ErrorClass,
+        code: str,
+        waited: float,
+        servers: tuple[ServerInfo, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.code = code
+        """`NO_WRITABLE_SERVER`, `NO_READABLE_SERVER`, `NO_SERVER_ANSWERED` or `SERVERS_NOT_ONE_GROUP`."""
+        self.waited = waited
+        """Seconds the call waited for a server."""
+        self.servers = servers
+        """What the client knew of each server then, with its address, its state and its last failure."""
+
+    @property
+    def retryable(self) -> bool:
+        """Whether the same call may succeed later."""
+        return self.error_class is ErrorClass.TRANSIENT
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_no_server_error, (str(self), self.error_class, self.code, self.waited, self.servers))
+
+
+def _rebuild_no_server_error(
+    message: str, error_class: ErrorClass, code: str, waited: float, servers: tuple[ServerInfo, ...]
+) -> NoServerError:
+    return NoServerError(message, error_class=error_class, code=code, waited=waited, servers=servers)
 
 
 class BatchError(MnemicError):

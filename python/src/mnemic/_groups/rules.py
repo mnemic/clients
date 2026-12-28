@@ -203,6 +203,11 @@ class GroupRules:
         return "Single" if self._single else "Finding"
 
     @property
+    def now(self) -> float:
+        """The time of the last event."""
+        return self._now
+
+    @property
     def group(self) -> uuid.UUID | None:
         """The client's group, once a server told of it."""
         return self._group

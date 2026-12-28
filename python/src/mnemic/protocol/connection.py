@@ -370,6 +370,11 @@ class ClientProtocol:
         del self._routes[subscription_id]
         return True
 
+    @property
+    def unsent(self) -> bool:
+        """Whether bytes wait that the transport has not taken."""
+        return bool(self._out)
+
     def data_to_send(self) -> bytes:
         """The bytes to write, in order; each call returns what accumulated since the last.
 

@@ -31,6 +31,7 @@
 // The derives expand to `::mnemic::…` paths, which this names inside the crate too.
 extern crate self as mnemic;
 
+mod address;
 #[cfg(feature = "tokio")]
 mod async_conn;
 #[cfg(feature = "tokio")]
@@ -57,6 +58,7 @@ pub mod tls;
 mod transaction;
 mod typed;
 
+pub use crate::address::{Reads, ServerAddress};
 #[cfg(feature = "tokio")]
 pub use crate::async_conn::{Connection, Rows, Subscription};
 #[cfg(feature = "tokio")]
@@ -67,7 +69,7 @@ pub use crate::bind::{Null, ToParameter};
 pub use crate::config::{
     CertificateFingerprint, ClientCertificate, Config, DEFAULT_CANCEL_GRACE, DEFAULT_CANCELLED_ROWS_BYTES,
     DEFAULT_CONNECT_ANSWER_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_PORT,
-    DEFAULT_ROW_BUFFER_BYTES, DEFAULT_SUBSCRIPTION_BUFFER, DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+    DEFAULT_ROW_BUFFER_BYTES, DEFAULT_SELECT_TIMEOUT, DEFAULT_SUBSCRIPTION_BUFFER, DEFAULT_TLS_HANDSHAKE_TIMEOUT,
 };
 pub use crate::decode::{ColumnIndex, Elements, FromValue, Row};
 pub use crate::error::{
@@ -89,8 +91,8 @@ pub use mnemic_macros::{FromObject, FromRow, mql};
 pub use mnemic_protocol as protocol;
 pub use mnemic_protocol::{
     AnnotationValue, ChangeType, DateOnly, DateTime, Decimal, ErrorClass, FaultCategory, Field, Key, Object, Param,
-    PinnedReference, ResultSchema, ServerError, SessionParameter, SessionState, SubscriptionKind, SubscriptionRef,
-    TimeOnly, Type, Uuid, Value,
+    PinnedReference, Position, ResultSchema, ServerError, SessionParameter, SessionState, SubscriptionKind,
+    SubscriptionRef, TimeOnly, Type, Uuid, Value,
 };
 
 /// The client's release, the version of its instrumentation scope.

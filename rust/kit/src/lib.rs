@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mnemic_protocol::{
-    AnnotationValue, Cancel, CommitOutcome, Connect, Connection, Decimal, Event, ExecuteMql, Failure, Features, Field,
-    FieldFlags, Key, Options, Page, Param, Parameter, RequestOptions, ResultKind, ResultSchema, Row, SessionEnded,
-    SessionParameter, Type, Value,
+    AnnotationValue, Cancel, CommitOutcome, Connect, Connection, Decimal, DeclaredRead, Event, ExecuteMql, Failure,
+    Features, Field, FieldFlags, Key, Options, Page, Param, Parameter, RequestOptions, ResultKind, ResultSchema, Row,
+    ServerReport, SessionEnded, SessionParameter, Type, Value,
 };
 pub use serde_json::Value as Json;
 use serde_json::json;
@@ -424,15 +424,21 @@ pub fn options_of(fields: &Json) -> RequestOptions {
         page,
         report_commit_outcome: fields.get("flags").is_some_and(|flags| int_of(flags) & 0x08 != 0),
         transaction_id: fields.get("txId").filter(|v| !v.is_null()).map(|v| str_of(v).parse().expect("txId")),
+        read: fields.get("maxStalenessMs").map(|staleness| DeclaredRead {
+            max_staleness_ms: u32::try_from(int_of(staleness)).expect("maxStalenessMs"),
+            min_position: Some(int_of(&fields["minPosition"])).filter(|p| *p != -1),
+        }),
     }
 }
 
 /// The features the client asks for by the names an entry or a scenario `requires` them by.
-const FEATURES: [(&str, Features); 4] = [
+const FEATURES: [(&str, Features); 6] = [
     ("StatementDrained", Features::STATEMENT_DRAINED),
     ("SessionEnded", Features::SESSION_ENDED),
     ("LostTransactionRefusal", Features::LOST_TRANSACTION_REFUSAL),
     ("StatementAnnotations", Features::STATEMENT_ANNOTATIONS),
+    ("ServerGroup", Features::SERVER_GROUP),
+    ("ServedHere", Features::SERVED_HERE),
 ];
 
 /// Whether the client asks for every feature an entry or a scenario requires; a name it does not know is one it does not
@@ -440,7 +446,9 @@ const FEATURES: [(&str, Features); 4] = [
 pub fn asked_for(entry: &Json) -> bool {
     entry["requires"].as_array().is_none_or(|names| {
         names.iter().all(|name| {
-            FEATURES.iter().any(|(known, feature)| *known == str_of(name) && Features::READ.contains(*feature))
+            FEATURES.iter().any(|(known, feature)| {
+                *known == str_of(name) && Features::READ.with(Features::SERVED_HERE).contains(*feature)
+            })
         })
     })
 }
@@ -461,6 +469,22 @@ pub fn connect_of(fields: &Json) -> Connect {
         parameters,
         ..Connect::new(str_of(&fields["dbName"]), str_of(&fields["user"]), str_of(&fields["password"]))
     }
+}
+
+/// A report as `frames.json` lists its fields.
+pub fn report_json(report: &ServerReport) -> Json {
+    let index = |at: Option<usize>| at.unwrap_or(255);
+    let servers: Vec<Json> = report
+        .servers
+        .iter()
+        .map(|s| json!({"id": s.id, "host": s.host, "port": s.port, "fingerprint": s.fingerprint.map(|f| to_hex(&f))}))
+        .collect();
+    json!({
+        "groupId": report.group.to_string(), "instance": to_hex(&report.instance), "number": report.number.to_string(),
+        "epoch": report.epoch.to_string(), "revision": to_hex(&report.revision), "flags": report.flags.bits(),
+        "stalenessMs": report.staleness_ms.unwrap_or(u32::MAX), "reason": report.reason, "self": index(report.own),
+        "writable": index(report.writable), "servers": servers,
+    })
 }
 
 /// A `StatementAnnotations`' values as `frames.json` lists them: each its name, its type and its value.
@@ -616,10 +640,21 @@ impl Recorder {
     fn reached(&mut self, connection: u32, event: Event) -> Option<Reached> {
         let reached = |json: Json| Some(Reached { connection, json, rows: None });
         match event {
-            Event::ConnectOk(ok) => reached(json!({
-                "answer": ok.request_id, "result": "connected", "schemaLevel": ok.schema_level,
-                "serverVersion": ok.server_version,
-            })),
+            Event::ConnectOk(ok) => {
+                let mut out = json!({
+                    "answer": ok.request_id, "result": "connected", "schemaLevel": ok.schema_level,
+                    "serverVersion": ok.server_version,
+                });
+                if let Some(report) = &ok.report {
+                    out["serverGroup"] = report_json(report);
+                }
+                reached(out)
+            }
+            Event::ServerGroup(report) => {
+                let mut out = report_json(&report);
+                out["pushed"] = json!("ServerGroup");
+                reached(out)
+            }
             Event::ResetOk(ok) => {
                 reached(json!({"answer": ok.request_id, "result": "reset", "schemaLevel": ok.schema_level}))
             }
@@ -867,11 +902,15 @@ pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool, asked_outcome
     };
     Ok(match opcode {
         0x80 if connect_ok => {
-            let f = ConnectOk::parse(payload).map_err(e)?;
-            json!({
+            let f = ConnectOk::parse(payload, true).map_err(e)?;
+            let mut fields = json!({
                 "requestId": f.request_id, "schemaLevel": f.schema_level, "protocolVersion": f.protocol_version,
                 "serverVersion": f.server_version,
-            })
+            });
+            if let Some(report) = &f.report {
+                fields["serverGroup"] = report_json(report);
+            }
+            fields
         }
         0x80 => {
             let f = ResetOk::parse(payload).map_err(e)?;
@@ -946,6 +985,7 @@ pub fn server_fields(opcode: u8, payload: &[u8], connect_ok: bool, asked_outcome
             let f = SessionTerminated::parse(payload).map_err(e)?;
             json!({"message": f.error.message(), "errorClass": f.error.class().as_byte(), "code": f.error.code()})
         }
+        0x78 => report_json(&ServerReport::parse(payload).map_err(e)?),
         0x77 => {
             let f = SessionEnded::parse(payload).map_err(e)?;
             json!({

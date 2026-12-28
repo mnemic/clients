@@ -9,9 +9,9 @@ use std::sync::Arc;
 use mnemic_kit::{StepKind, from_hex, read, sessions, str_of, wire};
 use mnemic_protocol::{
     ChangeNotification, Connect, ConnectOk, Connection, DateOnly, DateTime, Decimal, ErrorFrame, Event, MAX_TICKS,
-    MqlOk, Param, PluginNotification, Pong, ResetOk, ResultEnd, RowDecoder, Scanner, SchemaChanged, SessionEnded,
-    SessionTerminated, StatementAnnotations, SubscriptionEnded, TICKS_PER_DAY, TimeOnly, Uuid, decode_result_schema,
-    fold_case, is_blank, read_name, same_name, write_name,
+    MqlOk, Param, PluginNotification, Pong, ResetOk, ResultEnd, RowDecoder, Scanner, SchemaChanged, ServerReport,
+    SessionEnded, SessionTerminated, StatementAnnotations, SubscriptionEnded, TICKS_PER_DAY, TimeOnly, Uuid,
+    decode_result_schema, fold_case, is_blank, read_name, same_name, write_name,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -31,7 +31,9 @@ fn kit_results() -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 }
 
 fn parse_every_frame(opcode: u8, body: &[u8]) {
-    let _ = ConnectOk::parse(body);
+    let _ = ConnectOk::parse(body, false);
+    let _ = ConnectOk::parse(body, true);
+    let _ = ServerReport::parse(body);
     let _ = ResetOk::parse(body);
     let _ = ErrorFrame::parse(body, false);
     let _ = ErrorFrame::parse(body, true);

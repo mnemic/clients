@@ -46,16 +46,17 @@ fn provider() -> Result<Arc<CryptoProvider>> {
     ))
 }
 
-/// A certificate a fingerprint refused: its fingerprint differs from the one the connection trusts.
+/// A certificate a fingerprint refused: its fingerprint is none the connection trusts.
 #[derive(Debug)]
 pub struct FingerprintMismatch {
     presented: CertificateFingerprint,
-    trusted: CertificateFingerprint,
+    trusted: Vec<CertificateFingerprint>,
 }
 
 impl fmt::Display for FingerprintMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "its fingerprint is {}, not the trusted {}", self.presented, self.trusted)
+        let trusted: Vec<String> = self.trusted.iter().map(ToString::to_string).collect();
+        write!(f, "its fingerprint is {}, not the trusted {}", self.presented, trusted.join(" or "))
     }
 }
 
@@ -138,9 +139,9 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| Error::refused(format!("the TLS setup is refused: {e}")))?;
     // A fingerprint replaces every authority; `Config::check` refused it beside authorities the application named.
-    let verifier: Arc<dyn ServerCertVerifier> = match (config.certificate_fingerprint(), &config.trust) {
-        (Some(fingerprint), _) => Arc::new(FingerprintVerifier::new(*fingerprint, Arc::clone(&provider))?),
-        (None, Trust::Roots(roots)) => {
+    let verifier: Arc<dyn ServerCertVerifier> = match (config.certificate_fingerprints(), &config.trust) {
+        (trusted @ [_, ..], _) => Arc::new(FingerprintVerifier::new(trusted.to_vec(), Arc::clone(&provider))?),
+        ([], Trust::Roots(roots)) => {
             check_root_certificates(roots)?;
             let mut store = rustls::RootCertStore::empty();
             for root in roots.iter() {
@@ -150,11 +151,11 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
                 .build()
                 .map_err(|e| Error::refused(format!("the root certificates are refused: {e}")))?
         }
-        (None, Trust::Platform) => Arc::new(
+        ([], Trust::Platform) => Arc::new(
             rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
                 .map_err(|e| Error::refused(format!("the platform's certificate verifier is unavailable: {e}")))?,
         ),
-        (None, Trust::PlatformAnd(roots)) => {
+        ([], Trust::PlatformAnd(roots)) => {
             check_root_certificates(roots)?;
             platform_and(roots, &provider)?
         }
@@ -209,25 +210,26 @@ pub(crate) fn fingerprint_of(der: &[u8]) -> Result<CertificateFingerprint> {
     })
 }
 
-/// Replaces the chain and host-name checks with the fingerprint's two: the fingerprint of the leaf equals the one
+/// Replaces the chain and host-name checks with the fingerprint's two: the fingerprint of the leaf equals one
 /// the connection trusts, and the time lies within the leaf's validity period. The handshake's signatures are still
 /// verified with the leaf's key, so the server proves it holds the private key the fingerprint names.
 struct FingerprintVerifier {
-    fingerprint: CertificateFingerprint,
+    /// The fingerprints the leaf may have, one at least.
+    trusted: Vec<CertificateFingerprint>,
     provider: Arc<CryptoProvider>,
     sha256: &'static dyn rustls::crypto::hash::Hash,
 }
 
 impl FingerprintVerifier {
-    fn new(fingerprint: CertificateFingerprint, provider: Arc<CryptoProvider>) -> Result<Self> {
+    fn new(trusted: Vec<CertificateFingerprint>, provider: Arc<CryptoProvider>) -> Result<Self> {
         let sha256 = sha256(&provider)?;
-        Ok(Self { fingerprint, provider, sha256 })
+        Ok(Self { trusted, provider, sha256 })
     }
 }
 
 impl fmt::Debug for FingerprintVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FingerprintVerifier").field("fingerprint", &self.fingerprint).finish_non_exhaustive()
+        f.debug_struct("FingerprintVerifier").field("trusted", &self.trusted).finish_non_exhaustive()
     }
 }
 
@@ -244,11 +246,12 @@ impl ServerCertVerifier for FingerprintVerifier {
             return Err(rustls::Error::InvalidCertificate(CertificateError::BadEncoding));
         };
         // Constant time, though the fingerprint is no secret: the comparison never depends on where the hashes differ.
-        let differ =
-            presented.as_bytes().iter().zip(self.fingerprint.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        if differ != 0 {
+        let differs = |trusted: &CertificateFingerprint| {
+            presented.as_bytes().iter().zip(trusted.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0
+        };
+        if self.trusted.iter().filter(|trusted| !differs(trusted)).count() == 0 {
             return Err(rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
-                FingerprintMismatch { presented, trusted: self.fingerprint },
+                FingerprintMismatch { presented, trusted: self.trusted.clone() },
             )))));
         }
         let Some((not_before, not_after)) = validity(end_entity.as_ref()) else {

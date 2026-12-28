@@ -1031,7 +1031,8 @@ impl Session {
             | Event::Faulted(_)
             | Event::Closed(_)
             | Event::StreamEnded
-            | Event::SchemaChanged(_) => {}
+            | Event::SchemaChanged(_)
+            | Event::ServerGroup(_) => {}
         }
     }
 

@@ -4,6 +4,7 @@
 //! and each refused URL refused before any connection, naming the rule it breaks (`conformance.md#urlsjson`).
 
 use std::net::Ipv6Addr;
+use std::time::Duration;
 
 use mnemic::{Config, Error, SessionParameter};
 use mnemic_kit::{Json, int_of, read, str_of};
@@ -34,6 +35,24 @@ fn every_accepted_url_reads_as_its_parts() {
         // The canonical text, 64 upper-case digits, is the 32 bytes the fingerprint names.
         let fingerprint = config.certificate_fingerprint().map(ToString::to_string);
         assert_eq!(fingerprint.as_deref(), optional(&v["fingerprint"]), "{name}: the fingerprint");
+        let several: Vec<_> = config.certificate_fingerprints().iter().map(ToString::to_string).collect();
+        match v.get("fingerprints").and_then(Json::as_array) {
+            Some(want) => assert_eq!(several, want.iter().map(str_of).collect::<Vec<_>>(), "{name}: the fingerprints"),
+            None => assert_eq!(several.first(), fingerprint.as_ref(), "{name}: the fingerprints"),
+        }
+        let addresses: Vec<_> = config.addresses().iter().map(|a| (a.host(), i64::from(a.port()))).collect();
+        let want = v.get("addresses").and_then(Json::as_array);
+        let want = want.map_or_else(
+            || vec![(config.host(), int_of(&v["port"]))],
+            |list| list.iter().map(|a| (str_of(&a["host"]), int_of(&a["port"]))).collect(),
+        );
+        assert_eq!(addresses, want, "{name}: the addresses");
+        let reads = v.get("reads").map_or("writable", str_of);
+        assert_eq!(config.reads().as_str(), reads, "{name}: the reads");
+        let staleness = v.get("stalenessMs").map(|ms| Duration::from_millis(int_of(ms).try_into().unwrap()));
+        assert_eq!(config.staleness(), staleness, "{name}: the staleness");
+        assert_eq!(config.is_direct(), v.get("direct") == Some(&Json::Bool(true)), "{name}: direct");
+        assert_eq!(config.group().map(|g| g.to_string()).as_deref(), v.get("group").map(str_of), "{name}: the group");
         let given = v.get("sessionParameters").and_then(Json::as_array).into_iter().flatten();
         let parameters: Vec<_> =
             given.map(|p| SessionParameter::new(str_of(&p["name"]), str_of(&p["value"]))).collect();

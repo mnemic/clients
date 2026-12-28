@@ -6,8 +6,8 @@
 use mnemic_kit::{Json, asked_for, connect_of, execute_of, from_hex, int_of, read, server_fields, str_of, to_hex};
 use mnemic_protocol::{
     ChangeNotification, ConnectOk, ErrorFrame, FaultCategory, FrameReader, MqlOk, PluginNotification, Pong,
-    ProtocolError, ResetOk, ResultEnd, SchemaChanged, SessionEnded, SessionTerminated, StatementAnnotations,
-    SubscriptionEnded, encode_cancel, encode_connect, encode_execute, encode_ping, encode_reset,
+    ProtocolError, ResetOk, ResultEnd, SchemaChanged, ServerReport, SessionEnded, SessionTerminated,
+    StatementAnnotations, SubscriptionEnded, encode_cancel, encode_connect, encode_execute, encode_ping, encode_reset,
 };
 
 /// The `answers` of an Error entry whose request asked for its commit's outcome.
@@ -68,9 +68,9 @@ fn every_frame_builds_and_parses_to_its_fields() {
     assert!(failures.is_empty(), "{} frames fail:\n{}", failures.len(), failures.join("\n"));
 }
 
-fn parse(opcode: i64, answers: Option<&str>, payload: &[u8]) -> Result<(), ProtocolError> {
+fn parse(opcode: i64, answers: Option<&str>, asked_group: bool, payload: &[u8]) -> Result<(), ProtocolError> {
     match opcode {
-        0x80 if answers == Some("Connect") => ConnectOk::parse(payload).map(drop),
+        0x80 if answers == Some("Connect") => ConnectOk::parse(payload, asked_group).map(drop),
         0x80 if answers == Some("ResetSession") => ResetOk::parse(payload).map(drop),
         0x73 => SchemaChanged::parse(payload).map(drop),
         0x71 => Pong::parse(payload).map(drop),
@@ -78,6 +78,7 @@ fn parse(opcode: i64, answers: Option<&str>, payload: &[u8]) -> Result<(), Proto
         0xA2 => ResultEnd::parse(payload).map(drop),
         0x81 => ErrorFrame::parse(payload, answers == Some(ANSWERS_OUTCOME)).map(drop),
         0x77 => SessionEnded::parse(payload).map(drop),
+        0x78 => ServerReport::parse(payload).map(drop),
         0xA6 => StatementAnnotations::parse(payload).map(drop),
         0x72 => ChangeNotification::parse(payload).map(drop),
         0x74 => PluginNotification::parse(payload).map(drop),
@@ -95,7 +96,8 @@ fn every_malformed_payload_is_refused() {
     for m in malformed.iter().filter(|m| asked_for(m)) {
         let name = str_of(&m["name"]);
         let answers = m.get("answers").and_then(Json::as_str);
-        match parse(int_of(&m["opcode"]), answers, &from_hex(str_of(&m["payload"]))) {
+        let asked_group = m["requires"].as_array().is_some_and(|r| r.iter().any(|f| str_of(f) == "ServerGroup"));
+        match parse(int_of(&m["opcode"]), answers, asked_group, &from_hex(str_of(&m["payload"]))) {
             Ok(()) => panic!("{name}: the payload was accepted"),
             Err(e) => assert_eq!(e.category(), FaultCategory::Body, "{name}: {e}"),
         }

@@ -14,6 +14,7 @@ use crate::frames::{
     SubscriptionKind, connect_body, encode_cancel, encode_connect, encode_execute, encode_ping, encode_reset,
 };
 use crate::framing::{FrameReader, MAX_FRAME_LENGTH, MAX_FRAME_LENGTH_BEFORE_CONNECT, Opcode};
+use crate::group::{ServerReport, unasked};
 use crate::rows::{Row, RowDecoder};
 use crate::schema::{ResultSchema, decode_result_schema};
 use crate::text::is_blank;
@@ -236,6 +237,8 @@ pub enum Event {
     SubscriptionEnded(SubscriptionEnded),
     /// The bound database's schema level rose.
     SchemaChanged(SchemaChanged),
+    /// The server's report of its server group changed; one that is not newer than the last is passed over.
+    ServerGroup(ServerReport),
     /// The server ended the session; every request awaiting its answer failed with it.
     SessionTerminated(SessionTerminated),
     /// A server plugin ended the session; every request awaiting its answer failed with it.
@@ -327,6 +330,8 @@ struct Machine {
     schema_level: i32,
     server_version: String,
     features: Features,
+    /// The newest report of the server that serves the session.
+    report: Option<ServerReport>,
     session_state: SessionState,
     holds_state: bool,
     reusable: bool,
@@ -368,6 +373,7 @@ impl Connection {
                 schema_level: 0,
                 server_version: String::new(),
                 features: Features::NONE,
+                report: None,
                 session_state: SessionState::NONE,
                 holds_state: false,
                 reusable: true,
@@ -419,6 +425,12 @@ impl Connection {
     #[must_use]
     pub fn features(&self) -> Features {
         self.state.features
+    }
+
+    /// What the server that serves the session told of its server group last, `None` while it told of none.
+    #[must_use]
+    pub fn server_report(&self) -> Option<&ServerReport> {
+        self.state.report.as_ref()
     }
 
     /// The session-state byte of the last terminal answer, none after a successful `Connect` or `ResetSession`.
@@ -810,7 +822,7 @@ impl Machine {
         if self.features.contains(feature) {
             return Ok(());
         }
-        Err(ProtocolError::body(format!("a {op} arrived on a session that did not ask for it")))
+        Err(unasked(&format!("a {op}")))
     }
 
     /// The notice that ends the session: every request awaiting its answer fails with it, and no frame follows it.
@@ -968,19 +980,10 @@ impl Machine {
                     }
                 }
             }
-            Opcode::SchemaChanged => {
-                let changed = SchemaChanged::parse(body)?;
-                if !self.authenticated || !self.bound {
-                    return Err(ProtocolError::body("a SchemaChanged arrived on a connection bound to no database"));
-                }
-                if changed.schema_level <= self.schema_level {
-                    return Err(ProtocolError::body(format!(
-                        "a SchemaChanged reports the schema level {}, not above the {} already reported",
-                        changed.schema_level, self.schema_level
-                    )));
-                }
-                self.schema_level = changed.schema_level;
-                self.events.push_back(Event::SchemaChanged(changed));
+            Opcode::SchemaChanged => self.take_schema_level(SchemaChanged::parse(body)?),
+            Opcode::ServerGroup => {
+                self.require_asked(Features::SERVER_GROUP, op)?;
+                self.take_report(ServerReport::parse(body)?);
                 Ok(())
             }
             Opcode::SessionTerminated => {
@@ -997,6 +1000,29 @@ impl Machine {
                 Ok(())
             }
             _ => Err(ProtocolError::new(FaultCategory::Opcode, format!("the opcode {op} is no frame a server sends"))),
+        }
+    }
+
+    fn take_schema_level(&mut self, changed: SchemaChanged) -> Result<(), ProtocolError> {
+        if !self.authenticated || !self.bound {
+            return Err(ProtocolError::body("a SchemaChanged arrived on a connection bound to no database"));
+        }
+        if changed.schema_level <= self.schema_level {
+            return Err(ProtocolError::body(format!(
+                "a SchemaChanged reports the schema level {}, not above the {} already reported",
+                changed.schema_level, self.schema_level
+            )));
+        }
+        self.schema_level = changed.schema_level;
+        self.events.push_back(Event::SchemaChanged(changed));
+        Ok(())
+    }
+
+    /// Keeps a report that is newer than the last one; a server may send an old one again.
+    fn take_report(&mut self, report: ServerReport) {
+        if self.report.as_ref().is_none_or(|before| report.follows(before)) {
+            self.report = Some(report.clone());
+            self.events.push_back(Event::ServerGroup(report));
         }
     }
 
@@ -1059,10 +1085,10 @@ impl Machine {
                 format!("a {op} answers the {} request {id}, which takes only Ok or Error", kind.as_str()),
             )),
             RequestKind::Connect => {
-                let ok = ConnectOk::parse(body)?;
                 let connect = self.requests.get(&id).and_then(|r| r.connect.as_ref());
                 let (database, features) =
                     connect.map_or((String::new(), Features::NONE), |c| (c.database.clone(), c.features));
+                let ok = ConnectOk::parse(body, features.contains(Features::SERVER_GROUP))?;
                 // A Connect naming, byte for byte, the database already bound binds it again, whose level never
                 // falls; any other binding starts its levels anew (`connection.md#rebinding`).
                 let rebinding = self.bound && database == self.database;
@@ -1075,6 +1101,7 @@ impl Machine {
                 self.authenticated = true;
                 self.phase = Phase::Ready;
                 self.features = features;
+                self.report.clone_from(&ok.report);
                 self.bound = !is_blank(&database);
                 self.database = if self.bound { database } else { String::new() };
                 self.schema_level = ok.schema_level;

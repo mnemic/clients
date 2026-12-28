@@ -6,6 +6,7 @@
 use crate::connect::{Connect, order_session_parameters};
 use crate::error::{ErrorClass, ProtocolError, ServerError, SessionState, ValueError};
 use crate::framing::{Opcode, encode_frame};
+use crate::group::{DeclaredRead, ServerReport};
 use crate::params::{Parameter, Tag, decode_key};
 use crate::reader::{Reader, Result};
 use crate::text::is_blank;
@@ -25,8 +26,8 @@ pub struct Page {
     pub limit: i32,
 }
 
-/// How a statement's result is delivered, what its failure says of a commit, and which transaction it commits in
-/// (`requests.md#flags`); none changes what it computes.
+/// How a statement's result is delivered, what its failure says of a commit, which transaction it commits in, and
+/// whether it is declared to read alone (`requests.md#flags`); none changes what it computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RequestOptions {
     /// Ask the `ResultEnd` to carry the number of rows the statement returns.
@@ -42,6 +43,9 @@ pub struct RequestOptions {
     /// the commit. The server refuses it, and ends what the session holds, inside a transaction or a migration, and
     /// one of the 1.0 releases refuses it as malformed. It identifies the commit and deduplicates nothing.
     pub transaction_id: Option<Uuid>,
+    /// Declares that the statement only reads, and how old its data may be. The server refuses a write sent so before it
+    /// runs. It never stands beside `transaction_id`, and only a server that told of a server group reads it.
+    pub read: Option<DeclaredRead>,
 }
 
 impl RequestOptions {
@@ -53,6 +57,7 @@ impl RequestOptions {
             | u8::from(self.page.is_some()) << 2
             | u8::from(self.report_commit_outcome) << 3
             | u8::from(self.transaction_id.is_some()) << 4
+            | u8::from(self.read.is_some()) << 5
     }
 }
 
@@ -125,7 +130,13 @@ pub fn execute_body(id: u32, request: &ExecuteMql) -> std::result::Result<Vec<u8
         if transaction.is_nil() {
             return Err(ValueError::new("the transaction a statement names is not the all-zero GUID"));
         }
+        if request.options.read.is_some() {
+            return Err(ValueError::new("a declared read commits nothing, so it names no transaction"));
+        }
         body.extend_from_slice(transaction.as_bytes());
+    }
+    if let Some(read) = request.options.read {
+        read.encode(&mut body)?;
     }
     let length = i32::try_from(request.mql.len())
         .map_err(|_| ValueError::new("the statement's text is longer than its 32-bit length holds"))?;
@@ -190,6 +201,8 @@ pub struct ConnectOk {
     pub protocol_version: u16,
     /// The server's release, for diagnostics only.
     pub server_version: String,
+    /// What the server tells of its server group, when the `Connect` asked and the server has one.
+    pub report: Option<ServerReport>,
 }
 
 /// The `Ok` frame answering a successful `ResetSession`.
@@ -509,8 +522,9 @@ fn schema_level(r: &mut Reader<'_>) -> Result<i32> {
 }
 
 impl ConnectOk {
-    /// Parses the body of an `Ok` frame answering a `Connect`.
-    pub fn parse(body: &[u8]) -> Result<Self> {
+    /// Parses the body of an `Ok` frame answering a `Connect`, whose layout `asked`, whether the `Connect` asked for the
+    /// server group, decides.
+    pub fn parse(body: &[u8], asked: bool) -> Result<Self> {
         let mut r = Reader::new(body, "a Connect-Ok");
         let request_id = r.u32("the request identifier")?;
         let schema_level = schema_level(&mut r)?;
@@ -521,11 +535,12 @@ impl ConnectOk {
             )));
         }
         let server_version = r.text_u16("the server version")?.to_owned();
-        r.finish()?;
         if is_blank(&server_version) {
             return Err(r.fail("its server version is empty or white space"));
         }
-        Ok(Self { request_id, schema_level, protocol_version, server_version })
+        let report = if asked && r.remaining() > 0 { Some(ServerReport::read(&mut r)?) } else { None };
+        r.finish()?;
+        Ok(Self { request_id, schema_level, protocol_version, server_version, report })
     }
 }
 

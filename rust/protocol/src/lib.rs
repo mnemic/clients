@@ -19,6 +19,7 @@ mod connect;
 mod error;
 mod frames;
 mod framing;
+mod group;
 mod mql;
 mod name_case;
 mod params;
@@ -48,6 +49,9 @@ pub use crate::frames::{
 };
 pub use crate::framing::{
     FrameReader, FrameSpan, MAX_FRAME_LENGTH, MAX_FRAME_LENGTH_BEFORE_CONNECT, Opcode, encode_frame,
+};
+pub use crate::group::{
+    DeclaredRead, ListedServer, MAX_SERVERS, MAX_STALENESS_MS, Position, ServerFlags, ServerReport, is_host, same_host,
 };
 pub use crate::mql::{
     NameRule, Scanner, Token, TokenKind, is_edit_verb, leading_word, read_name, read_names, value_start_pending,

@@ -33,12 +33,19 @@ impl Features {
     pub const LOST_TRANSACTION_REFUSAL: Self = Self(0x04);
     /// A `StatementAnnotations` frame before the end of each answer whose values a server plugin set.
     pub const STATEMENT_ANNOTATIONS: Self = Self(0x08);
+    /// The server's report of its server group in the Connect-Ok, when it has one, and a `ServerGroup` frame whenever the
+    /// report changes (`server-groups.md#what-a-client-asks-for`).
+    pub const SERVER_GROUP: Self = Self(0x10);
+    /// The server the client reached serves the session itself, asking no session router: a client that follows the group
+    /// chose this server. It changes no answer, so [`READ`](Self::READ) leaves it out.
+    pub const SERVED_HERE: Self = Self(0x20);
     /// Every feature this core reads the answers of.
     pub const READ: Self = Self(
         Self::STATEMENT_DRAINED.0
             | Self::SESSION_ENDED.0
             | Self::LOST_TRANSACTION_REFUSAL.0
-            | Self::STATEMENT_ANNOTATIONS.0,
+            | Self::STATEMENT_ANNOTATIONS.0
+            | Self::SERVER_GROUP.0,
     );
 
     /// The features of a bit mask.
@@ -63,6 +70,12 @@ impl Features {
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// These features and those of `other`.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     /// These features without those of `other`.

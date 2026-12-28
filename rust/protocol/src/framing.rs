@@ -43,6 +43,8 @@ pub enum Opcode {
     SubscriptionEnded = 0x76,
     /// `SessionEnded`, server to client.
     SessionEnded = 0x77,
+    /// `ServerGroup`, server to client.
+    ServerGroup = 0x78,
     /// `Ok`, server to client: Connect-Ok and Reset-Ok.
     Ok = 0x80,
     /// `Error`, server to client.
@@ -77,6 +79,7 @@ impl Opcode {
             0x75 => Self::SessionTerminated,
             0x76 => Self::SubscriptionEnded,
             0x77 => Self::SessionEnded,
+            0x78 => Self::ServerGroup,
             0x80 => Self::Ok,
             0x81 => Self::Error,
             0xA2 => Self::ResultEnd,
@@ -125,6 +128,7 @@ impl Opcode {
             Self::SessionTerminated => "SessionTerminated",
             Self::SubscriptionEnded => "SubscriptionEnded",
             Self::SessionEnded => "SessionEnded",
+            Self::ServerGroup => "ServerGroup",
             Self::Ok => "Ok",
             Self::Error => "Error",
             Self::ResultEnd => "ResultEnd",

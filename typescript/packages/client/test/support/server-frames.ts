@@ -4,6 +4,7 @@ import { ByteWriter } from '../../src/protocol/bytes.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import { guidToBytes } from '../../src/protocol/guid.ts';
 import { subscriptionKindByte, type SubscriptionKind } from '../../src/protocol/server-frames.ts';
+import { ReportFlag } from '../../src/protocol/server-group.ts';
 import { ERROR_CLASSES, type ErrorClass } from '../../src/errors.ts';
 
 /** A whole frame: the length prefix, the opcode and the body. */
@@ -167,6 +168,66 @@ export function statementAnnotations(requestId: number, note = 'annotated'): Uin
 
 export function schemaChanged(level: number): Uint8Array {
   return new ByteWriter().i32(level).finish();
+}
+
+/** The flags of a server's report by the kit's names for them. */
+const REPORT_FLAGS = {
+  writes: ReportFlag.TakesWrites,
+  reads: ReportFlag.CurrentReads,
+  staleReads: ReportFlag.StaleReads,
+  outcomes: ReportFlag.Outcomes,
+} as const;
+
+export type ReportFlagName = keyof typeof REPORT_FLAGS;
+
+export interface ReportFields {
+  /** The group's GUID. */
+  readonly group: string;
+  /** What the server drew at its start, up to eight letters. */
+  readonly instance: string;
+  readonly number: bigint;
+  readonly epoch: number;
+  readonly revision?: number;
+  readonly flags: readonly ReportFlagName[];
+  /** `null` when the server does not know. */
+  readonly stalenessMs?: number | null;
+  readonly reason?: string;
+  /** The ids of the server that reports and of the one it believes takes writes, which count as none when the list lacks them. */
+  readonly self: string;
+  readonly writable: string | null;
+  readonly servers: readonly { readonly id: string; readonly host: string; readonly port: number }[];
+}
+
+function text8(writer: ByteWriter, value: string): void {
+  const encoded = new TextEncoder().encode(value);
+  writer.u8(encoded.length).bytes(encoded);
+}
+
+/** A ServerGroup's body, which a `Connect`'s answer also ends with. */
+export function reportBody(fields: ReportFields): Uint8Array {
+  const { servers } = fields;
+  const at = (id: string | null): number => {
+    const index = servers.findIndex((server) => server.id === id);
+    return index < 0 ? 255 : index;
+  };
+  const revision = new Uint8Array(16);
+  new DataView(revision.buffer).setUint32(12, fields.revision ?? 1);
+  const writer = new ByteWriter()
+    .bytes(guidToBytes(fields.group))
+    .bytes(new TextEncoder().encode(fields.instance.padEnd(8, '-').slice(0, 8)))
+    .i64(fields.number)
+    .i64(BigInt(fields.epoch))
+    .bytes(revision)
+    .u8(fields.flags.reduce((flags, name) => flags | REPORT_FLAGS[name], 0))
+    .u32(fields.stalenessMs === null ? 0xffff_ffff : (fields.stalenessMs ?? 0));
+  text8(writer, fields.reason ?? '');
+  writer.u8(at(fields.self)).u8(at(fields.writable)).u8(servers.length);
+  for (const { id, host, port } of servers) {
+    text8(writer, id);
+    text8(writer, host);
+    writer.u16(port).u8(0);
+  }
+  return writer.finish();
 }
 
 export { Opcode };

@@ -2,21 +2,12 @@
 // Scripted servers of one group behind addresses, for a client that opens its connections through `transport`: each tells its report
 // at Connect and pushes the next one, refuses a user, does not answer, or is gone.
 import { MnemicConnectionError, type Transport, type TransportFactory, type TransportTarget } from '../../src/index.ts';
-import { ReportFlag } from '../../src/protocol/server-group.ts';
 import { ByteWriter } from '../../src/protocol/bytes.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
-import { guidToBytes } from '../../src/protocol/guid.ts';
 import { FakeEngine } from './fake-engine.ts';
 import { requestIdOf } from './fake-server.ts';
 import { groupId } from './group-traces.ts';
-import { connectOk, errorBody } from './server-frames.ts';
-
-const text = new TextEncoder();
-
-function text8(writer: ByteWriter, value: string): ByteWriter {
-  const bytes = text.encode(value);
-  return writer.u8(bytes.length).bytes(bytes);
-}
+import { connectOk, errorBody, reportBody } from './server-frames.ts';
 
 export class Machine {
   readonly id: string;
@@ -34,23 +25,17 @@ export class Machine {
 
   /** Its report, one number after the last. */
   report(): Uint8Array {
-    const ids = [...this.#network.machines.keys()];
     const { writer, epoch } = this.#network;
-    const takesWrites = writer === this.id;
-    const at = (id: string | null): number => (id === null || !ids.includes(id) ? 255 : ids.indexOf(id));
-    const report = new ByteWriter()
-      .bytes(guidToBytes(groupId(this.group)))
-      .bytes(Uint8Array.of(...text.encode(this.id.padEnd(8, '-').slice(0, 8))))
-      .i64(++this.#number)
-      .i64(epoch)
-      .bytes(new Uint8Array(16).fill(1))
-      .u8(ReportFlag.CurrentReads | ReportFlag.StaleReads | ReportFlag.Outcomes | (takesWrites ? ReportFlag.TakesWrites : 0))
-      .u32(0);
-    text8(report, '').u8(at(this.id)).u8(at(writer)).u8(ids.length);
-    for (const id of ids) {
-      text8(text8(report, id), `${id}.test`).u16(5150).u8(0);
-    }
-    return report.finish();
+    return reportBody({
+      group: groupId(this.group),
+      instance: this.id,
+      number: ++this.#number,
+      epoch: Number(epoch),
+      flags: [...(writer === this.id ? (['writes'] as const) : []), 'reads', 'staleReads', 'outcomes'],
+      self: this.id,
+      writable: writer,
+      servers: [...this.#network.machines.keys()].map((id) => ({ id, host: `${id}.test`, port: 5150 })),
+    });
   }
 
   /** The connections to it that are open. */

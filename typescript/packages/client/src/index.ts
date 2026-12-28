@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The entry for Node.js, Bun and Deno, whose connections run over node:net and node:tls.
-import { connectWith, type Connection, type ConnectOptions, type RuntimeDefaults } from './client/connection.ts';
+import { connectWith } from './client/connect.ts';
+import type { Connection, ConnectOptions, RuntimeDefaults } from './client/connection.ts';
 import { createClientWith, type Client, type ClientOptions } from './client/pool.ts';
 import { importOpenTelemetryApi } from './client/telemetry-import.ts';
 import { openNodeTransport } from './transport/node.ts';

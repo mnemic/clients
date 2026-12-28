@@ -191,7 +191,7 @@ export class GroupRules {
   }
 
   /** What a call would be sent with now: a server that told of no group is sent no declared read. */
-  bounds(call: GroupCall): Bounds {
+  bounds(call: Pick<GroupCall, 'ask'>): Bounds {
     const { reads, stalenessMs, after, database } = call.ask;
     if (reads === null || this.#group === null) {
       return null;

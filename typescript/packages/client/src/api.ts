@@ -8,7 +8,7 @@ export {
   MnemicTransactionOutcomeUnknownError,
 } from './errors.ts';
 export { MnemicUrlError, parseConnectionUrl } from './client/url.ts';
-export type { ConnectionUrl, UrlRule } from './client/url.ts';
+export type { ConnectionUrl, Reads, UrlRule } from './client/url.ts';
 export type { ConnectionErrorReason, ErrorClass, ProtocolFaultCategory, RequestOutcome } from './errors.ts';
 export { SessionState } from './protocol/constants.ts';
 export { isBlank } from './protocol/fold.ts';
@@ -52,7 +52,11 @@ export { Connection } from './client/connection.ts';
 export type { ConnectOptions, StatementAnswer } from './client/connection.ts';
 export type { SessionParameter } from './protocol/connect.ts';
 export { Client, Lease, MnemicPoolExhaustedError } from './client/pool.ts';
-export type { ClientOptions, PoolOptions, PoolStats } from './client/pool.ts';
+export type { AcquireOptions, ClientOptions, PoolOptions, PoolStats, TransactionOutcome } from './client/pool.ts';
+export type { RequestOptions, ServerOptions } from './client/server-options.ts';
+export { MnemicNoServerError } from './client/servers.ts';
+export type { NoServerCode, ServerView } from './client/servers.ts';
+export type { ServerState } from './groups/group-server.ts';
 export { isRetryableError, MnemicBatchError, MnemicRollbackFailedError, Transaction } from './client/transaction.ts';
 export type { BatchOptions, BatchStatement, Isolation, RetryOptions, TransactionOptions } from './client/transaction.ts';
 export type { OpenTelemetryApi, TelemetryOptions } from './client/telemetry.ts';

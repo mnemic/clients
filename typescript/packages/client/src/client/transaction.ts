@@ -11,11 +11,13 @@ import {
   refusedWithoutEnding,
   type ErrorClass,
 } from '../errors.ts';
+import type { Ending } from '../groups/sent-again.ts';
 import { SessionState } from '../protocol/constants.ts';
 import type { Parameters, Row } from '../values/value.ts';
-import { abortReason, isAbortOf } from './abort.ts';
+import { abortReason, isAbortOf, pause } from './abort.ts';
 import { leadingWord } from './brackets.ts';
 import type { Connection, Delivery } from './connection.ts';
+import { endingOf } from './ending.ts';
 import { ExecuteSink, ResultStream, type ExecuteResult, type QueryOptions, type QueryResult } from './results.ts';
 import { Statement, statementText } from './statement.ts';
 import type { Operation } from './telemetry.ts';
@@ -354,6 +356,8 @@ export class Transaction {
    */
   async settle(): Promise<{
     readonly failure: unknown;
+    /** What became of the statement that failed so. */
+    readonly failedAs: Delivery | null;
     readonly stopped: boolean;
     readonly endedByWork: boolean;
     readonly ended: ReadonlySet<unknown>;
@@ -365,6 +369,7 @@ export class Transaction {
       stream.unbound();
     }
     let failure: unknown = null;
+    let failedAs: Delivery | null = null;
     let stopped = false;
     let endedByWork = false;
     const ended = new Set<unknown>();
@@ -380,6 +385,7 @@ export class Transaction {
           case 'sent':
             if (failure === null) {
               failure = error;
+              failedAs = started.delivery;
               stopped =
                 started.delivery.cancelled === true ||
                 (leadingWord(started.text ?? '')?.toUpperCase() === 'COMMIT' &&
@@ -396,7 +402,7 @@ export class Transaction {
         cleanupFailed ||= isCleanupFailure(error);
       }
     }
-    return { failure, stopped, endedByWork, ended, refused, cleanupFailed };
+    return { failure, failedAs, stopped, endedByWork, ended, refused, cleanupFailed };
   }
 
   /** @internal */
@@ -452,14 +458,32 @@ function nextAfterWork(failure: unknown, ended: ReadonlySet<unknown>, refused: R
  * may still hold the transaction, or one that met `ROLLBACK_CLEANUP_FAILED`, its `BEGIN`'s, its `COMMIT`'s and its `ROLLBACK`'s
  * included.
  */
-class AttemptFailure extends Error {
+export class AttemptFailure extends Error {
   readonly error: unknown;
   readonly next: Next;
+  /** How it ended, by which a pool that follows a server group decides instead; `null` when nothing follows it there either. */
+  readonly ending: Ending | null;
+  /** The transaction whose `COMMIT` was written, and what its work returned. */
+  readonly commit: { readonly txId: string | null; readonly value: unknown } | null;
 
-  constructor(error: unknown, next: Next) {
+  constructor(error: unknown, next: Next, ending: Ending | null = null, commit: AttemptFailure['commit'] = null) {
     super('A transaction attempt failed.', { cause: error });
     this.error = error;
     this.next = next;
+    this.ending = ending;
+    this.commit = commit;
+  }
+}
+
+/** How an attempt ended whose work threw `failure`, when no statement of it failed: `next` says it as it does for a single server. */
+function endingOfWork(failure: unknown, next: Next): Ending | null {
+  switch (next) {
+    case 'ended':
+      return { end: 'lost' };
+    case 'retry':
+      return failure instanceof MnemicError ? { end: 'answered', errorClass: failure.errorClass, outcome: 0 } : null;
+    case 'stop':
+      return null;
   }
 }
 
@@ -473,13 +497,15 @@ function withRollback(failure: unknown, rollbackFailure: Error | null): unknown 
 
 /**
  * Runs one attempt of a transaction on a connection, or on the connection of a lease, whose release ends the transaction: it then
- * sends nothing more, its `COMMIT` refused and its `ROLLBACK` the pool's reset.
+ * sends nothing more, its `COMMIT` refused and its `ROLLBACK` the pool's reset. With `settles` the caller finds out what became of a
+ * `COMMIT` in doubt.
  */
-async function attempt<T>(
+export async function attempt<T>(
   connection: Connection,
   work: (transaction: Transaction) => Promise<T>,
   options: TransactionOptions,
   lease: LeaseGuard | null,
+  settles = false,
 ): Promise<T> {
   const text = beginText(options.isolation);
   try {
@@ -496,7 +522,9 @@ async function attempt<T>(
       begin = await control(connection, text, signal, true, opened);
     } catch (error) {
       // A BEGIN that failed began nothing to roll back; without a statement of the work, its failure decides.
-      throw new AttemptFailure(error, isCleanupFailure(error) ? 'stop' : opened.state === 'ended' ? 'ended' : nextAfter(error));
+      const final = isCleanupFailure(error);
+      const next = final ? 'stop' : opened.state === 'ended' ? 'ended' : nextAfter(error);
+      throw new AttemptFailure(error, next, final ? null : endingOf(error, opened));
     }
     const transaction = new Transaction(connection, begin.txId, signal, lease);
     let result: T | undefined;
@@ -525,7 +553,8 @@ async function attempt<T>(
       const rollbackFailure = await rollback(connection, true, lease);
       const final = settled.stopped || rollbackFailure !== null || settled.cleanupFailed || isCleanupFailure(deciding);
       const next = settled.failure === null ? nextAfterWork(reported.error, settled.ended, settled.refused) : nextAfter(settled.failure);
-      throw new AttemptFailure(withRollback(reported.error, rollbackFailure), final ? 'stop' : next);
+      const ending = settled.failedAs === null ? endingOfWork(reported.error, next) : endingOf(settled.failure, settled.failedAs);
+      throw new AttemptFailure(withRollback(reported.error, rollbackFailure), final ? 'stop' : next, final ? null : ending);
     }
     try {
       refuseReleased(connection, lease, 'COMMIT');
@@ -533,7 +562,7 @@ async function attempt<T>(
       // The lease was given back while the work ran: the pool's reset rolled the transaction back.
       throw new AttemptFailure(error, 'stop');
     }
-    const sent = delivery();
+    const sent: Delivery = { ...delivery(), settles };
     try {
       await control(connection, 'COMMIT', signal, true, sent, begin.txId);
     } catch (answered) {
@@ -541,8 +570,12 @@ async function attempt<T>(
       // A COMMIT the server answered with an error, or one never written, committed nothing; one written and not answered may have.
       const committedNothing = !commitMayHaveCommitted(error, sent, connection, signal);
       const rollbackFailure = await rollback(connection, true, lease);
-      const final = !committedNothing || rollbackFailure !== null || isCleanupFailure(error);
-      throw new AttemptFailure(withRollback(error, rollbackFailure), final ? 'stop' : sent.state === 'ended' ? 'ended' : nextAfter(error));
+      const broken = rollbackFailure !== null || isCleanupFailure(error);
+      const next = !committedNothing || broken ? 'stop' : sent.state === 'ended' ? 'ended' : nextAfter(error);
+      // One never written left its transaction to the end of the connection, which rolls it back.
+      const ending: Ending | null = broken ? null : sent.state === 'ended' ? { end: 'lost' } : endingOf(error, sent);
+      const commit = sent.state === 'sent' ? { txId: begin.txId, value: result } : null;
+      throw new AttemptFailure(withRollback(error, rollbackFailure), next, ending, commit);
     }
     return result as T;
   } finally {
@@ -550,24 +583,13 @@ async function attempt<T>(
   }
 }
 
-function backoff(attemptNumber: number, retry: Required<RetryOptions>, signal: AbortSignal | undefined): Promise<void> {
+/** How long to wait after attempt `attemptNumber`, in milliseconds. */
+export function backoff(attemptNumber: number, retry: Required<RetryOptions>): number {
   // Full jitter: a random wait below an exponentially growing ceiling, so retrying clients spread apart.
-  const ceiling = Math.min(retry.maxDelay, retry.initialDelay * 2 ** (attemptNumber - 1));
-  const delay = Math.floor(Math.random() * ceiling);
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, delay);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal === undefined ? new Error('aborted') : abortReason(signal));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return Math.floor(Math.random() * Math.min(retry.maxDelay, retry.initialDelay * 2 ** (attemptNumber - 1)));
 }
 
-function resolveRetry(retry: RetryOptions | false | undefined): Required<RetryOptions> {
+export function resolveRetry(retry: RetryOptions | false | undefined): Required<RetryOptions> {
   if (retry === false) {
     return { maxAttempts: 1, initialDelay: 0, maxDelay: 0 };
   }
@@ -632,7 +654,7 @@ export async function retryTransaction<T>(
           await ended.release();
         }
       }
-      await backoff(attemptNumber, retry, options.signal);
+      await pause(backoff(attemptNumber, retry), options.signal);
     }
   } finally {
     await lease?.release();
@@ -676,6 +698,8 @@ export interface BatchHost {
   lease(): Promise<AttemptConnection>;
   /** The application's lease the batch runs on, which once given back refuses what the batch would send next. */
   readonly guard?: LeaseGuard;
+  /** Told how the batch ended when it failed, by which a pool that follows a server group sends it again. */
+  readonly ended?: (ending: Ending | null) => void;
 }
 
 /**
@@ -706,7 +730,7 @@ export async function runBatch(host: BatchHost, statements: readonly BatchStatem
     operation = host.startOperation(texts);
     const exit = lease.connection.enterScope('batch');
     try {
-      const results = await batchOn(lease.connection, resolved, text, signal, host.guard ?? null);
+      const results = await batchOn(lease.connection, resolved, text, signal, host);
       operation?.end(null);
       return results;
     } finally {
@@ -745,13 +769,21 @@ async function batchOn(
   statements: readonly { mql: string; parameters: Parameters | undefined }[],
   text: string,
   signal: AbortSignal | undefined,
-  lease: LeaseGuard | null,
+  { guard, ended }: BatchHost,
 ): Promise<ExecuteResult[]> {
+  const lease = guard ?? null;
+  // Nothing of a batch whose COMMIT was not written takes effect, so a connection that ends before it leaves nothing in doubt.
+  const failed = (error: unknown, how: Delivery): void => {
+    const ending = endingOf(error, how);
+    ended?.(ending?.end === 'lost' ? { end: 'notRun' } : ending);
+  };
   let begin: ExecuteResult;
+  const opened = delivery();
   try {
     refuseReleased(connection, lease, text, false);
-    begin = await control(connection, text, signal, false);
+    begin = await control(connection, text, signal, false, opened);
   } catch (error) {
+    failed(error, opened);
     if (signal?.aborted === true) {
       throw abortReason(signal);
     }
@@ -759,13 +791,16 @@ async function batchOn(
   }
   // Every statement is sent behind the successful BEGIN, as the pending window has room, and answered in order.
   const sinks: ExecuteSink[] = [];
+  const deliveries: Delivery[] = [];
   const ids: number[] = [];
   let failure: { index: number; error: unknown } | null = null;
   for (const [index, { mql, parameters }] of statements.entries()) {
     try {
       refuseReleased(connection, lease, mql, false);
       const sink = new ExecuteSink();
-      ids.push(connection.submit(mql, parameters, undefined, sink, false, undefined, null));
+      const sent = delivery();
+      deliveries.push(sent);
+      ids.push(connection.submit(mql, parameters, undefined, sink, false, sent, null));
       sinks.push(sink);
     } catch (error) {
       failure = { index, error };
@@ -793,7 +828,8 @@ async function batchOn(
     // One CancelRequest for every statement still unanswered, their answers read, then the transaction rolled back.
     connection.cancelRequests(ids.slice(failure.index + 1), new Error('The batch stopped at an earlier statement.'));
     await Promise.allSettled(sinks.slice(failure.index + 1).map((s) => s.result));
-    await rollback(connection, false, lease);
+    const rolledBack = (await rollback(connection, false, lease)) === null;
+    failed(failure.error, (rolledBack ? deliveries[failure.index] : undefined) ?? delivery());
     if (signal?.aborted === true) {
       throw abortReason(signal);
     }
@@ -810,6 +846,7 @@ async function batchOn(
   } catch (answered) {
     const error = commitFailure(answered, begin.txId);
     await rollback(connection, false, lease);
+    ended?.(sent.state === 'ended' ? { end: 'notRun' } : endingOf(error, sent));
     // A batch's error says that nothing committed, which an unknown outcome does not.
     if (isAbortOf(error, signal) || error instanceof MnemicTransactionOutcomeUnknownError) {
       throw error;

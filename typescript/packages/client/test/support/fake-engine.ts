@@ -3,6 +3,7 @@
 // records what it was asked, so tests can follow the frames a transaction, a batch or a cancel writes.
 import { scanTokens } from '../../src/client/brackets.ts';
 import type { ErrorClass } from '../../src/errors.ts';
+import type { DeclaredRead } from '../../src/protocol/client-frames.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import type { Frame } from '../../src/protocol/framer.ts';
 import { guidFromBytes } from '../../src/protocol/guid.ts';
@@ -41,12 +42,20 @@ export interface Received {
 
 export const TX_ID = '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13';
 
-/** The flags of an ExecuteMql payload, the transaction it names, or null, and where its text begins. */
-export function flagsOf(payload: Uint8Array): { readonly flags: number; readonly txId: string | null; readonly mqlAt: number } {
+/** The flags of an ExecuteMql payload, the transaction it names and what its declared read asks, or null, and where its text begins. */
+export function flagsOf(payload: Uint8Array): {
+  readonly flags: number;
+  readonly txId: string | null;
+  readonly read: DeclaredRead | null;
+  readonly mqlAt: number;
+} {
   const flags = payload[4] ?? 0;
-  const at = (flags & 0x04) !== 0 ? 13 : 5;
-  const named = (flags & 0x10) !== 0;
-  return { flags, txId: named ? guidFromBytes(payload.subarray(at, at + 16)) : null, mqlAt: named ? at + 16 : at };
+  let at = (flags & 0x04) !== 0 ? 13 : 5;
+  const txId = (flags & 0x10) !== 0 ? guidFromBytes(payload.subarray(at, at + 16)) : null;
+  at += txId === null ? 0 : 16;
+  const view = new DataView(payload.buffer, payload.byteOffset + at);
+  const read = (flags & 0x20) !== 0 ? { maxStalenessMs: view.getUint32(0, true), minPosition: view.getBigInt64(4, true) } : null;
+  return { flags, txId, read, mqlAt: at + (read === null ? 0 : 12) };
 }
 
 /** The statement text of an ExecuteMql payload. */

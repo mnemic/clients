@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // The public connection: the protocol core driven over a transport, with the heartbeat, backpressure and cancellation.
-import { MnemicConnectionError, MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
+import {
+  COMMIT_OUTCOME_UNKNOWN,
+  MnemicConnectionError,
+  MnemicError,
+  MnemicTransactionOutcomeUnknownError,
+  unansweredCommit,
+  type ErrorClass,
+} from '../errors.ts';
 import { PROTOCOL_VERSION, SessionState } from '../protocol/constants.ts';
 import type { ServerReport } from '../protocol/server-group.ts';
+import type { DeclaredRead } from '../protocol/client-frames.ts';
 import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
 import { foldCase } from '../protocol/fold.ts';
+import { positionText } from '../groups/position.ts';
+import type { GroupTimers } from '../groups/timers.ts';
 import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, Transport, TransportFactory } from '../transport/transport.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf } from './abort.ts';
+import { leadingWord } from './brackets.ts';
+import { resolveServers, type ServerOptions, type ServerSettings } from './server-options.ts';
 import { ExecuteSink, ResultStream, type ExecuteResult, type QueryOptions, type QueryResult, type RequestSink } from './results.ts';
 import { Statement, statementText } from './statement.ts';
 import {
@@ -32,7 +44,7 @@ import { resolveTelemetry, type Operation, type Telemetry, type TelemetryOptions
 import { MAX_ADDRESSES, parseConnectionUrl, type ConnectionUrl } from './url.ts';
 
 /** How `connect` opens a connection. */
-export interface ConnectOptions {
+export interface ConnectOptions extends ServerOptions {
   /** The user, in place of the URL's user information. */
   readonly user?: string;
   /** The password, in place of the URL's user information. */
@@ -166,6 +178,26 @@ export interface Delivery {
   cancelled?: boolean;
   /** Whether the statement succeeded and its answer reported a session that holds no transaction. */
   leftNoTransaction?: boolean;
+  /** The error the server answered with: its class, and whether it said that nothing (0) or something (1) may have taken effect. */
+  answered?: { readonly errorClass: ErrorClass; readonly outcome: 0 | 1 | null };
+  /** What a declared read is sent with; without it the statement is none. */
+  readonly read?: DeclaredRead | undefined;
+  /** Whether it is a question of the client's own, which writes nothing. */
+  readonly asks?: boolean;
+  /** Whether its pool finds out itself what became of it when its answer is lost or in doubt. */
+  readonly settles?: boolean;
+}
+
+/** @internal What the pool a connection belongs to hears of it, each as the connection reads it. */
+export interface ConnectionListener {
+  /** The server answered a statement. */
+  answered(): void;
+  /** An answer told how far its database had come, to a statement sent at `sentAt`. */
+  positioned(value: bigint, current: boolean, sentAt: number): void;
+  /** A statement may have written, and nobody told at which position. */
+  positionLost(): void;
+  /** The connection stopped, and not since its owner closed it. */
+  ended(error: Error): void;
 }
 
 /** One request awaiting its answer. */
@@ -194,6 +226,7 @@ interface Pending {
   readonly control?: () => void;
   /** Where a transaction follows the statement's delivery. */
   readonly delivery?: Delivery;
+  readonly sentAt: number;
 }
 
 /** The settings a connection opened with, which a pool reuses for every connection it opens. */
@@ -215,6 +248,8 @@ export interface ConnectionSettings {
   readonly onStatementAnswered: ((answer: StatementAnswer) => unknown) | null;
   readonly reportUnknownCommitOutcomes: boolean;
   readonly transport: TransportFactory;
+  /** Which servers the client was given, and how it chooses among them. */
+  readonly servers: ServerSettings;
   /** The instruments every connection of these settings reports to, once found. */
   readonly telemetry: Promise<Telemetry | null>;
 }
@@ -223,6 +258,10 @@ export interface ConnectionSettings {
 export interface RuntimeDefaults {
   readonly transport: TransportFactory;
   readonly loadTelemetry: (() => Promise<unknown>) | null;
+  /** Whether the client works while no call does, which a Worker does not; `true` by default. */
+  readonly watches?: boolean;
+  /** The times it works with several servers by, which the tests shorten. */
+  readonly timers?: GroupTimers;
 }
 
 /** Checks a URL and options once, before any socket opens. */
@@ -247,16 +286,15 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
   checkDuration(heartbeatInterval, 'heartbeatInterval', true);
   const cancellationGrace = options.cancellationGrace ?? DEFAULT_CANCELLATION_GRACE;
   checkDuration(cancellationGrace, 'cancellationGrace', false);
+  if (options.selectTimeoutMs !== undefined) {
+    checkDuration(options.selectTimeoutMs, 'selectTimeoutMs', false);
+  }
+  const servers = resolveServers(target, options, defaults.timers, defaults.watches);
   const tls = target.secure ? trustOf(target, options.tls ?? {}) : null;
   if (!target.secure && options.tls !== undefined) {
     throw new TypeError('TLS options were given for a tcp:// URL; use tcps:// to connect over TLS.');
   }
   const sessionParameters = joinParameters(target, options.sessionParameters ?? []);
-  const { addresses, reads, stalenessMs, direct, group } = target;
-  if (addresses.length > 1 || reads !== null || stalenessMs !== null || direct !== null || group !== null) {
-    // Passing over them would send writes to a server the caller did not choose.
-    throw new TypeError('The connection URL names several servers, or how to choose among them, which this client does not follow yet.');
-  }
   checkConnect({ dbName: target.database, user, password, features: FEATURES_READ, parameters: sessionParameters });
   return {
     target,
@@ -274,6 +312,7 @@ export function resolveSettings(url: string | URL, options: ConnectOptions, defa
     onStatementAnswered: options.onStatementAnswered ?? null,
     reportUnknownCommitOutcomes: options.reportUnknownCommitOutcomes ?? false,
     transport: options.transport ?? defaults.transport,
+    servers,
     telemetry: resolveTelemetry(options.telemetry, defaults.loadTelemetry),
   };
 }
@@ -377,18 +416,6 @@ export async function openConnection(settings: ConnectionSettings, signal?: Abor
 }
 
 /**
- * Opens a connection to a Mnemic server with an entry's defaults: `tcps://user:password@host:port/database` over TLS, or
- * `tcp://…` over plain TCP. An empty database segment opens a server-level connection.
- */
-export function connectWith(url: string | URL, options: ConnectOptions, defaults: RuntimeDefaults): Promise<Connection> {
-  try {
-    return openConnection(resolveSettings(url, options, defaults), options.signal);
-  } catch (error) {
-    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-  }
-}
-
-/**
  * One connection to a Mnemic server: one session, which runs its statements one at a time in the order they were sent. Several
  * statements may be in flight at once; each answer streams back in turn.
  */
@@ -418,12 +445,25 @@ export class Connection implements AsyncDisposable {
   readonly #readLoop: Promise<void>;
   /** @internal Told of each report of the server's group that comes after the one its Connect-Ok brought. */
   onServerReport: ((report: ServerReport) => void) | null = null;
+  /** @internal Who hears of what the connection reads. */
+  listener: ConnectionListener | null = null;
+  /** @internal Whether every request asks for its commit's outcome, which a pool sets for each lease. */
+  asksOutcomes: boolean;
+  /** @internal What a query is sent with where its lease, or the connection, is for declared reads; `null` where it is none. */
+  declares: (() => DeclaredRead | null) | null = null;
+  /** Whether the session held a transaction or a migration after the last answer read. */
+  #holding = false;
+  /** How often a connection that awaits an answer asks whether its server lives, and how long it waits for that; `null` for never. */
+  #liveness: { readonly everyMs: number; readonly withinMs: number } | null = null;
+  #livenessTimer: Timer | null = null;
+  #overdue: Timer | null = null;
 
   /** @internal Use `connect`. */
   constructor(transport: Transport, settings: ConnectionSettings, telemetry: Telemetry | null = null) {
     this.#transport = transport;
     this.#settings = settings;
     this.#telemetry = telemetry;
+    this.asksOutcomes = settings.reportUnknownCommitOutcomes;
     this.#readLoop = this.#read();
   }
 
@@ -565,7 +605,9 @@ export class Connection implements AsyncDisposable {
     });
     try {
       const { mql, parameters, options } = this.#resolve(statement, second, third);
-      const id = this.submit(mql, parameters, options, stream, true, delivery);
+      const read = delivery === undefined && !this.#holding ? this.declares?.() : null;
+      const sent = delivery ?? (read === null || read === undefined ? undefined : ({ state: 'refused', read } satisfies Delivery));
+      const id = this.submit(mql, parameters, options, stream, true, sent);
       stream.attach(id);
       if (this.#requests.has(id)) {
         this.#streams.add(stream as unknown as ResultStream);
@@ -733,6 +775,60 @@ export class Connection implements AsyncDisposable {
   }
 
   /**
+   * @internal Has the connection ask whether its server lives every `everyMs` while it awaits an answer, and closes it when nothing came
+   * for `withinMs`.
+   */
+  watchAnswers(everyMs: number, withinMs: number): void {
+    this.#liveness = { everyMs, withinMs };
+  }
+
+  /** @internal Sends a `Ping` at once if the connection awaits an answer, and closes it when nothing comes in time. */
+  probe(): void {
+    if (this.#liveness === null || this.closed || this.#core.phase !== 'ready' || this.#requests.size === 0 || this.#overdue !== null) {
+      return;
+    }
+    const { withinMs } = this.#liveness;
+    const started = performance.now();
+    const answered = (): void => {
+      if (this.#overdue !== null) {
+        clearTimeout(this.#overdue);
+        this.#overdue = null;
+      }
+    };
+    const wait = (milliseconds: number): void => {
+      this.#overdue = unref(setTimeout(overdue, Math.ceil(milliseconds)));
+    };
+    const overdue = (): void => {
+      this.#overdue = null;
+      // While its reader has not caught up nothing is read, a Pong neither; and whoever still sends rows lives.
+      const left = this.#resume !== null ? withinMs : withinMs - (performance.now() - Math.max(started, this.#lastReceived));
+      if (left > 0) {
+        wait(left);
+      } else {
+        this.#abandon(new MnemicConnectionError(`The server answered no Ping within ${withinMs} ms.`, 'timeout'));
+      }
+    };
+    wait(withinMs);
+    this.#sendPing({ started, resolve: answered, reject: answered });
+  }
+
+  #armLiveness(): void {
+    const { everyMs } = this.#liveness ?? {};
+    if (everyMs === undefined || this.#livenessTimer !== null || this.closed) {
+      return;
+    }
+    this.#livenessTimer = unref(
+      setTimeout(() => {
+        this.#livenessTimer = null;
+        if (this.#requests.size > 0) {
+          this.probe();
+          this.#armLiveness();
+        }
+      }, everyMs),
+    );
+  }
+
+  /**
    * Closes the connection: every request still awaiting its answer fails, and the server rolls back what the session left open.
    * Read every answer you need before closing.
    */
@@ -792,7 +888,8 @@ export class Connection implements AsyncDisposable {
     // The span starts before anything is checked, so a statement on a connection that stopped, one whose signal aborted before it
     // was sent and one the client refuses are each an operation that failed.
     const operation = this.#telemetry === null || !traced ? null : this.#telemetry.start(mql, { host, port, database });
-    const asks = this.#settings.reportUnknownCommitOutcomes;
+    const asks = this.asksOutcomes;
+    const read = delivery?.read;
     let txId = options?.txId;
     let id: number;
     try {
@@ -819,6 +916,7 @@ export class Connection implements AsyncDisposable {
         ...(options?.page === undefined ? {} : { page: options.page }),
         ...(asks || options?.reportCommitOutcome === true ? { reportCommitOutcome: true } : {}),
         ...(txId === undefined ? {} : { txId }),
+        ...(read === undefined ? {} : { read }),
       });
     } catch (error) {
       operation?.end(error, isAbortOf(error, signal));
@@ -840,6 +938,7 @@ export class Connection implements AsyncDisposable {
       grace: null,
       operation,
       ...(delivery === undefined ? {} : { delivery }),
+      sentAt: performance.now(),
     };
     if (signal !== undefined) {
       pending.onAbort = () => {
@@ -849,6 +948,7 @@ export class Connection implements AsyncDisposable {
     }
     this.#requests.set(id, pending);
     this.#flush();
+    this.#armLiveness();
     return id;
   }
 
@@ -859,8 +959,7 @@ export class Connection implements AsyncDisposable {
    * decides.
    */
   #commitsAlone(): boolean {
-    const held = SessionState.Transaction | SessionState.JoinedTransaction | SessionState.Migration;
-    return (this.sessionState & held) === 0 && this.#requests.size === 0;
+    return (this.sessionState & HELD) === 0 && this.#requests.size === 0;
   }
 
   /**
@@ -912,8 +1011,18 @@ export class Connection implements AsyncDisposable {
     }
   }
 
+  /** Notes why the connection stopped, the first reason alone, and tells its pool before any caller learns of it. */
+  #stopped(error: Error): void {
+    if (this.#failure === null) {
+      this.#failure = error;
+      if (this.#closing === null) {
+        this.listener?.ended(error);
+      }
+    }
+  }
+
   #abandon(reason: Error): void {
-    this.#failure ??= reason;
+    this.#stopped(reason);
     this.#core.abandon(reason);
     this.#dispatch(this.#core.pollEvents());
     this.#endSubscriptions(this.#failure);
@@ -1003,10 +1112,12 @@ export class Connection implements AsyncDisposable {
   }
 
   #stopHeartbeat(): void {
-    if (this.#heartbeat !== null) {
-      clearTimeout(this.#heartbeat);
-      this.#heartbeat = null;
+    for (const timer of [this.#heartbeat, this.#livenessTimer, this.#overdue]) {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
     }
+    this.#heartbeat = this.#livenessTimer = this.#overdue = null;
   }
 
   #failPings(error: Error): void {
@@ -1074,7 +1185,7 @@ export class Connection implements AsyncDisposable {
           : new MnemicConnectionError(`The connection failed: ${error instanceof Error ? error.message : String(error)}`, 'io', {
               cause: error,
             });
-      this.#failure ??= failure;
+      this.#stopped(failure);
       this.#core.abandon(failure);
       this.#dispatch(this.#core.pollEvents());
       this.#endSubscriptions(this.#failure);
@@ -1092,6 +1203,7 @@ export class Connection implements AsyncDisposable {
       switch (event.type) {
         case 'connected':
         case 'reset':
+          this.#holding = false;
           // A reset, or a rebinding Connect, ends the session's subscriptions without a SubscriptionEnded frame.
           this.#endSubscriptions(null);
           this.#settle(event.requestId)?.control?.();
@@ -1127,6 +1239,7 @@ export class Connection implements AsyncDisposable {
             break;
           }
           noteState(pending, event.frame.sessionState);
+          this.#hear(pending, event.frame.sessionState, true);
           this.#report(pending, true);
           // The core decides by the cancellation table whether the answer is the cancellation; rows a statement that completed
           // returned are its result.
@@ -1137,10 +1250,10 @@ export class Connection implements AsyncDisposable {
             // A query left early, whose answer marked its rows a prefix: the application cancelled it and the client settled it
             // without a server error, and the rows it read stay read.
             pending.operation?.end(new DOMException('The query was left before its answer ended.', 'AbortError'), true);
-            pending.sink.onEnd(event.frame);
+            pending.sink.onEnd(event.frame, this.#positionOf(pending));
           } else {
             pending.operation?.end(null);
-            pending.sink.onEnd(event.frame);
+            pending.sink.onEnd(event.frame, this.#positionOf(pending));
           }
           break;
         }
@@ -1148,14 +1261,20 @@ export class Connection implements AsyncDisposable {
           // An MqlOk is the statement's result, a cancel or not: a write that completed is never reported cancelled.
           const pending = this.#settle(event.requestId);
           noteState(pending, event.frame.sessionState);
+          this.#hear(pending, event.frame.sessionState, true);
           this.#report(pending, true);
           pending?.operation?.end(null);
-          pending?.sink.onOk(event.frame);
+          pending?.sink.onOk(event.frame, this.#positionOf(pending));
           break;
         }
         case 'error': {
           const { frame } = event;
           const pending = this.#settle(event.requestId);
+          const { outcomeUnknown } = frame;
+          if (pending?.delivery !== undefined) {
+            pending.delivery.answered = { errorClass: frame.errorClass, outcome: outcomeUnknown === null ? null : outcomeUnknown ? 1 : 0 };
+          }
+          this.#hear(pending, frame.sessionState, false, outcomeUnknown === true || frame.code === COMMIT_OUTCOME_UNKNOWN);
           this.#report(pending, false);
           const error =
             frame.txId === null
@@ -1174,6 +1293,14 @@ export class Connection implements AsyncDisposable {
           // ends a session fails only requests that never ran, and rows already on their way to the caller end in the failure itself.
           const streamed = pending?.sink instanceof ResultStream && pending.sink.started;
           const commits = pending?.commits ?? null;
+          if (
+            event.outcome === 'unknown' &&
+            !(event.error instanceof MnemicError) &&
+            pending?.delivery?.settles !== true &&
+            this.#mayHaveWritten(pending)
+          ) {
+            this.listener?.positionLost();
+          }
           if (
             pending !== undefined &&
             commits !== null &&
@@ -1220,20 +1347,17 @@ export class Connection implements AsyncDisposable {
         }
         case 'sessionTerminated':
         case 'sessionEnded':
-          this.#failure ??= event.error;
-          this.#endSubscriptions(this.#failure);
-          break;
         case 'fault':
-          this.#failure ??= event.error;
+          this.#stopped(event.error);
           this.#endSubscriptions(this.#failure);
           break;
         case 'end':
-          this.#failure ??= new MnemicConnectionError('The server closed the connection.', 'closed');
+          this.#stopped(new MnemicConnectionError('The server closed the connection.', 'closed'));
           this.#endSubscriptions(this.#failure);
           break;
         case 'closes':
           // The core closed the connection on its own, after a refused ResetSession: release the socket at once.
-          this.#failure ??= event.error;
+          this.#stopped(event.error);
           this.#endSubscriptions(this.#failure);
           void this.close();
           break;
@@ -1258,6 +1382,45 @@ export class Connection implements AsyncDisposable {
           break;
       }
     }
+  }
+
+  /** Tells the pool what a statement's answer says of the database's position, and notes what the session holds after it. */
+  #hear(pending: Pending | undefined, state: number, succeeded: boolean, inDoubt = false): void {
+    const { listener } = this;
+    const mayHaveWritten = this.#mayHaveWritten(pending);
+    this.#holding = (state & HELD) !== 0;
+    if (listener === null || pending === undefined || pending.mql === null) {
+      return;
+    }
+    listener.answered();
+    const value = pending.annotations.get(POSITION);
+    if (typeof value === 'bigint') {
+      listener.positioned(value, pending.annotations.get(CURRENT) === true, pending.sentAt);
+    }
+    // An error that is not in doubt wrote nothing; a success without a position may have.
+    const lost = inDoubt ? pending.delivery?.settles !== true : succeeded && typeof value !== 'bigint' && !this.#holding;
+    if (mayHaveWritten && lost) {
+      listener.positionLost();
+    }
+  }
+
+  /**
+   * Whether a statement may have written as far as the client can know, which never reads one: it declares no read, is no question of
+   * the client's own and, inside a transaction, is its `COMMIT`.
+   */
+  #mayHaveWritten(pending: Pending | undefined): boolean {
+    if (pending === undefined || pending.mql === null) {
+      return false;
+    }
+    const { read, asks } = pending.delivery ?? {};
+    return read === undefined && asks !== true && (!this.#holding || leadingWord(pending.mql)?.toUpperCase() === 'COMMIT');
+  }
+
+  /** The position an answer told, as text, `null` when it told none. */
+  #positionOf(pending: Pending | undefined): string | null {
+    const value = pending?.annotations.get(POSITION);
+    const group = this.serverReport?.groupId;
+    return typeof value === 'bigint' && group !== undefined ? positionText({ group, value, database: this.database }) : null;
   }
 
   /** Hands the application a statement's answer before its caller sees it end, and nothing for a Connect or ResetSession. */
@@ -1299,6 +1462,13 @@ export class Connection implements AsyncDisposable {
 
 const NO_ANNOTATIONS: ReadonlyMap<string, string | bigint | boolean> = new Map();
 
+/** What a session holds while a statement of it commits nothing by itself. */
+const HELD = SessionState.Transaction | SessionState.JoinedTransaction | SessionState.Migration;
+
+/** The annotations by which a server of a group tells how far an answer's database had come (Protocol/server-groups.md#positions). */
+const POSITION = 'mnemic.position';
+const CURRENT = 'mnemic.current';
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -1317,6 +1487,7 @@ function controlRequest(resolve: (value: undefined) => void, reject: (error: Err
     held: 0,
     grace: null,
     operation: null,
+    sentAt: 0,
     control: () => {
       resolve(undefined);
     },

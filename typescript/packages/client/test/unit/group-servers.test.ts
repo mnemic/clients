@@ -25,7 +25,7 @@ interface World {
 
 function world(network: GroupNetwork, given: readonly string[], options: Partial<GroupOptions> = {}): World {
   const settings = resolveSettings(
-    `tcp://sa:${PASSWORD}@${given[0] ?? ''}.test/kit`,
+    `tcp://sa:${PASSWORD}@${given.map((id) => `${id}.test`).join(',')}/kit`,
     { transport: network.transport },
     {
       transport: network.transport,
@@ -38,9 +38,10 @@ function world(network: GroupNetwork, given: readonly string[], options: Partial
     closeIdle: ({ name }) => told.push(`close ${name}`),
     closeCarrying: ({ name }) => told.push(`close carrying ${name}`),
     forget: ({ name }) => told.push(`forget ${name}`),
+    retire: ({ name }) => told.push(`retire one of ${name}`),
     changed: () => told.push('changed'),
   };
-  const servers = new Servers(settings, { given: given.map((id) => ({ host: `${id}.test`, port: 5150 })), ...options }, host);
+  const servers = new Servers(settings, host, options);
   return {
     servers,
     settings,

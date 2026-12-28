@@ -288,6 +288,21 @@ function addressesOf(text: string): readonly [ServerAddress, ...ServerAddress[]]
   return addresses;
 }
 
+/** Reads the addresses of the options, each as a URL writes one, by the same rules. */
+export function readAddresses(texts: readonly string[]): readonly ServerAddress[] {
+  const given: unknown = texts;
+  if (!Array.isArray(given) || given.some((text) => typeof text !== 'string' || /[,/?#@]/u.test(text))) {
+    throw new TypeError("'addresses' is a list of servers, each written as 'host' or 'host:port'.");
+  }
+  try {
+    return addressesOf(texts.join(','));
+  } catch (error) {
+    throw error instanceof MnemicUrlError
+      ? new TypeError(`'addresses' is refused by the rule '${error.rule}' of a URL's addresses.`)
+      : error;
+  }
+}
+
 /**
  * Reads `tcps://user:password@host:port/database?fingerprint=…` or `tcp://…` by the grammar every client shares. The port may be
  * left out, which names 5150; the host may be an IPv6 address in brackets; the user information, the database and the query's values

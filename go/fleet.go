@@ -584,7 +584,11 @@ func (l *link) answered(r *request) {
 	known := position != protocol.NoPosition
 	lost := r.losesPosition(known)
 	if known {
-		r.positionText = l.f.positionText(position)
+		text := l.f.positionText(position)
+		// The request counts as finished already, so another may ask for its outcome meanwhile.
+		r.mu.Lock()
+		r.positionText = text
+		r.mu.Unlock()
 	}
 	if !known && !current && !lost {
 		return

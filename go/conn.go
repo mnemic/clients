@@ -107,11 +107,15 @@ func open(ctx context.Context, cfg *Config, connect protocol.ConnectRequest, l *
 	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.connectTimeout())
 	nc, err := cfg.dial(dialCtx)
-	bounded := dialCtx.Err() != nil && ctx.Err() == nil
+	over := endOf(ctx)
+	bounded := over == nil && endOf(dialCtx) != nil
 	cancelDial()
 	if err != nil {
-		if bounded {
+		switch {
+		case bounded:
 			err = fmt.Errorf("%w: opening the TCP connection took longer than %s: %w", ErrTimeout, cfg.connectTimeout(), err)
+		case over != nil && !errors.Is(err, over):
+			err = fmt.Errorf("%w: %w", over, err)
 		}
 		return nil, &ConnectionError{Message: "the connection to " + cfg.Address() + " failed", Outcome: OutcomeNotSent, Err: err}
 	}
@@ -175,6 +179,18 @@ func open(ctx context.Context, cfg *Config, connect protocol.ConnectRequest, l *
 		go c.heartbeatLoop(interval)
 	}
 	return c, nil
+}
+
+// endOf is why ctx ended, or nil. The dialer looks at a deadline by itself, and may see it pass a moment before the
+// context does, so a deadline that passed has ended it here.
+func endOf(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if deadline, there := ctx.Deadline(); there && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // dial opens the TCP connection: through DialContext when the configuration gives one, otherwise by racing the

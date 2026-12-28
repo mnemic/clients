@@ -49,6 +49,9 @@ func (e *NoServerError) Unwrap() error {
 	return e.Cause
 }
 
+// errorType names the error by itself, whatever ended an attempt before.
+func (e *NoServerError) errorType() (errorType, statusCode string) { return "NoServer", "" }
+
 func (e *NoServerError) Error() string {
 	text := map[string]string{
 		NoWritableServer:   "no server takes writes",

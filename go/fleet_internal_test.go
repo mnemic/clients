@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -317,6 +318,45 @@ func TestAContextEndsEveryWait(t *testing.T) {
 				t.Errorf("the wait ended with %v", err)
 			}
 		})
+	}
+}
+
+// almostOver is a context whose deadline passed, and that did not end yet.
+type almostOver struct{ context.Context }
+
+func (almostOver) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+// The dialer looks at the deadline of a context by itself, and may see it pass a moment before the context ends. That is
+// the caller's deadline all the same, and says nothing of the server.
+func TestADeadlineTheDialerSeesFirst(t *testing.T) {
+	late := errors.New("the dialer was not asked")
+	var one Config
+	dial := func(cfg *PoolConfig) {
+		cfg.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if ctx.Value(almostOver{}) == nil {
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}
+			late = &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+			return nil, late
+		}
+		one = cfg.Config
+	}
+	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, dial)
+	lease, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	soon(t, "the server", func() bool { return pool.Servers()[0].State == ServerUp })
+	ctx := almostOver{context.WithValue(t.Context(), almostOver{}, true)}
+	if _, err := pool.Exec(ctx, "WORK"); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, late) {
+		t.Errorf("the call ended with %v", err)
+	}
+	if s := pool.Servers()[0]; s.State != ServerUp || s.LastFailure != "" {
+		t.Errorf("the caller's deadline is held against the server: %v", s)
+	}
+	if _, err := ConnectConfig(ctx, &one); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
+		t.Errorf("Connect ended with %v", err)
 	}
 }
 

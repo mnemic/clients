@@ -279,6 +279,66 @@ func TestNoServerAfterAnAttempt(t *testing.T) {
 	}
 }
 
+// A call whose time is over as its next connection is being opened fails with that opening, and says what ended the attempt
+// before: that is why it was opening one.
+func TestAnOpeningAfterAnAttemptSaysWhatEndedThatAttempt(t *testing.T) {
+	type called struct{}
+	var dials atomic.Int32
+	// The connection of the first attempt ends with its ROLLBACK, so the second needs another, which never opens.
+	_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"ROLLBACK": ["(close)"]}}`, func(cfg *PoolConfig) {
+		cfg.SelectTimeout = 1500 * time.Millisecond
+		cfg.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if ctx.Value(called{}) != nil && dials.Add(1) > 1 {
+				<-ctx.Done()
+				return nil, context.Cause(ctx)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		}
+	})
+	err := pool.RunTx(context.WithValue(t.Context(), called{}, true), TxOptions{}, func(*Tx) error { return &Error{Class: ClassTransient, Code: "BUSY"} })
+	server := new(Error)
+	if !errors.As(err, new(*ConnectionError)) || !errors.Is(err, ErrTimeout) || !errors.As(err, &server) || server.Code != "BUSY" {
+		t.Fatalf("the call ended with %v", err)
+	}
+	if kind, code := ErrorType(err); kind != "Timeout" || code != "" {
+		t.Errorf("the failure is named %s %s, and the opening failed", kind, code)
+	}
+	if text := err.Error(); !strings.Contains(text, "opened within the time") || !strings.Contains(text, "The attempt before failed: ") || strings.Contains(text, "secret") {
+		t.Errorf("the failure says %q", text)
+	}
+}
+
+// The rows of a query may end as Query returns with the first of them, while the connection still takes in what the end
+// says of positions: what is measured of the rows then reads nothing that is being written, which the race detector sees.
+func TestRowsThatEndAsTheirQueryReturns(t *testing.T) {
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"ROWS": [{"waitMs": 20}, "schema", "row", "position 7, current", "end of rows"]}}`, nil)
+	for i := range 20 {
+		var held sync.WaitGroup
+		held.Go(func() {
+			// Who takes the end in waits for the pool here, so that Query returns meanwhile. Nothing tells of that here: it would
+			// put the two in an order.
+			for len(p.servers["a"].words()) == i {
+				time.Sleep(time.Millisecond)
+			}
+			pool.f.mu.Lock()
+			defer pool.f.mu.Unlock()
+			time.Sleep(50 * time.Millisecond)
+		})
+		rows, err := pool.Query(t.Context(), "ROWS")
+		if err != nil {
+			t.Fatal(err)
+		}
+		held.Wait()
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if rows.Err() != nil || n != 1 {
+			t.Fatalf("%d rows and %v", n, rows.Err())
+		}
+	}
+}
+
 // The pool ends the opening of a call since its server became Suspect, and the server is Up again before the call goes on:
 // the call opens another connection to it, and the opening that was ended is no failure of anybody's.
 func TestAnOpeningThePoolEndsItself(t *testing.T) {

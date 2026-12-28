@@ -140,6 +140,8 @@ type call struct {
 	failures map[*group.Server]error
 	// full is the full pool the call waited in when it was told something else, or nil.
 	full *serverPool
+	// attempt is what ended the attempt of its work before this call, or nil.
+	attempt error
 }
 
 func (f *fleet) newCall(a asked) *call {
@@ -241,7 +243,7 @@ func (f *fleet) lease(ctx context.Context, c *call) (*Lease, error) {
 		waited, read := time.Since(started), c.Reads != group.Writable
 		if given.End != group.None {
 			err := f.refusal(given, c, waited)
-			if f.telemetry != nil && errors.As(err, new(*NoServerError)) {
+			if _, none := err.(*NoServerError); none && f.telemetry != nil {
 				f.telemetry.ServerWaited(waited, read, false)
 			}
 			return nil, err
@@ -275,7 +277,7 @@ func (f *fleet) follow(ctx context.Context, c *call, given group.Decision, n int
 	conn, err := pool.take(during, given.Address, given.Through)
 	switch {
 	case err == nil:
-	case ctx.Err() != nil:
+	case endOf(ctx) != nil:
 		return nil, err
 	case errors.Is(err, errMoved), errors.Is(err, errElsewhere), during.Err() != nil:
 		if errors.Is(err, errQueued) {
@@ -351,25 +353,51 @@ func (f *fleet) refusal(end group.Decision, c *call, waited time.Duration) error
 	case group.NotOneGroup:
 		code = ServersNotOneGroup
 	default:
-		// A failure to open a connection to the server the rules name: the call's own, or the last one anybody met.
-		own := c.failures[end.Server]
-		if own != nil && openingCause(own, false) == end.End {
-			return own
+		err := f.unopened(end, c)
+		if c.attempt != nil {
+			err = &openingError{error: err, attempt: c.attempt}
 		}
-		f.mu.Lock()
-		failure := f.failures[end.Server]
-		f.mu.Unlock()
-		switch {
-		case failure != nil:
-			return failure
-		case own != nil:
-			return own
-		}
-		return &ConnectionError{Message: fmt.Sprintf("no connection to %s opened within the time to choose a server", end.Server.Address()),
-			Outcome: OutcomeNotSent, Err: ErrTimeout}
+		return err
 	}
 	return &NoServerError{Code: code, Waited: waited, NothingSent: true, Servers: f.view()}
 }
+
+// unopened is the failure to open a connection to the server the rules name: the call's own, or the last one anybody met
+// there, unless that server is well since.
+func (f *fleet) unopened(end group.Decision, c *call) error {
+	own := c.failures[end.Server]
+	if own != nil && openingCause(own, false) == end.End {
+		return own
+	}
+	f.mu.Lock()
+	failure, kind := f.failures[end.Server], end.Server.LastFailure()
+	f.mu.Unlock()
+	switch {
+	case failure != nil && kind == end.End:
+		return failure
+	case own != nil:
+		return own
+	case failure != nil && end.End != group.Opening:
+		return failure
+	}
+	return &ConnectionError{Message: fmt.Sprintf("no connection to %s opened within the time to choose a server", end.Server.Address()),
+		Outcome: OutcomeNotSent, Err: ErrTimeout}
+}
+
+// openingError is the failure to open a connection that ended a call whose attempt before had failed: that is why the call
+// was opening another, so it holds that failure too, which does not name it.
+type openingError struct {
+	error
+	attempt error
+}
+
+func (e *openingError) Error() string {
+	return e.error.Error() + ". The attempt before failed: " + e.attempt.Error()
+}
+
+func (e *openingError) Unwrap() []error { return []error{e.error, e.attempt} }
+
+func (e *openingError) errorType() (errorType, statusCode string) { return ErrorType(e.error) }
 
 // attemptOf is what the failure err of a statement, the request r, says of the attempt it ended; r is nil when the
 // client handed none to the connection.
@@ -460,13 +488,13 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 	for {
 		l, err := f.lease(ctx, c)
 		if err != nil {
-			var none *NoServerError
+			none, found := err.(*NoServerError)
 			switch {
-			case errors.Is(err, errLast):
+			case err == errLast:
 				err = last
-			case errors.As(err, &none) && refusal != nil:
+			case found && refusal != nil:
 				err = refusal
-			case errors.As(err, &none):
+			case found:
 				none.NothingSent, none.Cause = !written, last
 			}
 			w.p.cfg.failedOperation(ctx, w.op(&w.p.cfg.Config), err)
@@ -512,7 +540,7 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 		last = err
 		before := c
 		c = f.newCall(w.asks)
-		c.GoesOnFrom = &before.Call
+		c.GoesOnFrom, c.attempt = &before.Call, last
 	}
 }
 

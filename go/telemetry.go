@@ -227,11 +227,12 @@ func ErrorType(err error) (errorType, statusCode string) {
 		unwritten *RefusedError
 		conn      *ConnectionError
 		unknown   *TxOutcomeUnknownError
+		// after is an error that holds what ended an attempt before it, and is not named by that.
+		after interface{ errorType() (string, string) }
 	)
 	switch {
-	case errors.As(err, new(*NoServerError)):
-		// Whatever ended an attempt before.
-		return "NoServer", ""
+	case errors.As(err, &after):
+		return after.errorType()
 	case errors.As(err, &unknown) && unknown.Cause != nil:
 		// The server answered nothing: the failure is the connection's.
 		return ErrorType(unknown.Cause)

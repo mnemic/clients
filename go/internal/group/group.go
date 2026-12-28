@@ -211,6 +211,9 @@ func (s *Server) Address() Address { return s.at }
 // State is the server's state.
 func (s *Server) State() State { return s.state }
 
+// LastFailure is how the server failed last, or None once it answered since.
+func (s *Server) LastFailure() Cause { return s.failure }
+
 // Fingerprint is the fingerprint of the list the client trusts for the server, or nil.
 func (s *Server) Fingerprint() *[32]byte { return s.fingerprint }
 

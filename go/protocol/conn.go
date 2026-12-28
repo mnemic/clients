@@ -108,6 +108,7 @@ type Conn struct {
 	database      string
 	schemaLevel   int32
 	serverVersion string
+	serverGroup   *GroupReport
 	features      Features
 	sessionState  SessionState
 	holdsState    bool
@@ -161,6 +162,10 @@ func (c *Conn) SchemaLevel() int32 { return c.schemaLevel }
 
 // ServerVersion is the server's release from the last Connect-Ok, for diagnostics only.
 func (c *Conn) ServerVersion() string { return c.serverVersion }
+
+// ServerGroup is the newest report of the server's group that the session read, from its Connect-Ok or pushed since, or
+// nil while the server told of none.
+func (c *Conn) ServerGroup() *GroupReport { return c.serverGroup }
 
 // Features are the features the last successful Connect asked for: none once a server refused them and the Connect went
 // again without them.
@@ -657,6 +662,18 @@ func (c *Conn) handle(f Frame) *ProtocolError {
 		}
 		c.endSession(ended.Err)
 		c.events = append(c.events, ended)
+	case OpServerGroup:
+		group, err := ParseServerGroup(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		if !c.asked(FeatureServerGroup) {
+			return faultf(FaultBody, "a ServerGroup arrived on a session that did not ask for it")
+		}
+		if group.Report.Newer(c.serverGroup) {
+			c.serverGroup = &group.Report
+			c.events = append(c.events, group)
+		}
 	default:
 		return faultf(FaultOpcode, "the opcode %s is no frame a server sends", f.Opcode)
 	}
@@ -751,6 +768,9 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 // onConnectOk takes a Connect-Ok. A Connect naming, byte for byte, the database the connection is bound to binds it
 // again, whose level is never below one read for it; any other binding starts the levels anew (push.md#schemachanged).
 func (c *Conn) onConnectOk(r *request, ok ConnectOk) *ProtocolError {
+	if ok.ServerGroup != nil && r.connect.Features&FeatureServerGroup == 0 {
+		return faultf(FaultBody, "a Connect-Ok carries a report of a server group its Connect did not ask for")
+	}
 	again := c.authenticated && c.bound && r.connect.Database == c.database
 	if again && ok.SchemaLevel < c.schemaLevel {
 		return faultf(FaultBody, "a Connect-Ok binding the database again reports the schema level %d, below the %d already read for it", ok.SchemaLevel, c.schemaLevel)
@@ -762,6 +782,7 @@ func (c *Conn) onConnectOk(r *request, ok ConnectOk) *ProtocolError {
 	c.features = r.connect.Features
 	c.schemaLevel = ok.SchemaLevel
 	c.serverVersion = ok.ServerVersion
+	c.serverGroup = ok.ServerGroup
 	// A rebinding Connect replaces the whole session: no push of the old session's subscriptions follows it.
 	c.dropRoutes(nil)
 	c.holdsState = false

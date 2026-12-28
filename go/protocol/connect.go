@@ -32,12 +32,18 @@ const (
 	// FeatureStatementAnnotations reads a StatementAnnotations frame before the terminal frame of each statement's answer
 	// whose values a server plugin set.
 	FeatureStatementAnnotations
+	// FeatureServerGroup reads the report of the server's group at the end of the Connect-Ok, and a ServerGroup frame when
+	// it changes, where the server has one (server-groups.md).
+	FeatureServerGroup
+	// FeatureServedHere reads nothing else: the server serves the session itself, and asks no session router, as a client
+	// asks that chose the server.
+	FeatureServedHere
 )
 
 // FeaturesRead is every feature this client reads, which each of its connections asks for.
-const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded | FeatureLostTransactionRefusal | FeatureStatementAnnotations
+const FeaturesRead = FeatureStatementDrained | FeatureSessionEnded | FeatureLostTransactionRefusal | FeatureStatementAnnotations | FeatureServerGroup | FeatureServedHere
 
-var featureNames = [...]string{"StatementDrained", "SessionEnded", "LostTransactionRefusal", "StatementAnnotations"}
+var featureNames = [...]string{"StatementDrained", "SessionEnded", "LostTransactionRefusal", "StatementAnnotations", "ServerGroup", "ServedHere"}
 
 // String names the features that are set, as the connection page does, such as "StatementDrained", or "None".
 func (f Features) String() string {

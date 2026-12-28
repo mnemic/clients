@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -36,13 +37,16 @@ func (c *Config) tlsConfig() (*tls.Config, error) {
 	if cfg.ServerName == "" {
 		cfg.ServerName = c.Host
 	}
-	text := c.fingerprint()
-	if text == "" {
+	texts := c.fingerprints()
+	if len(texts) == 0 {
 		return cfg, nil
 	}
-	fingerprint, err := ParseFingerprint(text)
-	if err != nil {
-		return nil, err
+	fingerprints := make([][32]byte, len(texts))
+	for i, text := range texts {
+		var err error
+		if fingerprints[i], err = ParseFingerprint(text); err != nil {
+			return nil, err
+		}
 	}
 	// The fingerprint takes the place of the chain and the host name, so the standard verification is skipped and the
 	// fingerprint's checks run on the leaf the server presented, on a resumed session too. check refused a base whose
@@ -54,15 +58,15 @@ func (c *Config) tlsConfig() (*tls.Config, error) {
 	}
 	cfg.InsecureSkipVerify = true
 	cfg.VerifyConnection = func(state tls.ConnectionState) error {
-		return checkFingerprint(fingerprint, state, now())
+		return checkFingerprint(fingerprints, state, now())
 	}
 	return cfg, nil
 }
 
-// checkFingerprint accepts the certificate the server presented when the fingerprint of its own DER bytes is the one
+// checkFingerprint accepts the certificate the server presented when the fingerprint of its own DER bytes is one of those
 // given, compared in constant time, and now lies within its validity period. crypto/tls has parsed that certificate
 // with x509 before VerifyConnection runs, so the walk reads a certificate x509 read.
-func checkFingerprint(fingerprint [32]byte, state tls.ConnectionState, now time.Time) error {
+func checkFingerprint(given [][32]byte, state tls.ConnectionState, now time.Time) error {
 	if len(state.PeerCertificates) == 0 {
 		return &FingerprintError{Reason: "the server presented no certificate"}
 	}
@@ -71,8 +75,13 @@ func checkFingerprint(fingerprint [32]byte, state tls.ConnectionState, now time.
 	if !ok {
 		return &FingerprintError{Reason: "its DER holds no subjectPublicKeyInfo to take a fingerprint of"}
 	}
-	if subtle.ConstantTimeCompare(presented[:], fingerprint[:]) != 1 {
-		return &FingerprintError{Reason: fmt.Sprintf("its fingerprint is %s, not the %s given", fingerprintText(presented), fingerprintText(fingerprint))}
+	matches, texts := 0, make([]string, len(given))
+	for i, fingerprint := range given {
+		matches |= subtle.ConstantTimeCompare(presented[:], fingerprint[:])
+		texts[i] = fingerprintText(fingerprint)
+	}
+	if matches != 1 {
+		return &FingerprintError{Reason: fmt.Sprintf("its fingerprint is %s, not the %s given", fingerprintText(presented), strings.Join(texts, " or "))}
 	}
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return &FingerprintError{Reason: fmt.Sprintf("it is valid from %s to %s, not now", leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))}

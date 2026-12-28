@@ -35,6 +35,27 @@ func optional[T any](present bool, v T) any {
 	return v
 }
 
+// ReportJSON is a report of a server group in the kit's form.
+func ReportJSON(g *protocol.GroupReport) map[string]any {
+	index := func(i int) int {
+		if i < 0 {
+			return 255
+		}
+		return i
+	}
+	servers := []any{}
+	for _, s := range g.Servers {
+		servers = append(servers, map[string]any{
+			"id": s.ID, "host": s.Host, "port": s.Port, "fingerprint": optional(s.HasFingerprint, hex.EncodeToString(s.Fingerprint[:])),
+		})
+	}
+	return map[string]any{
+		"groupId": g.GroupID.String(), "instance": hex.EncodeToString(g.Instance[:]), "number": strconv.FormatInt(g.Number, 10),
+		"epoch": strconv.FormatInt(g.Epoch, 10), "revision": hex.EncodeToString(g.Revision[:]), "flags": g.Flags, "stalenessMs": g.StalenessMs,
+		"reason": g.Reason, "self": index(g.Self), "writable": index(g.Writable), "servers": servers,
+	}
+}
+
 // AnswersOutcome is an Error entry's answers of a request that asked for its commit outcome.
 const AnswersOutcome = "ExecuteMql with flag 0x08"
 
@@ -45,7 +66,11 @@ func ServerFields(opcode int, payload []byte, answers string) (map[string]any, e
 	case protocol.OpOk:
 		if answers == "Connect" {
 			f, err := protocol.ParseConnectOk(payload)
-			return map[string]any{"requestId": f.RequestID, "schemaLevel": f.SchemaLevel, "protocolVersion": f.ProtocolVersion, "serverVersion": f.ServerVersion}, err
+			fields := map[string]any{"requestId": f.RequestID, "schemaLevel": f.SchemaLevel, "protocolVersion": f.ProtocolVersion, "serverVersion": f.ServerVersion}
+			if f.ServerGroup != nil {
+				fields["serverGroup"] = ReportJSON(f.ServerGroup)
+			}
+			return fields, err
 		}
 		f, err := protocol.ParseResetOk(payload)
 		return map[string]any{"requestId": f.RequestID, "schemaLevel": f.SchemaLevel}, err
@@ -99,6 +124,9 @@ func ServerFields(opcode int, payload []byte, answers string) (map[string]any, e
 			annotations = append(annotations, map[string]any{"name": a.Name, "type": kind, "value": value})
 		}
 		return map[string]any{"requestId": f.RequestID, "annotations": annotations}, err
+	case protocol.OpServerGroup:
+		f, err := protocol.ParseServerGroup(payload)
+		return ReportJSON(&f.Report), err
 	case protocol.OpSessionTerminated:
 		f, err := protocol.ParseSessionTerminated(payload)
 		return map[string]any{"message": f.Message, "errorClass": f.Class, "code": f.Code}, err

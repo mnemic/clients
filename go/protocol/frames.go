@@ -45,6 +45,24 @@ type RequestOptions struct {
 	// transaction or a migration, and a server of the 1.0 releases refuses it as malformed. It identifies the commit and
 	// deduplicates nothing.
 	TxID *UUID
+	// Read declares that the statement only reads, and says how old its data may be; nil declares nothing. The server
+	// refuses a statement that writes, one inside a transaction or a migration, and one that also names a transaction. A
+	// server that told of no group may refuse it as malformed, so set it only for one that did.
+	Read *DeclaredRead
+}
+
+// NoPosition is the MinPosition of a declared read that asks for none.
+const NoPosition int64 = -1
+
+// MaxStalenessMs is the largest MaxStalenessMs of a declared read, one hour.
+const MaxStalenessMs = 3_600_000
+
+// DeclaredRead is how old the data of a statement that only reads may be (server-groups.md#declared-reads).
+type DeclaredRead struct {
+	// MaxStalenessMs is how many milliseconds the data may be behind, 0 to MaxStalenessMs; 0 asks for current data.
+	MaxStalenessMs uint32
+	// MinPosition is the position the data must have reached, 0 or more, or NoPosition.
+	MinPosition int64
 }
 
 // Flags is the flags byte of an ExecuteMql carrying these options.
@@ -64,6 +82,9 @@ func (o RequestOptions) Flags() uint8 {
 	}
 	if o.TxID != nil {
 		flags |= 0x10
+	}
+	if o.Read != nil {
+		flags |= 0x20
 	}
 	return flags
 }
@@ -90,8 +111,8 @@ func appendText16(b []byte, text, what string) ([]byte, error) {
 	return append(b, text...), nil
 }
 
-// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the transaction, the text and the
-// parameters.
+// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the transaction, the bounds of a declared
+// read, the text and the parameters.
 func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 	if !utf8.ValidString(req.MQL) {
 		return nil, fmt.Errorf("mnemic: the statement's text is not strict UTF-8")
@@ -116,6 +137,19 @@ func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 			return nil, fmt.Errorf("mnemic: the transaction a statement names is not the all-zero identifier")
 		}
 		b = append(b, tx[:]...)
+	}
+	if read := req.Options.Read; read != nil {
+		if req.Options.TxID != nil {
+			return nil, fmt.Errorf("mnemic: a statement declared as a read commits nothing, so it names no transaction")
+		}
+		if read.MaxStalenessMs > MaxStalenessMs {
+			return nil, fmt.Errorf("mnemic: a declared read's staleness lies from 0 to %d milliseconds, not %d", MaxStalenessMs, read.MaxStalenessMs)
+		}
+		if read.MinPosition < NoPosition {
+			return nil, fmt.Errorf("mnemic: a declared read's position is 0 or more, or -1 for none, not %d", read.MinPosition)
+		}
+		b = binary.LittleEndian.AppendUint32(b, read.MaxStalenessMs)
+		b = binary.LittleEndian.AppendUint64(b, uint64(read.MinPosition))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(req.MQL)))
 	b = append(b, req.MQL...)
@@ -152,6 +186,8 @@ type ConnectOk struct {
 	SchemaLevel     int32
 	ProtocolVersion uint16
 	ServerVersion   string
+	// ServerGroup is the report of the server's group, or nil when the server told of none.
+	ServerGroup *GroupReport
 }
 
 // ResetOk is the Ok frame answering a successful ResetSession.
@@ -412,7 +448,7 @@ func errorCode(r *reader) string {
 	return r.text(int(n), "the error code")
 }
 
-// ParseConnectOk parses the body of an Ok frame answering a Connect.
+// ParseConnectOk parses the body of an Ok frame answering a Connect, with the report behind it when it carries one.
 func ParseConnectOk(body []byte) (ConnectOk, error) {
 	r := newReader(body, "a Connect-Ok")
 	f := ConnectOk{RequestID: r.u32("the request identifier"), SchemaLevel: r.i32("the schema level")}
@@ -424,6 +460,10 @@ func ParseConnectOk(body []byte) (ConnectOk, error) {
 		r.failf("it reports protocol version %d; this client speaks only version 1", f.ProtocolVersion)
 	}
 	f.ServerVersion = r.textU16("the server version")
+	if r.ok() && r.remaining() > 0 {
+		report := groupReport(r)
+		f.ServerGroup = &report
+	}
 	r.finish()
 	if r.ok() && IsBlank(f.ServerVersion) {
 		r.failf("its server version is empty or white space")
@@ -628,14 +668,7 @@ func ParseSessionEnded(body []byte) (SessionEnded, error) {
 	if n < 1 || n > 64 {
 		r.failf("its reason is %d bytes, outside 1 to 64", n)
 	}
-	reason := r.take(int(n), "the reason")
-	for i, c := range reason {
-		if letter := 'A' <= c && c <= 'Z'; !letter && (i == 0 || (c != '_' && (c < '0' || c > '9'))) {
-			r.failf("its reason holds the byte 0x%02x at %d, outside A to Z, 0 to 9 and _ behind a letter", c, i)
-			break
-		}
-	}
-	f := SessionEnded{Reason: string(reason), Message: r.textU16("the message")}
+	f := SessionEnded{Reason: reasonCode(r, int(n)), Message: r.textU16("the message")}
 	f.Class = errorClass(r)
 	f.Code = errorCode(r)
 	r.finish()

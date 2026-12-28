@@ -87,6 +87,7 @@ func (SubscriptionEnded) isEvent()    {}
 func (SchemaChanged) isEvent()        {}
 func (SessionTerminated) isEvent()    {}
 func (SessionEnded) isEvent()         {}
+func (ServerGroup) isEvent()          {}
 func (StatementAnnotations) isEvent() {}
 func (SchemaReceived) isEvent()       {}
 func (RowReceived) isEvent()          {}

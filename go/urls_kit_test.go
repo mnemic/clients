@@ -29,6 +29,16 @@ func TestKitURLs(t *testing.T) {
 			Database    string  `json:"database"`
 			ServerLevel bool    `json:"serverLevel"`
 			Fingerprint *string `json:"fingerprint"`
+			// What a URL says of several servers, each absent where it says nothing.
+			Addresses []struct {
+				Host string `json:"host"`
+				Port int    `json:"port"`
+			} `json:"addresses"`
+			Reads        string   `json:"reads"`
+			StalenessMs  int64    `json:"stalenessMs"`
+			Direct       bool     `json:"direct"`
+			Group        string   `json:"group"`
+			Fingerprints []string `json:"fingerprints"`
 			// SessionParameters are in the order a client writes them, each required; absent for a URL without any.
 			SessionParameters []struct {
 				Name  string `json:"name"`
@@ -70,6 +80,21 @@ func TestKitURLs(t *testing.T) {
 			if scheme != v.Scheme || cfg.User != text(v.User) || cfg.Password != text(v.Password) || !sameHost || cfg.Port != v.Port ||
 				cfg.Database != v.Database || protocol.IsBlank(cfg.Database) != v.ServerLevel || cfg.CertificateFingerprint != text(v.Fingerprint) {
 				t.Fatalf("read as %s %q %q %q %d %q %q", scheme, cfg.User, cfg.Password, cfg.Host, cfg.Port, cfg.Database, cfg.CertificateFingerprint)
+			}
+			var addresses []mnemic.ServerAddress
+			for _, a := range v.Addresses {
+				addresses = append(addresses, mnemic.ServerAddress{Host: a.Host, Port: a.Port})
+			}
+			var group, others = "", []string(nil)
+			if cfg.Group != (mnemic.UUID{}) {
+				group = cfg.Group.String()
+			}
+			if len(v.Fingerprints) > 0 {
+				others = v.Fingerprints[1:]
+			}
+			if !slices.Equal(cfg.Addresses, addresses) || string(cfg.Reads) != v.Reads || cfg.Staleness.Milliseconds() != v.StalenessMs ||
+				cfg.Direct != v.Direct || group != v.Group || !slices.Equal(cfg.CertificateFingerprints, others) {
+				t.Fatalf("read as %v %q %s %t %s %v", cfg.Addresses, cfg.Reads, cfg.Staleness, cfg.Direct, group, cfg.CertificateFingerprints)
 			}
 			var parameters []mnemic.SessionParameter
 			for _, p := range v.SessionParameters {

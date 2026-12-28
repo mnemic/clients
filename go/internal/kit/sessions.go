@@ -166,7 +166,11 @@ func KeyJSON(k protocol.Key) any {
 func (r *Recorder) outcome(event protocol.Event) map[string]any {
 	switch e := event.(type) {
 	case protocol.ConnectOk:
-		return map[string]any{"answer": e.RequestID, "result": "connected", "schemaLevel": e.SchemaLevel, "serverVersion": e.ServerVersion}
+		out := map[string]any{"answer": e.RequestID, "result": "connected", "schemaLevel": e.SchemaLevel, "serverVersion": e.ServerVersion}
+		if e.ServerGroup != nil {
+			out["serverGroup"] = ReportJSON(e.ServerGroup)
+		}
+		return out
 	case protocol.ResetOk:
 		return map[string]any{"answer": e.RequestID, "result": "reset", "schemaLevel": e.SchemaLevel}
 	case protocol.SchemaReceived:
@@ -239,6 +243,10 @@ func (r *Recorder) outcome(event protocol.Event) map[string]any {
 		return map[string]any{"pushed": "SubscriptionEnded", "subscriptionId": e.SubscriptionID, "errorClass": e.Class, "code": e.Code}
 	case protocol.SchemaChanged:
 		return map[string]any{"pushed": "SchemaChanged", "schemaLevel": e.SchemaLevel}
+	case protocol.ServerGroup:
+		out := ReportJSON(&e.Report)
+		out["pushed"] = "ServerGroup"
+		return out
 	case protocol.SessionTerminated:
 		return map[string]any{"terminated": true, "errorClass": e.Class, "code": e.Code}
 	case protocol.SessionEnded:
@@ -273,6 +281,9 @@ func ExecuteOf(tb testing.TB, fields map[string]any) protocol.ExecuteMql {
 	if text, ok := fields["txId"].(string); ok {
 		id := protocol.MustParseUUID(text)
 		req.Options.TxID = &id
+	}
+	if staleness, ok := fields["maxStalenessMs"]; ok {
+		req.Options.Read = &protocol.DeclaredRead{MaxStalenessMs: uint32(Number(tb, staleness)), MinPosition: Number(tb, fields["minPosition"])}
 	}
 	if flags, ok := fields["flags"]; ok && int64(req.Options.Flags()) != Number(tb, flags) {
 		tb.Fatalf("the options give flags %d, the fields %v", req.Options.Flags(), flags)

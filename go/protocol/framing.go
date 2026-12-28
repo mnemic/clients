@@ -33,6 +33,7 @@ const (
 	OpSessionTerminated  Opcode = 0x75
 	OpSubscriptionEnded  Opcode = 0x76
 	OpSessionEnded       Opcode = 0x77
+	OpServerGroup        Opcode = 0x78
 	OpOk                 Opcode = 0x80
 	OpError              Opcode = 0x81
 	OpResultEnd          Opcode = 0xA2
@@ -72,6 +73,8 @@ func (o Opcode) String() string {
 		return "SubscriptionEnded"
 	case OpSessionEnded:
 		return "SessionEnded"
+	case OpServerGroup:
+		return "ServerGroup"
 	case OpOk:
 		return "Ok"
 	case OpError:

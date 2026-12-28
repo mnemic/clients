@@ -663,7 +663,7 @@ class ConnectionPool:
                             raise
                         raise failure from None
                     pause = follows
-            time.sleep(pause)
+            servers.sleep(pause)
 
     def batch(
         self,

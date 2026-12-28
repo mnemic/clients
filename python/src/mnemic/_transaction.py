@@ -234,7 +234,6 @@ class Attempt:
         "cleanup_failed",
         "commit_unknown",
         "inside",
-        "raised",
         "rollback_error",
         "started",
         "working",
@@ -260,8 +259,6 @@ class Attempt:
         self.commit_unknown = False
         """Whether that statement is a `COMMIT` of the function's own, written and never answered, which may have
         committed."""
-        self.raised = False
-        """Whether the function raised the failure that ended the attempt."""
         self._ended_in: int | None = None
         """The first request the function sent whose answer is a success on a session that then held no transaction."""
         self._failed_in: int | None = None

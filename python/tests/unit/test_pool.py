@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 import mnemic
+from mnemic import _sync_servers
 from mnemic._client import PendingAnswer
 from mnemic._telemetry import error_type
 from mnemic.protocol.connection import MAX_PENDING_REQUESTS
@@ -211,6 +212,27 @@ def test_close_closes_leases_past_its_timeout(engine: FakeEngine) -> None:
     pool.close(timeout=0.1)
     assert leased._connection.closed
     leased.release()
+
+
+def test_close_leaves_no_thread_of_the_pool(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    evict = _sync_servers._evict
+
+    def ends_late(*given: Any) -> None:
+        evict(*given)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(_sync_servers, "_evict", ends_late)
+    before = set(threading.enumerate())
+
+    def threads() -> list[str]:
+        """The client's threads this test started; the engine's, which it started too, have other names."""
+        return [each.name for each in set(threading.enumerate()) - before if each.name.startswith("mnemic-")]
+
+    pool = _pool(engine)
+    pool.execute("WRITE 1")
+    assert "mnemic-pool-eviction" in threads()
+    pool.close()
+    assert threads() == []
 
 
 def test_connection_returned_mid_answer_is_closed(engine: FakeEngine) -> None:

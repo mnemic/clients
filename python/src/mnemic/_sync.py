@@ -647,7 +647,8 @@ class Transaction:
         """Run a statement of the transaction; see `Connection.execute`. Once the transaction is not active, it ended or
         never began, a statement is refused with `InterfaceError` before it is sent."""
         self._check(statement)
-        return self._connection._execute(statement, parameters, options, timeout, cancel, own=True, via=self._lease)
+        own = self._connection._session.within
+        return self._connection._execute(statement, parameters, options, timeout, cancel, own=own, via=self._lease)
 
     def query(
         self,
@@ -660,7 +661,8 @@ class Transaction:
     ) -> Rows:
         """Run a statement of the transaction and stream its rows; see `Connection.query` and `execute`."""
         self._check(statement)
-        return self._connection._query(statement, parameters, options, timeout, cancel, own=True, via=self._lease)
+        own = self._connection._session.within
+        return self._connection._query(statement, parameters, options, timeout, cancel, own=own, via=self._lease)
 
     def _check(self, statement: Statement) -> None:
         """Refuse a statement once the transaction is not active, an operation that failed all the same."""
@@ -1215,7 +1217,6 @@ class Connection:
                     result = work(transaction)
                 except Exception:
                     record.working = False
-                    record.raised = True
                     self._settle(record)
                     raise
                 finally:
@@ -1252,7 +1253,7 @@ class Connection:
                 # the session never started: nothing committed, unless a written COMMIT went unanswered.
                 rerun = record.follows(policy, error, ended=self.closed, commit_unknown=transaction._commit_unknown)
                 if ending is not None:
-                    ending.of(rerun, self._latest, error, record.inside, raised=record.raised)
+                    ending.of(rerun, self._latest, error, record.inside)
                     raise
                 if rerun is Rerun.NEW_CONNECTION:
                     lost.append(attempt)

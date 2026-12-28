@@ -467,7 +467,8 @@ class AsyncTransaction:
     ) -> Outcome:
         """Run a statement of the transaction; see `AsyncConnection.execute` and `Transaction.execute`."""
         self._check(statement)
-        return await self._connection._execute(statement, parameters, options, timeout, cancel, own=True)
+        own = self._connection._session.within
+        return await self._connection._execute(statement, parameters, options, timeout, cancel, own=own)
 
     async def query(
         self,
@@ -480,7 +481,8 @@ class AsyncTransaction:
     ) -> AsyncRows:
         """Run a statement of the transaction and stream its rows; see `AsyncConnection.query`."""
         self._check(statement)
-        return await self._connection._query(statement, parameters, options, timeout, cancel, own=True)
+        own = self._connection._session.within
+        return await self._connection._query(statement, parameters, options, timeout, cancel, own=own)
 
     def _check(self, statement: Statement) -> None:
         """Refuse a statement once the transaction is not active, an operation that failed all the same."""
@@ -983,7 +985,6 @@ class AsyncConnection:
                     result = await work(transaction)
                 except Exception:
                     record.working = False
-                    record.raised = True
                     await self._settle(record)
                     raise
                 finally:
@@ -1020,7 +1021,7 @@ class AsyncConnection:
                 # See `Connection._run_transaction`: nothing committed unless a written COMMIT went unanswered.
                 rerun = record.follows(policy, error, ended=self.closed, commit_unknown=transaction._commit_unknown)
                 if ending is not None:
-                    ending.of(rerun, self._latest, error, record.inside, raised=record.raised)
+                    ending.of(rerun, self._latest, error, record.inside)
                     raise
                 if rerun is Rerun.NEW_CONNECTION:
                     lost.append(attempt)

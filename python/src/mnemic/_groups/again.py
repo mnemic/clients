@@ -188,20 +188,11 @@ class Ending:
         """Whether its connection had ended before its `BEGIN` was written."""
 
     def of(
-        self,
-        rerun: Rerun,
-        answer: PendingAnswer | None,
-        error: BaseException,
-        inside: BaseException | None,
-        *,
-        raised: bool = False,
+        self, rerun: Rerun, answer: PendingAnswer | None, error: BaseException, inside: BaseException | None
     ) -> None:
-        """The attempt failed with `error`, and `rerun` is what follows by the rules of a single server. An error its
-        work `raised` though no statement of it failed came from elsewhere, such as another pool, and runs nothing
-        again, unless the attempt's own connection ended."""
+        """The attempt failed with `error`, and `rerun` is what follows by the rules of a single server."""
         self.answer, self.inside = answer, inside
-        elsewhere = raised and inside is None and not (rerun is Rerun.NEW_CONNECTION and isinstance(error, _ENDED))
-        self.runs_again = rerun is not Rerun.NOTHING and not elsewhere
+        self.runs_again = rerun is not Rerun.NOTHING
         self.unwritten = self.tx_id is None and (answer is None or answer.unsent) and isinstance(error, _ENDED)
         if answer is not None and answer.commits is not None and not answer.unsent:
             terminal = answer.terminal

@@ -69,6 +69,8 @@ class Servers(ServersBase[Connection]):
         self._sleeps_until = math.inf
         self._threads: set[threading.Thread] = set()
         self._openings: set[Opening] = set()
+        self._pauses: set[threading.Event] = set()
+        """What wakes the calls that wait for their next attempt."""
         self._stop = threading.Event()
         self._evictor: threading.Thread | None = None
         self._view: tuple[ServerInfo, ...] | None = None
@@ -364,15 +366,24 @@ class Servers(ServersBase[Connection]):
 
     def pause(self, seconds: float, repeats: Repeats, cancel: CancelHandle | None = None) -> None:
         """Wait before the next attempt, for no longer than the caller does."""
+        self.sleep(self._pauses_for(seconds, repeats), cancel)
+        if cancel is not None and cancel.cancelled:
+            raise cancelled_before_sending()
+
+    def sleep(self, seconds: float, cancel: CancelHandle | None = None) -> None:
+        """Wait between two attempts, at most until the caller gives up or the pool closes, which the next one finds."""
         woken = threading.Event()
+        with self.lock:
+            if self.fleet.closed or seconds <= 0:
+                return
+            self._pauses.add(woken)
         unregister = nothing if cancel is None else cancel.register(woken.set)
         try:
-            if seconds > 0:
-                woken.wait(self._pauses_for(seconds, repeats))
-            if cancel is not None and cancel.cancelled:
-                raise cancelled_before_sending()
+            woken.wait(seconds)
         finally:
             unregister()
+            with self.lock:
+                self._pauses.discard(woken)
 
     # What became of a transaction
 
@@ -395,7 +406,7 @@ class Servers(ServersBase[Connection]):
                     return False
                 if follows is AfterAsking.UNKNOWN:
                     break
-                time.sleep(self._settle_pause(attempt, until))
+                self.sleep(self._settle_pause(attempt, until))
                 attempt += 1
         except (KeyboardInterrupt, SystemExit) as stopped:
             raise self.stopped(tx_id, database) from stopped
@@ -436,7 +447,7 @@ class Servers(ServersBase[Connection]):
             told = self._ask(question, database, until)
             pause = self._asks_again(told, attempt, until)
             if pause is not None:
-                time.sleep(pause)
+                self.sleep(pause)
                 attempt += 1
             if pause is None or time.monotonic() >= until:
                 return self._outcome(told, tx_id, database)
@@ -472,6 +483,8 @@ class Servers(ServersBase[Connection]):
         self._stop.set()
         for opening in self._openings:
             opening.abort()
+        for pause in self._pauses:
+            pause.set()
         self._wakes.notify_all()
 
     def close(self, timeout: float | None) -> None:
@@ -489,7 +502,7 @@ class Servers(ServersBase[Connection]):
             self.fleet.used.clear()
             self._publish()
             jobs, self.fleet.work = self.fleet.work, []
-            threads: Sequence[threading.Thread | None] = [*self._threads, self._keeper]
+            threads: Sequence[threading.Thread | None] = [*self._threads, self._keeper, self._evictor]
         self._do(jobs)
         self._publish_closed()
         for connection in leased:

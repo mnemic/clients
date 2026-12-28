@@ -610,7 +610,7 @@ class AsyncConnectionPool:
                             raise
                         raise failure from None
                     pause = follows
-            await asyncio.sleep(pause)
+            await servers.sleep(pause)
 
     async def batch(
         self,

@@ -61,6 +61,8 @@ class AsyncServers(ServersBase[AsyncConnection]):
         """The openings that run, those nobody waits for any more included."""
         self._closing: set[AsyncConnection] = set()
         """The connections that closed and whose sockets are still open."""
+        self._pauses: set[asyncio.Event] = set()
+        """What wakes the calls that wait for their next attempt."""
         self._returned: asyncio.Event | None = None
         self._view: tuple[ServerInfo, ...] | None = None
         self._teller: asyncio.Handle | None = None
@@ -117,6 +119,9 @@ class AsyncServers(ServersBase[AsyncConnection]):
 
     def _end(self, connection: AsyncConnection, bound: TimeoutError | None = None) -> None:
         connection._abort(bound)
+        if bound is not None:
+            # The server answers nothing more, so what was not sent yet waits for nobody.
+            connection._transport.abort()
         lost = connection._protocol.lost
         if not lost.done():
             self._closing.add(connection)
@@ -343,18 +348,25 @@ class AsyncServers(ServersBase[AsyncConnection]):
 
     async def pause(self, seconds: float, repeats: Repeats, cancel: CancelHandle | None = None) -> None:
         """Wait before the next attempt, for no longer than the caller does."""
+        await self.sleep(self._pauses_for(seconds, repeats), cancel)
+        if cancel is not None and cancel.cancelled:
+            raise cancelled_before_sending()
+
+    async def sleep(self, seconds: float, cancel: CancelHandle | None = None) -> None:
+        """Wait between two attempts, at most until the caller gives up or the pool closes, which the next one finds."""
+        if self.fleet.closed or seconds <= 0:
+            return
         loop = asyncio.get_running_loop()
         woken = asyncio.Event()
+        self._pauses.add(woken)
         unregister = nothing if cancel is None else cancel.register(lambda: _on_loop(loop, woken.set))
         try:
-            if seconds > 0:
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(self._pauses_for(seconds, repeats)):
-                        await woken.wait()
-            if cancel is not None and cancel.cancelled:
-                raise cancelled_before_sending()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(seconds):
+                    await woken.wait()
         finally:
             unregister()
+            self._pauses.discard(woken)
 
     # What became of a transaction
 
@@ -377,7 +389,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
                     return False
                 if follows is AfterAsking.UNKNOWN:
                     break
-                await asyncio.sleep(self._settle_pause(attempt, until))
+                await self.sleep(self._settle_pause(attempt, until))
                 attempt += 1
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as stopped:
             raise self.stopped(tx_id, database) from stopped
@@ -416,7 +428,7 @@ class AsyncServers(ServersBase[AsyncConnection]):
             told = await self._ask(question, database, until)
             pause = self._asks_again(told, attempt, until)
             if pause is not None:
-                await asyncio.sleep(pause)
+                await self.sleep(pause)
                 attempt += 1
             if pause is None or time.monotonic() >= until:
                 return self._outcome(told, tx_id, database)
@@ -451,6 +463,8 @@ class AsyncServers(ServersBase[AsyncConnection]):
             fleet.close(clock())
         for task in self._tasks:
             task.cancel()
+        for pause in self._pauses:
+            pause.set()
 
     async def close(self, wait: float | None) -> None:
         """Close everything, waiting up to `wait` seconds for the leases to return."""

@@ -12,15 +12,18 @@ import socket
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 import mnemic
 from mnemic._groups import servers as group_servers
-from mnemic.errors import ErrorClass, server_error
+from mnemic._groups.servers import Failed
+from mnemic.errors import COMMIT_OUTCOME_UNKNOWN, ErrorClass, server_error
 from support.both import KINDS, eventually, pool_of
 from support.group_traces import timers_of
+from support.harness import error
 from support.kit import load
 from support.relay import Relay
 from support.scripted_group import TRANSACTION, ScriptedGroup
@@ -28,6 +31,9 @@ from support.scripted_group import TRANSACTION, ScriptedGroup
 Json = dict[str, Any]
 
 KIT = load("groups.json")
+UNKNOWN = error(0, COMMIT_OUTCOME_UNKNOWN, error_class=ErrorClass.CANCELLATION)
+KIT["frames"]["Cancellation/COMMIT_OUTCOME_UNKNOWN"] = UNKNOWN.hex()
+"""The kit has no answer of a server that does not know what became of a commit."""
 WRITES: Json = {"epoch": 7, "flags": ["writes", "reads", "staleReads", "outcomes"]}
 READS: Json = {"epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}
 
@@ -40,9 +46,9 @@ def _short_times(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextlib.contextmanager
-def _servers(answers: Json | None = None, b: Json | None = None) -> Iterator[ScriptedGroup]:
-    a = {"tells": WRITES, "answers": answers or {}}
-    with ScriptedGroup({"servers": {"a": a, "b": {"tells": READS, **(b or {})}}}, KIT) as group:
+def _servers(answers: Json | None = None, b: Json | None = None, **a: Any) -> Iterator[ScriptedGroup]:
+    first = {"tells": WRITES, "answers": answers or {}, **a}
+    with ScriptedGroup({"servers": {"a": first, "b": {"tells": READS, **(b or {})}}}, KIT) as group:
         yield group
 
 
@@ -58,39 +64,63 @@ def _words(group: ScriptedGroup, name: str) -> list[str]:
 
 
 @both
-@pytest.mark.parametrize("code", ["Transient/BUSY", "Conflict/WRITE_CONFLICT", "Cancellation/SESSION_TERMINATED"])
-def test_a_failure_from_elsewhere_repeats_no_write_that_took_effect(kind: str, code: str) -> None:
-    """An error of another pool or database is none of this transaction, which the pool rolls back, and one the function
-    raises after a `COMMIT` of its own changes nothing of what that committed."""
+@pytest.mark.parametrize(
+    ("code", "fails", "word", "runs"),
+    [
+        ("Transient/BUSY", 3, None, 3),
+        ("Conflict/WRITE_CONFLICT", 1, None, 2),
+        ("Cancellation/SESSION_TERMINATED", 3, None, 1),
+        ("Cancellation/COMMIT_OUTCOME_UNKNOWN", 3, None, 1),
+        ("Transient/BUSY", 3, "COMMIT", 1),
+        ("Transient/BUSY", 3, "commit", 1),
+    ],
+)
+def test_a_failure_from_elsewhere_writes_nothing_twice(
+    kind: str, code: str, fails: int, word: str | None, runs: int
+) -> None:
+    """An error of another pool or database decides by its class, as any failure of the function's own: the attempt was
+    rolled back before the function runs again, and after a `COMMIT` of its own it never does."""
     name, _, code = code.partition("/")
-    elsewhere = server_error("busy elsewhere", ErrorClass[name.upper()], code)
+    elsewhere = server_error("elsewhere", ErrorClass[name.upper()], code)
+    ran = 0
 
     def work(transaction: Any) -> None:
+        nonlocal ran
+        ran += 1
         transaction.execute("WORK")
-        raise elsewhere
+        if word is not None:
+            transaction.execute(word)
+        if ran <= fails:
+            raise elsewhere
 
-    def commits(transaction: Any) -> None:
-        transaction.execute("WORK")
-        transaction.execute("COMMIT")
-        raise elsewhere
-
-    with _servers() as group, pool_of(kind, url=_url(group.servers["a"].port)) as pool:
-        for function, sent in ((work, ["BEGIN", "WORK"]), (commits, ["BEGIN", "WORK", "COMMIT"])):
-            before = len(_words(group, "a"))
+    attempt = ["BEGIN", "WORK"] if word is None else ["BEGIN", "WORK", word]
+    retry = mnemic.RetryPolicy(attempts=3, initial_delay=0.001)
+    with (
+        _servers({"commit": ["done, no transaction"]}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port)) as pool,
+    ):
+        if runs > fails:
+            pool.run_transaction(work, retry=retry)
+        else:
             with pytest.raises(mnemic.ServerError) as raised:
-                pool.run_transaction(function)
+                pool.run_transaction(work, retry=retry)
             assert raised.value is elsewhere
-            assert _words(group, "a")[before:] == sent
+        assert ran == runs
+        assert _words(group, "a") == attempt * runs + (["COMMIT"] if runs > fails else [])
+        assert group.servers["a"].rollbacks == (0 if word is not None else min(runs, fails))
 
 
 @both
+@pytest.mark.parametrize("caught", [False, True])
+@pytest.mark.parametrize("answer", ["(close)", "Transient/BUSY, in doubt", "Cancellation/COMMIT_OUTCOME_UNKNOWN"])
 @pytest.mark.parametrize("word", ["COMMIT", "commit"])
-def test_a_function_whose_own_commit_is_lost_runs_no_more(kind: str, word: str) -> None:
+def test_a_function_whose_own_commit_is_in_doubt_runs_no_more(kind: str, word: str, answer: str, caught: bool) -> None:
     def work(transaction: Any) -> None:
         transaction.execute("WORK")
-        transaction.execute(word)
+        with contextlib.suppress(mnemic.MnemicError) if caught else contextlib.nullcontext():
+            transaction.execute(word)
 
-    with _servers({word: ["(close)"]}) as group, pool_of(kind, url=_url(group.servers["a"].port)) as pool:
+    with _servers({word: [answer]}) as group, pool_of(kind, url=_url(group.servers["a"].port)) as pool:
         with pytest.raises(mnemic.MnemicError):
             pool.run_transaction(work)
         assert _words(group, "a") == ["BEGIN", "WORK", word]
@@ -134,6 +164,100 @@ def test_calls_that_wait_for_a_place_end_when_the_pool_closes(kind: str) -> None
             errors = blocking(url, threads) if kind == "blocking" else asyncio.run(asynchronous(url))
             assert len(errors) == calls
             assert all(isinstance(error, mnemic.InterfaceError) for error in errors), errors
+
+
+WAITS: dict[str, Json] = {
+    "a server": {"tells": {"epoch": 7, "flags": ["reads"]}},
+    "an opening": {"silent": True},
+    "an opening of one server": {"silent": True, "tells": None},
+    # With one address alone its answer is final; with two, a call waits for the one or the other.
+    "a server that is busy": {"refuses": {"session": "Transient/BUSY"}, "b": {"dead": True}},
+    "a statement's next attempt": {"answers": {"WORK": ["Transient/BUSY, nothing in doubt"]}},
+    "a transaction's next attempt": {"answers": {"WORK": ["Transient/BUSY, nothing in doubt"]}},
+    "a question's next attempt": {"answers": {"SHOW": ["(close)"]}},
+    "a COMMIT's next question": {"answers": {"COMMIT": ["(close)"], "SHOW": ["(close)"]}},
+}
+
+
+@both
+@pytest.mark.parametrize("what", WAITS)
+def test_whatever_a_call_waits_for_it_ends_when_the_pool_closes(
+    kind: str, what: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 5
+    longest = replace(timers_of(KIT["times"]), pause_first_ms=60_000, pause_most_ms=60_000, check_ms=60_000)
+    monkeypatch.setattr(group_servers, "TIMERS", longest)
+
+    def call(pool: Any) -> None:
+        if "transaction" in what or "COMMIT" in what:
+            retry = mnemic.RetryPolicy(initial_delay=60, max_delay=60)
+            pool.run_transaction(lambda transaction: transaction.execute("WORK"), retry=retry)
+        elif "question" in what:
+            pool.transaction_outcome(TRANSACTION, 3)
+        else:
+            pool.execute("WORK")
+
+    with (
+        ThreadPoolExecutor(calls) as threads,
+        _servers(**WAITS[what]) as group,
+        pool_of(
+            kind,
+            url=group.addressed("tcp://app:secret@{a},{b}/shop" if "busy" in what else "tcp://app:secret@{a}/shop"),
+            max_size=calls,
+            select_timeout=60,
+            settle_timeout=3,
+            connect_timeout=60,
+            acquire_timeout=60,
+        ) as pool,
+    ):
+        waiting = [threads.submit(call, pool) for _ in range(calls)]
+        # Each has made its first attempt, or waits for one.
+        word = "SHOW" if "question" in what else "WORK" if "attempt" in what else ""
+        assert eventually(lambda: not word or _words(group, "a").count(word) >= calls)
+        time.sleep(0.2)
+        began = time.monotonic()
+        pool.close(5)
+        unknown = mnemic.TransactionOutcomeUnknownError if "COMMIT" in what else mnemic.InterfaceError
+        for each in waiting:
+            failure = each.exception(3)
+            assert isinstance(failure, unknown), failure
+            assert "closed" in str(failure)
+        assert time.monotonic() - began < 2
+
+
+def test_nothing_replaces_the_end_of_the_pool() -> None:
+    """A call that was given a server just before the pool closed is told of the end, whatever the rules decided."""
+    with _servers() as group, mnemic.ConnectionPool(_url(group.servers["a"].port), max_size=1) as pool:
+        lease = pool.acquire()
+        servers = pool._servers
+        with servers.lock:
+            now = time.monotonic() * 1000
+            ticket = servers.fleet.call(now, servers.repeats(pool._reading(None, None, None)), lambda: None, 60_000)
+            assert servers.fleet.step(ticket, now) is None
+            assert not isinstance(ticket.call.answer, Failed)
+        pool.close(0)
+        with servers.lock, pytest.raises(mnemic.InterfaceError, match="closed"):
+            servers.fleet.step(ticket, now)
+        lease.release()
+
+
+@both
+@pytest.mark.parametrize("transaction", [False, True])
+def test_a_server_that_ends_each_session_is_not_stormed(kind: str, transaction: bool) -> None:
+    def call(pool: Any) -> None:
+        if transaction:
+            pool.run_transaction(lambda transaction: transaction.execute("WORK"))
+        else:
+            pool.execute("WORK")
+
+    with (
+        ThreadPoolExecutor() as threads,
+        _servers(hangsUp=True) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=1) as pool,
+    ):
+        for each in [threads.submit(call, pool) for _ in range(4)]:
+            assert isinstance(each.exception(10), mnemic.MnemicError)
+        assert len(group.servers["a"].connects) < 100
 
 
 @both
@@ -212,7 +336,7 @@ def test_a_connection_given_back_serves_a_call_that_waits_to_open_one(kind: str)
 
 
 WAYS = [
-    "the pool",
+    "the pool, lost",
     "the pool, without a position",
     "a lease, lost",
     "a lease, in doubt",
@@ -223,55 +347,140 @@ WAYS = [
     "a function's own COMMIT, lost",
     "a function's own COMMIT, without a position",
     "the pool, rows dropped unread",
+    "the pool, rows cut",
+    "the pool, rows closed early",
+    "the pool, rows cancelled",
+    "the pool, rows out of time",
+    "the pool, unknown",
+    "a batch, COMMIT lost",
+    "a lease, begun, COMMIT lost",
+    "a lease, begun, behind COMMIT without a position",
+    "a lease, begun, lost behind COMMIT",
+    "a function's own COMMIT, a write behind it",
+    "a function's own COMMIT, a write lost behind it",
+    "a function's own COMMIT, rows dropped behind it",
 ]
+KEEPS = [
+    "nothing",
+    "a lease, begun, rolled back",
+    "a lease, begun, lost inside",
+    "a lease, begun, rows dropped inside",
+    "a function, lost inside",
+    "a function, BEGIN lost",
+    "a function, rolled back",
+]
+"""What loses no position: a transaction that did not commit wrote nothing anyone can read."""
+
+
+def _function(pool: Any, how: str) -> None:
+    def work(transaction: Any) -> None:
+        transaction.execute("WORK")
+        if how.startswith("a function's own COMMIT"):
+            with contextlib.suppress(mnemic.MnemicError):
+                transaction.execute("COMMIT")
+        match how.partition(", ")[2]:
+            case "a write behind it":
+                transaction.execute("WORK")
+            case "a write lost behind it" | "lost inside":
+                with contextlib.suppress(mnemic.MnemicError):
+                    transaction.execute("LOST")
+            case "rows dropped behind it":
+                transaction.query("RETURNING")
+                gc.collect()
+            case "rolled back":
+                raise LookupError
+
+    with contextlib.suppress(mnemic.MnemicError, LookupError):
+        pool.run_transaction(work, retry=None)
+
+
+def _on_a_lease(lease: Any, how: str) -> None:
+    begun = how.startswith("begun, ")
+    if begun:
+        lease.execute("BEGIN")
+        lease.execute("WORK")
+    match how.removeprefix("begun, "):
+        case "lost" | "lost inside":
+            with pytest.raises(mnemic.MnemicError):
+                lease.execute("LOST")
+        case "in doubt":
+            with pytest.raises(mnemic.MnemicError):
+                lease.execute("DOUBT")
+        case "cancelled":
+            with pytest.raises((mnemic.MnemicError, TimeoutError)):
+                lease.execute("SILENT", timeout=0.1)
+        case "rows dropped unread" | "rows dropped inside":
+            lease.query("RETURNING")
+            gc.collect()
+        case "rolled back":
+            lease.execute("ROLLBACK")
+        case "COMMIT lost" | "COMMIT without a position":
+            if not begun:
+                lease.execute("WORK")
+            with contextlib.suppress(mnemic.MnemicError):
+                lease.execute("COMMIT")
+        case "behind COMMIT without a position":
+            lease.execute("COMMIT")
+            lease.execute("WORK")
+        case "lost behind COMMIT":
+            lease.execute("COMMIT")
+            with pytest.raises(mnemic.MnemicError):
+                lease.execute("LOST")
+        case _:
+            raise AssertionError(how)
+
+
+def _through_the_pool(pool: Any, how: str) -> None:
+    match how:
+        case "lost":
+            with pytest.raises(mnemic.MnemicError):
+                pool.execute("LOST")
+        case "unknown":
+            with pytest.raises(mnemic.CancellationError):
+                pool.execute("UNKNOWN")
+        case "without a position":
+            pool.execute("WORK")
+        case "rows dropped unread":
+            pool.query("RETURNING", reads="writable")
+            gc.collect()
+        case "rows cut":
+            with pytest.raises(mnemic.MnemicError):
+                list(pool.query("CUT", reads="writable"))
+        case "rows closed early":
+            pool.query("LATE", reads="writable").close()
+        case "rows cancelled":
+            cancel = mnemic.CancelHandle()
+            rows = pool.query("LATE", reads="writable", cancel=cancel)
+            next(rows)
+            cancel.cancel()
+            with contextlib.suppress(mnemic.MnemicError):
+                list(rows)
+        case "rows out of time":
+            with pytest.raises(mnemic.MnemicError):
+                list(pool.query("LATE", reads="writable", timeout=0.1))
+        case _:
+            raise AssertionError(how)
 
 
 def _writes_somehow(pool: Any, how: str) -> None:
-    if how == "the pool":
+    if how == "nothing":
+        return
+    who, _, what = how.partition(", ")
+    if who.startswith("a function"):
+        _function(pool, how)
+    elif who == "a batch":
         with pytest.raises(mnemic.MnemicError):
-            pool.execute("LOST")
-        return
-    if how == "the pool, without a position":
-        pool.execute("WORK")
-        return
-    if how == "the pool, rows dropped unread":
-        pool.query("RETURNING", reads="writable")
-        gc.collect()
-        return
-    if how.startswith("a function"):
-
-        def work(transaction: Any) -> None:
-            transaction.execute("WORK")
-            with contextlib.suppress(mnemic.MnemicError):
-                transaction.execute("COMMIT")
-
-        with contextlib.suppress(mnemic.MnemicError):
-            pool.run_transaction(work, retry=None)
-        return
-    with pool.connection() as lease:
-        match how.partition(", ")[2]:
-            case "lost":
-                with pytest.raises(mnemic.MnemicError):
-                    lease.execute("LOST")
-            case "in doubt":
-                with pytest.raises(mnemic.MnemicError):
-                    lease.execute("DOUBT")
-            case "cancelled":
-                with pytest.raises((mnemic.MnemicError, TimeoutError)):
-                    lease.execute("SILENT", timeout=0.1)
-            case "rows dropped unread":
-                lease.query("RETURNING")
-                gc.collect()
-            case _:
-                lease.execute("BEGIN")
-                lease.execute("WORK")
-                with contextlib.suppress(mnemic.MnemicError):
-                    lease.execute("COMMIT")
+            pool.batch(["WORK"])
+    elif who == "a lease":
+        with pool.connection() as lease:
+            _on_a_lease(lease, what)
+    else:
+        _through_the_pool(pool, what)
 
 
 @both
 @pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("how", WAYS)
+@pytest.mark.parametrize("how", [*WAYS, *KEEPS])
 def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how: str, direct: bool) -> None:
     answers = {
         "KNOWN": ["position 7, current", "done"],
@@ -279,8 +488,14 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
         "SILENT": [],
         "DOUBT": ["Transient/BUSY, in doubt"],
         "RETURNING": ["schema", "row", "end of rows"],
+        "CUT": ["schema", "row", "(close)"],
+        "LATE": ["schema", "row", {"waitMs": 300}, "end of rows"],
+        "UNKNOWN": ["Cancellation/COMMIT_OUTCOME_UNKNOWN"],
+        "BEGIN": ["(close)"] if "BEGIN lost" in how else ["began"],
         "COMMIT": ["done, no transaction"] if "without" in how else ["(close)"],
     }
+    if "behind" in how and "without" not in how:
+        answers["COMMIT"] = ["position 7, current", "done, no transaction"]
     more = "?reads=nearest&staleness=30s" + ("&direct=true" if direct else "")
     with (
         _servers(answers, {"dead": True}) as group,
@@ -291,7 +506,7 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
         assert group.received("a")[-1].declared == (30_000, 7)
         _writes_somehow(pool, how)
         list(pool.query("ROWS"))
-        assert group.received("a")[-1].declared == (0, None)
+        assert group.received("a")[-1].declared == ((30_000, 7) if how in KEEPS else (0, None))
         # A lease whose rows nobody reads never comes back.
         pool.close(0.1)
 
@@ -353,6 +568,57 @@ def test_a_statement_that_takes_long_to_send_is_not_cut_off(kind: str, direct: s
         pool.execute("WORK", {"Big": bytes(12 << 20)})
         assert time.monotonic() - began > 1
         assert _words(group, "a") == ["WORK", "WORK"]
+
+
+@both
+def test_a_server_that_takes_no_byte_is_found_out(kind: str) -> None:
+    with (
+        _servers() as group,
+        Relay(group.servers["a"].port) as relay,
+        pool_of(kind, url=_url(relay.port)) as pool,
+    ):
+        pool.execute("WORK")
+        relay.stalls = True
+        began = time.monotonic()
+        with pytest.raises(mnemic.TransactionOutcomeUnknownError):
+            pool.execute("WORK", {"Big": bytes(12 << 20)})
+        assert time.monotonic() - began < 2
+
+
+@both
+def test_statements_sent_to_a_silent_server_do_not_keep_it_alive(kind: str) -> None:
+    with (
+        ThreadPoolExecutor(200) as threads,
+        _servers({"SILENT": ["(deaf)"], "MORE": []}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port)) as pool,
+        pool.connection() as lease,
+    ):
+        began = time.monotonic()
+        first = threads.submit(lease.execute, "SILENT")
+        while not first.done() and time.monotonic() - began < 5:
+            threads.submit(lease.execute, "MORE")
+            time.sleep(0.04)
+        assert isinstance(first.exception(5), mnemic.TransactionOutcomeUnknownError)
+        assert time.monotonic() - began < 2
+
+
+@both
+def test_a_lease_given_back_under_its_commit_leaves_the_outcome_unknown(kind: str) -> None:
+    with (
+        ThreadPoolExecutor() as threads,
+        _servers({"COMMIT": []}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port)) as pool,
+    ):
+        lease = pool.acquire()
+        transaction = lease.transaction()
+        transaction.begin()
+        tx_id = transaction.tx_id
+        committing = threads.submit(transaction.commit)
+        assert eventually(lambda: "COMMIT" in _words(group, "a"))
+        lease.release()
+        failure = committing.exception(5)
+        assert isinstance(failure, mnemic.TransactionOutcomeUnknownError), failure
+        assert failure.tx_id == tx_id
 
 
 # A socket that is left open

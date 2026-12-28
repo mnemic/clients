@@ -117,6 +117,8 @@ class ScriptedServer:
         self.errors: list[BaseException] = []
         self.accepted = 0
         """The connections it ever had."""
+        self.rollbacks = 0
+        """The transactions it was told to roll back."""
         self.answers = threading.Event()
         """Cleared, it answers nothing until it is set again, and then what waited."""
         self.answers.set()
@@ -246,12 +248,16 @@ class ScriptedServer:
             return
         version = b"1.1.0"
         session.write(server_frame(0x80, struct.pack("<IiHH", request_id, 1, 1, len(version)) + version + report))
+        if self._script.get("hangsUp") and not session.watches:
+            session.close()
 
     def _statement(self, session: Session, request_id: int, body: bytes) -> None:
         received = _received(body)
         word = received.word
         if word == "ROLLBACK":
             session.in_transaction = False
+            with self._lock:
+                self.rollbacks += 1
             self._send(session, "done, no transaction", request_id)
             return
         with self._lock:
@@ -274,7 +280,9 @@ class ScriptedServer:
 
     def _answers(self, word: str) -> list[Any]:
         """The answer to a statement, the next one of a list of lists."""
-        answer: list[Any] = self._script.get("answers", {}).get(word) or self._kit["answers"].get(word) or []
+        scripted = self._script.get("answers", {}).get(word)
+        # An empty list is a statement nobody answers.
+        answer: list[Any] = self._kit["answers"].get(word, []) if scripted is None else scripted
         if answer and isinstance(answer[0], list):
             return answer[min(self._group.arrived(self.name, word), len(answer) - 1)]  # type: ignore[no-any-return]
         return answer

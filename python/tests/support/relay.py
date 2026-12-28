@@ -23,6 +23,8 @@ class Relay:
         """Whether a new connection is accepted and carried nowhere, as by a server too busy to read."""
         self.bytes_per_second = 0
         """How much it carries to the server, 0 for no bound."""
+        self.stalls = False
+        """Whether it carries nothing more to the server, and takes nothing more from the client."""
         self.accepted = 0
         self._held: list[socket.socket] = []
         self._sockets: list[socket.socket] = []
@@ -58,6 +60,8 @@ class Relay:
     def _carry(self, source: socket.socket, sink: socket.socket, up: bool) -> None:
         with contextlib.suppress(OSError):
             while data := source.recv(_CHUNK):
+                while up and self.stalls:
+                    time.sleep(0.01)
                 sink.sendall(data)
                 if up and self.bytes_per_second:
                     time.sleep(len(data) / self.bytes_per_second)
@@ -71,6 +75,7 @@ class Relay:
     def __exit__(
         self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
     ) -> None:
+        self.stalls = False
         with contextlib.suppress(OSError):
             self._listener.shutdown(socket.SHUT_RDWR)
         self._listener.close()

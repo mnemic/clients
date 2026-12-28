@@ -26,16 +26,18 @@ The threads and handles hold the servers and never the pool. A finalizer on the 
 
 ### Silence is counted, not measured
 
-A server that says nothing for the bound is gone. The time is counted in ten steps, none for more than its length, so a pause of the process, a debugger, a long collection or a laptop that slept is not taken for a silence of the server. While the application leaves its rows unread, nothing is counted, since nobody reads what the server says. A Ping behind other bytes says nothing: it is sent only once the server has confirmed what was written before it, and until then the bytes that leave are the sign of life. The system tells how many are unconfirmed on Linux (`TIOCOUTQ`) and on macOS (`SO_NWRITE`). Elsewhere the client sees only its own buffers.
+A server that says nothing for the bound is gone. The time is counted in ten steps, none for more than its length, so a pause of the process, a debugger, a long collection or a laptop that slept is not taken for a silence of the server. While the application leaves its rows unread, nothing is counted, since nobody reads what the server says. A Ping behind other bytes says nothing: it is sent only once the server has confirmed what was written before it, and until then the bytes that leave are the sign of life. The system tells how many are unconfirmed on Linux (`TIOCOUTQ`) and on macOS (`SO_NWRITE`). Elsewhere the client sees only its own buffers. The socket of a server found silent is dropped at once, since a close waits for bytes nobody takes.
 
 ### What is sent again, and what never is
 
 One table, `mnemic._groups.repeats`, says for each kind of work and each way an attempt ends what follows, and both pools ask it at one place. A `COMMIT` nobody answered is settled with `SHOW TRANSACTION OUTCOME`. Its `AGE` is the longer of what the monotonic clock and the wall clock say, since the first may stand still while the machine sleeps and the second may be set back.
 
 - A cancelled task and a `KeyboardInterrupt` during a `COMMIT` or its settling raise `TransactionOutcomeUnknownError`, caused by the interruption, since the interruption alone would say that nothing happened.
-- In a group, a function's own exception never runs it again when no statement of it failed and its connection lives, whatever the exception's class. An error of a second pool or database looks the same as one of this transaction. On a single server the function's own error still decides, as the conventions' [retrying transactions](../../spec/Clients/conventions.md#retrying-transactions) have it.
+- What runs a transaction function again is the conventions' [retrying transactions](../../spec/Clients/conventions.md#retrying-transactions), in a group as on a single server. An error of a second pool or database that the function lets out decides by its class too. The attempt was rolled back before, so running it again writes nothing twice, and nothing runs again after a `COMMIT` of the function's own.
+- Whether a statement runs inside a transaction is told by what the session held when it was sent, not by the object it was sent on. A write on a transaction's handle after the function's own `COMMIT` stands alone, so it names a transaction of its own, and its position counts.
 - A `COMMIT` the application wrote as text is told by its first word, in either case. One without an answer runs nothing again, and leaves the position of what it wrote unknown.
 - A write whose rows are collected unread counts as one of unknown position. The finalizer may run anywhere, so it appends to a deque, which the next read empties.
+- A pause between two attempts ends when the pool closes. The next attempt then finds the pool closed.
 
 ### A cancelled opening closes its socket
 

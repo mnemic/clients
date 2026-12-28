@@ -258,7 +258,8 @@ class PendingAnswer:
         self.sent_at = 0.0
         """When the statement was handed over to be sent, in milliseconds of the transport's clock."""
         self.own = False
-        """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them."""
+        """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them:
+        one the client sent for it, or one that found the session inside a transaction."""
         self.only_reads = False
         """Whether it was sent as a declared read."""
         self.settled_later = False
@@ -481,6 +482,7 @@ class Session:
     ) -> PendingAnswer:
         """An ExecuteMql. `own` marks a transaction's own statement, its `BEGIN TRANSACTION`, `COMMIT` and `ROLLBACK`
         among them, which names no transaction to commit in, and `commits` is the transaction a `COMMIT` commits."""
+        held, awaits = bool(self.protocol.session_state & HOLDS), bool(self.protocol.pending_requests)
         if self._report_unknown:
             options = self._asking(options, own)
             commits = commits or options.tx_id
@@ -489,9 +491,15 @@ class Session:
         answer = self._track(self.protocol.execute(mql, parameters, options))
         answer.mql = mql
         answer.commits = commits
-        answer.own = own
+        answer.own = own or (held and not awaits)
         answer.only_reads = options is not None and options.read is not None
         return answer
+
+    @property
+    def within(self) -> bool:
+        """Whether a statement sent on a transaction now is the transaction's own, as far as the answers read tell: one
+        behind a `COMMIT` the application wrote itself is not."""
+        return bool(self.protocol.session_state & HOLDS or self.protocol.pending_requests)
 
     def _asking(self, options: RequestOptions | None, own: bool) -> RequestOptions:
         """The request's options, asking for the outcome of its commit, and naming a fresh transaction for a statement

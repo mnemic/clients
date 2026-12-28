@@ -8,7 +8,7 @@ import { Opcode } from '../../src/protocol/constants.ts';
 import { FakeEngine, type Answer } from './fake-engine.ts';
 import { requestIdOf } from './fake-server.ts';
 import { groupId } from './group-traces.ts';
-import { connectOk, errorBody, reportBody } from './server-frames.ts';
+import { connectOk, errorBody, frame as frameOf, reportBody, sessionEnded, sessionTerminated } from './server-frames.ts';
 
 /** The features a `Connect` asks for. */
 function featuresOf(payload: Uint8Array): number {
@@ -25,8 +25,11 @@ export class Machine {
   readonly id: string;
   readonly engines: FakeEngine[] = [];
   readonly #network: GroupNetwork;
-  /** `gone` refuses the connection, `silent` answers nothing, `refusing` refuses the user, and `without kit` has no database `kit`. */
-  mood: 'well' | 'gone' | 'silent' | 'refusing' | 'without kit' = 'well';
+  /**
+   * `gone` refuses the connection, `silent` answers nothing, `refusing` refuses the user, `without kit` has no database `kit`, `full` has
+   * its places taken, `crowded` all but the one for a watch, `brief` ends each session of `kit` as it begins, and `terminating` and `ending` end the session in place of an answer.
+   */
+  mood: 'well' | 'gone' | 'silent' | 'refusing' | 'without kit' | 'full' | 'crowded' | 'brief' | 'terminating' | 'ending' = 'well';
   group = 1;
   /** Whether it belongs to no group, and tells of none. */
   alone = false;
@@ -104,12 +107,28 @@ export class Machine {
         );
       } else if (this.mood === 'without kit' && new TextDecoder().decode(frame.payload).includes('kit')) {
         server.send(Opcode.Error, errorBody(requestIdOf(frame.payload), 0, 'There is no database kit.', 'User', 'DATABASE_NOT_FOUND'));
+      } else if (this.mood === 'full' || (this.mood === 'crowded' && new TextDecoder().decode(frame.payload).includes('kit'))) {
+        server.send(
+          Opcode.Error,
+          errorBody(requestIdOf(frame.payload), 0, `Every place of ${this.id} is taken.`, 'ResourcePressure', 'TOO_MANY_SESSIONS'),
+        );
+      } else if (this.mood === 'terminating' || this.mood === 'ending') {
+        const terminates = this.mood === 'terminating';
+        server.send(terminates ? Opcode.SessionTerminated : Opcode.SessionEnded, terminates ? sessionTerminated() : sessionEnded());
+        server.end();
       } else {
         const body = connectOk(requestIdOf(frame.payload), 1);
         // A session that need not be served here is carried on to the server that takes writes, which writes the report.
         const carried = ((this.features.at(-1) ?? 0) & Feature.ServedHere) === 0;
         const report = (carried ? this.#network.machines.get(this.#network.writer) : undefined) ?? this;
-        server.send(Opcode.Ok, this.alone ? body : new ByteWriter().bytes(body).bytes(report.report()).finish());
+        const whole = this.alone ? body : new ByteWriter().bytes(body).bytes(report.report()).finish();
+        if (this.mood === 'brief' && new TextDecoder().decode(frame.payload).includes('kit')) {
+          // In one piece, so the session is over before the client can send anything on it.
+          server.sendBytes(new ByteWriter().bytes(frameOf(Opcode.Ok, whole)).bytes(frameOf(Opcode.SessionEnded, sessionEnded())).finish());
+          server.end();
+        } else {
+          server.send(Opcode.Ok, whole);
+        }
       }
     };
     return engine.server;
@@ -182,9 +201,13 @@ export class GroupNetwork {
     return [...this.machines.values()].flatMap((machine) => machine.open);
   }
 
+  /** Which server an address leads to where the list does not say it, as behind a balancer. */
+  leads: ((host: string) => string) | null = null;
+
   readonly transport: TransportFactory = async ({ host, port }: TransportTarget): Promise<Transport> => {
     this.opened.push(`${host}:${port}`);
-    const [id = ''] = [...this.hosts].find(([, at]) => at === host) ?? [host.replace(/\.test$/u, '')];
+    const [id = ''] =
+      this.leads === null ? ([...this.hosts].find(([, at]) => at === host) ?? [host.replace(/\.test$/u, '')]) : [this.leads(host)];
     const machine = this.machines.get(id);
     const opening = (this.#opening.get(id) ?? 0) + 1;
     this.#opening.set(id, opening);

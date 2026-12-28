@@ -20,6 +20,6 @@ for await (const product of shop.query('FROM [Shop].[Products] WHERE [Price] < @
 }
 ```
 
-The [TypeScript guide](https://github.com/mnemic/docs/blob/main/Clients/TypeScript/README.md) in the Mnemic manual covers connecting, queries, reading rows into types of the application's own with `rowDecoder` ([your own types](https://github.com/mnemic/docs/blob/main/Clients/TypeScript/types.md)), values, transactions and batches, temporal collections, the pool, cancellation, subscriptions and telemetry, and [`@mnemic/codegen`](https://www.npmjs.com/package/@mnemic/codegen), an optional tool that writes the same types from a database's catalog.
+The [TypeScript guide](https://github.com/mnemic/docs/blob/main/Clients/TypeScript/README.md) in the Mnemic manual covers connecting, queries, reading rows into types of the application's own with `rowDecoder` ([your own types](https://github.com/mnemic/docs/blob/main/Clients/TypeScript/types.md)), values, transactions and batches, temporal collections, the pool, several servers that hold the same data ([several servers](https://github.com/mnemic/docs/blob/main/Clients/TypeScript/several-servers.md)), cancellation, subscriptions and telemetry, and [`@mnemic/codegen`](https://www.npmjs.com/package/@mnemic/codegen), an optional tool that writes the same types from a database's catalog.
 
 The source is in [mnemic/clients](https://github.com/mnemic/clients), under the Apache License 2.0.

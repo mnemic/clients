@@ -747,7 +747,7 @@ describe('a client of several servers', () => {
     const network = new GroupNetwork('a', 'b');
     const client = createClient('tcp://sa:secret@a.test,b.test/kit', {
       heartbeatInterval: 0,
-      selectTimeoutMs: 30,
+      selectTimeoutMs: 500,
       telemetry: { api },
       transport: network.transport,
     });

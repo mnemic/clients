@@ -25,7 +25,12 @@ export interface Tells {
   readonly servers?: readonly string[];
 }
 
-type Entry = string | { readonly push: Tells } | { readonly change: Readonly<Record<string, Tells>> } | { readonly waitMs: number };
+type Entry =
+  | string
+  | { readonly push: Tells }
+  | { readonly change: Readonly<Record<string, Tells>> }
+  | { readonly waitMs: number }
+  | { readonly frame: string; readonly times: number };
 type Answers = Readonly<Record<string, readonly Entry[] | readonly (readonly Entry[])[]>>;
 
 interface Script {
@@ -33,7 +38,8 @@ interface Script {
   readonly answers?: Answers;
   readonly dead?: boolean;
   readonly silent?: boolean;
-  readonly refuses?: { readonly watch?: string; readonly session?: string };
+  /** What answers a Connect without a database and one with, a list for one after another, `null` for a Connect-Ok. */
+  readonly refuses?: { readonly watch?: string; readonly session?: string | readonly (string | null)[] };
   readonly leastAgeMs?: number;
 }
 
@@ -64,6 +70,8 @@ class Session {
   readonly socket: net.Socket;
   readonly frames = new FrameDecoder();
   follows = false;
+  /** Whether it asked to be told of statements that a server ends as it stops. */
+  drains = false;
   deaf = false;
   inTransaction = false;
   /** The frames read and not yet answered, one after another. */
@@ -97,6 +105,7 @@ export class ScriptedServer {
   readonly #listener: net.Server;
   #tells: Tells | null;
   #number = 1n;
+  #sessionConnects = 0;
 
   constructor(name: string, script: Script, kit: GroupKit, group: ScriptedGroup) {
     this.name = name;
@@ -145,6 +154,14 @@ export class ScriptedServer {
       if (session.follows) {
         session.write(Opcode.ServerGroup, body);
       }
+    }
+  }
+
+  /** Knows from now on that another server takes the writes since `epoch`, which it tells whoever asks. */
+  learn(writable: string, epoch: number): void {
+    if (this.#tells !== null && this.#tells.epoch < epoch) {
+      this.#tells = { ...this.#tells, epoch, writable, flags: this.#tells.flags.filter((flag) => flag !== 'writes') };
+      this.#number++;
     }
   }
 
@@ -218,6 +235,8 @@ export class ScriptedServer {
           this.change(entry.push);
         } else if ('change' in entry) {
           this.#group.change(entry.change);
+        } else if ('frame' in entry) {
+          this.#send(session, entry.frame, requestId, entry.times);
         } else {
           await new Promise((resolve) => setTimeout(resolve, entry.waitMs));
         }
@@ -226,7 +245,7 @@ export class ScriptedServer {
         return;
       } else if (entry === '(deaf)') {
         session.deaf = true;
-      } else {
+      } else if (session.drains || !entry.includes('STATEMENT_DRAINED')) {
         this.#send(session, entry === 'done' ? `done, ${session.inTransaction ? 'in the' : 'no'} transaction` : entry, requestId);
       }
     }
@@ -259,22 +278,29 @@ export class ScriptedServer {
     reader.text16('password');
     const features = reader.remaining > 0 ? reader.u32('features') : 0;
     this.connects.push({ features, database });
-    const refusal = this.#script.refuses?.[database === '' ? 'watch' : 'session'];
-    if (refusal !== undefined) {
+    const { watch, session: sessions } = this.#script.refuses ?? {};
+    const each = Array.isArray(sessions) ? (sessions as readonly (string | null)[]) : [sessions as string | undefined];
+    const refusal = database === '' ? watch : each[Math.min(this.#sessionConnects++, each.length - 1)];
+    if (refusal !== undefined && refusal !== null) {
       this.#send(session, refusal, requestId);
       return;
     }
+    session.drains = (features & Feature.StatementDrained) !== 0;
     session.follows = (features & Feature.ServerGroup) !== 0 && this.#tells !== null;
     const report = session.follows && this.#tells !== null ? this.#body(this.#tells) : new Uint8Array();
     session.write(Opcode.Ok, Uint8Array.of(...connectOk(requestId, 1, '1.1.0'), ...report));
   }
 
-  #send(session: Session, name: string, requestId: number): void {
+  #send(session: Session, name: string, requestId: number, times = 1): void {
     const bytes = fromHex(this.#kit.frames[name] ?? `the kit has no frame ${name}`);
     if ((bytes[4] ?? 0) >= 0x80) {
       new DataView(bytes.buffer, bytes.byteOffset).setUint32(5, requestId, true);
     }
-    session.writeBytes(bytes);
+    const all = new Uint8Array(bytes.length * times);
+    for (let at = 0; at < all.length; at += bytes.length) {
+      all.set(bytes, at);
+    }
+    session.writeBytes(all);
   }
 }
 
@@ -283,8 +309,14 @@ export class ScriptedGroup {
   readonly servers = new Map<string, ScriptedServer>();
   readonly #across: ReadonlySet<string>;
   readonly #arrivals = new Map<string, number>();
+  readonly #replacedKnow: boolean;
 
-  constructor(scenario: Scenario, kit: GroupKit) {
+  /**
+   * With `replacedKnow`, the others know of one that takes writes in a higher epoch once they are asked again. Some scenarios tell it of
+   * the new server alone, which a client without watches hears nothing of while the old one still says that it takes writes.
+   */
+  constructor(scenario: Scenario, kit: GroupKit, replacedKnow = false) {
+    this.#replacedKnow = replacedKnow;
     this.#across = new Set(scenario.countsAnswersAcross ?? []);
     for (const [name, script] of Object.entries(scenario.servers)) {
       this.servers.set(name, new ScriptedServer(name, script, kit, this));
@@ -315,6 +347,13 @@ export class ScriptedGroup {
   change(changes: Readonly<Record<string, Tells>>): void {
     for (const [name, tells] of Object.entries(changes)) {
       this.server(name).change(tells);
+      if (this.#replacedKnow && tells.flags.includes('writes')) {
+        for (const other of this.servers.values()) {
+          if (changes[other.name] === undefined) {
+            other.learn(name, tells.epoch);
+          }
+        }
+      }
     }
   }
 

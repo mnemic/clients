@@ -152,6 +152,9 @@ export function checkDuration(value: number, what: string, allowZero: boolean): 
 
 type Timer = ReturnType<typeof setTimeout>;
 
+/** In how many steps the silence of a server is counted. */
+const SILENCE_STEPS = 10;
+
 /** Lets a timer not keep the process alive, where the runtime can. */
 export function unref<T>(timer: T): T {
   (timer as { unref?: () => void }).unref?.();
@@ -437,6 +440,8 @@ export class Connection implements AsyncDisposable {
   #heartbeat: Timer | null = null;
   #pingCounter = 0n;
   #lastReceived = performance.now();
+  /** How many bytes the transport was given to send. */
+  #given = 0;
   #resume: (() => void) | null = null;
   #failure: Error | null = null;
   #closing: Promise<void> | null = null;
@@ -447,8 +452,8 @@ export class Connection implements AsyncDisposable {
   onServerReport: ((report: ServerReport) => void) | null = null;
   /** @internal Who hears of what the connection reads. */
   listener: ConnectionListener | null = null;
-  /** @internal Whether every request asks for its commit's outcome, which a pool sets for each lease. */
-  asksOutcomes: boolean;
+  /** @internal Whether its pool follows a server group, whose every request asks for its commit's outcome; the pool sets it for each lease. */
+  followsGroup = false;
   /** @internal What a query is sent with where its lease, or the connection, is for declared reads; `null` where it is none. */
   declares: (() => DeclaredRead | null) | null = null;
   /** Whether the session held a transaction or a migration after the last answer read. */
@@ -456,14 +461,14 @@ export class Connection implements AsyncDisposable {
   /** How often a connection that awaits an answer asks whether its server lives, and how long it waits for that; `null` for never. */
   #liveness: { readonly everyMs: number; readonly withinMs: number } | null = null;
   #livenessTimer: Timer | null = null;
-  #overdue: Timer | null = null;
+  /** Ends the wait for an answer to the `Ping` that asks whether its server lives, while one is on its way. */
+  #stopWaiting: (() => void) | null = null;
 
   /** @internal Use `connect`. */
   constructor(transport: Transport, settings: ConnectionSettings, telemetry: Telemetry | null = null) {
     this.#transport = transport;
     this.#settings = settings;
     this.#telemetry = telemetry;
-    this.asksOutcomes = settings.reportUnknownCommitOutcomes;
     this.#readLoop = this.#read();
   }
 
@@ -784,32 +789,48 @@ export class Connection implements AsyncDisposable {
 
   /** @internal Sends a `Ping` at once if the connection awaits an answer, and closes it when nothing comes in time. */
   probe(): void {
-    if (this.#liveness === null || this.closed || this.#core.phase !== 'ready' || this.#requests.size === 0 || this.#overdue !== null) {
+    if (this.#liveness === null || this.closed || this.#core.phase !== 'ready' || this.#requests.size === 0 || this.#stopWaiting !== null) {
       return;
     }
     const { withinMs } = this.#liveness;
-    const started = performance.now();
     const answered = (): void => {
-      if (this.#overdue !== null) {
-        clearTimeout(this.#overdue);
-        this.#overdue = null;
-      }
+      this.#stopWaiting?.();
+      this.#stopWaiting = null;
     };
-    const wait = (milliseconds: number): void => {
-      this.#overdue = unref(setTimeout(overdue, Math.ceil(milliseconds)));
-    };
-    const overdue = (): void => {
-      this.#overdue = null;
-      // While its reader has not caught up nothing is read, a Pong neither; and whoever still sends rows lives.
-      const left = this.#resume !== null ? withinMs : withinMs - (performance.now() - Math.max(started, this.#lastReceived));
-      if (left > 0) {
-        wait(left);
+    this.#sendPing({ started: performance.now(), resolve: answered, reject: answered });
+    this.#stopWaiting = this.onSilence(withinMs, () => {
+      this.#abandon(new MnemicConnectionError(`The server answered no Ping within ${withinMs} ms.`, 'timeout'));
+    });
+  }
+
+  /**
+   * @internal Calls `silent` once nothing has arrived for `withinMs` after a `Ping` just sent, unless the function it returns is called
+   * first. Whatever arrives counts, since a `Pong` waits behind the rows on their way, and so does what leaves in front of the `Ping`,
+   * since that waits behind the statement being sent; what leaves behind it says nothing of the server. Time in which a slow reader
+   * keeps the connection from reading does not count. It counts in steps, each one step however long it took: a process that stood
+   * still finds its timers due before it has read what arrived meanwhile.
+   */
+  onSilence(withinMs: number, silent: () => void): () => void {
+    let quiet = 0;
+    let heard = this.#lastReceived;
+    const pinged = this.#given;
+    let left = this.#transport.sent ?? pinged;
+    const step = (): void => {
+      const sent = this.#transport.sent ?? pinged;
+      const moves = left < pinged && sent > left;
+      quiet = this.#resume === null && this.#lastReceived === heard && !moves ? quiet + 1 : 0;
+      heard = this.#lastReceived;
+      left = sent;
+      if (quiet < SILENCE_STEPS) {
+        timer = unref(setTimeout(step, withinMs / SILENCE_STEPS));
       } else {
-        this.#abandon(new MnemicConnectionError(`The server answered no Ping within ${withinMs} ms.`, 'timeout'));
+        silent();
       }
     };
-    wait(withinMs);
-    this.#sendPing({ started, resolve: answered, reject: answered });
+    let timer = unref(setTimeout(step, withinMs / SILENCE_STEPS));
+    return () => {
+      clearTimeout(timer);
+    };
   }
 
   #armLiveness(): void {
@@ -888,7 +909,7 @@ export class Connection implements AsyncDisposable {
     // The span starts before anything is checked, so a statement on a connection that stopped, one whose signal aborted before it
     // was sent and one the client refuses are each an operation that failed.
     const operation = this.#telemetry === null || !traced ? null : this.#telemetry.start(mql, { host, port, database });
-    const asks = this.asksOutcomes;
+    const asks = this.followsGroup || this.#settings.reportUnknownCommitOutcomes;
     const read = delivery?.read;
     let txId = options?.txId;
     let id: number;
@@ -996,6 +1017,10 @@ export class Connection implements AsyncDisposable {
     for (const id of cancelled) {
       const pending = this.#requests.get(id);
       if (pending !== undefined) {
+        // Its caller may wait for the answer no longer, and a read that follows is not to miss what it wrote.
+        if (this.#mayHaveWritten(pending) && pending.delivery?.settles !== true) {
+          this.listener?.positionLost();
+        }
         const grace = this.#settings.cancellationGrace;
         pending.grace = unref(
           setTimeout(() => {
@@ -1089,6 +1114,9 @@ export class Connection implements AsyncDisposable {
   #flush(): void {
     const chunks = this.#core.takeOutgoing();
     if (chunks.length > 0) {
+      for (const { byteLength } of chunks) {
+        this.#given += byteLength;
+      }
       this.#transport.write(chunks);
       this.#armHeartbeat();
     }
@@ -1112,12 +1140,14 @@ export class Connection implements AsyncDisposable {
   }
 
   #stopHeartbeat(): void {
-    for (const timer of [this.#heartbeat, this.#livenessTimer, this.#overdue]) {
+    for (const timer of [this.#heartbeat, this.#livenessTimer]) {
       if (timer !== null) {
         clearTimeout(timer);
       }
     }
-    this.#heartbeat = this.#livenessTimer = this.#overdue = null;
+    this.#heartbeat = this.#livenessTimer = null;
+    this.#stopWaiting?.();
+    this.#stopWaiting = null;
   }
 
   #failPings(error: Error): void {
@@ -1290,8 +1320,9 @@ export class Connection implements AsyncDisposable {
           // AbortError, which no server answered, and the caller is told the signal's reason where it has one.
           const withdrawn = pending?.cancelled === true && event.outcome === 'not-sent';
           // Written and never answered, a commit the connection reports on is of unknown outcome, cancelled or not. The notice that
-          // ends a session fails only requests that never ran, and rows already on their way to the caller end in the failure itself.
-          const streamed = pending?.sink instanceof ResultStream && pending.sink.started;
+          // ends a session fails only requests that never ran, and rows already on their way to the caller end in the failure itself,
+          // except where the pool follows a group, which names each lost statement's transaction so that it can be asked about.
+          const streamed = pending?.sink instanceof ResultStream && pending.sink.started && !this.followsGroup;
           const commits = pending?.commits ?? null;
           if (
             event.outcome === 'unknown' &&

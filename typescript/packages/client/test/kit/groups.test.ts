@@ -26,6 +26,8 @@ interface Step {
   readonly read?: Pick<RequestOptions, 'reads' | 'stalenessMs' | 'after'>;
   readonly during?: { readonly afterMs: number; readonly change: Changes };
   readonly cancelAfterMs?: number;
+  /** How long the application waits after its first row before it takes another. */
+  readonly pauseMs?: number;
   readonly withinMs?: number;
   readonly then?: Readonly<Record<string, unknown>>;
 }
@@ -39,6 +41,9 @@ interface PlayedScenario extends Scenario {
 }
 
 const KIT = readKit('groups.json') as GroupKit & { readonly scenarios: readonly PlayedScenario[] };
+
+/** What a step may say, so that one the player does not know fails rather than passes unplayed. */
+const MEMBERS = new Set(['execute', 'query', 'transaction', 'change', 'read', 'during', 'cancelAfterMs', 'pauseMs', 'withinMs', 'then']);
 
 const pass = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -61,7 +66,8 @@ function outcomeOf(error: unknown, signal: AbortSignal): string {
   return error instanceof MnemicConnectionError ? 'connection' : error instanceof TypeError ? 'refused' : 'another error';
 }
 
-async function play(client: Client, group: ScriptedGroup, step: Step): Promise<void> {
+async function play(client: Client, group: ScriptedGroup, step: Step, watches: boolean): Promise<void> {
+  expect(Object.keys(step).filter((member) => !MEMBERS.has(member))).toEqual([]);
   const began = performance.now();
   if (step.change !== undefined) {
     group.change(step.change);
@@ -89,8 +95,13 @@ async function play(client: Client, group: ScriptedGroup, step: Step): Promise<v
       await client.execute(step.execute, undefined, { signal });
     } else if (step.query !== undefined) {
       for await (const row of client.query(step.query, undefined, { ...step.read, signal })) {
-        expect(row).toBeTypeOf('object');
+        if (typeof row !== 'object') {
+          throw new TypeError('A row is an object.');
+        }
         rows++;
+        if (rows === 1 && step.pauseMs !== undefined) {
+          await pass(step.pauseMs);
+        }
       }
     } else if (step.transaction !== undefined) {
       const statements = step.transaction;
@@ -117,10 +128,12 @@ async function play(client: Client, group: ScriptedGroup, step: Step): Promise<v
   if (writable !== undefined) {
     const believed = (): string | undefined =>
       [...group.servers.values()].find(({ port }) => port === client.servers.find((server) => server.takesWrites)?.port)?.name;
-    while (believed() !== writable && performance.now() - began < 1_000) {
+    // Without watches it hears only that the old one takes none any more, and finds the new one when the next call asks.
+    const right = (): boolean => believed() === writable || (!watches && believed() === undefined);
+    while (!right() && performance.now() - began < 1_000) {
       await pass(2);
     }
-    expect(believed()).toBe(writable);
+    expect(right(), `the client takes ${believed() ?? 'none'} for the server that takes writes`).toBe(true);
   }
 }
 
@@ -129,19 +142,28 @@ function received<T>(group: ScriptedGroup, key: string, of: (statement: Scripted
   return key.split(' or ').flatMap((name) => group.server(name).received.map(of));
 }
 
+/** What a client that checks one server at a time leaves out (conformance.md#groupsjson). */
+const NEEDS_WATCHES = 'a dead and a silent address delay nothing';
+
+const PLAYS = [true, false].flatMap((watches) =>
+  KIT.scenarios
+    .filter(({ name }) => watches || name !== NEEDS_WATCHES)
+    .map((scenario) => [watches ? scenario.name : `${scenario.name}, without background work`, watches, scenario] as const),
+);
+
 describe('the kit of groups.json', () => {
-  it.each(KIT.scenarios.map((scenario) => [scenario.name, scenario] as const))('%s', async (_, scenario) => {
-    const group = new ScriptedGroup(scenario, KIT);
+  it.each(PLAYS)('%s', async (_, watches, scenario) => {
+    const group = new ScriptedGroup(scenario, KIT, !watches);
     await group.listen();
     try {
       const client = createClientWith(
         group.addressed(scenario.url),
         { ownWrites: scenario.ownWrites ?? true },
-        { transport: openNodeTransport, loadTelemetry: null, timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) } },
+        { transport: openNodeTransport, loadTelemetry: null, timers: { ...GROUP_TIMERS, ...(KIT.times as Partial<GroupTimers>) }, watches },
       );
       try {
         for (const step of scenario.run) {
-          await play(client, group, step);
+          await play(client, group, step, watches);
         }
         expect(client.stats.leased).toBe(0);
       } finally {

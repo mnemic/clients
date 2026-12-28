@@ -6,10 +6,13 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { MnemicConnectionError } from '../errors.ts';
 import { fingerprintBytes, subjectPublicKeyInfoOf, trustedFingerprints } from './fingerprint.ts';
-import type { TlsOptions, Transport, TransportTarget } from './transport.ts';
+import { piecesOf, type TlsOptions, type Transport, type TransportTarget } from './transport.ts';
 
 /** Bytes read and not yet taken above which the socket stops reading, so a slow consumer slows the server. */
 const READ_HIGH_WATER = 1 << 20;
+
+/** The most bytes the socket is given before those given before have left. */
+const MOST_AT_ONCE = 1 << 16;
 
 /** How long a closing client waits for the server to release the connection before it destroys the socket. */
 const CLOSE_GRACE_MS = 2_000;
@@ -21,6 +24,10 @@ class NodeTransport implements Transport {
   #ended = false;
   #error: Error | null = null;
   #wake: (() => void) | null = null;
+  /** What `write` was given and the socket was not yet, while it still has bytes to send. */
+  #waiting: Uint8Array[] = [];
+  #sending = false;
+  #sent = 0;
   readonly #closed: Promise<void>;
 
   constructor(socket: net.Socket) {
@@ -84,11 +91,42 @@ class NodeTransport implements Transport {
     if (this.#socket.destroyed || this.#socket.writableEnded) {
       return;
     }
+    this.#waiting.push(...piecesOf(chunks));
+    if (!this.#sending) {
+      this.#send();
+    }
+  }
+
+  get sent(): number {
+    return this.#sent;
+  }
+
+  /** Gives the socket what waits, one piece or as many small ones as make one, and goes on once they have left. */
+  #send(): void {
+    let bytes = 0;
+    let count = 0;
+    for (const { byteLength } of this.#waiting) {
+      if (count > 0 && bytes + byteLength > MOST_AT_ONCE) {
+        break;
+      }
+      bytes += byteLength;
+      count++;
+    }
+    this.#sending = count > 0;
+    this.#give(this.#waiting.splice(0, count), () => {
+      this.#sent += bytes;
+      if (!this.#socket.destroyed) {
+        this.#send();
+      }
+    });
+  }
+
+  #give(chunks: readonly Uint8Array[], left?: () => void): void {
     if (chunks.length > 1) {
       this.#socket.cork();
     }
-    for (const chunk of chunks) {
-      this.#socket.write(chunk);
+    for (const [at, chunk] of chunks.entries()) {
+      this.#socket.write(chunk, at === chunks.length - 1 ? left : undefined);
     }
     if (chunks.length > 1) {
       this.#socket.uncork();
@@ -98,6 +136,7 @@ class NodeTransport implements Transport {
   async close(): Promise<void> {
     const socket = this.#socket;
     if (!socket.destroyed) {
+      this.#give(this.#waiting.splice(0));
       socket.end();
       // The server reads and discards until the client's side ends, then releases the socket; give it a moment.
       const timer = setTimeout(() => socket.destroy(), CLOSE_GRACE_MS);

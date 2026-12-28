@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // The servers a pool works with (server-groups.md#pools-and-watches): it carries out what the rules decide, in their order, with a
 // watch for each server and one timer, and finds each call a server. The connections calls run on belong to the pool.
-import { MnemicConnectionError, MnemicError, type ErrorClass } from '../errors.ts';
-import type { CallAsk, CallFailure, GroupCall, GroupServer, KnownAddress, Refusal } from '../groups/group-server.ts';
+import { MnemicConnectionError, MnemicError, MnemicProtocolError, MnemicSessionEndedError, type ErrorClass } from '../errors.ts';
+import type { CallAsk, CallFailure, GroupCall, GroupServer, KnownAddress, OpeningFailure } from '../groups/group-server.ts';
 import { GroupRules, type Decision, type GroupOptions, type Route, type ServerView as RulesView } from '../groups/rules.ts';
 import { GROUP_TIMERS, type GroupTimers } from '../groups/timers.ts';
 import { addressText } from '../protocol/address.ts';
@@ -11,6 +11,7 @@ import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, TransportFactory } from '../transport/transport.ts';
 import { abortReason } from './abort.ts';
 import { openConnection, unref, type Connection, type ConnectionSettings } from './connection.ts';
+import { MnemicPoolExhaustedError, TIME_IS_OVER } from './server-pool.ts';
 
 /** Where a call opens its connection; `through` when that server carries it on to the one that takes writes. */
 export interface Given {
@@ -29,6 +30,10 @@ export interface ServersHost {
   forget(server: GroupServer): void;
   /** A connection to the server turned out to be of no use any more. */
   retire(server: GroupServer, connection: Connection): void;
+  /** Takes in the connection of a check, for the call that waits: without watches a check opens one that calls run on. */
+  keep(server: GroupServer, connection: Connection): void;
+  /** Whether there is a connection on which a report of the server would be heard. */
+  hears(server: GroupServer): boolean;
   /** What the application can see of the servers changed. */
   changed(): void;
 }
@@ -110,20 +115,35 @@ function condition({ state, reason, takesWrites, lastFailure }: ServerView): str
 /** The error codes of Node, Bun and Deno for a certificate they do not trust. */
 const UNTRUSTED = /CERT|SELF_SIGNED|UNABLE_TO_|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE/u;
 
-/** Why the server refused the client, `null` when the connection failed for another reason. */
-export function refusalOf(error: unknown): Exclude<Refusal, 'group'> | null {
+/** What an opening failed of: nobody it can use answered, or a server that refused the user, or the `Connect` for now or for good. */
+function openingEnd(error: unknown): OpeningFailure['code'] {
   if (error instanceof MnemicError) {
-    return error.code === 'AUTHENTICATION_FAILED' || error.code === 'INSUFFICIENT_PRIVILEGE' ? 'credentials' : null;
+    if (error.code === 'AUTHENTICATION_FAILED') {
+      return 'credentials';
+    }
+    // The end of the session in place of an answer is no refusal.
+    if (error instanceof MnemicSessionEndedError || error.code === 'SESSION_TERMINATED') {
+      return 'opening';
+    }
+    return error.errorClass === 'Transient' || error.errorClass === 'ResourcePressure' ? 'connectBusy' : 'connectRefused';
   }
   if (!(error instanceof MnemicConnectionError)) {
-    return null;
+    return 'opening';
   }
   if (error.reason === 'certificate-expired' || error.reason === 'certificate-fingerprint-mismatch') {
     return 'certificate';
   }
   const cause: unknown = error.reason === 'tls-failed' ? error.cause : null;
-  return cause instanceof Error && 'code' in cause && UNTRUSTED.test(String(cause.code)) ? 'certificate' : null;
+  return cause instanceof Error && 'code' in cause && UNTRUSTED.test(String(cause.code)) ? 'certificate' : 'opening';
 }
+
+/** The ends of a call that say only that it has no connection in its time. */
+const NOBODY_IN_TIME: ReadonlySet<CallFailure['code']> = new Set<CallFailure['code']>([
+  'opening',
+  'NO_WRITABLE_SERVER',
+  'NO_READABLE_SERVER',
+  'NO_SERVER_ANSWERED',
+]);
 
 /** A server's own connection, or the check that opens it. */
 interface Watch {
@@ -185,24 +205,20 @@ export class Servers {
   }
 
   /** The settings of a connection to a server at one of its addresses. */
-  settingsAt({ server, address: { host, port, given }, through }: Given): ConnectionSettings {
+  settingsAt({ server, address: { host, port }, through }: Given): ConnectionSettings {
     const { target, tls, features } = this.#settings;
     return {
       ...this.#settings,
       target: { ...target, host, port },
-      tls: tls === null ? null : this.#tlsAt(tls, server, given),
+      tls: tls === null ? null : this.#tlsAt(tls, server),
       features: through ? features : features | Feature.ServedHere,
     };
   }
 
-  /** The name of the options holds for the addresses given alone, and the fingerprint the list names for its server alone. */
-  #tlsAt({ serverName, ...tls }: TlsOptions, server: GroupServer, given: boolean): TlsOptions {
+  /** The TLS options, which hold for every server, with the fingerprint the list names for this one alone. */
+  #tlsAt(tls: TlsOptions, server: GroupServer): TlsOptions {
     const told = this.rules.trusts(server);
-    return {
-      ...tls,
-      ...(serverName === undefined || !given ? {} : { serverName }),
-      ...(told === null ? {} : { fingerprints: [...trustedFingerprints(tls), told] }),
-    };
+    return told === null ? tls : { ...tls, fingerprints: [...trustedFingerprints(tls), told] };
   }
 
   /**
@@ -221,14 +237,19 @@ export class Servers {
       throw new AnsweredElsewhere(`Another server than ${given.server.name} answered at ${addressText(given.address)}.`, 'connect-failed');
     }
     if (!given.through) {
-      connection.onServerReport = (report) => {
-        if (this.rules.report(performance.now(), { ...route, server }, report) !== server) {
-          this.#host.retire(server, connection);
-        }
-        this.carryOut();
-      };
+      this.#listen(connection, { ...route, server });
     }
     return { connection, server };
+  }
+
+  /** Tells the rules every report that a connection calls run on brings from now on. */
+  #listen(connection: Connection, route: Route): void {
+    connection.onServerReport = (report) => {
+      if (this.rules.report(performance.now(), route, report) !== route.server) {
+        this.#host.retire(route.server, connection);
+      }
+      this.carryOut();
+    };
   }
 
   /** Has the call choose again whose connection turned out to be to `server`, which keeps it. */
@@ -256,22 +277,28 @@ export class Servers {
     const caller: Caller = { moved: null, wake: null };
     this.#callers.set(call, caller);
     this.carryOut();
+    let last: KnownAddress | null = null;
+    let exhausted: MnemicPoolExhaustedError | null = null;
     try {
       for (;;) {
         const { answer } = call;
         if (answer === null || answer === 'wait') {
           this.#waiting++;
-          this.#setTimer();
           try {
-            await waitFor(caller, signal);
+            this.carryOut();
+            // What that decided may be an answer already.
+            if (call.answer === answer) {
+              await waitFor(caller, signal);
+            }
           } finally {
             this.#waiting--;
           }
           continue;
         }
         if ('failure' in answer) {
-          throw this.#errorOf(answer.failure, performance.now() - began, sentBefore);
+          throw exhausted ?? this.#errorOf(answer.failure, performance.now() - began, sentBefore, last);
         }
+        last = answer.address;
         const atHand = ready?.(answer) ?? null;
         if (atHand !== null) {
           return { value: atHand, server: call.given?.server ?? answer.server, call };
@@ -284,19 +311,15 @@ export class Servers {
         } catch (error) {
           caller.moved = null;
           signal?.throwIfAborted();
+          exhausted = moved.signal.reason === TIME_IS_OVER && error instanceof MnemicPoolExhaustedError ? error : null;
           if (moved.signal.aborted || (error instanceof AnsweredElsewhere && call.answer !== answer)) {
             continue;
           }
-          const route: Route = { ...answer, check: null };
-          if (error instanceof MnemicError && refusalOf(error) === null) {
-            this.rules.declined(performance.now(), route, error, call);
-            this.carryOut();
-          } else if (error instanceof MnemicConnectionError || error instanceof MnemicError) {
-            this.#failed(route, error, call);
-          } else {
+          if (!(error instanceof MnemicConnectionError || error instanceof MnemicError || error instanceof MnemicProtocolError)) {
             // A pool that is full, or an error of the program, which another server would not mend.
             throw error;
           }
+          this.#failed({ ...answer, check: null }, error, call);
           continue;
         }
         caller.moved = null;
@@ -324,7 +347,7 @@ export class Servers {
     }
     this.#carryingOut = true;
     try {
-      for (let decisions = this.rules.take(); decisions.length > 0; decisions = this.rules.take()) {
+      for (let decisions = this.#decisions(); decisions.length > 0; decisions = this.#decisions()) {
         for (const decision of decisions) {
           this.#act(decision);
         }
@@ -333,6 +356,18 @@ export class Servers {
       this.#carryingOut = false;
     }
     this.#setTimer();
+  }
+
+  /** What the rules decided. Without watches, a server that nothing would be heard of is asked again while a call waits. */
+  #decisions(): Decision[] {
+    if (!this.#watches && this.#waiting > 0) {
+      for (const server of [...this.rules.servers]) {
+        if (server.state === 'Up' && !this.#host.hears(server)) {
+          this.rules.unheard(performance.now(), server);
+        }
+      }
+    }
+    return this.rules.take();
   }
 
   #setTimer(): void {
@@ -404,8 +439,10 @@ export class Servers {
         break;
       }
       case 'answer': {
-        const caller = this.#callers.get(decision.call);
-        caller?.moved?.abort();
+        const { answer, call } = decision;
+        const caller = this.#callers.get(call);
+        const late = typeof answer === 'object' && 'failure' in answer && NOBODY_IN_TIME.has(answer.failure.code);
+        caller?.moved?.abort(late ? TIME_IS_OVER : undefined);
         caller?.wake?.();
         break;
       }
@@ -436,22 +473,48 @@ export class Servers {
     }
   }
 
+  /** Tells the rules why a connection did not open, the one for `call` or that of a check. */
   #failed(route: Route, error: unknown, call: GroupCall | null): void {
-    const refusal = refusalOf(error);
+    const { rules } = this;
     const now = performance.now();
-    if (refusal === null) {
-      this.rules.notOpened(now, route, error, call);
+    const end = openingEnd(error);
+    if (end === 'credentials' || end === 'certificate') {
+      rules.refused(now, route, end, error, call);
+    } else if (end === 'connectBusy') {
+      rules.busy(now, route, error, call);
+    } else if (end === 'connectRefused' && call !== null) {
+      rules.declined(now, route, error, call);
     } else {
-      this.rules.refused(now, route, refusal, error, call);
+      rules.notOpened(now, route, error, call);
     }
     this.carryOut();
   }
 
-  /** Opens a watch, tells the rules what came of it, and stays with it until it ends. */
+  /**
+   * Opens the connection of a check: the watch, or where there are none one of the kind the calls run on, which then serves the call that
+   * waits, so that it signs in once.
+   */
+  async #openCheck(route: Route, signal: AbortSignal): Promise<{ readonly connection: Connection; readonly serves: boolean }> {
+    if (!this.#watches) {
+      try {
+        return { connection: await openConnection(this.#checkSettings(route), signal), serves: true };
+      } catch (error) {
+        // A server that refuses what the calls ask, for now or for good, is there, and a connection that asks nothing of the kind shows it.
+        const end = openingEnd(error);
+        if (end !== 'connectRefused' && end !== 'connectBusy') {
+          throw error;
+        }
+      }
+    }
+    return { connection: await openConnection(this.#watchSettings(route), signal), serves: false };
+  }
+
+  /** Runs a check, tells the rules what came of it, and stays with the watch it opened until that ends. */
   async #check(watch: Watch, route: Route): Promise<void> {
     let connection: Connection;
+    let serves: boolean;
     try {
-      connection = await openConnection(this.#watchSettings(route), watch.stop.signal);
+      ({ connection, serves } = await this.#openCheck(route, watch.stop.signal));
     } catch (error) {
       if (!watch.stop.signal.aborted) {
         this.#open.delete(watch.server);
@@ -475,6 +538,13 @@ export class Servers {
       this.carryOut();
     };
     const server = this.rules.report(performance.now(), route, connection.serverReport);
+    if (server !== null && serves) {
+      this.#open.delete(watch.server);
+      this.#listen(connection, { ...route, server, check: null });
+      this.#host.keep(server, connection);
+      this.carryOut();
+      return;
+    }
     if (server === null || !this.#watches) {
       this.#end(watch);
       this.carryOut();
@@ -503,9 +573,12 @@ export class Servers {
   async #ping(watch: Watch, connection: Connection): Promise<void> {
     const late = new MnemicConnectionError(`The server answered no Ping within ${this.#timers.pongMs} ms.`, 'timeout');
     const { promise, reject } = Promise.withResolvers<never>();
-    const timer = unref(setTimeout(reject, this.#timers.pongMs, late));
+    const answer = connection.ping();
+    const stop = connection.onSilence(this.#timers.pongMs, () => {
+      reject(late);
+    });
     try {
-      const roundTripMs = await Promise.race([connection.ping(), promise]);
+      const roundTripMs = await Promise.race([answer, promise]);
       if (this.#open.get(watch.server) === watch) {
         this.rules.pong(performance.now(), watch.server, roundTripMs);
         this.carryOut();
@@ -519,12 +592,25 @@ export class Servers {
         this.carryOut();
       }
     } finally {
-      clearTimeout(timer);
+      stop();
     }
   }
 
-  /** A server-level connection, whose `Connect` is written within the time of a check and then has the server's own to be answered. */
+  /** A server-level connection, opened as a check is. */
   #watchSettings(route: Route): ConnectionSettings {
+    const settings = this.#checkSettings(route);
+    return {
+      ...settings,
+      target: { ...settings.target, database: '' },
+      sessionParameters: [],
+      features: Feature.StatementDrained | Feature.SessionEnded | Feature.ServerGroup | Feature.ServedHere,
+      heartbeatInterval: 0,
+      onStatementAnswered: null,
+    };
+  }
+
+  /** A connection whose `Connect` is written within the time of a check and then has the server's own to be answered. */
+  #checkSettings(route: Route): ConnectionSettings {
     const { checkMs, signInMs } = this.#timers;
     const { transport } = this.#settings;
     const { host, port } = route.address;
@@ -545,23 +631,30 @@ export class Servers {
     };
     return {
       ...settings,
-      target: { ...settings.target, database: '' },
-      sessionParameters: [],
-      features: Feature.SessionEnded | Feature.ServerGroup | Feature.ServedHere,
       connectTimeout: checkMs,
       tlsTimeout: checkMs,
       authenticationTimeout: signInMs,
-      heartbeatInterval: 0,
-      onStatementAnswered: null,
       transport: within,
     };
   }
 
-  #errorOf(failure: CallFailure, waited: number, sentBefore: boolean): unknown {
+  /** The error a call ends with, whose connection to `last` may still be on its way. */
+  #errorOf(failure: CallFailure, waited: number, sentBefore: boolean, last: KnownAddress | null): unknown {
     switch (failure.code) {
-      case 'opening':
+      case 'opening': {
+        const where = last === null ? 'No server' : addressText(last);
+        return (
+          failure.error ??
+          new MnemicConnectionError(
+            `${where} did not open a connection within the ${this.#timers.selectMs} ms to find a server.`,
+            'timeout',
+          )
+        );
+      }
       case 'credentials':
       case 'certificate':
+      case 'connectRefused':
+      case 'connectBusy':
         return failure.error;
       case 'closed':
         return new MnemicConnectionError('The client was closed.', 'pool-closed', { outcome: 'not-sent' });

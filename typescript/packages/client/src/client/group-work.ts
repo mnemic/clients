@@ -54,7 +54,7 @@ export interface GroupHost {
 
 /** The longest one question waits at the server for a transaction that runs, and the longest a server remembers one for sure. */
 const MOST_WAIT_MS = 5_000;
-const DAY_MS = 86_400_000;
+export const DAY_MS = 86_400_000;
 
 /** The attempts of one call. */
 export class Attempts {
@@ -65,6 +65,8 @@ export class Attempts {
   readonly #failedOn = new Set<GroupServer>();
   #goesOnFrom: GroupCall | null = null;
   #made = 1;
+  /** How many attempts in a row were over before anything of them was written. */
+  #unwritten = 0;
   /** Whether a server that only reads refused the user, after which the one that takes writes has the last word. */
   #refused = false;
 
@@ -110,8 +112,15 @@ export class Attempts {
     if (next === 'uncounted') {
       // Nothing of it was written, so it counts as none, and the next one goes on in the same time to find a server.
       this.#goesOnFrom = on.call;
+      if (this.#unwritten++ > 0) {
+        // A server that ends each session as it begins is not signed in to over and over without a pause.
+        const { pauseFirstMs, pauseMostMs, attempts } = this.#host.timers;
+        const wait = backoff(this.#unwritten - 1, { maxAttempts: attempts, initialDelay: pauseFirstMs, maxDelay: pauseMostMs });
+        await pause(wait, this.#signal, this.#host.closed);
+      }
       return true;
     }
+    this.#unwritten = 0;
     if (next === 'again' && this.#made >= (this.#retry?.maxAttempts ?? this.#host.timers.attempts)) {
       return false;
     }
@@ -195,9 +204,9 @@ async function settle(host: GroupHost, txId: string, began: Since, signal: Abort
     try {
       lease = await host.lease({ ...WRITE, database: host.database }, until, { sentBefore: true });
     } catch (error) {
-      // While no server takes writes it waits for one; a refusal of the client, or of its addresses, stays one.
+      // While none takes writes, or the one that does has its places taken, it waits; a refusal of the client or its addresses stays one.
       const { errorClass } = error instanceof MnemicError || error instanceof MnemicNoServerError ? error : { errorClass: 'Transient' };
-      return errorClass === 'Transient' ? 'lost' : 'notAnswered';
+      return errorClass === 'Transient' || errorClass === 'ResourcePressure' ? 'lost' : 'notAnswered';
     }
     const sent: Delivery = { state: 'refused', asks: true };
     try {
@@ -270,6 +279,9 @@ export async function followTransaction<T>(
       let { error } = failure;
       const { ending, commit } = failure;
       if (ending === null) {
+        if (commit?.inDoubt === true) {
+          host.rules.positionLost(performance.now(), host.database);
+        }
         throw error;
       }
       const ended = lease;
@@ -282,6 +294,7 @@ export async function followTransaction<T>(
       if (next === 'settle') {
         const txId = commit?.txId ?? null;
         if (commit === null || txId === null) {
+          host.rules.positionLost(performance.now(), host.database);
           throw error;
         }
         switch (signal?.aborted === true ? 'unknown' : await settle(host, txId, began, signal)) {

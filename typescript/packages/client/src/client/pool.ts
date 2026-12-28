@@ -25,8 +25,10 @@ import { endingOf } from './ending.ts';
 import {
   askOutcome,
   Attempts,
+  DAY_MS,
   followTransaction,
   inDoubt,
+  Since,
   type Finds,
   type GroupHost,
   type GroupLease,
@@ -97,9 +99,6 @@ interface ClientSettings {
 
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
-/** The longest age a server is told of a transaction, a day. */
-const MOST_AGE_MS = 86_400_000;
-
 /**
  * A client of one Mnemic server, or of several that hold the same data: a pool of connections to each server, for one URL and one set of
  * options, so every connection it leases has the same database, user and TLS setup. `query`, `execute`, `transaction` and `batch` lease
@@ -138,6 +137,11 @@ export class Client implements AsyncDisposable {
         closeIdle: (server) => this.#pools.get(server)?.closeIdle(),
         closeCarrying: (server) => this.#pools.get(server)?.closeCarrying(),
         retire: (server, connection) => this.#pools.get(server)?.retire(connection),
+        keep: (server, connection) => {
+          this.#listen(server, connection);
+          this.#poolOf(server).adopt(connection);
+        },
+        hears: (server) => this.#pools.get(server)?.hears === true,
         forget: (server) => {
           this.#forget(server);
         },
@@ -245,7 +249,7 @@ export class Client implements AsyncDisposable {
   }
 
   #leased(connection: Connection, pool: ServerPool, server: GroupServer, call: GroupLease['call']): ClientLease {
-    connection.asksOutcomes = this.#settings.reportUnknownCommitOutcomes || this.#servers.rules.state === 'Following';
+    connection.followsGroup = this.#servers.rules.state === 'Following';
     connection.declares = null;
     const lease = new Lease(connection, () => pool.release(connection));
     return { lease, connection, server, call, release: () => lease.release() };
@@ -293,12 +297,22 @@ export class Client implements AsyncDisposable {
 
   /** Opens a connection at a server, and hands one that turned out to be to another server to that one's pool. */
   async #open(given: Given, signal: AbortSignal | undefined): Promise<Connection> {
-    const { rules } = this.#servers;
     const { connection, server } = await this.#servers.open(given, signal);
+    this.#listen(server, connection);
+    if (server !== given.server) {
+      this.#poolOf(server).adopt(connection);
+      throw Servers.elsewhere(server);
+    }
+    return connection;
+  }
+
+  /** Has the client learn what the answers on a connection to the server tell, and how it ends. */
+  #listen(server: GroupServer, connection: Connection): void {
+    const { rules } = this.#servers;
     const { database } = this.#settings.target;
     const { timers } = this.#options;
     const { watches } = this.#settings.servers;
-    if (watches && !rules.alone) {
+    if (!rules.alone) {
       connection.watchAnswers(timers.heartbeatMs, timers.pongMs);
     }
     connection.listener = {
@@ -321,15 +335,10 @@ export class Client implements AsyncDisposable {
         const tells = !(error instanceof MnemicConnectionError) || error.reason !== 'cancelled-rows-limit';
         if (tells && (!(error instanceof MnemicConnectionError) || this.#pools.get(server)?.uses(connection) === true)) {
           rules.ended(performance.now(), server, error);
-          this.#servers.carryOut();
         }
+        this.#servers.carryOut();
       },
     };
-    if (server !== given.server) {
-      this.#poolOf(server).adopt(connection);
-      throw Servers.elsewhere(server);
-    }
-    return connection;
   }
 
   /** Tells the application of the servers, one call at a time and with what they are by then. */
@@ -564,6 +573,8 @@ export class Client implements AsyncDisposable {
       work,
       options,
       true,
+      null,
+      this.#closed.signal,
     );
   }
 
@@ -600,26 +611,29 @@ export class Client implements AsyncDisposable {
 
   /**
    * Asks the server that takes writes what became of a transaction, such as the one a `MnemicTransactionOutcomeUnknownError` names.
-   * `ageMs` is how long ago it began, at most a day and never less than the truth: without it the server cannot tell a transaction it
-   * never saw from one it forgot, and answers `unknown`, and by an age that is too short it may answer `not-committed` for one that
-   * committed. A server that belongs to no group refuses with `FEATURE_NOT_SUPPORTED`.
+   * `ageMs` is how long ago it began at the time of the call, at most a day and never less than the truth: without it the server cannot
+   * tell a transaction it never saw from one it forgot, and answers `unknown`, and by an age that is too short it may answer
+   * `not-committed` for one that committed. The client adds the time the question waits for a server, and asks again when the answer is
+   * lost; when none comes at all it throws a `MnemicTransactionOutcomeUnknownError` of this transaction. A server that belongs to no
+   * group refuses with `FEATURE_NOT_SUPPORTED`.
    */
   async transactionOutcome(txId: string, ageMs?: number, options?: { readonly signal?: AbortSignal }): Promise<TransactionOutcome> {
     if (typeof (txId as unknown) !== 'string' || !GUID.test(txId)) {
       throw new TypeError('A transaction is named by its GUID, such as the txId of the error that left it in doubt.');
     }
-    if (ageMs !== undefined && !(ageMs > 0 && ageMs <= MOST_AGE_MS)) {
+    if (ageMs !== undefined && !(ageMs > 0 && ageMs <= DAY_MS)) {
       throw new RangeError('The age of a transaction is more than 0 and at most 86,400,000 milliseconds.');
     }
     const signal = options?.signal;
     const attempts = new Attempts(this.#host, this.#writes, signal);
-    const age = ageMs === undefined ? null : Math.ceil(ageMs);
+    const since = new Since();
     for (;;) {
       const lease = await this.#leaseFor('SHOW TRANSACTION OUTCOME', signal, () => attempts.lease());
       const sent: Delivery = { state: 'refused', asks: true };
       let failure: unknown;
       try {
-        return this.#outcomeOf(await askOutcome(lease.connection, txId, age, null, signal, sent));
+        const age = ageMs === undefined ? null : Math.ceil(ageMs) + since.ms;
+        return this.#outcomeOf(await askOutcome(lease.connection, txId, age === null || age > DAY_MS ? null : age, null, signal, sent));
       } catch (error) {
         failure = error;
       } finally {
@@ -632,7 +646,8 @@ export class Client implements AsyncDisposable {
         this.#servers.rules.state !== 'Following' ||
         !(await this.#goOn(attempts, 'declaredRead', { error: failure, ending, lease }))
       ) {
-        throw failure;
+        // Nobody answered, so what was unknown stays so.
+        throw ending?.end === 'lost' ? inDoubt(failure, txId) : failure;
       }
     }
   }

@@ -2,7 +2,14 @@
 // Plays the traces of group-rules.json to the rules for several servers (conformance.md#group-rulesjson): the same events at the same
 // times, and after each step what the client decided and holds.
 import { expect } from 'vitest';
-import type { CallAnswer, CallAsk, GroupCall, GroupServer, KnownAddress } from '../../src/groups/group-server.ts';
+import {
+  knownAddress,
+  type CallAnswer,
+  type CallAsk,
+  type GroupCall,
+  type GroupServer,
+  type KnownAddress,
+} from '../../src/groups/group-server.ts';
 import { GroupRules, serverAt, type Decision, type Route } from '../../src/groups/rules.ts';
 import type { GroupTimers } from '../../src/groups/timers.ts';
 import type { ServerAddress } from '../../src/protocol/address.ts';
@@ -85,10 +92,10 @@ export class TracePlayer {
     return decisions;
   }
 
-  /** The check that runs at an address, `null` when none does. */
-  #checkAt(address: ServerAddress): Route | null {
+  /** The check that runs at an address, of the server named when one is, `null` when none does. */
+  #checkAt(address: ServerAddress, of: GroupServer | null): Route | null {
     for (const [server, route] of this.#checks) {
-      if (server.check === route.check && letterOf(route.address) === letterOf(address)) {
+      if (server.check === route.check && letterOf(route.address) === letterOf(address) && (of === null || of === server)) {
         return route;
       }
     }
@@ -107,13 +114,16 @@ export class TracePlayer {
     return this.#rules.servers.find(({ id }) => id === name) ?? this.#reached(name);
   }
 
-  #route(letter: string, over: unknown): Route {
-    const check = this.#checkAt(addressOf(letter));
+  /** Where a report was read: `openedFor` names the server of the connection where another has the address by now. */
+  #route(letter: string, over: unknown, openedFor?: string): Route {
+    const of = openedFor === undefined ? null : this.#named(openedFor);
+    const check = this.#checkAt(addressOf(letter), of);
     if (check !== null && (over === undefined || over === 'check')) {
       return check;
     }
-    const server = this.#reached(letter);
-    const address = server.addresses.find((known) => letterOf(known) === letter) ?? server.address;
+    const server = of ?? this.#reached(letter);
+    const known = server.addresses.find((address) => letterOf(address) === letter);
+    const address = known ?? knownAddress(addressOf(letter), this.#trace.given.includes(letter));
     return { server, address, check: null, through: over === 'through' };
   }
 
@@ -124,7 +134,8 @@ export class TracePlayer {
       rules.start(now);
     } else if ('report' in step) {
       const report = step['report'] as Json;
-      rules.report(now, this.#route(report['from'] as string, report['over']), this.#report(report));
+      const route = this.#route(report['from'] as string, report['over'], report['openedFor'] as string | undefined);
+      rules.report(now, route, this.#report(report));
     } else if ('noReport' in step) {
       const { from, over } = step['noReport'] as { from: string; over?: string };
       rules.report(now, this.#route(from, over), null);
@@ -197,6 +208,12 @@ export class TracePlayer {
       case 'certificate':
         this.#rules.refused(now, route, by, error, call);
         return;
+      case 'connectRefused':
+        this.#rules.declined(now, route, error, this.#call(number ?? Number.NaN));
+        return;
+      case 'connectBusy':
+        this.#rules.busy(now, route, error, call);
+        return;
       case 'ended':
         this.#rules.ended(now, server, error);
         return;
@@ -268,13 +285,14 @@ export class TracePlayer {
         answers.set(decision.call, decision.answer);
       }
     }
+    // An address names a server only while it has no id.
+    const unnamed = (letter: string): GroupServer | undefined => {
+      const server = serverAt(rules, addressOf(letter));
+      return server?.id === null ? server : undefined;
+    };
     const each = <T>(member: string, of: (server: GroupServer | undefined) => T): Record<string, T> =>
       Object.fromEntries(
-        Object.keys((then[member] ?? {}) as Json).map((name) => [
-          name,
-          // Some traces name a server that has an id by an address that leads to it.
-          of(rules.servers.find(({ id }) => id === name) ?? serverAt(rules, addressOf(name))),
-        ]),
+        Object.keys((then[member] ?? {}) as Json).map((name) => [name, of(rules.servers.find(({ id }) => id === name) ?? unnamed(name))]),
       );
     const chosen = Object.fromEntries(
       [...this.#calls].flatMap(([number, call]) => {

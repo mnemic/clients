@@ -12,19 +12,22 @@ import {
   MnemicConnectionError,
   MnemicError,
   MnemicNoServerError,
+  MnemicPoolExhaustedError,
   MnemicTransactionOutcomeUnknownError,
   type Client,
   type ClientOptions,
   type Connection,
   type ConnectOptions,
   type ServerView,
+  type Transport,
+  type TransportFactory,
 } from '../../src/index.ts';
 import { Feature } from '../../src/protocol/connect.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import type { Answer, Marks } from '../support/fake-engine.ts';
 import { GroupNetwork } from '../support/group-network.ts';
 import { groupId } from '../support/group-traces.ts';
-import { idRow, ID_SCHEMA, resultEnd, resultSchema, row, sessionEnded } from '../support/server-frames.ts';
+import { errorBody, idRow, ID_SCHEMA, resultEnd, resultSchema, row, sessionEnded } from '../support/server-frames.ts';
 
 const PASSWORD = 'a-password-nobody-may-see';
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -125,6 +128,44 @@ const transient: Answer = { kind: 'error', errorClass: 'Transient', code: 'SHUTT
 async function nextRead(network: GroupNetwork, client: Client): Promise<Marks['read']> {
   await client.query('FROM [After]', undefined, { reads: 'read-only', stalenessMs: 100 }).all();
   return marksOf(network, 'FROM [After]').at(-1)?.read ?? null;
+}
+
+/** Bytes that leave slowly, so many each millisecond, and tell how many have, as on a thin line; none while it is `stuck`. */
+class ThinLine implements Transport {
+  sent = 0;
+  stuck = false;
+  readonly #to: Transport;
+  readonly #perMs: number;
+  #waiting = new Uint8Array();
+  #timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(to: Transport, perMs: number) {
+    this.#to = to;
+    this.#perMs = perMs;
+  }
+
+  read(): Promise<Uint8Array | null> {
+    return this.#to.read();
+  }
+
+  write(chunks: readonly Uint8Array[]): void {
+    this.#waiting = new Uint8Array(Buffer.concat([this.#waiting, ...chunks]));
+    this.#timer ??= setInterval(() => {
+      const leaving = this.stuck ? new Uint8Array() : this.#waiting.slice(0, this.#perMs * 100);
+      if (leaving.length > 0) {
+        this.#waiting = this.#waiting.slice(leaving.length);
+        this.sent += leaving.length;
+        this.#to.write([leaving]);
+      }
+    }, 100);
+  }
+
+  close(): Promise<void> {
+    if (this.#timer !== null) {
+      clearInterval(this.#timer);
+    }
+    return this.#to.close();
+  }
 }
 
 afterEach(async () => {
@@ -360,6 +401,28 @@ describe('a result of a client that follows a group', () => {
     await until(() => client.stats.leased === 0 && client.stats.pending === 0, 'the connection to come back');
   });
 
+  it.each(['the client', 'a lease'])('leaves the outcome of a write by %s unknown whose rows were on their way', async (by) => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    network.script = (mql, engine, requestId) => {
+      if (!mql.startsWith('INSERT')) {
+        return undefined;
+      }
+      engine.server.send(Opcode.ResultSchema, resultSchema(requestId, ID_SCHEMA));
+      engine.server.send(Opcode.Row, row(requestId, idRow(7)));
+      return { kind: 'close' };
+    };
+    const lease = by === 'a lease' ? await client.acquire() : null;
+    const rows = (lease ?? client).query('INSERT … RETURNING')[Symbol.asyncIterator]();
+    expect(await rows.next()).toEqual({ done: false, value: { Id: 7 } });
+    const error = await failed(rows.next());
+    expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    expect((error as MnemicTransactionOutcomeUnknownError).txId).toBe(marksOf(network, 'INSERT … RETURNING')[0]?.txId);
+    expect((error as Error).cause).toBeInstanceOf(MnemicConnectionError);
+    expect(sent(network, 'INSERT')).toHaveLength(1);
+    await lease?.release();
+  });
+
   it('leaves the outcome of a statement unknown when its answer is lost', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network);
@@ -533,6 +596,50 @@ describe('a transaction of a client that follows a group', () => {
     expect(client.stats.leased).toBe(0);
   });
 
+  it('is rolled back before it runs again for a failure from elsewhere, and repeats nothing that took effect', async () => {
+    const elsewhere = new GroupNetwork('x');
+    elsewhere.machine('x').alone = true;
+    const other = clientOf(elsewhere, 'x.test/kit');
+    for (const kind of ['terminate', 'close'] as const) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network);
+      script(elsewhere, { UPDATE: { kind } });
+      let runs = 0;
+      const error = await failed(
+        client.transaction(async (transaction) => {
+          runs++;
+          await transaction.execute('INSERT 1');
+          await other.execute('UPDATE');
+        }),
+      );
+      expect(error).toBeInstanceOf(kind === 'close' ? MnemicConnectionError : MnemicError);
+      expect(runs, kind).toBe(1);
+      expect(sent(network, 'INSERT', 'COMMIT', 'ROLLBACK')).toEqual(['a INSERT 1', 'a ROLLBACK']);
+    }
+    // An error of a class that is repeated runs the function again, wherever it came from, once the first run was rolled back.
+    for (const answer of [transient, { kind: 'end' }] as const) {
+      const network = new GroupNetwork('a', 'b');
+      script(elsewhere, { UPDATE: [answer] });
+      await clientOf(network).transaction(async (transaction) => {
+        await transaction.execute('INSERT 1');
+        await other.execute('UPDATE');
+      });
+      expect(sent(network, 'INSERT', 'COMMIT', 'ROLLBACK')).toEqual(['a INSERT 1', 'a ROLLBACK', 'a INSERT 1', 'a COMMIT']);
+    }
+    // What it committed itself is done, whatever it throws then.
+    const own = new GroupNetwork('a', 'b');
+    script(elsewhere, { UPDATE: transient });
+    const error = await failed(
+      clientOf(own).transaction(async (transaction) => {
+        await transaction.execute('INSERT 1');
+        await transaction.execute('COMMIT');
+        await other.execute('UPDATE');
+      }),
+    );
+    expect(error).toMatchObject({ code: 'SHUTTING_DOWN' });
+    expect(sent(own, 'INSERT', 'COMMIT')).toEqual(['a INSERT 1', 'a COMMIT']);
+  });
+
   it('stays on its connection after a conflict, and runs as often as its options say', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network);
@@ -567,6 +674,25 @@ describe('a transaction of a client that follows a group', () => {
     });
     const [question = ''] = sent(network, 'SHOW');
     expect(Number(/AGE '(\d+)ms'/u.exec(question)?.[1])).toBeGreaterThanOrEqual(3_600_000);
+  });
+
+  it('asks on while every server has its places taken', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, {}, { selectMs: 500, settleMs: 20_000 });
+    let commits = 0;
+    network.script = (mql) => {
+      if (mql.startsWith('COMMIT')) {
+        commits++;
+        network.machine('a').mood = network.machine('b').mood = 'crowded';
+        setTimeout(() => {
+          network.machine('a').mood = network.machine('b').mood = 'well';
+        }, 1_200);
+        return { kind: 'close' };
+      }
+      return mql.startsWith('SHOW') ? { kind: 'outcome', state: 'committed', position: POSITION } : undefined;
+    };
+    expect(await client.transaction(async () => Promise.resolve('done'))).toBe('done');
+    expect(commits).toBe(1);
   });
 
   it('asks nothing of a transaction older than a server remembers', async () => {
@@ -648,8 +774,48 @@ describe('the outcome of a transaction', () => {
     expect(committed.position).toContain('77');
     expect(await client.transactionOutcome(groupId(9))).toEqual({ state: 'unknown', position: null, reason: 'NOT_KNOWN_HERE' });
     expect(await client.transactionOutcome(groupId(9))).toEqual({ state: 'running', position: null, reason: null });
-    const asked = `SHOW TRANSACTION OUTCOME '${groupId(9)}'`;
-    expect(sent(network)).toEqual([`a ${asked} OPTION(AGE '1501ms')`, `a ${asked} OPTION(AGE '1501ms')`, `a ${asked}`, `a ${asked}`]);
+    const asked = `a SHOW TRANSACTION OUTCOME '${groupId(9)}'`;
+    expect(sent(network).map((text) => text.replace(/'\d+ms'/u, "'…'"))).toEqual([
+      `${asked} OPTION(AGE '…')`,
+      `${asked} OPTION(AGE '…')`,
+      asked,
+      asked,
+    ]);
+  });
+
+  it('stays unknown, by the id that was asked about, when no answer ever comes, and marks no write as lost', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { INSERT: { kind: 'ok', position: POSITION }, SHOW: { kind: 'close' } });
+    await client.execute('INSERT');
+    const error = await failed(client.transactionOutcome(groupId(9), 1_500));
+    expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+    expect((error as MnemicTransactionOutcomeUnknownError).txId).toBe(groupId(9));
+    expect((error as Error).cause).toBeInstanceOf(MnemicConnectionError);
+    expect(sent(network, 'SHOW')).toHaveLength(5);
+    expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 100, minPosition: POSITION });
+  });
+
+  it('is asked with the age at the call and the time the question waited', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.writer = 'nobody';
+    const client = clientOf(network);
+    script(network, { SHOW: { kind: 'outcome', state: 'running' } });
+    const asked = client.transactionOutcome(groupId(9), 1_500.2);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    network.takeOver('b');
+    await asked;
+    const age = Number(/AGE '(\d+)ms'/u.exec(sent(network, 'SHOW')[0] ?? '')?.[1]);
+    expect(age).toBeGreaterThanOrEqual(1_560);
+    expect(age).toBeLessThan(4_000);
+  });
+
+  it('is asked without an age that has passed what a server remembers', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { SHOW: { kind: 'outcome', state: 'unknown' } });
+    await client.transactionOutcome(groupId(9), 86_400_000);
+    expect(sent(network, 'SHOW')).toEqual([`a SHOW TRANSACTION OUTCOME '${groupId(9)}'`]);
   });
 
   it.each([
@@ -662,6 +828,209 @@ describe('the outcome of a transaction', () => {
     const network = new GroupNetwork('a', 'b');
     await expect(clientOf(network).transactionOutcome(txId, age)).rejects.toThrow(type);
     expect(network.opened).toEqual([]);
+  });
+});
+
+describe('a full pool', () => {
+  it('fails a call that still waits there when its time to choose a server is over', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, { pool: { maxConnections: 1, acquireTimeout: 60_000 } }, { selectMs: 500 });
+    await using lease = await client.acquire();
+    const error = await failed(client.execute('DELETE FROM [T]'));
+    expect(error).toBeInstanceOf(MnemicPoolExhaustedError);
+    expect(error).toMatchObject({ host: 'a.test', maxConnections: 1 });
+    expect(lease.closed).toBe(false);
+  });
+
+  it('is not to blame for a call that waited for its turn to open a connection', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, { pool: { maxConnections: 50, acquireTimeout: 60_000 } }, { selectMs: 500 });
+    await using lease = await client.acquire();
+    network.machine('a').mood = network.machine('b').mood = 'silent';
+    const calls = Array.from({ length: 6 }, () => failed(client.execute('DELETE FROM [T]')));
+    await until(() => client.stats.pending === 4, 'four to wait for their turn');
+    for (const error of await Promise.all(calls)) {
+      expect(error).not.toBeInstanceOf(MnemicPoolExhaustedError);
+      expect(error instanceof MnemicConnectionError || error instanceof MnemicNoServerError, String(error)).toBe(true);
+    }
+    expect(lease.closed).toBe(false);
+  });
+
+  it('keeps the reason of a call that is refused there for another', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.machine('b').mood = 'gone';
+    const client = clientOf(network, undefined, { pool: { maxConnections: 1, acquireTimeout: 60_000 } });
+    await using lease = await client.acquire();
+    const refused = failed(client.execute('DELETE FROM [T]'));
+    await until(() => client.stats.pending === 1, 'the call waits in the pool');
+    Object.assign(network.machine('b'), { mood: 'well', group: 2 });
+    expect(await refused).toMatchObject({ code: 'SERVERS_NOT_ONE_GROUP' });
+    expect(lease.closed).toBe(false);
+  });
+});
+
+describe('a call that waits', () => {
+  it('ends at once when the client closes, wherever it waits', async () => {
+    for (let round = 0; round < 60; round++) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network, undefined, { pool: { maxConnections: 2, acquireTimeout: 60_000 } }, { selectMs: 60_000 });
+      const held = round % 3 === 0 ? [] : [await client.acquire(), await client.acquire()];
+      const calls = Array.from({ length: 100 }, (_, at) => (at % 2 === 0 ? client.execute('INSERT') : client.acquire()));
+      const ends = Promise.allSettled(calls);
+      for (let turns = 0; turns < round; turns++) {
+        await Promise.resolve();
+      }
+      if (round % 3 === 2) {
+        void held[0]?.release();
+      }
+      const closed = client.close();
+      const began = performance.now();
+      for (const end of await ends) {
+        if (end.status === 'fulfilled') {
+          await (end.value as { release?: () => Promise<void> }).release?.();
+        } else {
+          expect(end.reason).toMatchObject({ reason: 'pool-closed' });
+        }
+      }
+      expect(performance.now() - began).toBeLessThan(1_000);
+      await Promise.all(held.map((lease) => lease.release()));
+      await closed;
+      expect(network.open).toEqual([]);
+    }
+  });
+
+  const retry = { initialDelay: 60_000, maxDelay: 60_000 };
+  it.each([
+    ['a statement', 'a.test,b.test/kit', (client: Client) => client.execute('UPDATE')],
+    ['a transaction that goes elsewhere', 'a.test,b.test/kit', (client: Client) => client.transaction(() => client.execute('UPDATE'))],
+    ['a transaction that stays', 'a.test,b.test/kit', (client: Client) => client.transaction((one) => one.execute('CONFLICT'), { retry })],
+    ['a transaction of one server', 'a.test/kit', (client: Client) => client.transaction((one) => one.execute('CONFLICT'), { retry })],
+  ])('ends as the client closes, in the pause before its next attempt: %s', async (_, servers, work) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    const network = new GroupNetwork('a', ...(servers.includes('b.test') ? ['b'] : []));
+    network.machine('a').alone = !servers.includes('b.test');
+    const client = clientOf(network, servers, {}, { pauseFirstMs: 60_000, pauseMostMs: 60_000, selectMs: 60_000 });
+    script(network, { UPDATE: transient, CONFLICT: { kind: 'error', errorClass: 'Conflict', code: 'WRITE_CONFLICT', outcome: 0 } });
+    const running = failed(work(client));
+    await until(() => sent(network, 'UPDATE', 'CONFLICT').length > 0, 'the first attempt');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const began = performance.now();
+    await client.close();
+    expect(await running).toMatchObject({ reason: 'pool-closed' });
+    expect(performance.now() - began).toBeLessThan(2_000);
+    expect(sent(network, 'UPDATE', 'CONFLICT')).toHaveLength(1);
+  });
+
+  it('signs in to a server that ends each session as it begins only after growing pauses', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, {}, { selectMs: 1_000, pauseFirstMs: 20, pauseMostMs: 1_000 });
+    await client.execute('INSERT');
+    network.machine('a').mood = network.machine('b').mood = 'brief';
+    for (const { server } of network.machine('a').open) {
+      server.end();
+    }
+    const before = network.opened.length;
+    await failed(client.execute('UPDATE'));
+    expect(sent(network, 'UPDATE')).toEqual([]);
+    expect(network.opened.length - before).toBeGreaterThan(2);
+    expect(network.opened.length - before).toBeLessThan(60);
+  });
+});
+
+describe('an address that leads to another server than before', () => {
+  it('ends in the server that takes writes, by whichever connection finds it', async () => {
+    const network = new GroupNetwork('a', 'b');
+    let opened = 0;
+    network.leads = (host) => (host === 'lb.test' ? (opened++ % 2 === 0 ? 'b' : 'a') : host.slice(0, 1));
+    const client = clientOf(network, 'lb.test/kit');
+    for (let write = 1; write <= 20; write++) {
+      await client.execute(`INSERT ${write}`);
+    }
+    expect(sent(network, 'INSERT')).toHaveLength(20);
+    expect(sent(network, 'INSERT').every((text) => text.startsWith('a '))).toBe(true);
+    expect(network.opened.length).toBeLessThan(10);
+  });
+
+  it('keeps no call going round without a pause while it leads elsewhere', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, 'a.test/kit', {}, { selectMs: 1_000, checkGapMs: 100, downFirstMs: 100, downMostMs: 200 });
+    const lease = await client.acquire();
+    await until(() => client.servers.every(({ state }) => state === 'Up'), 'both servers');
+    // Both addresses lead to the one that only reads, while the connections to the other still live.
+    network.leads = () => 'b';
+    const before = network.opened.length;
+    const ends = await Promise.allSettled([client.execute('INSERT 1'), client.execute('INSERT 2'), client.execute('INSERT 3')]);
+    // It fails in time, or the server that only reads carries it on.
+    for (const end of ends) {
+      expect(end.status === 'fulfilled' || (end.reason as { code?: unknown }).code === 'NO_WRITABLE_SERVER').toBe(true);
+    }
+    expect(network.opened.length - before).toBeLessThan(40);
+    network.leads = null;
+    await lease.execute('INSERT 4');
+    await lease.release();
+    await client.execute('INSERT 5');
+    expect(sent(network, 'INSERT 4')).toEqual(['a INSERT 4']);
+    expect(sent(network, 'INSERT 5')).toHaveLength(1);
+  });
+});
+
+describe('a client without background work', () => {
+  const worker = (network: GroupNetwork, timers: Partial<GroupTimers> = {}): Client => {
+    const client = createClientWith(`tcp://sa:${PASSWORD}@a.test,b.test/kit`, {}, { ...defaultsOf(network, timers), watches: false });
+    clients.push(client);
+    return client;
+  };
+
+  it('signs in once for a call, whose check has the connection it runs on', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = worker(network);
+    await client.execute('DELETE FROM [T]');
+    await client.execute('DELETE FROM [T]');
+    expect(network.opened).toEqual(['a.test:5150']);
+    expect(client.stats).toMatchObject({ size: 1, idle: 1 });
+  });
+
+  it('signs in once for a single connection too, and leaves none beside it', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.writer = 'b';
+    const connection = await connectWith(`tcp://sa:${PASSWORD}@a.test,b.test/kit`, {}, { ...defaultsOf(network), watches: false });
+    clients.push(connection);
+    expect(network.opened).toEqual(['a.test:5150', 'b.test:5150']);
+    expect(network.machine('a').open).toEqual([]);
+    expect(network.machine('b').open).toHaveLength(1);
+  });
+
+  it('is told of a database that nobody has', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.machine('a').mood = network.machine('b').mood = 'without kit';
+    expect(await failed(worker(network).execute('DELETE FROM [T]'))).toMatchObject({ code: 'DATABASE_NOT_FOUND' });
+  });
+
+  it('hears on the connections it has who takes writes, while a call waits', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.writer = 'nobody';
+    const client = worker(network);
+    const written = client.execute('DELETE FROM [T]');
+    await until(() => client.stats.idle === 2, 'both were asked');
+    network.takeOver('b');
+    await written;
+    expect(sent(network)).toEqual(['b DELETE FROM [T]']);
+    expect(network.opened).toEqual(['a.test:5150', 'b.test:5150']);
+  });
+
+  it('asks a server again to which it has no connection left, while a call waits', async () => {
+    const network = new GroupNetwork('a', 'b');
+    network.writer = 'nobody';
+    const client = worker(network);
+    const written = client.execute('DELETE FROM [T]');
+    await until(() => client.stats.idle === 2, 'both were asked');
+    network.writer = 'b';
+    network.epoch++;
+    for (const { server } of network.open) {
+      server.end();
+    }
+    await written;
+    expect(sent(network)).toEqual(['b DELETE FROM [T]']);
   });
 });
 
@@ -764,6 +1133,133 @@ describe('positions', () => {
     await other.query('FROM [Before]').all();
     await other.query('FROM [After]', undefined, { after: position ?? '' }).all();
     expect(marksOf(network, 'FROM [After]')).toMatchObject([{ read: { minPosition: POSITION + 1n } }]);
+  });
+
+  const inDoubt: Answer = { kind: 'error', errorClass: 'Transient', code: 'SHUTTING_DOWN', outcome: 1 };
+  const unmarked: Answer = { kind: 'error', errorClass: 'Cancellation', code: 'COMMIT_OUTCOME_UNKNOWN' };
+  const leftEarly = async (client: Client): Promise<void> => {
+    const rows = client.query('UPDATE … RETURNING', undefined, { reads: 'writable' })[Symbol.asyncIterator]();
+    void rows.next().catch(() => undefined);
+    await vi.waitFor(() => {
+      expect(client.stats.leased).toBe(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await rows.return?.();
+  };
+  const all = 'a.test,b.test/kit';
+  const direct = 'a.test/kit?direct=true';
+  const byLease =
+    (...statements: readonly string[]) =>
+    async (client: Client): Promise<void> => {
+      await using lease = await client.acquire();
+      for (const mql of statements) {
+        await lease.execute(mql).catch(() => undefined);
+      }
+    };
+  it.each<[string, string, Readonly<Record<string, Answer>>, (client: Client) => Promise<unknown>]>([
+    ['a write through the client', all, { UPDATE: { kind: 'close' } }, (client) => client.execute('UPDATE')],
+    ['a write on a lease', all, { UPDATE: { kind: 'close' } }, byLease('UPDATE')],
+    ['a write on a lease, in doubt', all, { UPDATE: inDoubt }, byLease('UPDATE')],
+    ['a write on a lease without a position', all, {}, byLease('UPDATE')],
+    ['a COMMIT as text on a lease', all, { COMMIT: { kind: 'close' } }, byLease('BEGIN TRANSACTION', 'UPDATE', 'COMMIT')],
+    [
+      'a write on a lease, given up',
+      all,
+      { UPDATE: { kind: 'hold' } },
+      async (client) => {
+        await using lease = await client.acquire();
+        await lease.execute('UPDATE', undefined, { signal: AbortSignal.timeout(5) });
+      },
+    ],
+    [
+      'the COMMIT of a function that sent it itself',
+      all,
+      { COMMIT: { kind: 'close' } },
+      (client) =>
+        client.transaction(async (transaction) => {
+          await transaction.execute('UPDATE');
+          await transaction.execute('COMMIT').catch(() => undefined);
+        }),
+    ],
+    [
+      'the rows of a write',
+      all,
+      { UPDATE: { kind: 'close' } },
+      async (client) => {
+        await using lease = await client.acquire();
+        await lease.query('UPDATE … RETURNING').all();
+      },
+    ],
+    ['the COMMIT of a batch', all, { COMMIT: { kind: 'close' } }, (client) => client.batch(['UPDATE'])],
+    [
+      'a write after the COMMIT a function sent itself',
+      all,
+      { UPDATE: { kind: 'close' } },
+      (client) =>
+        client.transaction(async (transaction) => {
+          await transaction.execute('COMMIT');
+          await transaction.execute('UPDATE').catch(() => undefined);
+        }),
+    ],
+    [
+      'a write whose lease was given back meanwhile',
+      all,
+      { UPDATE: { kind: 'hold' } },
+      async (client) => {
+        const lease = await client.acquire();
+        const running = lease.execute('UPDATE').catch(() => undefined);
+        await lease.release();
+        await running;
+      },
+    ],
+    ['a COMMIT of unknown outcome that nobody marked', all, { COMMIT: unmarked }, byLease('BEGIN TRANSACTION', 'UPDATE', 'COMMIT')],
+    ['such a COMMIT with direct', direct, { COMMIT: unmarked }, (client) => client.transaction(() => Promise.resolve())],
+    ['the rows of a write that were left early', all, { UPDATE: { kind: 'hold' } }, leftEarly],
+    ['the rows of a write that were left early, with direct', direct, { UPDATE: { kind: 'hold' } }, leftEarly],
+    [
+      'the rows of a write whose call was cancelled',
+      all,
+      { UPDATE: { kind: 'hold' } },
+      (client) => client.query('UPDATE … RETURNING', undefined, { reads: 'writable', signal: AbortSignal.timeout(5) }).all(),
+    ],
+    ['a write with direct', direct, { UPDATE: { kind: 'close' } }, (client) => client.execute('UPDATE')],
+    ['a write with direct without a position', direct, {}, (client) => client.execute('UPDATE')],
+    ['a write on a lease with direct', direct, { UPDATE: { kind: 'close' } }, byLease('UPDATE')],
+    ['a COMMIT with direct', direct, { COMMIT: { kind: 'close' } }, (client) => client.transaction(() => Promise.resolve())],
+  ])('that nobody knows after %s was lost have the next read current', async (_, servers, answers, work) => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, servers, { cancellationGrace: 5 });
+    network.machine('a').engines.push = (...engines) => {
+      for (const engine of engines) {
+        // Nobody answers what is cancelled.
+        engine.onCancel = () => undefined;
+      }
+      return Array.prototype.push.apply(network.machine('a').engines, engines);
+    };
+    script(network, { INSERT: { kind: 'ok', position: POSITION } });
+    await client.execute('INSERT');
+    expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 100, minPosition: POSITION });
+    script(network, answers);
+    await work(client).catch(() => undefined);
+    expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 0 });
+  });
+
+  it('that nobody knows after a COMMIT in doubt whose ROLLBACK was lost have the next read current', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { INSERT: { kind: 'ok', position: POSITION } });
+    await client.execute('INSERT');
+    network.script = (mql, engine, requestId) => {
+      if (mql === 'COMMIT') {
+        // It says that the session still holds the transaction, so the client sends a ROLLBACK.
+        engine.server.send(Opcode.Error, errorBody(requestId, 1, 'In doubt.', 'Transient', 'SHUTTING_DOWN', groupId(8)));
+        return { kind: 'hold' };
+      }
+      return mql === 'ROLLBACK' ? { kind: 'close' } : undefined;
+    };
+    await failed(client.transaction(() => Promise.resolve(), { retry: false }));
+    expect(sent(network, 'ROLLBACK')).toHaveLength(1);
+    expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 0 });
   });
 
   it('of another group, or of none, are refused', async () => {
@@ -886,9 +1382,33 @@ describe('a single connection', () => {
 });
 
 describe('a client that follows a group', () => {
+  it('checks the certificate of every server by the one name its options give, or by the host it connects to', async () => {
+    const names = async (options: ClientOptions): Promise<unknown[]> => {
+      const network = new GroupNetwork('a', 'b');
+      const seen = new Map<string, unknown>();
+      const transport: TransportFactory = (target) => {
+        seen.set(target.host, target.tls?.serverName ?? null);
+        return network.transport(target);
+      };
+      const client = createClientWith('tcps://sa:x@a.test/kit', options, { ...defaultsOf(network), transport });
+      clients.push(client);
+      await client.execute('DELETE FROM [T]');
+      await until(() => seen.size === 2, 'the told server is watched');
+      return [...seen];
+    };
+    expect(await names({ tls: { serverName: 'db.test' } })).toEqual([
+      ['a.test', 'db.test'],
+      ['b.test', 'db.test'],
+    ]);
+    expect(await names({})).toEqual([
+      ['a.test', null],
+      ['b.test', null],
+    ]);
+  });
+
   it('shows no password, whatever is printed of it', async () => {
     const network = new GroupNetwork('a', 'b');
-    const client = clientOf(network, undefined, { selectTimeoutMs: 30 });
+    const client = clientOf(network, undefined, { selectTimeoutMs: 500 });
     await client.execute('INSERT');
     const lease = await client.acquire();
     const shown: unknown[] = [client, client.servers, lease];
@@ -1048,6 +1568,101 @@ describe('a client that follows a group', () => {
     expect(engine?.server.closed).toBe(false);
     engine?.server.send(Opcode.ResultEnd, resultEnd(requestId, 0));
     expect(await result.all()).toHaveLength(1_100);
+  });
+
+  it('does not take the time a long statement needs to leave for silence, but does when nothing leaves', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] });
+    try {
+      const network = new GroupNetwork('a', 'b');
+      const lines: ThinLine[] = [];
+      const transport: TransportFactory = async (target) => {
+        const line = new ThinLine(await network.transport(target), 50);
+        lines.push(line);
+        return line;
+      };
+      const client = createClientWith(
+        `tcp://sa:${PASSWORD}@a.test,b.test/kit`,
+        {},
+        { transport, loadTelemetry: null, timers: GROUP_TIMERS },
+      );
+      clients.push(client);
+      const text = 'x'.repeat(2_000_000);
+      const running = client.execute('INSERT @text', { text });
+      await vi.advanceTimersByTimeAsync(39_000);
+      expect(sent(network)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(sent(network)).toEqual(['a INSERT @text']);
+      await running;
+      const stuck = failed(client.execute('INSERT @text', { text }));
+      await vi.advanceTimersByTimeAsync(12_000);
+      for (const line of lines) {
+        line.stuck = true;
+      }
+      await vi.advanceTimersByTimeAsync(17_000);
+      expect(await stuck).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
+      expect(sent(network, 'INSERT')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('finds out a server that answers nothing though more is being sent to it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance', 'Date'] });
+    try {
+      const network = new GroupNetwork('a', 'b');
+      const transport: TransportFactory = async (target) => new ThinLine(await network.transport(target), 50);
+      const client = createClientWith(
+        `tcp://sa:${PASSWORD}@a.test,b.test/kit`,
+        {},
+        { transport, loadTelemetry: null, timers: GROUP_TIMERS },
+      );
+      clients.push(client);
+      const opening = client.acquire();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const lease = await opening;
+      script(network, { INSERT: { kind: 'hold' } });
+      network.machine('a').deaf = network.machine('b').deaf = true;
+      const running: Promise<unknown>[] = [];
+      for (let second = 0; second < 25 && !lease.closed; second++) {
+        running.push(lease.execute('INSERT').catch(() => undefined));
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(lease.closed).toBe(true);
+      await Promise.all(running);
+      await lease.release();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not take it for silence when the process stood still, with bytes waiting to be read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+    try {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network, undefined, {}, GROUP_TIMERS);
+      await client.execute('INSERT');
+      script(network, { FROM: { kind: 'hold' } });
+      const rows = client.query('FROM [Things]').all();
+      await vi.advanceTimersByTimeAsync(0);
+      const engine = network.machine('a').engines.find(({ held }) => held.size > 0);
+      const [requestId = 0] = [...(engine?.held.keys() ?? [])];
+      const open = network.open.length;
+      network.machine('a').deaf = network.machine('b').deaf = true;
+      await vi.advanceTimersByTimeAsync(10_000);
+      // Every timer that is due by then fires once, all before a byte is read, as after a sleep of the machine.
+      (setTimeout as unknown as { clock: { jump: (milliseconds: number) => void } }).clock.jump(60_000);
+      for (const machine of network.machines.values()) {
+        machine.deaf = false;
+        machine.push();
+      }
+      engine?.server.send(Opcode.ResultSchema, resultSchema(requestId, ID_SCHEMA));
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(network.open).toHaveLength(open);
+      engine?.server.send(Opcode.ResultEnd, resultEnd(requestId, 0));
+      expect(await rows).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('thinks no less of a server for a connection the client closed itself over the rows of a cancelled statement', async () => {

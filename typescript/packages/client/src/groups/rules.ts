@@ -13,6 +13,7 @@ import {
   type CallAsk,
   type CallFailure,
   type KnownAddress,
+  type OpeningFailure,
   type Refusal,
   type ServerState,
 } from './group-server.ts';
@@ -213,7 +214,7 @@ export class GroupRules {
     }
     if (!this.alone) {
       for (const call of this.#calls) {
-        times.push(call.deadline);
+        times.push(call.deadline, ...call.pausedOn.values());
       }
     }
     const least = Math.min(...times.filter((time) => time !== null));
@@ -274,6 +275,18 @@ export class GroupRules {
     return call;
   }
 
+  /**
+   * The client has no connection left to a server that is up, and without a watch it hears nothing of it: it is asked again. Tell it only
+   * while a call waits.
+   */
+  unheard(now: number, server: GroupServer): void {
+    this.advance(now);
+    if (!this.#closed && !this.alone && !server.gone && server.state === 'Up' && server.check === null && server.checkDue === null) {
+      this.#checkSoon(server);
+    }
+    this.#settle();
+  }
+
   /** A call has its connection, or its caller gave up. */
   left(now: number, call: GroupCall): void {
     this.advance(now);
@@ -329,14 +342,11 @@ export class GroupRules {
     const server = isNow(route.server);
     if (call !== null) {
       call.opening = { error };
-      if (this.alone) {
-        this.#end(call, { code: 'opening', error });
-      } else if (!this.#didNotCarry(call, route, server)) {
-        call.failedOn.add(server);
-        this.#again(call);
+      if (!this.#endedAlone(call, { code: 'opening', error }) && !this.#didNotCarry(call, route, server)) {
+        this.#failedOn(call, server);
         this.#suspect(server, error);
       }
-    } else if (!this.#closed && !server.gone && server.check === route.check && route.check !== null) {
+    } else if (this.#checked(server, route)) {
       this.#notReached(server, route.address, error);
     }
     this.#settle();
@@ -347,46 +357,66 @@ export class GroupRules {
     this.advance(now);
     const server = isNow(route.server);
     if (call !== null) {
-      if (this.alone) {
-        this.#end(call, { code: refusal, error });
+      if (this.#endedAlone(call, { code: refusal, error }) || this.#didNotCarry(call, route, server)) {
         this.#settle();
         return;
       }
-      if (this.#didNotCarry(call, route, server)) {
-        this.#settle();
-        return;
-      }
-      call.failedOn.add(server);
-      if (refusal === 'credentials' && (call.onlyWritable || server === this.#writable)) {
-        this.#end(call, { code: refusal, error });
-      } else {
-        if (refusal === 'credentials') {
-          call.refusedUser = { error };
-        }
-        this.#again(call);
+      this.#failedOn(call, server);
+      if (refusal === 'credentials') {
+        this.#refusedFor(call, server, { code: refusal, error });
+        call.refusedUser = true;
       }
     }
-    if (!this.#closed && !this.alone && !server.gone && (route.check === null || server.check === route.check)) {
-      this.#cannotUse(server, route.address, refusal, error);
+    if (!this.alone && !server.gone && (route.check === null || this.#checked(server, route))) {
+      this.#cannotUse(server, route.address, refusal, error, route.check !== null);
     }
     this.#settle();
   }
 
   /**
-   * The server refused what the `Connect` for `call` asks, such as a database it does not have, and neither the user nor the
-   * certificate. That says nothing of its health. The one that takes writes decides, while one that only reads may not have yet what was
-   * made a moment ago.
+   * The server refused what the `Connect` for `call` asks, such as a database it does not have, for good and not for its user. That says
+   * nothing of the server. The one that takes writes has the last word, while one that only reads may not have yet what was made a moment
+   * ago.
    */
   declined(now: number, route: Route, error: unknown, call: GroupCall): void {
     this.advance(now);
     const server = isNow(route.server);
-    if (this.alone || (!route.through && (call.onlyWritable || server === this.#writable))) {
-      this.#end(call, { code: 'opening', error });
-    } else if (!this.#didNotCarry(call, route, server)) {
-      call.declined ??= { error };
+    const failure: OpeningFailure = { code: 'connectRefused', error };
+    if (!this.#endedAlone(call, failure) && !this.#didNotCarry(call, route, server)) {
+      server.heard = this.#now;
+      this.#failedOn(call, server);
+      this.#refusedFor(call, server, failure);
       call.declinedBy.add(server);
-      call.failedOn.add(server);
-      this.#again(call);
+    }
+    this.#settle();
+  }
+
+  /**
+   * The server refused a `Connect` for now, a check's or the one for `call`, as when its places are taken. That says nothing of the server:
+   * the call asks another, or the same one again after a pause, and a server that is up stays so and has its watch later.
+   */
+  busy(now: number, route: Route, error: unknown, call: GroupCall | null = null): void {
+    this.advance(now);
+    const server = isNow(route.server);
+    if (call !== null) {
+      const failure: OpeningFailure = { code: 'connectBusy', error };
+      if (!this.#endedAlone(call, failure) && !this.#didNotCarry(call, route, server)) {
+        const { pauseFirstMs, pauseMostMs } = this.#timers;
+        server.heard = this.#now;
+        call.opening = { error };
+        call.busy = failure;
+        call.pauseStep = call.pauseStep === 0 ? pauseFirstMs : Math.min(call.pauseStep * 2, pauseMostMs);
+        call.pausedOn.set(server, this.#now + this.#drawn(call.pauseStep));
+        this.#failedOn(call, server);
+      }
+    } else if (this.#checked(server, route)) {
+      if (server.state === 'Up') {
+        server.check = null;
+        server.heard = this.#now;
+        this.#checkLater(server, server.step > 0);
+      } else {
+        this.#notReached(server, route.address, error);
+      }
     }
     this.#settle();
   }
@@ -427,7 +457,7 @@ export class GroupRules {
   pause(attempt: number, ask: CallAsk, failedOn: Iterable<GroupServer>, onlyWritable: boolean): number {
     const failed = new Set([...failedOn].map(isNow));
     const call = new GroupCall(ask, [0, 0], failed, this.#now, 0);
-    call.refusedUser = onlyWritable ? { error: null } : null;
+    call.refusedUser = onlyWritable;
     if (attempt === 1 && this.#fitting(call).some((server) => !failed.has(server))) {
       return 0;
     }
@@ -478,6 +508,10 @@ export class GroupRules {
       return expected;
     }
     if (report === null || (accepted !== null && report.groupId !== accepted)) {
+      if (report !== null && !byCheck && !isNewer(expected, report)) {
+        // What an earlier start still tells counts no more, whatever its group.
+        return expected;
+      }
       if (this.#options.direct === true) {
         if ((this.#options.group ?? null) === null) {
           expected.state = 'Up';
@@ -492,7 +526,7 @@ export class GroupRules {
       if (address.given && !this.#ofTheGroup.has(address.key) && !expected.answered) {
         this.#ofAnother.add(address.key);
       }
-      this.#cannotUse(expected, address, 'group', null);
+      this.#cannotUse(expected, address, 'group', null, byCheck);
       return null;
     }
     this.#group = report.groupId;
@@ -509,7 +543,8 @@ export class GroupRules {
       const error = new Error(`Another server than ${expected.name} answered at ${addressText(address)}.`);
       if (byCheck) {
         this.#notReached(expected, address, error);
-      } else {
+      } else if (expected.at(address.key) !== undefined) {
+        // One the server has left meanwhile may be anyone's, which says nothing of the server.
         this.#suspect(expected, error);
       }
       return null;
@@ -524,8 +559,8 @@ export class GroupRules {
     server.address = server.at(address.key) ?? server.address;
     if (holder !== undefined) {
       this.#ofTheGroup.add(address.key);
-      this.#ofAnother.delete(address.key);
     }
+    this.#reaches(server);
     const newer = isNewer(server, report);
     if (newer) {
       this.#keep(server, report);
@@ -560,7 +595,7 @@ export class GroupRules {
     }
     if (self === null) {
       const wouldNameItself = this.#member(expected) !== undefined || memberOf(report.servers, expected.id) !== undefined;
-      if (!wouldNameItself || expected.report?.instance === report.instance) {
+      if (!wouldNameItself || expected.start === report.instance) {
         return expected;
       }
     }
@@ -572,7 +607,17 @@ export class GroupRules {
     if (!address.given) {
       return null;
     }
-    return known ?? this.#learn(address, self);
+    const holder = this.#servers.find((server) => server.at(address.key)?.given === true);
+    return known ?? (self === null && holder?.id === null ? holder : this.#learn(address, self));
+  }
+
+  /** A server that answers for the group is reached, so none of its addresses splits the group, whatever another one tells there. */
+  #reaches(server: GroupServer): void {
+    if (server.answered) {
+      for (const { key } of server.addresses) {
+        this.#ofAnother.delete(key);
+      }
+    }
   }
 
   /** The given address leads to `to` from now on, and no longer to `from`. */
@@ -613,11 +658,15 @@ export class GroupRules {
     if (report.takesWrites && !(last?.takesWrites === true && last.epoch === report.epoch)) {
       server.claimedAs = this.#reports;
     }
-    // A report that names nobody may be another server's, so it replaces no start of this one.
-    if (report.self !== null) {
-      if (server.start !== null && server.start !== report.instance) {
-        server.replacedStarts = [...server.replacedStarts, server.start].slice(-MOST_REPLACED_STARTS);
-      }
+    const starts = server.starts.includes(report.instance) ? server.starts : [...server.starts, report.instance];
+    if (report.self === null) {
+      // It may be another server's, so it replaces no start of this one.
+      server.starts = starts.slice(-MOST_REPLACED_STARTS);
+    } else {
+      // One heard of after it may run already, though it named nobody yet.
+      const place = starts.indexOf(report.instance);
+      server.replacedStarts = [...server.replacedStarts, ...starts.slice(0, place)].slice(-MOST_REPLACED_STARTS);
+      server.starts = starts.slice(place);
       server.start = report.instance;
     }
     server.report = report;
@@ -663,8 +712,13 @@ export class GroupRules {
       }
       if (server === undefined) {
         this.#learn(told, member.id);
-      } else {
-        this.#tell(server, told);
+        continue;
+      }
+      this.#tell(server, told);
+      this.#reaches(server);
+      if (server.report?.self === null) {
+        // Taken for it while no list named it, whoever answered last may be another server.
+        this.#checkAnew(server);
       }
     }
     for (const server of listed) {
@@ -720,20 +774,35 @@ export class GroupRules {
       this.#suspect(server, error);
       return;
     }
-    const { downFirstMs, downMostMs } = this.#timers;
-    server.step = server.state === 'Down' && server.step > 0 ? Math.min(server.step * 2, downMostMs) : downFirstMs;
+    const again = server.state === 'Down' && server.step > 0;
     this.#leave(server, 'Down', { refusal: null, error, at: this.#now });
-    server.checkDue = this.#withGap(server, this.#now + server.step * (0.5 + this.#options.random() / 2));
+    this.#checkLater(server, again);
+  }
+
+  /** Has the server checked after a wait, twice as long as the last one when it is `again`. */
+  #checkLater(server: GroupServer, again: boolean): void {
+    const { downFirstMs, downMostMs } = this.#timers;
+    server.step = again ? Math.min(server.step * 2, downMostMs) : downFirstMs;
+    server.checkDue = this.#withGap(server, this.#now + this.#drawn(server.step));
+  }
+
+  /** From half of a step to the whole of it, so that clients spread apart. */
+  #drawn(step: number): number {
+    return step * (0.5 + this.#options.random() / 2);
   }
 
   /** A server answered and is none the client can use. */
-  #cannotUse(server: GroupServer, address: KnownAddress, refusal: Refusal, error: unknown): void {
-    server.check = null;
+  #cannotUse(server: GroupServer, address: KnownAddress, refusal: Refusal, error: unknown, byCheck: boolean): void {
     if (refusal !== 'group') {
       this.#ofAnother.delete(address.key);
     }
     this.#turnFrom(server, address);
     server.heard = this.#now;
+    if (!byCheck && server.state === 'Refused' && server.failure?.refusal === refusal) {
+      // Said again on another connection, it puts off no check.
+      return;
+    }
+    server.check = null;
     server.step = 0;
     this.#leave(server, 'Refused', { refusal, error, at: this.#now });
     server.checkDue = this.#now + this.#timers.refusedMs;
@@ -986,7 +1055,36 @@ export class GroupRules {
 
   /** The call chooses anew at the next `#settle`; it had a server, so a wait is told to it as something new. */
   #again(call: GroupCall): void {
-    call.answer = null;
+    if (this.#calls.has(call)) {
+      call.answer = null;
+    }
+  }
+
+  /** Has a call choose anew that failed on a server, which it then goes to only when no other fits. */
+  #failedOn(call: GroupCall, server: GroupServer): void {
+    call.failedOn.add(server);
+    this.#again(call);
+  }
+
+  /** With one address and no group, a failure to open it is the failure of its call alone; after closing it is nobody's. */
+  #endedAlone(call: GroupCall, failure: OpeningFailure): boolean {
+    if (this.alone && this.#calls.has(call)) {
+      this.#end(call, failure);
+    }
+    return this.alone || this.#closed;
+  }
+
+  /** Whether a check that failed is the one that runs. */
+  #checked(server: GroupServer, { check }: Route): boolean {
+    return !this.#closed && !server.gone && check !== null && server.check === check;
+  }
+
+  /** Notes that a server refused a call for good. The word of the one that takes writes is the last, and for a write every one's is. */
+  #refusedFor(call: GroupCall, server: GroupServer, failure: OpeningFailure): void {
+    call.refusal ??= failure;
+    if ((call.onlyWritable || server === this.#writable) && this.#calls.has(call)) {
+      this.#end(call, failure);
+    }
   }
 
   /** Notes that a server did not carry a call on, which says nothing of the server. */
@@ -1022,13 +1120,19 @@ export class GroupRules {
 
   #answerCall(call: GroupCall): void {
     const { given } = call;
+    // What is over goes first, also of a call that has a server: it would stay due.
+    for (const [server, until] of call.pausedOn) {
+      if (until <= this.#now && this.#now < call.deadline) {
+        call.pausedOn.delete(server);
+      }
+    }
     // Only a call that has its connection already runs on while the group is split.
     if (this.#ofAnother.size > 0) {
       this.#end(call, { code: 'SERVERS_NOT_ONE_GROUP' });
       return;
     }
     if (this.#servers.every(({ state }) => state === 'Refused')) {
-      this.#end(call, call.refusedUser !== null ? { code: 'credentials', error: call.refusedUser.error } : this.#latestRefusal());
+      this.#end(call, call.refusal?.code === 'credentials' ? call.refusal : this.#latestRefusal());
       return;
     }
     if (given !== null) {
@@ -1079,10 +1183,10 @@ export class GroupRules {
     }
     if (call.given !== null) {
       this.#end(call, { code: 'opening', error: call.opening?.error ?? null });
-    } else if (call.refusedUser !== null) {
-      this.#end(call, { code: 'credentials', error: call.refusedUser.error });
-    } else if (call.declined !== null) {
-      this.#end(call, { code: 'opening', error: call.declined.error });
+    } else if (call.pausedOn.size > 0 && call.busy !== null) {
+      this.#end(call, call.busy);
+    } else if (call.refusal !== null) {
+      this.#end(call, call.refusal);
     } else if (this.#servers.some(({ state }) => state === 'Up')) {
       this.#end(call, { code: call.ask.reads === null ? 'NO_WRITABLE_SERVER' : 'NO_READABLE_SERVER' });
     } else {
@@ -1136,28 +1240,37 @@ export class GroupRules {
       return this.#carrying(call).includes(server);
     }
     if (server === this.#writable) {
-      return call.mayWrite;
+      return call.onlyWritable || call.ask.reads !== 'read-only' || call.declinedBy.size > 0;
     }
     return call.onlyWritable ? server.claims(this.#epoch) && this.#fitting(call).includes(server) : this.#serves(server, call);
   }
 
-  /** The servers a call may be given one of: those it did not fail on before the others. */
+  /** The servers that only read and answer such a declared read, but for those that refused its `Connect` for good. */
+  #readers(call: GroupCall): GroupServer[] {
+    return this.#servers.filter((server) => this.#serves(server, call) && !call.declinedBy.has(server));
+  }
+
+  /** Whether a call may go to the server that takes writes: one that wants none of it only once each that only reads has refused it. */
+  #mayWrite(call: GroupCall): boolean {
+    return call.onlyWritable || call.ask.reads !== 'read-only' || (call.declinedBy.size > 0 && this.#readers(call).length === 0);
+  }
+
+  /** The servers a call may be given one of: those it did not fail on before the others, and none it is to leave alone for now. */
   #fitting(call: GroupCall): GroupServer[] {
     const failed = (server: GroupServer): boolean => call.failedOn.has(server);
+    const ready = (server: GroupServer): boolean => ![...call.pausedOn.keys()].some((paused) => isNow(paused) === server);
     const writable = this.#writable;
     if (call.onlyWritable) {
       // Two that claim one epoch break the protocol: a call the one believed refused goes to the other.
-      const other = writable !== null && failed(writable) ? this.#servers.find((s) => s.claims(this.#epoch) && !failed(s)) : undefined;
-      return writable === null ? [] : [other ?? writable];
+      const others = this.#servers.filter((server) => server !== writable && server.claims(this.#epoch));
+      const open = writable === null ? [] : [writable, ...others].filter(ready);
+      return [open.find((server) => !failed(server)) ?? open[0]].filter((server) => server !== undefined);
     }
     const reads = call.ask.reads;
-    const writer = writable === null || reads === 'read-only' ? [] : [writable];
-    const readers = this.#servers.filter((server) => this.#serves(server, call) && !call.declinedBy.has(server));
+    const writer = writable !== null && ready(writable) && this.#mayWrite(call) ? [writable] : [];
+    const readers = this.#readers(call).filter(ready);
     const fresh = readers.filter((server) => !failed(server));
     const freshWriter = writer.filter((server) => !failed(server));
-    if (reads === 'read-only' && call.declined !== null) {
-      return fresh.length > 0 ? fresh : writable !== null ? [writable] : readers;
-    }
     if (reads === 'prefer-writable') {
       return [freshWriter, fresh, writer, readers].find((servers) => servers.length > 0) ?? [];
     }
@@ -1173,7 +1286,7 @@ export class GroupRules {
 
   /** The servers that may carry a call on to the one that takes writes, which is named and out of this client's reach. */
   #carrying(call: GroupCall): GroupServer[] {
-    const named = this.#writable === null && call.mayWrite ? this.#namedWritable() : null;
+    const named = this.#writable === null && this.#mayWrite(call) ? this.#namedWritable() : null;
     if (named === null || (named.state !== 'Down' && named.state !== 'Refused')) {
       return [];
     }

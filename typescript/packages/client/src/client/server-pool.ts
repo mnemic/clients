@@ -59,6 +59,9 @@ export class MnemicPoolExhaustedError extends Error {
   }
 }
 
+/** What the signal of a call is aborted with whose time to choose a server is over, so that a full pool can say that it was the reason. */
+export const TIME_IS_OVER: unique symbol = Symbol('time is over');
+
 export type ResolvedPoolOptions = Required<PoolOptions>;
 
 export function resolvePool(options: PoolOptions | undefined): ResolvedPoolOptions {
@@ -355,7 +358,7 @@ export class ServerPool {
       if (signal !== undefined) {
         waiter.onAbort = () => {
           this.#remove(waiter);
-          reject(abortReason(signal));
+          reject(signal.reason === TIME_IS_OVER && this.#full ? exhausted() : abortReason(signal));
         };
         signal.addEventListener('abort', waiter.onAbort, { once: true });
       }
@@ -435,7 +438,17 @@ export class ServerPool {
     }
   }
 
-  /** Takes in a connection that was opened for another server and turned out to be to this one, when there is room for it. */
+  /** Whether it has a connection, or opens one, on which its server's reports are heard. */
+  get hears(): boolean {
+    const listens = ([connection, { through }]: [Connection, { readonly through: boolean }]): boolean => !through && !connection.closed;
+    return (
+      this.#opening > 0 ||
+      this.#idle.some((idle) => listens([idle.connection, idle])) ||
+      [...this.#leased, ...this.#returning].some(listens)
+    );
+  }
+
+  /** Takes in a connection that no acquire here asked for, such as one that turned out to be to this server, when there is room for it. */
   adopt(connection: Connection): void {
     if (this.#closing !== null || this.#full) {
       this.#discard(connection);

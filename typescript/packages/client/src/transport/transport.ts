@@ -8,8 +8,27 @@ export interface Transport {
   read(): Promise<Uint8Array | null>;
   /** Queues bytes to send, in order. A write that fails makes the next `read()` reject. */
   write(chunks: readonly Uint8Array[]): void;
+  /**
+   * How many of the bytes given to `write` have left so far. By it a client of several servers tells a long statement on its way from a
+   * server that answers nothing; a transport that leaves it out has the client close a connection that takes longer than that to send.
+   */
+  readonly sent?: number;
   /** Ends the client's side of the stream, after a TLS close_notify, and releases the socket. */
   close(): Promise<void>;
+}
+
+/**
+ * The most bytes given to a socket at once. It tells only when all of them have left, so a long statement goes in pieces of this size.
+ */
+const PIECE = 1 << 16;
+
+/** The bytes in order, in pieces small enough to tell how far they have come. */
+export function* piecesOf(chunks: readonly Uint8Array[]): Generator<Uint8Array> {
+  for (const chunk of chunks) {
+    for (let at = 0; at < chunk.byteLength; at += PIECE) {
+      yield chunk.subarray(at, at + PIECE);
+    }
+  }
 }
 
 /** A client certificate for mutual TLS: a PEM certificate chain and key, or a PKCS #12 archive. */
@@ -29,15 +48,18 @@ export interface TlsOptions {
    */
   readonly fingerprint?: string;
   /**
-   * The fingerprints of several servers, up to 64, for a client given several addresses: a server's certificate must have one of them,
-   * or the one of `fingerprint`. A URL gives them separated by commas.
+   * The fingerprints of several servers, up to 64, for a client given several addresses: a server's certificate must have one of them.
+   * `fingerprint` stands for the first, so beside them it is left out or says the same. A URL gives them separated by commas.
    */
   readonly fingerprints?: readonly string[];
   /** Certificate authorities to trust instead of the operating system's, as PEM text or DER bytes; never beside a fingerprint. */
   readonly ca?: string | Uint8Array | readonly (string | Uint8Array)[];
   /** The certificate the client presents when the server asks for one (mutual TLS). */
   readonly clientCertificate?: ClientCertificate;
-  /** The name the certificate must carry and the client sends as SNI, the URL's host by default; beside a fingerprint, only the name sent. */
+  /**
+   * The name the certificate must carry and the client sends as SNI, by default the host it connects to; beside a fingerprint, only the
+   * name sent. It holds for every server of a group.
+   */
   readonly serverName?: string;
 }
 

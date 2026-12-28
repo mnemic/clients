@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // One connection of the application's own. Of several servers it is opened to the one that fits, found as a pool finds it, and stays
 // there: nothing follows the group for it afterwards.
+import type { GroupServer } from '../groups/group-server.ts';
 import { openConnection, resolveSettings, type Connection, type ConnectOptions, type RuntimeDefaults } from './connection.ts';
 import { askOf, isPlain } from './server-options.ts';
 import { Servers, type ServersHost } from './servers.ts';
 
 const nothing = (): void => undefined;
 
-/** A connection alone keeps none beside it, so nothing the rules decide of a pool's concerns it. */
-const NO_POOL: ServersHost = {
-  probe: nothing,
-  closeIdle: nothing,
-  closeCarrying: nothing,
-  forget: nothing,
-  retire: nothing,
-  changed: nothing,
-};
+/** A connection alone keeps none beside it, but for those that checks opened until it is found: one of them may be it. */
+function hostOf(kept: Map<GroupServer, Connection>): ServersHost {
+  return {
+    probe: nothing,
+    closeIdle: nothing,
+    closeCarrying: nothing,
+    forget: nothing,
+    retire: nothing,
+    changed: nothing,
+    keep: (server, connection) => {
+      void kept.get(server)?.close();
+      kept.set(server, connection);
+    },
+    hears: (server) => kept.get(server)?.closed === false,
+  };
+}
 
 /**
  * Opens a connection to a Mnemic server with an entry's defaults: `tcps://user:password@host:port/database` over TLS, or
@@ -28,7 +36,8 @@ export async function connectWith(url: string | URL, options: ConnectOptions, de
     return openConnection(settings, signal);
   }
   const { reads, stalenessMs } = settings.servers;
-  const servers = new Servers(settings, NO_POOL);
+  const kept = new Map<GroupServer, Connection>();
+  const servers = new Servers(settings, hostOf(kept));
   try {
     const { value: connection } = await servers.find(
       askOf(settings.servers, settings.target.database, undefined),
@@ -41,8 +50,19 @@ export async function connectWith(url: string | URL, options: ConnectOptions, de
         return opened.connection;
       },
       (unused) => void unused.close(),
-      { signal },
+      {
+        signal,
+        ready: ({ server, through }) => {
+          const connection = through ? undefined : kept.get(server);
+          return connection?.closed === false ? connection : null;
+        },
+      },
     );
+    kept.forEach((other, server) => {
+      if (other === connection) {
+        kept.delete(server);
+      }
+    });
     connection.onServerReport = null;
     if (reads !== 'writable' && connection.serverReport !== null) {
       // It stays on its server, whose data is as old as the application allows, and current when it allows nothing.
@@ -51,5 +71,6 @@ export async function connectWith(url: string | URL, options: ConnectOptions, de
     return connection;
   } finally {
     await servers.close();
+    await Promise.all([...kept.values()].map((unused) => unused.close()));
   }
 }

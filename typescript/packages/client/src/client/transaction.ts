@@ -469,8 +469,8 @@ export class AttemptFailure extends Error {
   readonly next: Next;
   /** How it ended, by which a pool that follows a server group decides instead; `null` when nothing follows it there either. */
   readonly ending: Ending | null;
-  /** The transaction whose `COMMIT` was written, and what its work returned. */
-  readonly commit: { readonly txId: string | null; readonly value: unknown } | null;
+  /** The transaction whose `COMMIT` was written, whether it may have committed, and what its work returned. */
+  readonly commit: { readonly txId: string | null; readonly inDoubt: boolean; readonly value: unknown } | null;
 
   constructor(error: unknown, next: Next, ending: Ending | null = null, commit: AttemptFailure['commit'] = null) {
     super('A transaction attempt failed.', { cause: error });
@@ -580,7 +580,7 @@ export async function attempt<T>(
       const next = !committedNothing || broken ? 'stop' : sent.state === 'ended' ? 'ended' : nextAfter(error);
       // One never written left its transaction to the end of the connection, which rolls it back.
       const ending: Ending | null = broken ? null : sent.state === 'ended' ? { end: 'lost' } : endingOf(error, sent);
-      const commit = sent.state === 'sent' ? { txId: begin.txId, value: result } : null;
+      const commit = sent.state === 'sent' ? { txId: begin.txId, inDoubt: !committedNothing, value: result } : null;
       throw new AttemptFailure(withRollback(error, rollbackFailure), next, ending, commit);
     }
     return result as T;
@@ -626,7 +626,7 @@ export interface AttemptConnection {
  * connection ended after it; after the session's end before `COMMIT` was written on the next connection, since a session that ends
  * rolls its transaction back; never after a `COMMIT` whose outcome is unknown. Without `reconnects` there is no other connection,
  * and a failure that would need one is thrown. On the connection of an application's `given` lease that it gave back there is no
- * connection at all, so no attempt runs again.
+ * connection at all, so no attempt runs again. Nor does one once `closed` is aborted, the end of the client.
  */
 export async function retryTransaction<T>(
   open: () => Promise<AttemptConnection>,
@@ -634,6 +634,7 @@ export async function retryTransaction<T>(
   options: TransactionOptions,
   reconnects: boolean,
   given: LeaseGuard | null = null,
+  closed?: AbortSignal,
 ): Promise<T> {
   const retry = resolveRetry(options.retry);
   beginText(options.isolation);
@@ -660,7 +661,7 @@ export async function retryTransaction<T>(
           await ended.release();
         }
       }
-      await pause(backoff(attemptNumber, retry), options.signal);
+      await pause(backoff(attemptNumber, retry), options.signal, closed);
     }
   } finally {
     await lease?.release();

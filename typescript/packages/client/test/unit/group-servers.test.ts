@@ -8,6 +8,7 @@ import { MnemicConnectionError, MnemicError } from '../../src/index.ts';
 import type { CallAsk } from '../../src/groups/group-server.ts';
 import type { GroupOptions } from '../../src/groups/rules.ts';
 import { GROUP_TIMERS } from '../../src/groups/timers.ts';
+import { Feature } from '../../src/protocol/connect.ts';
 import { Opcode } from '../../src/protocol/constants.ts';
 import { GroupNetwork } from '../support/group-network.ts';
 import { sessionEnded } from '../support/server-frames.ts';
@@ -39,6 +40,11 @@ function world(network: GroupNetwork, given: readonly string[], options: Partial
     closeCarrying: ({ name }) => told.push(`close carrying ${name}`),
     forget: ({ name }) => told.push(`forget ${name}`),
     retire: ({ name }) => told.push(`retire one of ${name}`),
+    keep: ({ name }, connection) => {
+      told.push(`keep ${name}`);
+      void connection.close();
+    },
+    hears: () => true,
     changed: () => told.push('changed'),
   };
   const servers = new Servers(settings, host, options);
@@ -190,6 +196,91 @@ describe('the servers of a pool', () => {
     expect(await failed).toMatchObject({ code: 'DATABASE_NOT_FOUND' });
     // Each was asked once, though both stay up.
     expect(network.opened.length - before).toBe(2);
+    await servers.close();
+  });
+
+  it('are asked again after a pause while their places are taken, and fail a call with the last refusal once its time is over', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const { servers, find, told } = world(network, ['a', 'b']);
+    await find();
+    await settle();
+    network.machine('a').mood = 'full';
+    const found = find();
+    await vi.advanceTimersByTimeAsync(3_000);
+    network.machine('a').mood = 'well';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await found).toBe('a');
+
+    network.machine('a').mood = 'full';
+    const before = network.opened.length;
+    const failed = find().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await failed).toMatchObject({ code: 'TOO_MANY_SESSIONS', message: 'Every place of a is taken.' });
+    // The pauses double to a second, so there are neither few nor many.
+    expect(network.opened.length - before).toBeGreaterThan(15);
+    expect(network.opened.length - before).toBeLessThan(40);
+    expect(told.filter((what) => what.startsWith('probe'))).toEqual([]);
+    expect(servers.view()[0]).toMatchObject({ id: 'a', state: 'Up', takesWrites: true });
+    await servers.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['silent', { reason: 'timeout', message: 'a.test:5150 did not open a connection within the 1000 ms to find a server.' }],
+    // The last refusal says more than that the next try had no answer yet.
+    ['full', { code: 'TOO_MANY_SESSIONS' }],
+  ] as const)('fail a call whose connection is not open in time, to a server that was %s', async (mood, expected) => {
+    const network = new GroupNetwork('a', 'b');
+    const { servers, find } = world(network, ['a', 'b'], { timers: { ...GROUP_TIMERS, selectMs: 1_000 } });
+    await find();
+    await settle();
+    network.machine('a').mood = mood;
+    const failed = find().catch((error: unknown) => error);
+    await settle();
+    network.machine('a').mood = 'silent';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await failed).toMatchObject(expected);
+    await servers.close();
+  });
+
+  it('stay up while they have no place for a watch, and get it later', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const { servers, find } = world(network, ['a', 'b']);
+    await find();
+    await settle();
+    network.machine('b').mood = 'full';
+    network.machine('b').open[0]?.server.end();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(watchesOf(network)).toEqual(['a']);
+    expect(servers.view()[1]).toMatchObject({ id: 'b', state: 'Up' });
+    network.machine('b').mood = 'well';
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(watchesOf(network)).toEqual(['a', 'b']);
+    await servers.close();
+  });
+
+  it.each(['terminating', 'ending'] as const)('are asked anew when one ends the session in place of an answer, %s', async (mood) => {
+    const network = new GroupNetwork('a', 'b');
+    const { servers, find, told } = world(network, ['a', 'b']);
+    await find();
+    await settle();
+    network.machine('a').mood = mood;
+    const found = find();
+    await settle();
+    expect(told).toContain('probe a');
+    network.takeOver('b');
+    expect(await found).toBe('b');
+    await servers.close();
+  });
+
+  it('are each asked to tell of statements they end as they stop, on a watch too', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const { servers, find } = world(network, ['a', 'b']);
+    await find();
+    await settle();
+    const features = [...network.machines.values()].flatMap((machine) => machine.features);
+    expect(features).toHaveLength(3);
+    expect(features.filter((asked) => (asked & Feature.StatementDrained) === 0)).toEqual([]);
     await servers.close();
   });
 

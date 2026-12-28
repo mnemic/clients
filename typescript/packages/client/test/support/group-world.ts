@@ -2,7 +2,7 @@
 // A random world of servers that take writes in turn, die, start again, move, refuse and are set up anew, played to the rules for
 // several servers. After every step it checks what must hold whatever happened, and now and then it lets the world rest and checks
 // that the client found its way. The traces of the kit show single rules; this shows that no order of events leaves them.
-import type { CallAsk, GroupCall, GroupServer } from '../../src/groups/group-server.ts';
+import { knownAddress, type CallAsk, type GroupCall, type GroupServer } from '../../src/groups/group-server.ts';
 import { GroupRules, type Decision, type Route } from '../../src/groups/rules.ts';
 import { GROUP_TIMERS } from '../../src/groups/timers.ts';
 import { addressKey, type ServerAddress } from '../../src/protocol/address.ts';
@@ -25,8 +25,14 @@ interface Machine {
   address: ServerAddress;
   alive: boolean;
   refuses: boolean;
+  /** Whether its places are taken, whether it has no database for a call, and whether it names itself in what it tells. */
+  full: boolean;
+  lacks: boolean;
+  names: boolean;
   /** The group it tells of, 0 when it tells of none. */
   group: number;
+  /** How often it started, and the start that runs, as no other machine names one. */
+  starts: number;
   instance: number;
   number: bigint;
   epoch: bigint;
@@ -42,6 +48,8 @@ interface Opening {
   readonly at: number;
 }
 
+const WELL = { alive: true, refuses: false, full: false, lacks: false, names: true, hears: true, group: 1 } as const;
+
 export class GroupWorld {
   readonly #random: () => number;
   readonly #rules: GroupRules;
@@ -55,6 +63,14 @@ export class GroupWorld {
   readonly #watchesOpen = new Map<GroupServer, Machine>();
   readonly #calls = new Map<GroupCall, number>();
   readonly #lastCheck = new Map<GroupServer, number>();
+  /** The last report of starts that ended, which a connection that nobody read until now may still hold, and every start the client heard. */
+  readonly #unread: {
+    readonly machine: Machine;
+    readonly starts: number;
+    readonly address: ServerAddress;
+    readonly report: ServerReport;
+  }[] = [];
+  readonly #heard = new Set<string>();
   #writer = 0;
   #epoch = 1n;
   /** The version of the list: its number, which a group set up again starts anew, and a part no other list has. */
@@ -92,7 +108,8 @@ export class GroupWorld {
   #machine(id: string): Machine {
     const address = { host: `${id}.test`, port: this.#ports++ };
     const instance = this.#instances++;
-    return { id, address, alive: true, refuses: false, group: 1, instance, number: 0n, epoch: this.#epoch, told: null, hears: true };
+    const starts = 0;
+    return { id, address, ...WELL, starts, instance, number: 0n, epoch: this.#epoch, told: null };
   }
 
   #below(count: number): number {
@@ -118,6 +135,8 @@ export class GroupWorld {
   }
 
   #report(machine: Machine): ServerReport {
+    // Whoever asks for it has the client read it.
+    this.#heard.add(String(machine.instance));
     if (machine.told !== null) {
       return machine.told;
     }
@@ -140,8 +159,8 @@ export class GroupWorld {
       answersOutcomes: true,
       stalenessMs: machine.hears ? 0 : null,
       reason: '',
-      self: member(machine),
-      writable: takesWrites ? member(machine) : machine.hears && writer?.alive === true ? member(writer) : null,
+      self: machine.names ? member(machine) : null,
+      writable: takesWrites && machine.names ? member(machine) : machine.hears && writer?.alive === true ? member(writer) : null,
       servers,
     };
     return machine.told;
@@ -201,6 +220,14 @@ export class GroupWorld {
       this.#rules.refused(this.#now, route, 'credentials', new Error('refused'), call);
       return;
     }
+    if (machine.full) {
+      this.#rules.busy(this.#now, route, new Error('full'), call);
+      return;
+    }
+    if (machine.lacks && call !== null) {
+      this.#rules.declined(this.#now, route, new Error('no such database'), call);
+      return;
+    }
     const server = this.#rules.report(this.#now, route, machine.group === 0 ? null : this.#report(machine));
     if (route.check !== null) {
       if (server !== null && this.#watches) {
@@ -248,6 +275,8 @@ export class GroupWorld {
     const machine = this.#one(this.#machines);
     if (what < 0.3) {
       this.#pass(this.#below(this.#random() < 0.2 ? 12_000 : 400));
+    } else if (what < 0.32) {
+      this.#readLate();
     } else if (what < 0.5) {
       this.#call();
     } else if (what < 0.62) {
@@ -255,14 +284,26 @@ export class GroupWorld {
     } else if (what < 0.67) {
       this.#kill(machine);
     } else if (what < 0.74) {
+      // A connection told of its start when it opened, so the client has heard of each start that it may hear of late.
+      if (machine.told !== null && this.#heard.has(machine.told.instance)) {
+        this.#unread.push({ machine, starts: machine.starts, address: machine.address, report: machine.told });
+      }
+      machine.starts++;
       machine.alive = true;
       machine.instance = this.#instances++;
       machine.number = 0n;
       machine.told = null;
     } else if (what < 0.8) {
       this.#takeOver();
-    } else if (what < 0.83) {
+    } else if (what < 0.815) {
       machine.refuses = !machine.refuses;
+    } else if (what < 0.823) {
+      machine.full = !machine.full;
+    } else if (what < 0.828) {
+      machine.lacks = !machine.lacks;
+    } else if (what < 0.833) {
+      machine.names = !machine.names;
+      machine.told = null;
     } else if (what < 0.84) {
       machine.group = this.#one([0, 1, 1, 2]);
       machine.told = null;
@@ -315,6 +356,18 @@ export class GroupWorld {
         this.#rules.report(this.#now, { server, address: server.address, check: null, through: false }, this.#report(machine));
       }
     }
+  }
+
+  /** A connection that sat idle since its server ended brings what that told last, whether the client knew that start or not. */
+  #readLate(): void {
+    const [late] = this.#unread.splice(this.#below(this.#unread.length), 1);
+    const server = this.#rules.servers.find(({ id }) => id === late?.machine.id);
+    // The client remembers the last four starts that another replaced.
+    if (late === undefined || server === undefined || late.machine.starts - late.starts > 4) {
+      return;
+    }
+    const address = knownAddress(late.address, this.#given.includes(late.address));
+    this.#rules.report(this.#now, { server, address, check: null, through: false }, late.report);
   }
 
   #kill(machine: Machine): void {
@@ -372,7 +425,7 @@ export class GroupWorld {
   /** Every machine is well and says the same, and after a while the client knows it. */
   #rest(): void {
     for (const machine of this.#machines) {
-      Object.assign(machine, { alive: true, refuses: false, hears: true, group: 1 });
+      Object.assign(machine, WELL);
     }
     this.#tellNew();
     this.#act();
@@ -436,7 +489,7 @@ export class GroupWorld {
     for (const [call, began] of this.#calls) {
       this.#must(this.#now <= began + 2 * GROUP_TIMERS.selectMs, 'a call waits too long');
       this.#must(call.answer !== null, 'a call has no answer');
-      if (call.answer === 'wait') {
+      if (call.answer === 'wait' && call.pausedOn.size === 0) {
         this.#must(call.ask.reads !== null || writable === null, 'a write waits though a server takes writes');
         this.#must(call.ask.reads !== 'nearest' || writable === null, 'a read that may go anywhere waits though a server takes writes');
       }

@@ -4,7 +4,7 @@
 // with the options' before any socket opens.
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
-import { connect, createClient, normalizeFingerprint, type TransportTarget } from '../../src/index.ts';
+import { connect, createClient, MnemicNoServerError, normalizeFingerprint, type TransportTarget } from '../../src/index.ts';
 import { fingerprintBytes, subjectPublicKeyInfoOf } from '../../src/transport/fingerprint.ts';
 import { checkFingerprint } from '../../src/transport/node.ts';
 import { FakeServer } from '../support/fake-server.ts';
@@ -198,6 +198,16 @@ describe("a URL's fingerprint and the options'", () => {
     expect(transport.targets.map((target) => target.tls?.fingerprint)).toEqual([FINGERPRINT]);
   });
 
+  it.each([
+    ['alone', { fingerprints: [FINGERPRINT, OTHER] }],
+    ['beside the first of them', { fingerprint: pairs(FINGERPRINT).join(':').toLowerCase(), fingerprints: [FINGERPRINT, OTHER] }],
+  ])('take several fingerprints %s', async (_, tls) => {
+    const transport = recording();
+    // The scripted servers tell of no group, which two addresses need, but by then they were reached.
+    await expect(connect('tcps://sa:x@fake,other/kit', { transport: transport.open, tls })).rejects.toThrow(MnemicNoServerError);
+    expect(transport.targets[0]?.tls).toEqual({ fingerprint: FINGERPRINT, fingerprints: [FINGERPRINT, OTHER] });
+  });
+
   it('keep the other TLS options beside the URL’s fingerprint', async () => {
     const transport = recording();
     const db = await connect(`tcps://sa:x@fake/kit?fingerprint=${FINGERPRINT}`, { transport: transport.open, tls: { serverName: 'db' } });
@@ -213,6 +223,12 @@ describe("a URL's fingerprint and the options'", () => {
     ['in the options, of a type no fingerprint has', 'tcps://sa:x@fake/kit', { fingerprint: 7 as unknown as string }, /fingerprint/u],
     ['in the options of a tcp:// URL', 'tcp://sa:x@fake/kit', { fingerprint: FINGERPRINT }, /tcp:\/\//u],
     ['of two servers beside one address', 'tcps://sa:x@fake/kit', { fingerprints: [FINGERPRINT, OTHER] }, /single address/u],
+    [
+      'of which the one is not the first of the several',
+      'tcps://sa:x@fake,other/kit',
+      { fingerprint: OTHER, fingerprints: [FINGERPRINT, OTHER] },
+      /first of tls\.fingerprints/u,
+    ],
   ])('refuse fingerprints %s before a socket opens', async (_, url, tls, message) => {
     const transport = vi.fn<(target: TransportTarget) => Promise<FakeServer>>();
     await expect(connect(url, { transport, tls })).rejects.toThrow(TypeError);

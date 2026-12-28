@@ -6,13 +6,14 @@
 import { connect, type Socket } from 'cloudflare:sockets';
 import { MnemicConnectionError } from '../errors.ts';
 import { trustedFingerprints } from './fingerprint.ts';
-import type { Transport, TransportTarget } from './transport.ts';
+import { piecesOf, type Transport, type TransportTarget } from './transport.ts';
 
 class WorkersTransport implements Transport {
   readonly #socket: Socket;
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
   #writing: Promise<void> = Promise.resolve();
+  #sent = 0;
   #error: Error | null = null;
   #closed = false;
 
@@ -47,15 +48,22 @@ class WorkersTransport implements Transport {
       return;
     }
     // Writes are chained, so frames leave in order; a failed write fails the next read.
-    for (const chunk of chunks) {
+    for (const piece of piecesOf(chunks)) {
       this.#writing = this.#writing.then(
-        () => this.#writer.write(chunk),
+        async () => {
+          await this.#writer.write(piece);
+          this.#sent += piece.byteLength;
+        },
         () => undefined,
       );
     }
     this.#writing.catch((cause: unknown) => {
       this.#error ??= new MnemicConnectionError(`Writing to the connection failed: ${String(cause)}`, 'io', { cause });
     });
+  }
+
+  get sent(): number {
+    return this.#sent;
   }
 
   async close(): Promise<void> {

@@ -29,6 +29,10 @@ class Real:
     group: uuid.UUID = OURS
     up: bool = True
     refuses: bool = False
+    full: bool = False
+    """Whether it refuses every `Connect` for now."""
+    lacks: bool = False
+    """Whether it does not have the database yet, and so refuses the `Connect` of a call for good."""
     named: bool = True
     """Whether it finds itself in its list; one that started a moment ago may not."""
     instance: int = 0
@@ -185,7 +189,8 @@ class World:
                 if up:
                     self.take_over(draw.choice(up))
             case 4:
-                server.refuses = not server.refuses
+                what = draw.choice(["refuses", "full", "lacks"])
+                setattr(server, what, not getattr(server, what))
             case 5:
                 forwarded = draw.choice("gh")
                 self.hosts[forwarded] = self.stranger if draw.random() < 0.2 else draw.choice(self.servers)
@@ -269,6 +274,10 @@ class World:
                 self.rules.not_opened(self.now, route, ConnectionError("dead"), call)
             elif now.refuses:
                 self.rules.refused(self.now, route, FailureCode.CREDENTIALS, PermissionError("refused"), call)
+            elif now.full:
+                self.rules.busy(self.now, route, OSError("full"), call)
+            elif now.lacks and call is not None:
+                self.rules.declined(self.now, route, LookupError("no such database"), call)
             else:
                 self.opened(route, now, caller)
             self.carry_out()
@@ -381,7 +390,7 @@ class World:
     def rests(self) -> None:
         """Every fault ends, and after two minutes the client knows the servers as they are."""
         for server in self.servers:
-            server.refuses = False
+            server.refuses = server.full = server.lacks = False
             if not server.up:
                 self.begins(server)
         for forwarded in "gh":

@@ -289,7 +289,8 @@ class GroupRules:
         for server in self._servers:
             times += (server.ping_due, server.check_due)
         if not self.alone:
-            times += (call.deadline for call in self._calls)
+            for call in self._calls:
+                times += (call.deadline, *(until for until in call.paused_on.values() if until > self._now))
         return min((time for time in times if time is not None), default=None)
 
     def take(self) -> list[Decision]:
@@ -428,12 +429,37 @@ class GroupRules:
         self.advance(now)
         server = route.server.now
         if self.alone or (not route.through and (call.only_writable or server is self._writable)):
-            self._end(call, FailureCode.OPENING, error)
+            self._end(call, FailureCode.CONNECT_REFUSED, error)
         elif not self._did_not_carry(call, route, server):
             call.declined = call.declined or error
             call.declined_by.add(server)
             call.failed_on.add(server)
             call.answer = None
+        self._settle()
+
+    def busy(self, now: float, route: Route, error: BaseException, call: GroupCall | None = None) -> None:
+        """The server refused a `Connect` for now, as when its places are taken: a check's, or the one for `call`, which
+        asks another server that fits, and this one again after a pause. That says nothing about the server."""
+        self.advance(now)
+        server = route.server.now
+        if call is not None:
+            if self.alone:
+                self._end(call, FailureCode.CONNECT_BUSY, error)
+            elif not self._did_not_carry(call, route, server):
+                doubled = min(call.pause_step * 2, self.timers.pause_most_ms)
+                call.pause_step = doubled or self.timers.pause_first_ms
+                call.paused_on[server] = self._now + self._part(call.pause_step)
+                call.busy = call.opening = error
+                call.failed_on.add(server)
+                call.answer = None
+        elif not server.gone and route.check is not None and server.check == route.check:
+            if server.state is ServerState.UP:
+                # It works as before, and has its watch later.
+                server.check = None
+                server.step = min(server.step * 2, self.timers.down_most_ms) or self.timers.down_first_ms
+                server.check_due = self._with_gap(server, self._now + self._part(server.step))
+            else:
+                self._not_reached(server, route.address, error)
         self._settle()
 
     def ended(self, now: float, of: GroupServer, error: BaseException) -> None:
@@ -521,7 +547,8 @@ class GroupRules:
             error = ConnectionError(f"Another server than {expected.name} answered at {address.where}.")
             if by_check:
                 self._not_reached(expected, address, error)
-            else:
+            elif expected.at(address) is not None:
+                # An address it left says nothing about it.
                 self._suspect(expected, error)
             return None
         # A given address belongs to the server that answered there last, though this connection was opened for another.
@@ -532,6 +559,7 @@ class GroupRules:
             self._ours.add(address.key)
             self._others.discard(address.key)
         server.answered = True
+        self._answers_for_the_group(server)
         server.address = server.at(address) or server.address
         newer = server.is_newer(report)
         if newer:
@@ -564,14 +592,12 @@ class GroupRules:
         # outcome must not.
         if address.given and address.key not in self._ours and not expected.answered:
             self._others.add(address.key)
-            if len(expected.addresses) > 1:
-                # A server of its own, so that the address is asked again whatever answers at the others.
-                expected.check = None
-                expected.addresses = [each for each in expected.addresses if each.key != address.key]
-                expected.address = expected.at(expected.address) or expected.addresses[0]
-                expected = self._learn(address)
         self._cannot_use(expected, address, FailureCode.SERVERS_NOT_ONE_GROUP, None, by_check=by_check)
         return None
+
+    def _answers_for_the_group(self, server: GroupServer) -> None:
+        """The client reaches a server, so none of its addresses splits the group, whichever answered first."""
+        self._others.difference_update(address.key for address in server.addresses)
 
     def _identify(self, expected: GroupServer, address: KnownAddress, report: ServerGroup) -> GroupServer | None:
         """The server that wrote a report where `expected` was asked, `None` for another than an address told names."""
@@ -628,15 +654,15 @@ class GroupRules:
         claimed = last is not None and last.flags & GroupFlags.TAKES_WRITES and last.epoch == report.epoch
         if report.flags & GroupFlags.TAKES_WRITES and not claimed:
             server.claimed_as = self._reports
+        starts = server.starts if report.instance in server.starts else (*server.starts, report.instance)
         if report.own is not None:
-            # It replaces every other start that told, those that named nobody among them. One that names nobody may be
-            # another server's, so it replaces none.
-            told = (*server.unnamed_starts, *(() if server.start is None else (server.start,)))
-            replaced = (*server.replaced_starts, *(each for each in told if each != report.instance))
-            server.replaced_starts = replaced[-MOST_REPLACED_STARTS:]
-            server.start, server.unnamed_starts = report.instance, ()
-        elif report.instance not in (server.start, *server.unnamed_starts):
-            server.unnamed_starts = (*server.unnamed_starts, report.instance)[-MOST_REPLACED_STARTS:]
+            # It replaces the starts heard of before its own, those that named nobody among them. One heard of after it
+            # may run already, and one that names nobody may be another server's, so that one replaces none.
+            place = starts.index(report.instance)
+            server.replaced_starts = (*server.replaced_starts, *starts[:place])[-MOST_REPLACED_STARTS:]
+            server.start, starts = report.instance, starts[place:]
+        # The first is the one that named the server, when one did.
+        server.starts = (starts[0], *starts[1:][-MOST_REPLACED_STARTS:])
         server.report = report
         server.reported_as = self._reports
 
@@ -661,17 +687,22 @@ class GroupRules:
             if unnamed is not None and server is None:
                 unnamed.id = each.id
                 server = unnamed
-            elif unnamed is not None and server is not None and told.key not in self._others:
+            elif unnamed is not None and server is not None:
                 for address in unnamed.addresses:
                     self._give(server, address)
                 self._forget(unnamed, server)
-                if server.state is not ServerState.UP:
+                if server.state is ServerState.UP:
+                    self._answers_for_the_group(server)
+                else:
                     server.address = server.addresses[0]
                     self._check_anew(server)
             if server is None:
                 self._learn(told, each.id)
             else:
                 self._tell(server, told)
+                if server.report is not None and server.report.own is None:
+                    # What answered before the list named it may have been another server.
+                    self._check_anew(server)
         for server in listed:
             if self.lists(server) or server.gone:
                 continue
@@ -716,7 +747,7 @@ class GroupRules:
         grows = server.state is ServerState.DOWN and server.step > 0
         server.step = min(server.step * 2, self.timers.down_most_ms) if grows else self.timers.down_first_ms
         self._leave(server, ServerState.DOWN, ServerFailure(None, error, self._now))
-        server.check_due = self._with_gap(server, self._now + server.step * (0.5 + self._random() / 2))
+        server.check_due = self._with_gap(server, self._now + self._part(server.step))
 
     def _cannot_use(
         self, server: GroupServer, address: KnownAddress, code: FailureCode, error: BaseException | None, by_check: bool
@@ -754,6 +785,10 @@ class GroupRules:
             server.address = server.addresses[(place + 1) % len(server.addresses)]
 
     # Checks
+
+    def _part(self, step: float) -> float:
+        """What is waited of a step, drawn from half of it to the whole."""
+        return step * (0.5 + self._random() / 2)
 
     def _with_gap(self, server: GroupServer, at: float) -> float:
         return max(at, server.check_began + self.timers.check_gap_ms)
@@ -973,6 +1008,7 @@ class GroupRules:
             server = self._draw(servers, call.draw)
             server.carries = server.carries or through
             call.given_as_writable = server is self._writable
+            call.paused_on.pop(server, None)
             self._tell_call(call, Given(server, server.address, through))
         elif not call.waits:
             first = not any(other.waits for other in self._calls)
@@ -985,10 +1021,12 @@ class GroupRules:
     def _end_in_time(self, call: GroupCall) -> None:
         """The time to choose a server is over."""
         refusal = self._latest_refusal()
-        if call.refused_user is not None:
+        if call.paused_on:
+            self._end(call, FailureCode.CONNECT_BUSY, call.busy)
+        elif call.refused_user is not None:
             self._end(call, FailureCode.CREDENTIALS, call.refused_user)
         elif call.declined is not None:
-            self._end(call, FailureCode.OPENING, call.declined)
+            self._end(call, FailureCode.CONNECT_REFUSED, call.declined)
         elif any(server.state is ServerState.UP for server in self._servers):
             reads = call.ask.reads != "writable"
             self._end(call, FailureCode.NO_READABLE_SERVER if reads else FailureCode.NO_WRITABLE_SERVER)
@@ -1035,7 +1073,9 @@ class GroupRules:
         return self._serves(server, call.ask)
 
     def _fitting(self, call: GroupCall) -> list[GroupServer]:
-        """The servers a call may be given now, of which it draws one."""
+        """The servers a call may be given now, of which it draws one, none of them one it is to ask again only after a
+        pause."""
+        paused = {server for server, until in call.paused_on.items() if until > self._now}
         writable = self._writable
         failed_on = call.failed_on
         if call.only_writable:
@@ -1043,17 +1083,18 @@ class GroupRules:
                 return []
             # Two that claim one epoch break the protocol: a call the one believed refused goes to the other.
             claiming = [server for server in self._servers if server.claims(self._epoch) and server not in failed_on]
-            return claiming[:1] if writable in failed_on and claiming else [writable]
+            server = claiming[0] if writable in failed_on and claiming else writable
+            return [] if server in paused else [server]
         reads = call.ask.reads
-        writer = [writable] if writable is not None and call.may_write else []
-        readers = [each for each in self._servers if self._serves(each, call.ask) and each not in call.declined_by]
+        writer = [writable] if writable is not None and call.may_write and writable not in paused else []
+        left = [each for each in self._servers if self._serves(each, call.ask) and each not in call.declined_by]
+        readers = [server for server in left if server not in paused]
         fresh_writer = [server for server in writer if server not in failed_on]
         fresh = [server for server in readers if server not in failed_on]
         order: list[list[GroupServer]]
-        if call.declined is not None:
-            order = [fresh, writer]
-        elif reads == "read-only":
-            order = [fresh, readers]
+        if reads == "read-only":
+            # The one that takes writes has the last word on what every other refused.
+            order = [fresh, readers, [] if left else writer]
         elif reads == "prefer-writable" or failed_on:
             # A read that failed on one server goes on to the one that takes writes, and to another that only reads
             # after it.

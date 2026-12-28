@@ -129,6 +129,12 @@ class TracePlayer:
         """A server by its id, or by an address that leads to it: some traces name one that has an id so."""
         return next((server for server in self.rules.servers if server.id == name), None) or self._reached(name)
 
+    def _held(self, name: str) -> GroupServer | None:
+        """A server as a step says what the client holds: by its id, and by its address only until it has one."""
+        named = next((server for server in self.rules.servers if server.id == name), None)
+        at = KnownAddress(address_of(name), given=False)
+        return named or next((s for s in self.rules.servers if s.id is None and s.at(at) is not None), None)
+
     def _named(self, name: str) -> GroupServer:
         server = self._find(name) or next(
             (s for s in self.checks if s.gone and name in (s.id, _letter(s.address))), None
@@ -136,13 +142,17 @@ class TracePlayer:
         assert server is not None, f"{self.trace['name']}: no server {name}"
         return server
 
-    def _route(self, letter: str, over: str | None) -> Route:
+    def _route(self, letter: str, over: str | None, opened_for: str | None = None) -> Route:
+        """The connection a report came on: a running check's at the address, or one of the pool's."""
+        meant = None if opened_for is None else self._named(opened_for)
         for server, check in self.checks.items():
-            if server.check == check.check and _letter(check.address) == letter and over in (None, "check"):
+            runs = server.check == check.check and _letter(check.address) == letter
+            if runs and over in (None, "check") and meant in (None, server):
                 return check
-        server = self._named(letter)
-        address = next((known for known in server.addresses if _letter(known) == letter), server.address)
-        return Route(server, address, through=over == "through")
+        server = meant or self._named(letter)
+        # The server may have left the address since.
+        address = KnownAddress(address_of(letter), given=False)
+        return Route(server, server.at(address) or address, through=over == "through")
 
     # Events
 
@@ -157,7 +167,7 @@ class TracePlayer:
                 start = (given.get("self") or given["from"], given.get("instance", 1))
                 report = report_of(given, self.trace.get("servers", ()), self.numbers.get(start, 0) + 1, address_of)
                 self.numbers[start] = report.number
-                rules.report(now, self._route(given["from"], given.get("over")), report)
+                rules.report(now, self._route(given["from"], given.get("over"), given.get("openedFor")), report)
             case "noReport":
                 rules.report(now, self._route(given["from"], given.get("over")), None)
             case "failed":
@@ -214,6 +224,11 @@ class TracePlayer:
                 self.rules.refused(now, route, FailureCode.CREDENTIALS, error, call)
             case "certificate":
                 self.rules.refused(now, route, FailureCode.CERTIFICATE, error, call)
+            case "connectRefused":
+                assert call is not None
+                self.rules.declined(now, route, error, call)
+            case "connectBusy":
+                self.rules.busy(now, route, error, call)
             case "ended":
                 self.rules.ended(now, server, error)
             case "ping":
@@ -235,7 +250,7 @@ class TracePlayer:
             )
 
         def each(member: str, of: Callable[[GroupServer], object]) -> Json:
-            found = {name: self._find(name) for name in then.get(member, ())}
+            found = {name: self._held(name) for name in then.get(member, ())}
             return {name: None if server is None else of(server) for name, server in found.items()}
 
         answers = {decision.call: decision.answer for decision in decisions if isinstance(decision, Answered)}

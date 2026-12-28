@@ -69,6 +69,10 @@ class FailureCode(enum.StrEnum):
     SERVERS_NOT_ONE_GROUP = "SERVERS_NOT_ONE_GROUP"
     OPENING = "opening"
     """Its connection did not open, with the error it failed with."""
+    CONNECT_REFUSED = "connectRefused"
+    """The server refused what its `Connect` asks, for good, with the server's error."""
+    CONNECT_BUSY = "connectBusy"
+    """The server refused its `Connect` for now, with the server's error."""
     CREDENTIALS = "credentials"
     """The user was refused, with the server's error."""
     CERTIFICATE = "certificate"
@@ -126,9 +130,9 @@ class GroupServer:
         "reported_as",
         "round_trip_ms",
         "start",
+        "starts",
         "state",
         "step",
-        "unnamed_starts",
     )
 
     def __init__(self, order: int, address: KnownAddress, server_id: str | None = None) -> None:
@@ -147,8 +151,8 @@ class GroupServer:
         """The place of the report that began the claim to take writes it makes now."""
         self.start: bytes | None = None
         """The start its last report that named it was of."""
-        self.unnamed_starts: tuple[bytes, ...] = ()
-        """The other starts told of since, whose reports named nobody."""
+        self.starts: tuple[bytes, ...] = ()
+        """That start and the others the client heard of, in the order it first did, none of them replaced."""
         self.replaced_starts: tuple[bytes, ...] = ()
         """The last four starts another one replaced, which never come back."""
         self.answered = False
@@ -249,6 +253,7 @@ class GroupCall:
     __slots__ = (
         "answer",
         "ask",
+        "busy",
         "deadline",
         "declined",
         "declined_by",
@@ -257,6 +262,8 @@ class GroupCall:
         "failed_on",
         "given_as_writable",
         "opening",
+        "pause_step",
+        "paused_on",
         "refused_user",
         "started_again",
         "waits",
@@ -290,6 +297,12 @@ class GroupCall:
         """The servers that only read and refused what its `Connect` asks, each asked once."""
         self.declined: BaseException | None = None
         """What the first of them said."""
+        self.paused_on: dict[GroupServer, float] = {}
+        """Until when it does not ask the servers again that refused its `Connect` for now."""
+        self.pause_step = 0.0
+        """The step of its last such pause, before the draw."""
+        self.busy: BaseException | None = None
+        """What the last of them said."""
         self.opening: BaseException | None = None
         """What its last opening failed with."""
 

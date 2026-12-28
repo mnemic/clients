@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from mnemic._groups.rules import Check, GroupRules, Route
-from mnemic._groups.servers import Ask, Failed, FailureCode, Given, GroupServer, ServerState
+from mnemic._groups.servers import Ask, Failed, FailureCode, Given, GroupCall, GroupServer, ServerState
 from mnemic._url import HostPort
 from mnemic.protocol.group import GroupFlags, ListedServer, ServerGroup
 from support.group_traces import address_of, group_of
@@ -45,10 +45,14 @@ def _report(
 
 
 class _Client:
-    """The rules with two given addresses, driven by hand."""
+    """The rules with a few given addresses, driven by hand."""
 
-    def __init__(self, given: str = "ab") -> None:
-        self.rules = GroupRules([address_of(letter) for letter in given], random=lambda: 0.5)
+    def __init__(self, given: str = "ab", *, group: int | None = None, drawn: float = 0.5) -> None:
+        self.rules = GroupRules(
+            [address_of(letter) for letter in given],
+            random=lambda: drawn,
+            group=None if group is None else group_of(group),
+        )
         self.rules.start(0)
         self.checks: dict[str, Route] = {}
         self.took()
@@ -104,7 +108,7 @@ def _declining(reads: str, only: str = "ab") -> tuple[_Client, object]:
 def test_a_server_that_takes_writes_and_refuses_a_connect_fails_the_call() -> None:
     client, answer = _declining("writable")
     assert isinstance(answer, Failed)
-    assert answer.code is FailureCode.OPENING
+    assert answer.code is FailureCode.CONNECT_REFUSED
     assert client.server("a").state is ServerState.UP
 
 
@@ -115,8 +119,8 @@ def test_a_server_that_only_reads_and_refuses_a_connect_sends_the_call_on() -> N
     assert client.server("b").state is ServerState.UP
 
 
-def test_a_split_ends_though_its_server_has_another_address() -> None:
-    """The address that split the group is asked again, whatever answers at the other address of its server."""
+def test_a_split_ends_when_its_server_answers_at_another_address() -> None:
+    """The client reaches every server then, though the address that split the group was never asked again."""
     client = _Client("ax")
     moved = _report("a", writes=True)
     client.answers(1, "a", replace(moved, servers=(moved.servers[0], _at("b", "x"))))
@@ -125,14 +129,67 @@ def test_a_split_ends_though_its_server_has_another_address() -> None:
     client.pushes(2, "a", newer)
     client.answers(3, "x", None)
     assert client.state() == "Split"
-    client.rules.advance(600)
+    client.rules.advance(10_003)
     client.took()
-    client.answers(601, "y", _report("b", start=2))
-    assert client.state() == "Split"
-    client.rules.advance(10_100)
-    client.took()
-    client.answers(10_101, "x", _report("b", 2, start=2))
+    client.answers(10_004, "y", _report("b", start=2))
     assert client.state() == "Following"
+
+
+def test_a_list_that_gives_an_address_to_a_server_that_answers_ends_the_split() -> None:
+    client = _Client("axh", group=1)
+    client.answers(1, "x", None)
+    client.answers(2, "h", _report("b", start=2))
+    assert client.state() == "Split"
+    listing = _report("a", writes=True)
+    newer = replace(listing, revision=b"\x01" + bytes(15), servers=(listing.servers[0], _at("b", "x")))
+    client.answers(3, "a", newer)
+    assert client.state() == "Following"
+    assert client.server("b").state is ServerState.UP
+
+
+def _asked(call: GroupCall) -> Route | None:
+    """Where a call opens its connection now, `None` while it waits."""
+    return Route(call.answer.server, call.answer.address) if isinstance(call.answer, Given) else None
+
+
+def _three_servers() -> tuple[_Client, GroupCall]:
+    """`a` takes writes, `b` and `c` only read, and a call that must not write was given `b`."""
+    client = _Client("abc", drawn=1.0)
+    client.answers(1, "a", _report("a", writes=True, listed="abc"))
+    for letter in "bc":
+        client.answers(1, letter, _report(letter, start=2, listed="abc"))
+    return client, client.rules.choose(2, Ask("read-only"), (0, 0))
+
+
+def test_a_call_waits_for_the_server_whose_pause_ends_first() -> None:
+    client, call = _three_servers()
+    asked, now = [], 2.0
+    for _ in range(3):
+        route = _asked(call)
+        assert route is not None
+        asked.append(route.server.id)
+        client.rules.busy(now, route, OSError("full"), call)
+        if _asked(call) is None:
+            assert client.rules.due is not None
+            now = client.rules.due
+            client.rules.advance(now)
+    assert asked == ["b", "c", "b"]
+    assert client.server("b").state is client.server("c").state is ServerState.UP
+
+
+def test_a_server_that_only_reads_is_waited_for_before_the_one_that_takes_writes_decides() -> None:
+    client, call = _three_servers()
+    first = _asked(call)
+    assert first is not None
+    client.rules.declined(2, first, LookupError("no such database"), call)
+    second = _asked(call)
+    assert second is not None
+    client.rules.busy(2, second, OSError("full"), call)
+    assert _asked(call) is None
+    client.rules.advance(22)
+    third = _asked(call)
+    assert third is not None
+    assert (first.server.id, second.server.id, third.server.id) == ("b", "c", "c")
 
 
 def _at(server_id: str, letter: str) -> ListedServer:

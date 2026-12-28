@@ -389,7 +389,7 @@ func (p *player) link(from, over string) Link {
 	return Link{Server: p.at(at), Address: at, Through: over == "through"}
 }
 
-var causes = map[string]Cause{"opening": Opening, "ping": Ping, "ended": Ended, "watchEnded": WatchEnded, "credentials": Credentials, "certificate": Certificate}
+var causes = map[string]Cause{"opening": Opening, "ping": Ping, "ended": Ended, "watchEnded": WatchEnded, "credentials": Credentials, "certificate": Certificate, "connectRefused": ConnectRefused}
 
 func (p *player) step(step *step) map[string]any {
 	r, now := p.rules, ms(step.At)

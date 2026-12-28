@@ -284,7 +284,7 @@ func (w *world) happen() {
 		m.silent = !m.silent
 		w.note("%s is silent: %t", m.id, m.silent)
 	case 13:
-		m.refuses = []Cause{None, None, Credentials, Certificate}[w.random.IntN(4)]
+		m.refuses = []Cause{None, None, Credentials, Certificate, ConnectRefused}[w.random.IntN(5)]
 		w.note("%s refuses: %v", m.id, m.refuses)
 	case 14:
 		if _, forwarded := w.ports[address("v")]; forwarded {
@@ -499,9 +499,25 @@ func (w *world) arrive(f *flight) {
 			why = m.refuses
 		}
 	}
+	if why == ConnectRefused && (f.call == nil || f.link.Through) {
+		// A watch asks for no database, and a server that carries a call on refuses it by not opening the connection.
+		why = None
+		if f.call != nil {
+			why = Opening
+		}
+	}
 	if why != None {
 		w.note("%v at %v fails: %v", name(f.link.Server), f.link.Address, why)
+		before := f.link.Server.state
 		w.rules.Failed(w.now, f.link, why, f.call)
+		if why == ConnectRefused {
+			if f.link.Server.state != before {
+				w.Errorf("a refused Connect made %s %v", name(f.link.Server), f.link.Server.state)
+			}
+			if given, _, through := f.call.Given(); !through && given != nil && given == f.link.Server && w.calls[f.call] != nil && !w.rules.single() && !given.says(protocol.GroupTakesWrites) {
+				w.Errorf("a call goes again to %s, which refused its Connect", name(given))
+			}
+		}
 		w.act()
 		return
 	}

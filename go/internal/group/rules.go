@@ -551,6 +551,9 @@ func (r *Rules) Failed(now time.Duration, on Link, by Cause, call *Call) {
 		if mine {
 			r.failedCall(call, by)
 		}
+		if by == ConnectRefused {
+			break
+		}
 		if r.knows(s) && (on.Check == 0 || check || s.watch == on.Check) {
 			if check {
 				s.check = 0

@@ -52,8 +52,11 @@ type Call struct {
 	// restarted is set once the call's time to choose started again.
 	deadline  time.Duration
 	restarted bool
-	// refuser is the server that only reads and refused the call's user.
-	refuser *Server
+	// refuser is the first server that only reads and refused the call's user or its Connect, and refusal which of the
+	// two; refusedBy are those that refused its Connect, which it does not ask again.
+	refuser   *Server
+	refusal   Cause
+	refusedBy []*Server
 }
 
 // Given is the server the call was given, its address, and whether it is to carry the call on; nil while the call waits.
@@ -122,6 +125,10 @@ func (r *Rules) choose(call *Call) {
 		}
 		return
 	}
+	if call.refusedBy != nil && !slices.ContainsFunc(r.servers, func(s *Server) bool { return r.serves(s, call) }) {
+		// The server that takes writes has the last word.
+		call.OnWritable = true
+	}
 	s, through := r.pick(call), false
 	if s == nil {
 		s, through = r.carrier(call), true
@@ -166,7 +173,7 @@ func (r *Rules) end(call *Call, why Cause, s *Server) {
 	if why == NoServerAnswered {
 		switch refused := r.latestRefusal(); {
 		case call.refuser != nil:
-			why, s = Credentials, call.refuser
+			why, s = call.refusal, call.refuser
 		case slices.ContainsFunc(r.servers, func(s *Server) bool { return s.state == Up }):
 			why = NoWritableServer
 			if call.Reads != Writable {
@@ -204,12 +211,23 @@ func (r *Rules) release(call *Call) {
 // failedCall takes a failure of the connection opened for a call.
 func (r *Rules) failedCall(call *Call, by Cause) {
 	s := call.server
-	if by == Credentials {
+	switch by {
+	case ConnectRefused:
+		// A server that only reads may not have a database yet that was made a moment ago.
 		if !call.mayRead() || call.writes {
 			r.end(call, by, s)
 			return
 		}
-		call.OnWritable, call.refuser = true, s
+		call.refusedBy = append(call.refusedBy, s)
+	case Credentials:
+		if !call.mayRead() || call.writes {
+			r.end(call, by, s)
+			return
+		}
+		call.OnWritable = true
+	}
+	if (by == Credentials || by == ConnectRefused) && call.refuser == nil {
+		call.refuser, call.refusal = s, by
 	}
 	call.FailedOn = append(slices.Clone(call.FailedOn), s)
 	call.server = nil
@@ -249,7 +267,7 @@ func (r *Rules) claims(s *Server) bool {
 
 // serves reports whether a server that only reads can answer a declared read.
 func (r *Rules) serves(s *Server, call *Call) bool {
-	if s.state != Up || !s.listed || s.last == nil || s.last.Epoch != r.epoch || s.says(protocol.GroupTakesWrites) {
+	if slices.Contains(call.refusedBy, s) || s.state != Up || !s.listed || s.last == nil || s.last.Epoch != r.epoch || s.says(protocol.GroupTakesWrites) {
 		return false
 	}
 	if !call.Stale {

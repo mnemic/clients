@@ -116,6 +116,9 @@ const (
 	// Credentials is a server that refused the sign-in, and Certificate one whose certificate is not trusted.
 	Credentials
 	Certificate
+	// ConnectRefused is a call's Connect that the server refused for another reason than the user, such as a database it
+	// does not have. It says nothing about the server.
+	ConnectRefused
 
 	// The rest only ends calls: the codes of the client's own errors, a position of another group or database, and a
 	// closed pool.
@@ -132,7 +135,7 @@ const (
 
 // String is the kit's name of the cause.
 func (c Cause) String() string {
-	return [...]string{"", "opening", "ping", "ended", "watchEnded", "credentials", "certificate", "NO_WRITABLE_SERVER",
+	return [...]string{"", "opening", "ping", "ended", "watchEnded", "credentials", "certificate", "connectRefused", "NO_WRITABLE_SERVER",
 		"NO_READABLE_SERVER", "NO_SERVER_ANSWERED", "SERVERS_NOT_ONE_GROUP", "after", "closed", "another group"}[c]
 }
 

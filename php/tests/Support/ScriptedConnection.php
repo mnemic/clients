@@ -38,7 +38,7 @@ final class ScriptedConnection
     /** @var list<mixed>|null what is left of the answer under way */
     private ?array $answer = null;
     private float $waitsUntil = 0.0;
-    private float $readsAt = 0.0;
+    private ?float $readsAt = null;
     private bool $handshaking;
 
     /**
@@ -64,14 +64,16 @@ final class ScriptedConnection
             }
             $this->handshaking = false;
         }
-        if ($this->server->slowly > 0) {
-            if (microtime(true) < $this->readsAt) {
-                return;
-            }
-            $this->readsAt = microtime(true) + 0.005;
-        }
         while ($this->open) {
             $slowly = $this->server->slowly > 0;
+            if ($slowly) {
+                // By the clock, so that it reads no slower when the machine has other things to do.
+                $this->readsAt ??= microtime(true);
+                if (microtime(true) < $this->readsAt) {
+                    return;
+                }
+                $this->readsAt += 0.005;
+            }
             $data = @fread($this->stream, $slowly ? 32_768 : 65_536);
             if ($data === false || ($data === '' && feof($this->stream))) {
                 $this->close();
@@ -89,7 +91,6 @@ final class ScriptedConnection
             }
             if ($slowly) {
                 $this->server->slowly -= \strlen($data);
-                return;
             }
         }
     }

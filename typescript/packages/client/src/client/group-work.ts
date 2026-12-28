@@ -113,11 +113,14 @@ export class Attempts {
   async goOn(next: Next, ending: Ending, { call }: GroupLease, failure: unknown): Promise<boolean> {
     if (
       call === null ||
-      this.#signal?.aborted === true ||
       (this.#refused && ending.end === 'answered') ||
       !(next === 'again' || next === 'changed' || next === 'uncounted' || next === 'onWritable')
     ) {
       return false;
+    }
+    if (this.#signal?.aborted === true) {
+      // It is the caller who ends the row of attempts, in whichever instant, and not what the last one failed with.
+      throw abortReason(this.#signal);
     }
     const wait = this.#host.rules.attemptEnded(performance.now(), call, next, this.#retry?.maxAttempts);
     if (wait === null) {

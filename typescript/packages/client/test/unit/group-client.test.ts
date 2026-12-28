@@ -305,6 +305,32 @@ describe('a statement of a client that follows a group', () => {
   });
 });
 
+describe('a caller that cancels between two attempts', () => {
+  it('is told of its cancellation, and not of the failure before it', async () => {
+    const network = new GroupNetwork('a', 'b');
+    let controller = new AbortController();
+    const client = clientOf(network, undefined, {
+      onStatementAnswered: ({ mql }) => {
+        if (mql.startsWith('DELETE')) {
+          controller.abort();
+        }
+      },
+    });
+    script(network, { DELETE: transient });
+    const text = 'DELETE FROM [T]';
+    for (const run of [
+      (signal: AbortSignal) => client.execute(text, undefined, { signal }),
+      (signal: AbortSignal) => client.query(text, undefined, { signal }).all(),
+      (signal: AbortSignal) => client.batch([text], { signal }),
+      (signal: AbortSignal) => client.transaction((transaction) => transaction.execute(text), { signal }),
+    ]) {
+      controller = new AbortController();
+      expect(await failed(run(controller.signal))).toMatchObject({ name: 'AbortError' });
+    }
+    expect(sent(network, 'DELETE')).toHaveLength(4);
+  });
+});
+
 describe('a result of a client that follows a group', () => {
   const lostBeforeARow = { FROM: [{ kind: 'close' }, { kind: 'rows', ids: [1, 2] }] } as const;
 

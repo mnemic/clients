@@ -105,7 +105,7 @@ class World:
         for forwarded in "gh":
             self.hosts[forwarded] = draw.choice(self.servers)
         self.list = tuple((server.id, server.id) for server in self.servers)
-        self.leader: Real | None = None
+        self.writer: Real | None = None
         self.take_over(draw.choice(self.servers), at_once=True)
         hosts = draw.sample(sorted(self.hosts), draw.randint(1, min(3, len(self.hosts))))
         self.given = hosts
@@ -133,8 +133,8 @@ class World:
             if server.instance != start or not server.up:
                 return
             server.epoch, server.revision, server.servers = self.epoch, self.revision, self.list
-            server.claims = server is self.leader
-            server.writable = None if self.leader is None else self.leader.id
+            server.claims = server is self.writer
+            server.writable = None if self.writer is None else self.writer.id
             server.named = True
             self.tells(server)
 
@@ -149,16 +149,16 @@ class World:
             if wire.open and wire.real is server and wire.instance == server.instance:
                 self.later(self.draw.choice([1, 5, 400]), lambda wire=wire: self.read(wire, report))  # type: ignore[misc]
 
-    def take_over(self, leader: Real, at_once: bool = False) -> None:
+    def take_over(self, writer: Real, at_once: bool = False) -> None:
         self.epoch += 1
-        self.leader = leader
+        self.writer = writer
         for server in self.servers:
             self.learns(server, at_once)
 
     def stops(self, server: Real) -> None:
         server.up = False
-        if server is self.leader:
-            self.leader = None
+        if server is self.writer:
+            self.writer = None
         for wire in self.wires:
             if wire.open and wire.real is server:
                 # What it said last may be read after another start of it said more.
@@ -170,7 +170,7 @@ class World:
         server.claims, server.named, server.writable = False, self.draw.random() < 0.5, None
         self.tells(server)
         self.learns(server)
-        if self.leader is None:
+        if self.writer is None:
             self.take_over(server)
 
     def changes(self) -> None:
@@ -391,7 +391,7 @@ class World:
             # What the list says of an address is true by then.
             self.hosts[host] = next(server for server in self.servers if server.id == name)
         listed = [server for server in self.servers if any(server.id == each for each, _ in self.list)]
-        if self.leader is None or not self.leader.up or self.leader not in listed:
+        if self.writer is None or not self.writer.up or self.writer not in listed:
             self.take_over(listed[0])
         for server in self.servers:
             self.learns(server)
@@ -402,13 +402,13 @@ class World:
             return
         checks = self.checks
         self.advance(self.now + 60_000)
-        assert self.leader is not None
+        assert self.writer is not None
         assert self.checks == checks, "the client goes on checking servers that are up"
         assert rules.state == "Following"
         assert rules.epoch == self.epoch
         assert rules.revision == self.revision.to_bytes(16, "big")
         assert rules.writable is not None
-        assert rules.writable.id == self.leader.id
+        assert rules.writable.id == self.writer.id
         told = {server.id: server for server in rules.servers}
         assert {server.id for server in listed} <= set(told)
         assert all(server.state is ServerState.UP for server in rules.servers), rules.servers

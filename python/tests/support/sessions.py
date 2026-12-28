@@ -20,6 +20,7 @@ from mnemic.protocol.events import ConnectionClosed, ConnectRepeated, RequestFai
 from mnemic.protocol.frames import (
     ChangeNotification,
     ConnectOk,
+    DeclaredRead,
     ErrorFrame,
     MqlOk,
     Opcode,
@@ -29,6 +30,7 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     SchemaChanged,
+    ServerGroup,
     SessionEnded,
     SessionTerminated,
     StatementAnnotations,
@@ -37,7 +39,7 @@ from mnemic.protocol.frames import (
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import ResultSchema
 from mnemic.types import MqlType, Typed
-from support.kit import expected_rows, kit_value, load, row_matches, same
+from support.kit import expected_rows, kit_value, load, row_matches, same, server_group_json
 
 SESSIONS: dict[str, Any] = load("sessions.json")
 SCENARIOS: list[dict[str, Any]] = SESSIONS["scenarios"]
@@ -57,7 +59,16 @@ def options_of(fields: dict[str, Any]) -> RequestOptions:
         page_limit=fields.get("pageLimit"),
         report_commit_outcome=bool(fields["flags"] & 0x08),
         tx_id=uuid.UUID(fields["txId"]) if fields.get("txId") else None,
+        read=declared_read_of(fields),
     )
+
+
+def declared_read_of(fields: dict[str, Any]) -> DeclaredRead | None:
+    """What an ExecuteMql's fields say of a declared read, or `None` when it declares none."""
+    if "maxStalenessMs" not in fields:
+        return None
+    position = int(fields["minPosition"])
+    return DeclaredRead(fields["maxStalenessMs"], None if position == -1 else position)
 
 
 def session_parameters_of(fields: dict[str, Any]) -> list[SessionParameter]:
@@ -150,12 +161,17 @@ class Connection:
 
     def _outcome(self, event: object) -> dict[str, Any] | None:
         if isinstance(event, ConnectOk):
-            return {
+            connected: dict[str, Any] = {
                 "answer": event.request_id,
                 "result": "connected",
                 "schemaLevel": event.schema_level,
                 "serverVersion": event.server_version,
             }
+            if event.server_group is not None:
+                connected["serverGroup"] = server_group_json(event.server_group)
+            return connected
+        if isinstance(event, ServerGroup):
+            return {"pushed": "ServerGroup", **server_group_json(event)}
         if isinstance(event, ResetOk):
             return {"answer": event.request_id, "result": "reset", "schemaLevel": event.schema_level}
         if isinstance(event, SchemaReceived):

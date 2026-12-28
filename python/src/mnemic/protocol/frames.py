@@ -20,6 +20,7 @@ from mnemic.errors import ErrorClass, ServerError, SessionEndedError, outcome_un
 from mnemic.protocol import _values
 from mnemic.protocol._wire import Reader, encode_text, malformed, text_u16
 from mnemic.protocol.connect import SessionParameter, order_session_parameters
+from mnemic.protocol.group import ServerGroup, parse_server_group, read_server_group
 from mnemic.protocol.parameters import TAG_TYPES, ParameterTag, decode_value, encode_parameters
 from mnemic.protocol.schema import is_blank
 from mnemic.types import DateTime, MqlType, SessionState
@@ -29,6 +30,7 @@ __all__ = [
     "ChangeNotification",
     "ChangeType",
     "ConnectOk",
+    "DeclaredRead",
     "ErrorFrame",
     "MqlOk",
     "Opcode",
@@ -39,6 +41,7 @@ __all__ = [
     "ResultEnd",
     "ResultKind",
     "SchemaChanged",
+    "ServerGroup",
     "SessionEnded",
     "SessionTerminated",
     "StatementAnnotations",
@@ -59,6 +62,7 @@ __all__ = [
     "parse_reset_ok",
     "parse_result_end",
     "parse_schema_changed",
+    "parse_server_group",
     "parse_session_ended",
     "parse_session_state",
     "parse_session_terminated",
@@ -101,6 +105,7 @@ class Opcode(enum.IntEnum):
     SESSION_TERMINATED = 0x75
     SUBSCRIPTION_ENDED = 0x76
     SESSION_ENDED = 0x77
+    SERVER_GROUP = 0x78
     OK = 0x80
     ERROR = 0x81
     RESULT_END = 0xA2
@@ -119,6 +124,7 @@ SERVER_OPCODES: Final = frozenset(
         Opcode.SESSION_TERMINATED,
         Opcode.SUBSCRIPTION_ENDED,
         Opcode.SESSION_ENDED,
+        Opcode.SERVER_GROUP,
         Opcode.STATEMENT_ANNOTATIONS,
         Opcode.OK,
         Opcode.ERROR,
@@ -168,6 +174,22 @@ _CHANGE_TYPES: Final = {change.value: change for change in ChangeType}
 
 
 @dataclass(frozen=True, slots=True)
+class DeclaredRead:
+    """What a request that declares its statement a read says of the data it may be answered from."""
+
+    max_staleness_ms: int = 0
+    """The milliseconds the data may be behind, 0 to 3,600,000; 0 asks for current data."""
+    min_position: int | None = None
+    """The position the data must have reached, 0 to 9,223,372,036,854,775,807, or `None` for none."""
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.max_staleness_ms <= 3_600_000:
+            raise ValueError(f"The age of a read's data lies from 0 to 3600000 ms, not {self.max_staleness_ms}.")
+        if self.min_position is not None and not 0 <= self.min_position <= 0x7FFFFFFFFFFFFFFF:
+            raise ValueError(f"A position lies from 0 to 9223372036854775807, not {self.min_position}.")
+
+
+@dataclass(frozen=True, slots=True)
 class RequestOptions:
     """How a statement is answered, its total count, its read sources, which page of it and what its failure says of a
     commit, and which transaction it commits in.
@@ -191,6 +213,10 @@ class RequestOptions:
     """The transaction the statement commits in on its own, so the program knows it before the commit. The server
     refuses it, and ends what the session holds, inside a transaction or a migration. It identifies the commit and
     deduplicates nothing."""
+    read: DeclaredRead | None = None
+    """Declares that the statement only reads, and how old its data may be: the server refuses a statement that writes
+    with `User / INVALID_STATEMENT` before it runs, and one inside a transaction. A server of the 1.0 releases refuses
+    the request as malformed, so set it only for a server that told of its server group."""
 
     def __post_init__(self) -> None:
         if (self.page_offset is None) != (self.page_limit is None):
@@ -201,6 +227,8 @@ class RequestOptions:
             raise ValueError(f"A page limit lies from 1 to 2147483647, not {self.page_limit}.")
         if self.tx_id is not None and not self.tx_id.int:
             raise ValueError("The transaction a statement names is not the all-zero identifier.")
+        if self.tx_id is not None and self.read is not None:
+            raise ValueError("A declared read commits nothing, so it names no transaction.")
 
     @property
     def flags(self) -> int:
@@ -211,6 +239,7 @@ class RequestOptions:
             | (0x04 if self.page_offset is not None else 0)
             | (0x08 if self.report_commit_outcome else 0)
             | (0x10 if self.tx_id is not None else 0)
+            | (0x20 if self.read is not None else 0)
         )
 
 
@@ -291,6 +320,9 @@ def encode_execute_mql(
         parts.append(struct.pack("<ii", options.page_offset, options.page_limit))
     if options.tx_id is not None:
         parts.append(options.tx_id.bytes)
+    if options.read is not None:
+        position = options.read.min_position
+        parts.append(struct.pack("<Iq", options.read.max_staleness_ms, -1 if position is None else position))
     parts.append(_I32.pack(len(text)))
     parts.append(text)
     parts.append(encode_parameters(parameters))
@@ -308,6 +340,8 @@ class ConnectOk:
     schema_level: int
     protocol_version: int
     server_version: str
+    server_group: ServerGroup | None = None
+    """The server's report of its group, when it has one and the Connect asked for it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,7 +520,9 @@ def _code(reader: Reader) -> str:
     return reader.text(length, "the error code")
 
 
-def parse_connect_ok(body: bytes) -> ConnectOk:
+def parse_connect_ok(body: bytes, *, with_group: bool = False) -> ConnectOk:
+    """A Connect-Ok; `with_group` for one answering a Connect that asked for the server's group, which may end with a
+    report."""
     reader = Reader(body, "A Connect-Ok")
     request_id = reader.u32("the request identifier")
     schema_level = reader.i32("the schema level")
@@ -496,10 +532,11 @@ def parse_connect_ok(body: bytes) -> ConnectOk:
     if version != PROTOCOL_VERSION:
         malformed(f"A Connect-Ok reports protocol version {version}; this client speaks only version 1.")
     server_version = reader.text_u16("the server version")
+    group = read_server_group(reader) if with_group and reader.remaining else None
     reader.finish()
     if is_blank(server_version):
         malformed("A Connect-Ok's server version is empty or white space.")
-    return ConnectOk(request_id, schema_level, version, server_version)
+    return ConnectOk(request_id, schema_level, version, server_version, group)
 
 
 def parse_reset_ok(body: bytes) -> ResetOk:

@@ -14,7 +14,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from mnemic.protocol.connect import FEATURES_READ
+from mnemic.protocol.connect import FEATURES_READ, Features
+from mnemic.protocol.group import ServerGroup
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import Field, Read, ReadMode, ResultSchema
 from mnemic.types import DateTime, MqlType, PinnedReference, TimeOnly
@@ -24,7 +25,7 @@ KIT = Path(__file__).resolve().parents[3] / "spec" / "Protocol" / "Conformance"
 
 # The kit's field names, mapped to the client's own, which follow the protocol pages. A field the table does not name
 # has the same name in snake case. A frame-specific entry wins over the shared one.
-KIT_FIELD_NAMES: dict[str, str] = {}
+KIT_FIELD_NAMES: dict[str, str] = {"self": "self_index", "writable": "writable_index"}
 KIT_FRAME_FIELD_NAMES: dict[str, dict[str, str]] = {}
 
 
@@ -45,8 +46,33 @@ ANSWERS_OUTCOME = "ExecuteMql with flag 0x08"
 def asked_for(entry: dict[str, Any]) -> bool:
     """Whether the client asks for every feature an entry or a scenario needs, a name it does not know among those it
     does not ask for (the conformance page's features a client asks for)."""
-    names = {feature.kit_name for feature in FEATURES_READ}
+    names = {feature.kit_name for feature in FEATURES_READ | Features.SERVED_HERE}
     return names.issuperset(entry.get("requires", ()))
+
+
+def server_group_json(report: ServerGroup) -> dict[str, Any]:
+    """A report in the shape of the kit's `ServerGroup` fields."""
+    return {
+        "groupId": str(report.group_id),
+        "instance": report.instance.hex(),
+        "number": str(report.number),
+        "epoch": str(report.epoch),
+        "revision": report.revision.hex(),
+        "flags": int(report.flags),
+        "stalenessMs": 0xFFFFFFFF if report.staleness_ms is None else report.staleness_ms,
+        "reason": report.reason,
+        "self": 0xFF if report.self_index is None else report.self_index,
+        "writable": 0xFF if report.writable_index is None else report.writable_index,
+        "servers": [
+            {
+                "id": server.id,
+                "host": server.host,
+                "port": server.port,
+                "fingerprint": None if server.fingerprint is None else server.fingerprint.hex(),
+            }
+            for server in report.servers
+        ],
+    }
 
 
 @cache

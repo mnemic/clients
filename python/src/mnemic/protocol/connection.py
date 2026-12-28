@@ -46,6 +46,7 @@ from mnemic.protocol.frames import (
     RequestOptions,
     ResetOk,
     ResultEnd,
+    ServerGroup,
     SessionEnded,
     SessionTerminated,
     SubscriptionKind,
@@ -64,6 +65,7 @@ from mnemic.protocol.frames import (
     parse_reset_ok,
     parse_result_end,
     parse_schema_changed,
+    parse_server_group,
     parse_session_ended,
     parse_session_terminated,
     parse_statement_annotations,
@@ -199,6 +201,8 @@ class ClientProtocol:
         self._session_dirty = False
         self._routes: dict[str, SubscriptionKind] = {}
         self._pings: deque[bytes] = deque()
+        self._server_group: ServerGroup | None = None
+        self._replaced: deque[bytes] = deque(maxlen=4)
 
     # State
 
@@ -265,6 +269,11 @@ class ClientProtocol:
         """The features the last successful Connect asked for: none once a server refused them and it went again without
         them."""
         return self._features
+
+    @property
+    def server_group(self) -> ServerGroup | None:
+        """The newest report the session's server wrote of its group, or `None` when it told of none."""
+        return self._server_group
 
     # Requests
 
@@ -548,6 +557,13 @@ class ClientProtocol:
             self._schema_floor = changed.schema_level
             self._schema_level = changed.schema_level
             events.append(changed)
+        elif opcode == Opcode.SERVER_GROUP:
+            report = parse_server_group(body)
+            if not self._features & Features.SERVER_GROUP:
+                malformed("A ServerGroup arrived on a session that did not ask for it.")
+            if self._is_newer(report):
+                self._server_group = report
+                events.append(report)
         elif opcode == Opcode.SESSION_TERMINATED:
             self._end_session(parse_session_terminated(body), events)
         elif opcode == Opcode.SESSION_ENDED:
@@ -557,6 +573,20 @@ class ClientProtocol:
             self._end_session(ended_by_plugin, events)
         else:
             malformed(f"{opcode:#04x} is no opcode a server sends.")
+
+    def _is_newer(self, report: ServerGroup) -> bool:
+        """Whether a report is newer than the one read before it: by its number within one start of the server, and by
+        its arrival otherwise, unless it is of a start another replaced, which never comes back."""
+        known = self._server_group
+        if known is None:
+            return True
+        if report.instance == known.instance:
+            return report.number > known.number
+        if report.instance in self._replaced:
+            return False
+        if report.own is not None:
+            self._replaced.append(known.instance)
+        return True
 
     def _end_session(self, notice: SessionTerminated | SessionEnded, events: list[Event]) -> None:
         self._terminated = notice
@@ -612,7 +642,9 @@ class ClientProtocol:
         elif opcode != Opcode.OK:
             malformed(f"A {request.kind.value} is answered with the opcode {opcode:#04x}.")
         elif request.kind is RequestKind.CONNECT:
-            self._connected(request, parse_connect_ok(body), events)
+            assert request.connect is not None
+            with_group = bool(request.connect.features & Features.SERVER_GROUP)
+            self._connected(request, parse_connect_ok(body, with_group=with_group), events)
         else:
             self._reset(request, parse_reset_ok(body), events)
 
@@ -675,6 +707,8 @@ class ClientProtocol:
         self._bound = not is_blank(db_name)
         self._db_name = db_name
         self._server_version = ok.server_version
+        self._server_group = ok.server_group
+        self._replaced.clear()
         self._schema_level = ok.schema_level
         self._schema_floor = max(self._schema_floor, ok.schema_level) if again else ok.schema_level
         events.append(ok)

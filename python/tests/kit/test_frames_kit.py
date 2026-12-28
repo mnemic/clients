@@ -17,8 +17,8 @@ from mnemic.protocol.events import ConnectionClosed, RequestFailed
 from mnemic.protocol.frames import Opcode, RequestOptions
 from mnemic.types import DateTime, MqlType, Typed
 from support import harness
-from support.kit import ANSWERS_OUTCOME, asked_for, client_field, kit_value, load
-from support.sessions import session_parameters_of
+from support.kit import ANSWERS_OUTCOME, asked_for, client_field, kit_value, load, server_group_json
+from support.sessions import declared_read_of, session_parameters_of
 
 KIT = load("frames.json")
 CLIENT = [frame for frame in KIT["frames"] if frame["direction"] == "client" and asked_for(frame)]
@@ -56,6 +56,7 @@ def _build(opcode: int, fields: dict[str, Any]) -> bytes:
             page_limit=fields.get("pageLimit"),
             report_commit_outcome=bool(fields["flags"] & 0x08),
             tx_id=uuid.UUID(fields["txId"]) if "txId" in fields else None,
+            read=declared_read_of(fields),
         )
         assert options.flags == fields["flags"]
         bound = {
@@ -85,6 +86,7 @@ _PARSERS: dict[int, Callable[[bytes], object]] = {
     Opcode.SESSION_TERMINATED: f.parse_session_terminated,
     Opcode.SESSION_ENDED: f.parse_session_ended,
     Opcode.STATEMENT_ANNOTATIONS: f.parse_statement_annotations,
+    Opcode.SERVER_GROUP: f.parse_server_group,
 }
 
 
@@ -92,7 +94,9 @@ def _parse(opcode: int, fields: dict[str, Any], body: bytes, answers: str | None
     if answers == ANSWERS_OUTCOME:
         return f.parse_error(body, with_outcome=True)
     if opcode == Opcode.OK:
-        return f.parse_connect_ok(body) if "protocolVersion" in fields else f.parse_reset_ok(body)
+        if "protocolVersion" not in fields:
+            return f.parse_reset_ok(body)
+        return f.parse_connect_ok(body, with_group="serverGroup" in fields)
     return _PARSERS[opcode](body)
 
 
@@ -113,6 +117,8 @@ def _decoded(frame_name: str, kit_name: str, expected: Any, actual: Any) -> tupl
         return bytes.fromhex(expected), actual
     if kit_name in ("sessionState", "resultKind", "errorClass", "subscriptionKind"):
         return expected, (None if actual is None else int(actual))
+    if kit_name == "serverGroup":
+        return expected, server_group_json(actual)
     if kit_name == "annotations":
         return [(value["name"], kit_value(value["type"], value["value"])) for value in expected], list(actual)
     return expected, actual
@@ -124,6 +130,9 @@ def test_server_frame_parses_to_its_fields(entry: dict[str, Any]) -> None:
     assert f.frame(entry["opcode"], body).hex() == entry["frame"]
     parsed = _parse(entry["opcode"], entry["fields"], body, entry.get("answers"))
     frame_name = type(parsed).__name__
+    if isinstance(parsed, f.ServerGroup):
+        assert server_group_json(parsed) == entry["fields"]
+        return
     for kit_name, expected in entry["fields"].items():
         actual = getattr(parsed, client_field(frame_name, kit_name))
         want, got = _decoded(frame_name, kit_name, expected, actual)
@@ -137,7 +146,9 @@ def test_server_frame_parses_to_its_fields(entry: dict[str, Any]) -> None:
 def _malformed_parser(entry: dict[str, Any]) -> Callable[[bytes], object]:
     """The parser of a malformed entry: an Ok's by the request it `answers`, which decides its layout."""
     if entry["opcode"] == Opcode.OK:
-        return f.parse_connect_ok if entry["answers"] == "Connect" else f.parse_reset_ok
+        if entry["answers"] != "Connect":
+            return f.parse_reset_ok
+        return lambda body: f.parse_connect_ok(body, with_group="ServerGroup" in entry.get("requires", ()))
     if entry.get("answers") == ANSWERS_OUTCOME:
         return lambda body: f.parse_error(body, with_outcome=True)
     return _PARSERS[entry["opcode"]]
@@ -179,6 +190,9 @@ def test_malformed_payload_faults_the_connection(entry: dict[str, Any]) -> None:
         _awaiting(scenario, request_id)
         if opcode == Opcode.RESULT_END:
             scenario.server(harness.result_schema(request_id, harness.INT32_ID_SCHEMA))
+    elif opcode == Opcode.SERVER_GROUP:
+        request_id = scenario.execute()
+        scenario.written()
     else:
         # Route the subscription the payload names, of the kind its push needs, so the push reaches the routing;
         # an identifier no MqlOk can carry routes another one, and the push is refused on its own.

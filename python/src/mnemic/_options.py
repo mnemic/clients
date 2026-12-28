@@ -76,6 +76,10 @@ class ConnectOptions:
     _trust: TlsOptions = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.address.others or self.address.reads or self.address.staleness_ms or self.address.group:
+            raise ValueError(
+                "This version connects to one server: give one address, without reads, staleness or group."
+            )
         # The URL's fingerprint and the options' trust meet here, once, before any connection opens: a refusal of the
         # conventions page's certificate fingerprints raises `ValueError` before a socket does.
         object.__setattr__(self, "_trust", trusted(self.tls, self.address.fingerprint) or TlsOptions())

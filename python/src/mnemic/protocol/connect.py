@@ -30,6 +30,10 @@ class Features(enum.IntFlag):
     """The class and code a lost transaction names, for each of its statements, in place of `User / TX_ABORTED`."""
     STATEMENT_ANNOTATIONS = 8
     """A StatementAnnotations frame before the terminal frame of each answer whose values a server plugin set."""
+    SERVER_GROUP = 16
+    """The server's report of its server group in the Connect-Ok, and a ServerGroup frame whenever it changes."""
+    SERVED_HERE = 32
+    """The server the client reached serves the session itself, and asks no session router."""
 
     @property
     def kit_name(self) -> str:
@@ -42,8 +46,10 @@ FEATURES_READ: Final = (
     | Features.SESSION_ENDED
     | Features.LOST_TRANSACTION_REFUSAL
     | Features.STATEMENT_ANNOTATIONS
+    | Features.SERVER_GROUP
 )
-"""Every feature this client reads, which each of its connections asks for."""
+"""Every feature this client reads, which each of its connections asks for. `SERVED_HERE` is none of them, since it
+changes nothing a client reads: a connection to a server the client chose asks for it too."""
 
 MAX_SESSION_PARAMETERS: Final = 64
 MAX_NAME_BYTES: Final = 127

@@ -13,6 +13,7 @@ import contextlib
 import datetime as dt
 import ssl
 from collections.abc import Callable
+from functools import partial
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -46,6 +47,8 @@ _CERTIFICATES = [ssl.PEM_cert_to_DER_cert(entry["pem"]) for entry in load("finge
 
 _PARSERS: list[Callable[[bytes], object]] = [
     f.parse_connect_ok,
+    partial(f.parse_connect_ok, with_group=True),
+    f.parse_server_group,
     f.parse_reset_ok,
     f.parse_error,
     f.parse_result_end,

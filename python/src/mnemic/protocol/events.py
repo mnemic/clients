@@ -4,9 +4,9 @@
 The answers to a request carry its identifier: `ConnectOk`, `ResetOk`, `SchemaReceived`, `RowReceived`,
 `ResultEnd`, `MqlOk` and `ErrorFrame` as the server sent them, and `RequestFailed` when the request can no longer get
 its answer (a fault, the end of the stream, a terminated session or a local close). The pushes `Pong`,
-`ChangeNotification`, `PluginNotification`, `SubscriptionEnded`, `SchemaChanged` and `SessionTerminated` are the
-frames themselves; `RouteClosed` says the core stopped routing a subscription without a `SubscriptionEnded`, and
-`ConnectionClosed` that the connection is over and its transport closes the socket.
+`ChangeNotification`, `PluginNotification`, `SubscriptionEnded`, `SchemaChanged`, `ServerGroup` and `SessionTerminated`
+are the frames themselves; `RouteClosed` says the core stopped routing a subscription without a `SubscriptionEnded`,
+and `ConnectionClosed` that the connection is over and its transport closes the socket.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     SchemaChanged,
+    ServerGroup,
     SessionEnded,
     SessionTerminated,
     StatementAnnotations,
@@ -109,6 +110,7 @@ Push: TypeAlias = (
     | PluginNotification
     | SubscriptionEnded
     | SchemaChanged
+    | ServerGroup
     | SessionTerminated
     | SessionEnded
 )

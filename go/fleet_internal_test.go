@@ -285,6 +285,7 @@ func TestAContextThatEndsWhileACommitIsSettledLeavesItsOutcomeInDoubt(t *testing
 }
 
 func TestAContextEndsEveryWait(t *testing.T) {
+	type called struct{}
 	for name, c := range map[string]struct {
 		servers string
 		change  func(*PoolConfig)
@@ -292,6 +293,15 @@ func TestAContextEndsEveryWait(t *testing.T) {
 	}{
 		"for a server that takes writes": {servers: `"a": {"tells": {"epoch": 7, "flags": ["reads"]}}`},
 		"for a server that answers":      {servers: `"a": {"silent": true}`},
+		"for a connection to open": {servers: `"a": {` + takesWrites + `}`, change: func(cfg *PoolConfig) {
+			cfg.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if ctx.Value(called{}) != nil {
+					<-ctx.Done()
+					return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}
+		}},
 		"for a connection to come back": {servers: `"a": {` + takesWrites + `}`, change: func(cfg *PoolConfig) { cfg.MaxConnections = 1 },
 			before: func(pool *Pool) {
 				lease, err := pool.Acquire(context.Background())
@@ -307,14 +317,15 @@ func TestAContextEndsEveryWait(t *testing.T) {
 			if c.before != nil {
 				c.before(pool)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), called{}, true), 60*time.Millisecond)
 			defer cancel()
 			began := time.Now()
 			_, err := pool.Exec(ctx, "WORK")
 			if took := time.Since(began); took > 400*time.Millisecond {
 				t.Errorf("the wait went on for %v", took)
 			}
-			if !errors.Is(err, context.DeadlineExceeded) {
+			canceled := new(CanceledError)
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &canceled) || canceled.Outcome != OutcomeNotSent {
 				t.Errorf("the wait ended with %v", err)
 			}
 		})
@@ -349,13 +360,13 @@ func TestADeadlineTheDialerSeesFirst(t *testing.T) {
 	defer lease.Release()
 	soon(t, "the server", func() bool { return pool.Servers()[0].State == ServerUp })
 	ctx := almostOver{context.WithValue(t.Context(), almostOver{}, true)}
-	if _, err := pool.Exec(ctx, "WORK"); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, late) {
+	if _, err := pool.Exec(ctx, "WORK"); !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, new(*CanceledError)) {
 		t.Errorf("the call ended with %v", err)
 	}
 	if s := pool.Servers()[0]; s.State != ServerUp || s.LastFailure != "" {
 		t.Errorf("the caller's deadline is held against the server: %v", s)
 	}
-	if _, err := ConnectConfig(ctx, &one); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
+	if _, err := ConnectConfig(ctx, &one); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, late) || errors.Is(err, ErrTimeout) {
 		t.Errorf("Connect ended with %v", err)
 	}
 }

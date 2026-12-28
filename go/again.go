@@ -113,9 +113,14 @@ func connectOne(ctx context.Context, cfg *Config) (*Conn, error) {
 		return nil, err
 	}
 	f := newFleet((&PoolConfig{Config: *cfg, MaxConnections: 1}).resolved(), nil)
-	l, err := f.lease(ctx, f.newCall(asks))
+	c := f.newCall(asks)
+	l, err := f.lease(ctx, c)
 	if err != nil {
 		f.close(func() {})
+		if c.interrupted != nil {
+			// There is no statement that was cancelled, and this names the address.
+			err = c.interrupted
+		}
 		return nil, err
 	}
 	l.p.letGo(l.c)
@@ -138,6 +143,8 @@ type call struct {
 
 	// failures are how its openings failed last, by server. Only the call's own goroutine uses them.
 	failures map[*group.Server]error
+	// interrupted is how an opening ended that the caller gave up on, or nil.
+	interrupted error
 	// full is the full pool the call waited in when it was told something else, or nil.
 	full *serverPool
 	// attempt is what ended the attempt of its work before this call, or nil.
@@ -278,7 +285,11 @@ func (f *fleet) follow(ctx context.Context, c *call, given group.Decision, n int
 	switch {
 	case err == nil:
 	case endOf(ctx) != nil:
-		return nil, err
+		// The caller gave up, whatever the wait was for just then.
+		if !errors.As(err, new(*CanceledError)) {
+			c.interrupted = err
+		}
+		return nil, &CanceledError{Cause: endOf(ctx), Outcome: OutcomeNotSent}
 	case errors.Is(err, errMoved), errors.Is(err, errElsewhere), during.Err() != nil:
 		if errors.Is(err, errQueued) {
 			c.full = pool

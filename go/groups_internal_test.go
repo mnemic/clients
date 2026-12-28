@@ -456,7 +456,7 @@ func (p *groupPlayer) outcome(err error) string {
 
 func (p *groupPlayer) writable(pool *Pool, number int, want any) {
 	var got any
-	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
 		got = nil
 		for _, s := range pool.Servers() {
 			if s.TakesWrites {

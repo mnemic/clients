@@ -15,8 +15,7 @@ use mnemic_protocol::{
     Features, Field, FieldFlags, Key, Options, Page, Param, Parameter, RequestOptions, ResultKind, ResultSchema, Row,
     ServerReport, SessionEnded, SessionParameter, Type, Value,
 };
-pub use serde_json::Value as Json;
-use serde_json::json;
+pub use serde_json::{Map, Value as Json, json};
 
 /// The pinned manual's conformance kit, `spec/Protocol/Conformance/`, found above this crate. A checkout without the
 /// submodule fails the kit tests rather than skipping them.

@@ -44,6 +44,9 @@ pub mod blocking;
 mod config;
 mod decode;
 mod error;
+// The pools are the ones to use it, once they work with several servers.
+#[allow(dead_code, unused_imports)]
+mod groups;
 mod integrations;
 mod notification;
 mod outcome;

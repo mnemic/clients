@@ -310,7 +310,12 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
             return { value: undefined, done: true };
           }
           await new Promise<void>((resolve) => {
-            this.#wake = resolve;
+            // Another call may wait already, and what comes may be for either.
+            const before = this.#wake;
+            this.#wake = () => {
+              before?.();
+              resolve();
+            };
           });
         }
       },

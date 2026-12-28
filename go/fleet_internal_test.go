@@ -342,6 +342,38 @@ func TestAServerThatFallsSilentUnderAStatementIsFoundOut(t *testing.T) {
 	}
 }
 
+// A process that stood still finds its timers due and its socket unread, and says nothing of the server before its reader
+// had time to run.
+func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
+	ticks := func(s *silence, from, reading int64, n int) (over int) {
+		for i := 1; i <= n; i++ {
+			if s.over(from+int64(i)*s.step, reading) {
+				return i
+			}
+		}
+		return 0
+	}
+	s := &silence{step: 100, last: 1000}
+	if n := ticks(s, 1000, 900, 20); n != silenceSteps {
+		t.Errorf("a server that sends nothing is silent after %d steps", n)
+	}
+	s = &silence{step: 100, last: 1000}
+	if s.over(1100, 900) || s.over(60_000, 900) {
+		t.Error("a pause of a minute made the server silent")
+	}
+	if n := ticks(s, 60_000, 900, 20); n != silenceSteps-2 {
+		t.Errorf("after a pause the server is silent after %d more steps", n)
+	}
+	s = &silence{step: 100, last: 1000}
+	if ticks(s, 1000, 900, 8) != 0 || ticks(s, 1800, 1850, 9) != 0 {
+		t.Error("what arrived did not begin the silence anew")
+	}
+	s = &silence{step: 100, last: 1000}
+	if ticks(s, 1000, 900, 8) != 0 || s.over(1900, notReading) || ticks(s, 1900, 1950, 9) != 0 {
+		t.Error("an application that took no rows made the server silent")
+	}
+}
+
 func TestAReaderThatTakesItsTimeLosesNoConnection(t *testing.T) {
 	// Every row is over the budget, so the client reads no Pong while the application holds a row.
 	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"ROWS": ["schema", "row", "row", "row", "row", "end of rows"]}}`, func(cfg *PoolConfig) {
@@ -636,6 +668,59 @@ func TestADatabaseAReaderDoesNotHaveYet(t *testing.T) {
 	began := time.Now()
 	if _, err := pool.Exec(context.Background(), "WORK"); outcomeOf(err) != "User/UNKNOWN_DATABASE" || time.Since(began) > time.Second {
 		t.Errorf("Exec returned %v after %v", err, time.Since(began))
+	}
+}
+
+// The time to choose a server may end while a call waits for a place in a full pool. No server failed it then.
+func TestTheTimeToChooseEndsInAFullPool(t *testing.T) {
+	_, pool := following(t, "{a},{b}/shop", `"a": {`+takesWrites+`}, "b": {`+onlyReads+`}`, func(cfg *PoolConfig) {
+		cfg.MaxConnections, cfg.AcquireTimeout, cfg.SelectTimeout = 1, 10*time.Second, 200*time.Millisecond
+	})
+	lease, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	_, err = pool.Exec(context.Background(), "WORK")
+	full := new(PoolExhaustedError)
+	if !errors.As(err, &full) || full.Address != pool.Servers()[0].Address.String() || full.Waited < 150*time.Millisecond || full.Waited > 5*time.Second {
+		t.Errorf("the call failed with %v", err)
+	}
+}
+
+// A group that turns out to be two refuses the calls that wait in a full pool too, and by its own name.
+func TestAGroupThatSplitsRefusesACallInAFullPool(t *testing.T) {
+	p := scripted(t, "{a},{b}/shop", `"a": {`+takesWrites+`}, "b": {}`)
+	p.prepare = func(s *scriptedServer) { s.quiet = s.name == "b" }
+	pool := p.follow(func(cfg *PoolConfig) { cfg.MaxConnections = 1 })
+	lease, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	failed := make(chan error)
+	go func() {
+		_, err := pool.Exec(context.Background(), "WORK")
+		failed <- err
+	}()
+	soon(t, "the call in the queue", func() bool {
+		a := pool.f.allPools()[0]
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.waiters) == 1
+	})
+	other := 2
+	b := p.servers["b"]
+	b.mu.Lock()
+	b.quiet = false
+	b.report = p.report("b", &groupTells{Group: &other, Epoch: 3, Flags: []string{"writes"}, Servers: &[]string{"b"}})
+	for c := range b.conns {
+		_ = c.nc.Close()
+	}
+	b.mu.Unlock()
+	none := new(NoServerError)
+	if err := <-failed; !errors.As(err, &none) || none.Code != ServersNotOneGroup {
+		t.Errorf("the call failed with %v", err)
 	}
 }
 

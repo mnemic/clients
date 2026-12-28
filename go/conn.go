@@ -672,23 +672,43 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	timer := time.NewTimer(within)
-	defer timer.Stop()
+	silent := silence{step: int64(max(1, within/silenceSteps)), last: sent}
+	ticker := time.NewTicker(time.Duration(silent.step))
+	defer ticker.Stop()
 	for {
 		select {
 		case err := <-pong:
 			return time.Duration(c.now() - sent), err
-		case <-timer.C:
+		case <-ticker.C:
 		}
-		left := within
-		if since := c.reading.Load(); since != notReading {
-			left -= time.Duration(c.now() - max(sent, since))
-		}
-		if left <= 0 {
+		if silent.over(c.now(), c.reading.Load()) {
 			return 0, &ConnectionError{Message: fmt.Sprintf("the server answered no Ping within %s", within), Err: ErrTimeout}
 		}
-		timer.Reset(left)
 	}
+}
+
+// silenceSteps is in how many steps the silence of a server is counted.
+const silenceSteps = 10
+
+// silence counts how long a server has sent nothing, in steps. None counts for more than its length: when the process or
+// its machine stood still, the reader did too, and what waits for it in the socket is no silence of the server's.
+type silence struct {
+	step, last, counted int64
+}
+
+// over counts the time up to now, given since when the reader waits for the server, and reports whether the silence has
+// lasted all its steps. Half a step less is enough, since a tick may come a little early after a late one.
+func (s *silence) over(now, reading int64) bool {
+	switch {
+	case reading == notReading:
+		s.counted = 0
+	case reading > s.last:
+		s.counted = min(now-reading, s.step)
+	default:
+		s.counted += min(now-s.last, s.step)
+	}
+	s.last = now
+	return s.counted > silenceSteps*s.step-s.step/2
 }
 
 // lookAfter has the connection send a Ping every interval, and when prove says so, while a request on it awaits its

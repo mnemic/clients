@@ -5,6 +5,7 @@ package mnemic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -163,8 +164,11 @@ func (p *serverPool) reserve(ctx context.Context, at group.Address, through bool
 			// There is room, and only the openings under way are in front of it: the time to choose a server bounds those.
 			timer.Reset(max(wait, time.Second))
 		case <-ctx.Done():
-			if withdrawn, _ := p.withdraw(w, true); !withdrawn {
+			switch withdrawn, full := p.withdraw(w, true); {
+			case !withdrawn:
 				p.putBack(<-w.ch)
+			case full && errors.Is(context.Cause(ctx), errMoved):
+				return nil, false, errQueued
 			}
 			return nil, false, notSent(ctx)
 		}
@@ -182,6 +186,9 @@ func (p *serverPool) use(ctx context.Context, h handed, at group.Address, throug
 	}
 	return h.c, false, nil
 }
+
+// errQueued is a wait in the queue of a full pool that ended because the call was told something else.
+var errQueued = fmt.Errorf("%w, from the queue of a full pool", errMoved)
 
 func (p *serverPool) exhausted(started time.Time) error {
 	if p.f.telemetry != nil {

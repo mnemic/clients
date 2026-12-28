@@ -139,6 +139,8 @@ type call struct {
 
 	// failures are how its openings failed last, by server. Only the call's own goroutine uses them.
 	failures map[*group.Server]error
+	// full is the full pool the call waited in when it was told something else, or nil.
+	full *serverPool
 }
 
 func (f *fleet) newCall(a asked) *call {
@@ -224,6 +226,11 @@ func (f *fleet) lease(ctx context.Context, c *call) (*Lease, error) {
 			return nil, err
 		}
 		seen = n
+		if given.End == group.Opening && c.full != nil {
+			// The time to choose a server ended in the queue of a full pool, so no server failed the call.
+			return nil, c.full.exhausted(started)
+		}
+		c.full = nil
 		if given.End != group.None {
 			return nil, f.refusal(given, c, time.Since(started))
 		}
@@ -258,6 +265,9 @@ func (f *fleet) follow(ctx context.Context, c *call, given group.Decision, n int
 	case ctx.Err() != nil:
 		return nil, err
 	case errors.Is(err, errMoved), errors.Is(err, errElsewhere), during.Err() != nil:
+		if errors.Is(err, errQueued) {
+			c.full = pool
+		}
 		return nil, nil
 	case errors.Is(err, ErrPoolClosed), errors.As(err, new(*PoolExhaustedError)):
 		return nil, err

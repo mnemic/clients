@@ -646,6 +646,7 @@ func TestAQuestionWhoseAnswerIsLost(t *testing.T) {
 		"several times":   {"{a}/shop", lost + `["schema of an outcome", "committed", "end of rows"]`, "success"},
 		"for good":        {"{a}/shop", `["(close)"]`, "unknown"},
 		"after its row":   {"{a}/shop", `["schema of an outcome", "committed", "(close)"]`, "unknown"},
+		"busy for good":   {"{a}/shop", `["Transient/BUSY, nothing in doubt"]`, "unknown"},
 		"on one, direct":  {"{a}/shop?direct=true", `["(close)"]`, "unknown"},
 		"and then no one": {"{a}/shop", lost + `["User/INVALID_STATEMENT, nothing in doubt"]`, "User/INVALID_STATEMENT"},
 	} {
@@ -663,7 +664,7 @@ func TestAQuestionWhoseAnswerIsLost(t *testing.T) {
 				t.Errorf("the question ended with %v, want %s", err, c.outcome)
 			}
 			unknown := new(TxOutcomeUnknownError)
-			if errors.As(err, &unknown) && (unknown.TxID != id || !errors.As(err, new(*ConnectionError))) {
+			if errors.As(err, &unknown) && (unknown.TxID != id || name != "busy for good" && !errors.As(err, new(*ConnectionError))) {
 				t.Errorf("%v does not name the transaction asked about and the failure", err)
 			}
 			read := asked{reads: ReadsNearest, staleness: 30 * time.Second}
@@ -671,6 +672,79 @@ func TestAQuestionWhoseAnswerIsLost(t *testing.T) {
 				t.Errorf("a read after it goes out with %+v", bounds)
 			}
 		})
+	}
+}
+
+// A pool that closes ends at once whatever asks what became of a transaction, in each state it may be in. The outcome
+// stays unknown, and the call says so with the transaction's id: that the pool is closed is only why.
+func TestAPoolThatClosesWhileACallAsksWhatBecameOfATransaction(t *testing.T) {
+	id := UUID{0x01, 0x93, 0xf2, 0xa1, 0x7b, 0x5c, 0x7d, 0x11, 0x8e, 0x2a, 0x91, 0xb7, 0xc4, 0xd0, 0x5f, 0x13}
+	asked := func(p *groupPlayer) bool { return slices.Contains(p.servers["a"].words(), "SHOW") }
+	lost := func(p *groupPlayer) bool { return slices.Contains(p.servers["a"].words(), "COMMIT") }
+	ask := func(ctx context.Context, pool *Pool) error {
+		_, err := pool.TransactionOutcome(ctx, id, time.Second)
+		return err
+	}
+	commit := func(ctx context.Context, pool *Pool) error {
+		return pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil })
+	}
+	const onlyReadsNow = `"COMMIT": [{"push": {"epoch": 8, "flags": ["reads"]}}, "(close)"]`
+	for name, c := range map[string]struct {
+		does    func(ctx context.Context, pool *Pool) error
+		answers string
+		// held has the pool's only connection leased, and until says when the pool closes, nil for a moment later.
+		held  bool
+		until func(p *groupPlayer) bool
+		// group is set where only a pool that follows the group comes into the state.
+		group bool
+	}{
+		"the application's question, without an answer":      {does: ask, answers: `"SHOW": []`, until: asked},
+		"the application's question, before the next":        {does: ask, answers: `"SHOW": ["(close)"]`, until: asked, group: true},
+		"the application's question, waiting for a place":    {does: ask, answers: `"SHOW": []`, held: true},
+		"the application's question, waiting for a server":   {does: ask, answers: `"SHOW": [{"push": {"epoch": 8, "flags": ["reads"]}}, "(close)"]`, until: asked, group: true},
+		"a function's lost COMMIT, without an answer":        {does: commit, answers: `"COMMIT": ["(close)"], "SHOW": []`, until: asked, group: true},
+		"a function's lost COMMIT, before the next question": {does: commit, answers: `"COMMIT": ["(close)"], "SHOW": ["(close)"]`, until: asked, group: true},
+		"a function's lost COMMIT, waiting for a server":     {does: commit, answers: onlyReadsNow, until: lost, group: true},
+	} {
+		for _, direct := range []string{"", "?direct=true"} {
+			if direct != "" && c.group {
+				continue
+			}
+			t.Run(name+direct, func(t *testing.T) {
+				t.Parallel()
+				p := scripted(t, "{a}/shop"+direct, `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`)
+				p.asksAtOnce = true
+				p.timers.PauseFirst, p.timers.PauseMost, p.timers.pong = 20*time.Second, 20*time.Second, 20*time.Second
+				pool := p.follow(func(cfg *PoolConfig) {
+					cfg.MaxConnections, cfg.SelectTimeout, cfg.SettleTimeout = 1, 20*time.Second, 20*time.Second
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if c.held {
+					lease, err := pool.Acquire(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lease.Release()
+				}
+				ended := make(chan error, 1)
+				go func() { ended <- c.does(ctx, pool) }()
+				if c.until != nil {
+					soon(t, "the question or the COMMIT", func() bool { return c.until(p) })
+				}
+				time.Sleep(50 * time.Millisecond)
+				go func() { _ = pool.Close() }()
+				select {
+				case err := <-ended:
+					unknown := new(TxOutcomeUnknownError)
+					if !errors.As(err, &unknown) || unknown.TxID != id || !errors.Is(err, ErrPoolClosed) {
+						t.Errorf("the call ended with %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Error("the call goes on although the pool closes")
+				}
+			})
+		}
 	}
 }
 

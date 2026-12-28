@@ -602,7 +602,7 @@ func (p *Pool) settle(ctx context.Context, failed *attemptFailure, began moment,
 		return next, notCommitted(err)
 	default:
 		p.f.writeLost()
-		err = inDoubt(ctx, failed.tx, err)
+		err = p.inDoubt(ctx, failed.tx, err)
 	}
 	return next, err
 }
@@ -627,9 +627,9 @@ func notCommitted(err error) error {
 	return &ConnectionError{Message: "the connection ended before the COMMIT was answered, and the server says that the transaction did not commit", Err: err}
 }
 
-// inDoubt is the unknown outcome of tx's COMMIT, which ended with err and could not be settled before ctx or the
-// settling time ended.
-func inDoubt(ctx context.Context, tx UUID, err error) error {
+// inDoubt is the unknown outcome of tx's COMMIT, which ended with err and could not be settled before ctx, the pool or
+// the settling time ended.
+func (p *Pool) inDoubt(ctx context.Context, tx UUID, err error) error {
 	var unknown *TxOutcomeUnknownError
 	switch server := answered(err); {
 	case errors.As(err, &unknown):
@@ -638,12 +638,25 @@ func inDoubt(ctx context.Context, tx UUID, err error) error {
 	default:
 		err = unanswered(tx, "the COMMIT", err)
 	}
-	if ctx.Err() == nil || !errors.As(err, &unknown) || errors.Is(unknown.Cause, context.Cause(ctx)) {
+	if !errors.As(err, &unknown) {
 		return err
 	}
 	given := *unknown
-	given.Cause = errors.Join(unknown.Cause, &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeUnknown})
+	if ctx.Err() != nil && !errors.Is(given.Cause, context.Cause(ctx)) {
+		given.Cause = errors.Join(given.Cause, &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeUnknown})
+	}
+	if p.f.ending.Err() != nil {
+		given.Cause = errors.Join(given.Cause, ErrPoolClosed)
+	}
 	return &given
+}
+
+// ask asks on a lease what became of a transaction, and gives the lease back. The question changes nothing, so a pool
+// that closes waits for no answer to it.
+func (p *Pool) ask(ctx context.Context, l *Lease, tx UUID, age, wait time.Duration) (transactionAnswer, group.Attempt, error) {
+	defer l.Release()
+	defer context.AfterFunc(p.f.ending, func() { _ = l.c.closeWith(ErrPoolClosed) })()
+	return l.c.askOutcome(ctx, tx, age, wait, l)
 }
 
 func (p *Pool) settled(ctx context.Context, tx UUID, hasID bool, began moment) (next group.Next, position *int64, asking time.Duration) {
@@ -670,11 +683,7 @@ func (p *Pool) settled(ctx context.Context, tx UUID, hasID bool, began moment) (
 			var answer transactionAnswer
 			var tried group.Attempt
 			asking = p.f.now()
-			// The question changes nothing, so a pool that closes waits for no answer to it.
-			answering := context.AfterFunc(p.f.ending, func() { _ = l.c.closeWith(ErrPoolClosed) })
-			answer, tried, err = l.c.askOutcome(settling, tx, age, max(0, min(wait, time.Until(ends))), l)
-			answering()
-			l.Release()
+			answer, tried, err = p.ask(settling, l, tx, age, max(0, min(wait, time.Until(ends))))
 			if err == nil {
 				next, position = group.SettledBy(answer.outcome), answer.position
 			} else {
@@ -732,7 +741,8 @@ type TransactionOutcome struct {
 // for a transaction it has no trace of. A server without a server group refuses with FEATURE_NOT_SUPPORTED.
 //
 // Where the pool follows a server group, a question whose answer was lost, or that a server refused for a moment, is asked
-// again within SettleTimeout. When its answer stays lost, it fails with a *TxOutcomeUnknownError that names id.
+// again within SettleTimeout. When nobody answers it, or the pool closes meanwhile, it fails with a *TxOutcomeUnknownError
+// that names id.
 func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duration) (TransactionOutcome, error) {
 	op := statement(outcomeQuestion)
 	if age < 0 || age > mostAge {
@@ -743,9 +753,9 @@ func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duratio
 	w := p.newWork(group.DeclaredRead, asked{reads: ReadsWritable}, op)
 	w.until = time.Now().Add(p.f.times.settle)
 	began := p.f.moment()
-	var lost error
+	// open is set while the last answer said nothing about the transaction.
+	open := false
 	err := w.run(ctx, func(l *Lease, _ *group.Call) (tried group.Attempt, err error) {
-		defer l.Release()
 		aged := age
 		if age > 0 {
 			aged = age + p.f.moment().since(began)
@@ -754,16 +764,18 @@ func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duratio
 			// No age makes the server answer unknown where a shorter one than the true one could make it wrong.
 			aged = 0
 		}
-		answer, tried, err = l.c.askOutcome(ctx, id, aged, 0, l)
-		if tried.End == group.Lost {
-			lost = err
-		}
+		answer, tried, err = p.ask(ctx, l, id, aged, 0)
+		open = err != nil && group.SettledWithout(tried.End != group.Answered, tried.Class) == group.Ask
 		return tried, err
 	})
-	if err != nil && err == lost {
-		err = unanswered(id, "the question about the transaction", err)
-	}
-	if err != nil {
+	switch {
+	case err == nil:
+	case open || errors.Is(err, ErrPoolClosed):
+		return TransactionOutcome{}, &TxOutcomeUnknownError{TxID: id, Cause: err, Server: &Error{
+			Class: ClassCancellation, Code: commitOutcomeUnknown, OutcomeUnknown: true, TxID: id,
+			Message: "No server said what became of the transaction, so it may have committed.",
+		}}
+	default:
 		return TransactionOutcome{}, err
 	}
 	outcome := TransactionOutcome{Outcome: TxOutcome(answer.outcome), Reason: answer.reason}

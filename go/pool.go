@@ -246,8 +246,9 @@ func (p *Pool) evictLoop() {
 }
 
 // Close closes the pool: waiting acquires fail with ErrPoolClosed, idle connections close, the pool's own
-// subscriptions end quietly, a lost COMMIT being asked about is reported unknown, and Close returns once every lease
-// was given back and its connection closed. Nothing of the pool runs after it but an OnServersChanged that had begun.
+// subscriptions end quietly, a call that asks what became of a transaction ends at once with a *TxOutcomeUnknownError
+// that is also ErrPoolClosed, and Close returns once every lease was given back and its connection closed. Nothing of
+// the pool runs after it but an OnServersChanged that had begun.
 func (p *Pool) Close() error {
 	p.closeOnce.Do(func() {
 		close(p.stop)

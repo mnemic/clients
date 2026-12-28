@@ -8,11 +8,13 @@ import io.mnemic.client.Connection
 import io.mnemic.client.ConnectionPool
 import io.mnemic.client.Notification
 import io.mnemic.client.Outcome
+import io.mnemic.client.PoolTransactionOutcome
 import io.mnemic.client.RequestOptions
 import io.mnemic.client.Row
 import io.mnemic.client.Statement
 import io.mnemic.client.Subscription
 import java.time.Duration
+import java.util.UUID
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -24,6 +26,26 @@ import kotlinx.coroutines.withContext
  * @throws io.mnemic.client.PoolExhaustedException when none came free within the acquire timeout
  */
 public suspend fun ConnectionPool.awaitAcquire(): Connection = blocking(Connection::close) { acquire() }
+
+/**
+ * Leases a connection to a server that fits the options' [RequestOptions.reads], or else the pool's, whose statements
+ * are then declared reads, as [ConnectionPool.acquireRead] does. When the coroutine is cancelled, the wait ends, and a
+ * lease granted anyway is given back.
+ *
+ * @throws io.mnemic.client.PoolExhaustedException when none came free within the acquire timeout
+ * @throws io.mnemic.client.NoServerException when none of several servers fitted in time
+ */
+public suspend fun ConnectionPool.awaitAcquireRead(options: RequestOptions): Connection =
+    blocking(Connection::close) { acquireRead(options) }
+
+/**
+ * Asks the server that takes writes what became of a transaction, as [ConnectionPool.transactionOutcome] does; [age] is
+ * how long ago it began, never less than it was, or `null` when it is not known.
+ */
+public suspend fun ConnectionPool.awaitTransactionOutcome(
+    transaction: UUID,
+    age: Duration? = null,
+): PoolTransactionOutcome = blocking { transactionOutcome(transaction, age) }
 
 /**
  * Runs [block] with a leased connection and gives the lease back when it returns or fails, also when the coroutine is

@@ -11,7 +11,7 @@ import org.jspecify.annotations.Nullable;
  * One attempt of a call that asks for a server, from {@link GroupRules#choose} until it has its connection or gave up. The
  * rules alone change it.
  */
-public final class GroupCall {
+public class GroupCall {
     /** What a call was given. */
     public sealed interface Given {}
 
@@ -52,6 +52,8 @@ public final class GroupCall {
         CREDENTIALS,
         /** The server refused the Connect for another reason than the user. */
         REFUSED_CONNECT,
+        /** The server refused the Connect for now, each time the call asked. */
+        REFUSED_FOR_NOW,
         /** The server's certificate is not trusted. */
         CERTIFICATE,
         /** The position to read after is of another group or database, or the server has no group. */
@@ -97,6 +99,18 @@ public final class GroupCall {
     /** What it fails with when no server takes it in time after one refused it, the first refusal. */
     @Nullable
     Failed refused;
+
+    /** The servers that refused its Connect for now, the last such refusal, and when it may ask one of them again. */
+    final Set<GroupServer> busyOn = new HashSet<>();
+
+    @Nullable
+    Failed busy;
+
+    long busyStep;
+    long notBefore = Long.MIN_VALUE;
+
+    /** Whether it waits for that moment only, and for no server. */
+    boolean pausing;
 
     @Nullable
     Given given;

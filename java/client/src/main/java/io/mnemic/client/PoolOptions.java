@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
+import io.mnemic.client.internal.groups.GroupTimers;
+import io.mnemic.client.internal.protocol.Address;
+import io.mnemic.client.internal.transport.ConnectionUrl;
 import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
  * How a {@link ConnectionPool} opens, checks, keeps and lends its connections. The defaults are the conventions page's:
- * 16 connections, a 10-second acquire timeout, a Ping before reusing a connection that read nothing for 500 ms, answered
+ * 16 connections to each server, a 10-second acquire timeout, a Ping before reusing a connection that read nothing for 500 ms, answered
  * within 2 seconds, a 5-second reset, idle connections closed after 5 minutes, checked every minute.
  */
 public final class PoolOptions {
@@ -24,6 +31,14 @@ public final class PoolOptions {
     private final Duration evictionInterval;
     private final Duration closeTimeout;
     private final @Nullable String name;
+    private final List<String> addresses;
+    private final @Nullable Reads reads;
+    private final @Nullable Duration staleness;
+    private final @Nullable Boolean direct;
+    private final @Nullable UUID group;
+    private final boolean ownWrites;
+    private final GroupTimers timers;
+    private final @Nullable Consumer<? super List<PoolServer>> onServersChanged;
 
     private PoolOptions(Builder builder) {
         this.connection = builder.connection;
@@ -36,6 +51,14 @@ public final class PoolOptions {
         this.evictionInterval = builder.evictionInterval;
         this.closeTimeout = builder.closeTimeout;
         this.name = builder.name;
+        this.addresses = builder.addresses;
+        this.reads = builder.reads;
+        this.staleness = builder.staleness;
+        this.direct = builder.direct;
+        this.group = builder.group;
+        this.ownWrites = builder.ownWrites;
+        this.timers = builder.timers;
+        this.onServersChanged = builder.onServersChanged;
     }
 
     /** Every option at its default. */
@@ -53,7 +76,7 @@ public final class PoolOptions {
         return connection;
     }
 
-    /** The most connections the pool holds, leased and idle together. */
+    /** The most connections the pool holds to each server, leased and idle together. */
     public int maxSize() {
         return maxSize;
     }
@@ -98,6 +121,56 @@ public final class PoolOptions {
         return Optional.ofNullable(name);
     }
 
+    /** The addresses of several servers that hold the same data, where the options name them rather than the URL. */
+    public List<String> addresses() {
+        return addresses;
+    }
+
+    /** Which server a query goes to; none given is {@link Reads#WRITABLE}, unless the URL says another. */
+    public Optional<Reads> reads() {
+        return Optional.ofNullable(reads);
+    }
+
+    /** How old the data of a declared read may be; none given reads current data, unless the URL says another. */
+    public Optional<Duration> staleness() {
+        return Optional.ofNullable(staleness);
+    }
+
+    /** Whether the pool stays on the one address, whatever servers that one tells of. */
+    public Optional<Boolean> direct() {
+        return Optional.ofNullable(direct);
+    }
+
+    /** The only server group the pool accepts. */
+    public Optional<UUID> group() {
+        return Optional.ofNullable(group);
+    }
+
+    /** Whether a declared read shows what the pool wrote before it. */
+    public boolean ownWrites() {
+        return ownWrites;
+    }
+
+    /** How long a call waits for a server that fits, and for its connection. */
+    public Duration selectTimeout() {
+        return Duration.ofMillis(timers.selectMs());
+    }
+
+    /** How long the pool asks what became of a transaction whose {@code COMMIT} was not answered. */
+    public Duration settleTimeout() {
+        return Duration.ofMillis(timers.settleMs());
+    }
+
+    /** What is told when the servers the pool knows change. */
+    public Optional<Consumer<? super List<PoolServer>>> onServersChanged() {
+        return Optional.ofNullable(onServersChanged);
+    }
+
+    /** The timers and limits of a pool of several servers. */
+    GroupTimers timers() {
+        return timers;
+    }
+
     /** Builds {@link PoolOptions}. */
     public static final class Builder {
         private ConnectionOptions connection = ConnectionOptions.defaults();
@@ -110,6 +183,14 @@ public final class PoolOptions {
         private Duration evictionInterval = Duration.ofMinutes(1);
         private Duration closeTimeout = Duration.ofSeconds(30);
         private @Nullable String name;
+        private List<String> addresses = List.of();
+        private @Nullable Reads reads;
+        private @Nullable Duration staleness;
+        private @Nullable Boolean direct;
+        private @Nullable UUID group;
+        private boolean ownWrites = true;
+        private GroupTimers timers = GroupTimers.STANDARD;
+        private @Nullable Consumer<? super List<PoolServer>> onServersChanged;
 
         private Builder() {}
 
@@ -119,7 +200,7 @@ public final class PoolOptions {
             return this;
         }
 
-        /** Holds at most this many connections. */
+        /** Holds at most this many connections to each server. */
         public Builder maxSize(int connections) {
             if (connections < 1) {
                 throw new IllegalArgumentException("A pool holds at least one connection.");
@@ -174,6 +255,90 @@ public final class PoolOptions {
         public Builder name(String poolName) {
             this.name = Objects.requireNonNull(poolName, "poolName");
             return this;
+        }
+
+        /**
+         * Works with several servers that hold the same data, one of which takes writes: each address a host with an
+         * optional port, 1 to 64 of them. The URL names one of them or the same ones. The pool finds the other servers
+         * by the ones that answer.
+         *
+         * @throws IllegalArgumentException for an address the URL's grammar refuses, for one given twice, and for none or
+         *     more than 64
+         */
+        public Builder addresses(Collection<String> hosts) {
+            this.addresses =
+                    ConnectionUrl.addresses(hosts).stream().map(Address::text).toList();
+            return this;
+        }
+
+        /** Sends each query, unless its own options say otherwise, to such a server; {@link Reads#WRITABLE} by default. */
+        public Builder reads(Reads where) {
+            this.reads = Objects.requireNonNull(where, "where");
+            return this;
+        }
+
+        /** Lets a declared read show data up to this old, 1 ms to 1 h; by default it shows current data. */
+        public Builder staleness(Duration age) {
+            this.staleness = RequestOptions.checkedStaleness(age);
+            return this;
+        }
+
+        /** Stays on the one address given, whatever servers that one tells of; off by default. */
+        public Builder direct(boolean stay) {
+            this.direct = stay;
+            return this;
+        }
+
+        /** Refuses the servers of any other server group; by default the pool keeps to the first group it finds. */
+        public Builder group(UUID only) {
+            if (only.getMostSignificantBits() == 0 && only.getLeastSignificantBits() == 0) {
+                throw new IllegalArgumentException("A server group is not the all-zero GUID.");
+            }
+            this.group = only;
+            return this;
+        }
+
+        /**
+         * Whether a declared read shows what the pool wrote before it, as it does by default. Turn it off when many
+         * unrelated users share one pool and read more than they write.
+         */
+        public Builder ownWrites(boolean shown) {
+            this.ownWrites = shown;
+            return this;
+        }
+
+        /** Waits this long for a server that fits a call and for its connection; 15 s by default. */
+        public Builder selectTimeout(Duration timeout) {
+            this.timers = timers.with(wholeMillis(positive(timeout, "select timeout")), timers.settleMs());
+            return this;
+        }
+
+        /**
+         * Asks for this long what became of a transaction whose {@code COMMIT} was not answered, before its outcome counts
+         * as unknown; 30 s by default.
+         */
+        public Builder settleTimeout(Duration timeout) {
+            this.timers = timers.with(timers.selectMs(), wholeMillis(positive(timeout, "settle timeout")));
+            return this;
+        }
+
+        /**
+         * Tells of the servers the pool knows each time they change, as {@link ConnectionPool#servers()} gives them: one
+         * call at a time, on a thread of the pool's own, passing over a state that a newer one replaced meanwhile.
+         */
+        public Builder onServersChanged(Consumer<? super List<PoolServer>> told) {
+            this.onServersChanged = Objects.requireNonNull(told, "told");
+            return this;
+        }
+
+        /** Runs by other timers and limits, for tests. */
+        Builder timers(GroupTimers others) {
+            this.timers = others;
+            return this;
+        }
+
+        private static long wholeMillis(Duration duration) {
+            return Math.max(1, duration.plusNanos(999_999).toMillis());
         }
 
         /** The options. */

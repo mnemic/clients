@@ -53,6 +53,10 @@ public final class GroupServer {
     @Nullable
     ServerReport report;
 
+    /** The start whose report named it last, or {@code null}. */
+    @Nullable
+    Long named;
+
     /** When the report arrived, in the order of all of them. */
     long reported;
 
@@ -78,6 +82,10 @@ public final class GroupServer {
     long nextCheckAt;
     long step;
     long nextPingAt;
+
+    /** Whether it refused the last check for now, so that the next one waits though the server is up. */
+    boolean putOff;
+
     double roundTrip = Double.NaN;
     int inUse;
 
@@ -137,6 +145,16 @@ public final class GroupServer {
         return roundTrip;
     }
 
+    /** The last failure on a connection to it, or {@code null}. */
+    public @Nullable Throwable lastFailure() {
+        return lastFailure;
+    }
+
+    /** When that failure came, in the time of the rules. */
+    public long lastFailureAt() {
+        return lastFailureAt;
+    }
+
     /** What the pool keeps for the server. */
     public @Nullable Object pool() {
         return pool;
@@ -184,6 +202,7 @@ public final class GroupServer {
         reported = order;
         claimed = next.has(ServerReport.TAKES_WRITES) ? (claimedBefore ? claimed : order) : 0;
         if (next.self() != ServerReport.NONE) {
+            named = next.instance();
             for (long start : List.copyOf(starts)) {
                 if (start == next.instance()) {
                     break;

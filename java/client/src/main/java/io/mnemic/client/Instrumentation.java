@@ -20,7 +20,10 @@ public interface Instrumentation {
     /** An operation starts: a statement, or a batch as one operation. */
     Operation startOperation(OperationInfo operation);
 
-    /** A pool was created; the instruments it reports to until it closes them. */
+    /**
+     * A pool was created, or a pool with several servers opened its first connection to another of them; the instruments it
+     * reports that server's connections to until it closes them.
+     */
     PoolInstruments startPool(PoolInfo pool);
 
     /** An operation in progress. */
@@ -67,8 +70,8 @@ public interface Instrumentation {
      * A pool, as telemetry names it.
      *
      * @param name the pool's name, {@code db.client.connection.pool.name}
-     * @param serverAddress the URL's host
-     * @param serverPort the URL's port
+     * @param serverAddress the host of the server its connections go to; a pool with several servers is one for each
+     * @param serverPort that server's port
      * @param database the database the pool's connections are bound to, empty for server-level connections
      * @param maxSize the most connections the pool holds
      * @param counts the pool's connections and waiting acquires now, read when the instruments are observed

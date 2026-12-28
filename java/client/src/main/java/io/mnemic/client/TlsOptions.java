@@ -7,6 +7,7 @@ import java.security.KeyStore;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -31,9 +32,12 @@ import org.jspecify.annotations.Nullable;
  * {@link Builder#checkRevocation(boolean)} turns the check off.
  */
 public final class TlsOptions {
+    /** The most fingerprints a client trusts at once, as many as it takes addresses. */
+    private static final int MOST_FINGERPRINTS = 64;
+
     private static final TlsOptions PLATFORM = new Builder().build();
 
-    private final byte @Nullable [] fingerprint;
+    private final List<String> fingerprints;
     private final @Nullable KeyStore trustStore;
     private final List<X509Certificate> trustedCertificates;
     private final @Nullable KeyStore keyStore;
@@ -41,7 +45,7 @@ public final class TlsOptions {
     private final boolean checkRevocation;
 
     private TlsOptions(Builder builder) {
-        this.fingerprint = builder.fingerprint;
+        this.fingerprints = builder.trusted();
         this.trustStore = builder.trustStore;
         this.trustedCertificates = List.copyOf(builder.trustedCertificates);
         this.keyStore = builder.keyStore;
@@ -64,9 +68,20 @@ public final class TlsOptions {
         return new Builder();
     }
 
-    /** The fingerprint of the server's certificate, the SHA-256 of its {@code subjectPublicKeyInfo}: 32 bytes. */
+    /**
+     * The fingerprint of the server's certificate, the SHA-256 of its {@code subjectPublicKeyInfo}: 32 bytes. Of
+     * several, the first.
+     */
     public Optional<byte[]> fingerprint() {
-        return Optional.ofNullable(fingerprint).map(byte[]::clone);
+        return fingerprints.stream().findFirst().map(HexFormat.of()::parseHex);
+    }
+
+    /**
+     * The fingerprints one of which the certificate of each server has, the one of {@link #fingerprint()} among them: 64
+     * hexadecimal digits in upper case each.
+     */
+    public List<String> fingerprints() {
+        return fingerprints;
     }
 
     /** The trust store that replaces the platform's. */
@@ -91,7 +106,8 @@ public final class TlsOptions {
 
     /** Builds {@link TlsOptions}. */
     public static final class Builder {
-        private byte @Nullable [] fingerprint;
+        private @Nullable String fingerprint;
+        private List<String> fingerprints = List.of();
         private @Nullable KeyStore trustStore;
         private List<X509Certificate> trustedCertificates = List.of();
         private @Nullable KeyStore keyStore;
@@ -118,12 +134,38 @@ public final class TlsOptions {
          * @throws IllegalArgumentException for text of another form, a space included, before any connection opens
          */
         public Builder fingerprint(String fingerprint) {
-            byte[] parsed = Fingerprint.parse(fingerprint);
+            this.fingerprint = canonical(fingerprint);
+            return this;
+        }
+
+        /**
+         * Trusts a server whose certificate has one of these fingerprints, for a client of several servers, each of which
+         * has a certificate of its own; 1 to 64 of them. One is enough where the servers tell of each other: a server
+         * trusted so also vouches for the fingerprints it tells of the others.
+         *
+         * @throws IllegalArgumentException for text of another form, for one given twice, and for none or more than 64
+         */
+        public Builder fingerprints(Collection<String> several) {
+            List<String> canonical =
+                    several.stream().map(Builder::canonical).distinct().toList();
+            if (canonical.isEmpty() || canonical.size() != several.size() || canonical.size() > MOST_FINGERPRINTS) {
+                throw new IllegalArgumentException(
+                        "Give 1 to " + MOST_FINGERPRINTS + " certificate fingerprints, none of them twice.");
+            }
+            this.fingerprints = canonical;
+            return this;
+        }
+
+        private static String canonical(String text) {
+            byte[] parsed = Fingerprint.parse(text);
             if (parsed == null) {
                 throw new IllegalArgumentException(Fingerprint.MALFORMED);
             }
-            this.fingerprint = parsed;
-            return this;
+            return Fingerprint.text(parsed);
+        }
+
+        private List<String> trusted() {
+            return fingerprints.isEmpty() && fingerprint != null ? List.of(fingerprint) : fingerprints;
         }
 
         /** Validates the server's chain against this trust store instead of the platform's. */
@@ -154,10 +196,14 @@ public final class TlsOptions {
          * The options.
          *
          * @throws IllegalArgumentException for a fingerprint together with a trust store or authorities, which it
-         *     replaces
+         *     replaces, and for one that is not among the several given beside it
          */
         public TlsOptions build() {
-            if (Tls.contradiction(null, fingerprint, trustStore != null || !trustedCertificates.isEmpty()) != null) {
+            if (fingerprint != null && !trusted().contains(fingerprint)) {
+                throw new IllegalArgumentException(
+                        "The one fingerprint is none of the several; leave it out, or give it among them.");
+            }
+            if (Tls.contradictionOf(null, trusted(), trustStore != null || !trustedCertificates.isEmpty()) != null) {
                 throw new IllegalArgumentException(
                         "A fingerprint replaces the trust store and the authorities; name one way to trust the server.");
             }
@@ -170,7 +216,7 @@ public final class TlsOptions {
 
     @Override
     public String toString() {
-        return "TlsOptions[fingerprint=" + (fingerprint == null ? "none" : Fingerprint.text(fingerprint))
+        return "TlsOptions[fingerprint=" + (fingerprints.isEmpty() ? "none" : String.join(",", fingerprints))
                 + ", trustStore=" + (trustStore != null) + ", authorities=" + trustedCertificates.size()
                 + ", clientCertificate=" + (keyStore != null) + ", checkRevocation=" + checkRevocation + "]";
     }
@@ -178,7 +224,7 @@ public final class TlsOptions {
     @Override
     public boolean equals(Object other) {
         return other instanceof TlsOptions that
-                && Arrays.equals(fingerprint, that.fingerprint)
+                && fingerprints.equals(that.fingerprints)
                 && Objects.equals(trustStore, that.trustStore)
                 && trustedCertificates.equals(that.trustedCertificates)
                 && Objects.equals(keyStore, that.keyStore)
@@ -188,6 +234,6 @@ public final class TlsOptions {
 
     @Override
     public int hashCode() {
-        return Objects.hash(Arrays.hashCode(fingerprint), trustStore, trustedCertificates, keyStore, checkRevocation);
+        return Objects.hash(fingerprints, trustStore, trustedCertificates, keyStore, checkRevocation);
     }
 }

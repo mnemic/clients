@@ -57,20 +57,25 @@ final class TransactionHandle implements Transaction {
 
     /** Sends the {@code BEGIN TRANSACTION} statement and returns the handle of the transaction it began. */
     static TransactionHandle begin(WireConnection connection, String beginText, boolean managed) {
-        return begin(connection, beginText, managed, null);
+        return begin(connection, beginText, managed, null, new WireConnection.Delivery());
     }
 
     /**
      * Sends the {@code BEGIN TRANSACTION} statement on the connection of a lease, or of none, and returns the handle of
      * the transaction it began; on a lease given back, it is refused before it is sent.
+     *
+     * @param delivery records what became of the request
      */
     static TransactionHandle begin(
-            WireConnection connection, String beginText, boolean managed, @Nullable Lease lease) {
+            WireConnection connection,
+            String beginText,
+            boolean managed,
+            @Nullable Lease lease,
+            WireConnection.Delivery delivery) {
         if (lease != null && lease.released()) {
             throw connection.refused(beginText, Lease.givenBack());
         }
-        Outcome begun = connection.execute(
-                Statement.of(beginText), RequestOptions.none(), new WireConnection.Delivery(), lease);
+        Outcome begun = connection.execute(Statement.of(beginText), RequestOptions.none(), delivery, lease);
         UUID id = begun.transactionId()
                 .orElseThrow(() -> new IllegalStateException("The server began a transaction naming no identity."));
         return new TransactionHandle(connection, id, managed, lease);
@@ -302,14 +307,16 @@ final class TransactionHandle implements Transaction {
         if (managed) {
             throw new IllegalStateException("A transaction function commits its transaction once its work returned.");
         }
-        commitNow();
+        commitNow(new WireConnection.Delivery(id));
     }
 
     /**
      * Commits when every statement succeeded; otherwise rolls back and throws the first failure, sending no
      * {@code COMMIT}.
+     *
+     * @param delivery records what became of the {@code COMMIT}
      */
-    void commitNow() {
+    void commitNow(WireConnection.Delivery delivery) {
         boolean ended;
         lock.lock();
         try {
@@ -345,7 +352,7 @@ final class TransactionHandle implements Transaction {
             lock.unlock();
         }
         try {
-            connection.execute(COMMIT, RequestOptions.none(), new WireConnection.Delivery(id), lease);
+            connection.execute(COMMIT, RequestOptions.none(), delivery, lease);
         } catch (MnemicException answered) {
             MnemicException refused = TransactionOutcomeUnknownException.ofCommit(answered, id);
             if (requiresRecovery(refused)) {

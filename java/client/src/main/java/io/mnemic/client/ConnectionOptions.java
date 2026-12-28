@@ -122,6 +122,20 @@ public final class ConnectionOptions {
         return builder;
     }
 
+    /**
+     * The options of a connection that only watches a server: it runs no statement, keeps no session and is reported to no
+     * telemetry, and the pool sends its Pings.
+     */
+    ConnectionOptions watching(Duration answerTime) {
+        Builder builder = toBuilder();
+        builder.connectAnswerTimeout = answerTime;
+        builder.heartbeatInterval = Duration.ZERO;
+        builder.instrumentation = null;
+        builder.sessionParameters.clear();
+        builder.onStatementAnswered = null;
+        return builder.build();
+    }
+
     /** The user name that replaces the URL's. */
     public Optional<String> user() {
         return Optional.ofNullable(user);

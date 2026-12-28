@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: Apache-2.0
+package io.mnemic.client;
+
+import static io.mnemic.client.SeveralServersTest.URL;
+import static io.mnemic.client.SeveralServersTest.WRITES;
+import static io.mnemic.client.SeveralServersTest.eventually;
+import static io.mnemic.client.SeveralServersTest.options;
+import static io.mnemic.client.SeveralServersTest.pool;
+import static io.mnemic.client.SeveralServersTest.received;
+import static io.mnemic.client.SeveralServersTest.servers;
+import static io.mnemic.client.SeveralServersTest.two;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.mnemic.client.internal.groups.GroupTimers;
+import io.mnemic.client.internal.protocol.Event;
+import io.mnemic.client.testing.FakeServer;
+import io.mnemic.client.testing.Relay;
+import io.mnemic.client.testing.ScriptedServer;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+/** What a review found in the pool of another client, which no trace and no scenario of the kit shows. */
+class SeveralServersLossTest {
+    private static final UUID ASKED = UUID.fromString("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13");
+
+    private static final RequestOptions ELSEWHERE =
+            RequestOptions.builder().reads(Reads.READ_ONLY).build();
+
+    /** A group of one server, which every read goes to. */
+    private static ScriptedServer.Scenario alone(String answers) throws Exception {
+        return servers("{'a': {'tells': " + WRITES + ", 'answers': " + answers + "}}");
+    }
+
+    private static ServerException elsewhere(String how) {
+        return switch (how) {
+            case "SESSION_ENDED" -> new SessionEndedException("shutdown", "The session of another pool ended.", null);
+            case "User" -> new ServerException(ErrorClass.USER, "INVALID_STATEMENT", "Another database refused.", null);
+            case "unknown" ->
+                TransactionOutcomeUnknownException.unsettled(
+                        new ServerException(ErrorClass.TRANSIENT, "BUSY", "Another database is busy.", null), ASKED);
+            default -> new ServerException(ErrorClass.TRANSIENT, "BUSY", "Another database is busy.", null);
+        };
+    }
+
+    /**
+     * The attempt is rolled back first, so the class of the function's own failure decides, wherever it came from, as with
+     * one server; after a {@code COMMIT} of the function's own nothing runs again.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "BUSY, false, 2",
+        "SESSION_ENDED, false, 2",
+        "User, false, 1",
+        "unknown, false, 1",
+        "BUSY, true, 1",
+        "SESSION_ENDED, true, 1"
+    })
+    void aFunctionThatFailsByItselfRunsAgainAsTheClassOfItsFailureSays(String how, boolean commits, int runs)
+            throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            pool.execute("WORK");
+            ServerException other = elsewhere(how);
+            List<String> expected = new ArrayList<>(List.of("WORK"));
+            List<String> ran = new ArrayList<>();
+            TransactionWork<Outcome> work = transaction -> {
+                Outcome outcome = transaction.execute("WORK");
+                if (commits) {
+                    transaction.execute("COMMIT");
+                }
+                ran.add("once");
+                if (ran.size() == 1) {
+                    throw other;
+                }
+                return outcome;
+            };
+            if (runs == 1) {
+                assertSame(other, assertThrows(ServerException.class, () -> pool.runTransaction(work)));
+            } else {
+                pool.runTransaction(work);
+                expected.addAll(List.of("BEGIN", "WORK"));
+            }
+            expected.addAll(List.of("BEGIN", "WORK"));
+            if (commits || runs == 2) {
+                expected.add("COMMIT");
+            }
+            assertEquals(runs, ran.size());
+            assertEquals(expected, received(servers, "a"));
+        }
+    }
+
+    @Test
+    void everyCallThatWaitsForAPlaceEndsWhenThePoolCloses() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'BUSY': ['Transient/BUSY']}", "{}");
+                ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int round = 0; round < 100; round++) {
+                ConnectionPool pool =
+                        pool(servers, URL, options(60_000, 3_000).maxSize(2).acquireTimeout(Duration.ofMinutes(1)));
+                Connection first = pool.acquire();
+                Connection second = pool.acquire();
+                List<CompletableFuture<Outcome>> calls = new ArrayList<>();
+                for (int call = 0; call < 100; call++) {
+                    calls.add(CompletableFuture.supplyAsync(() -> pool.execute("WORK"), threads));
+                }
+                if (round % 2 == 0) {
+                    eventually("every call waits", () -> pool.statistics().pending() == 100);
+                }
+                pool.close(Duration.ZERO);
+                for (CompletableFuture<Outcome> call : calls) {
+                    ExecutionException ended =
+                            assertThrows(ExecutionException.class, () -> call.get(10, TimeUnit.SECONDS));
+                    assertInstanceOf(IllegalStateException.class, ended.getCause());
+                }
+                first.close();
+                second.close();
+            }
+            assertEquals(List.of(), received(servers, "a"));
+        }
+    }
+
+    @Test
+    void aCallThatPausesBetweenTwoAttemptsEndsWhenThePoolCloses() throws Exception {
+        String answers = "{'COMMIT': ['(close)'], 'SHOW': ['schema of an outcome', 'running', 'end of rows']}";
+        for (int round = 0; round < 4; round++) {
+            try (ScriptedServer.Scenario servers = two(answers, "{}")) {
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000));
+                CompletableFuture<Outcome> work = CompletableFuture.supplyAsync(
+                        () -> pool.runTransaction(transaction -> transaction.execute("WORK")));
+                // By then a pause is up to a second long.
+                eventually(
+                        "the client asks",
+                        () -> received(servers, "a").stream()
+                                        .filter(mql -> mql.startsWith("SHOW"))
+                                        .count()
+                                >= 7);
+                long began = System.nanoTime();
+                pool.close();
+                ExecutionException ended = assertThrows(ExecutionException.class, () -> work.get(10, TimeUnit.SECONDS));
+                assertInstanceOf(TransactionOutcomeUnknownException.class, ended.getCause());
+                long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+                assertTrue(took < 200, "it ended after " + took + " ms");
+            }
+        }
+    }
+
+    @Test
+    void anAddressThatLeadsToAnotherServerKeepsNoCallBusy() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': [{'waitMs': 300}, 'done']}", "{}");
+                Relay relay = new Relay(servers.servers.get("a").port());
+                ConnectionPool pool = pool(
+                        servers, "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop", options(5_000, 3_000))) {
+            pool.execute("WORK");
+            eventually(
+                    "both servers are up",
+                    () -> pool.servers().size() == 2
+                            && pool.servers().stream().allMatch(server -> server.state() == PoolServer.State.UP));
+            relay.target = servers.servers.get("b").port();
+            CompletableFuture<Outcome> beside = CompletableFuture.supplyAsync(() -> pool.execute("WORK"));
+            pool.execute("WORK");
+            beside.get(20, TimeUnit.SECONDS);
+
+            long began = System.nanoTime();
+            for (int read = 0; read < 5; read++) {
+                assertEquals(
+                        1, pool.query(Statement.of("ROWS"), ELSEWHERE).toList().size());
+            }
+            assertTrue(Duration.ofNanos(System.nanoTime() - began).toMillis() < 2_000);
+            assertEquals(5, received(servers, "b").size());
+            assertEquals(3, received(servers, "a").size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "lease: lost, false",
+        "lease: timed out, false",
+        "lease: in doubt, false",
+        "lease: COMMIT as text lost, false",
+        "lease: COMMIT as text without a position, false",
+        "lease: rows given up, false",
+        "lease: says it is unknown, false",
+        "lease: says it is unknown, true",
+        "lease: begun and its commit lost, false",
+        "lease: lost behind its own COMMIT, false",
+        "lease: lost behind its own COMMIT, true",
+        "lease: lost while another awaits its answer, false",
+        "lease: lost while a COMMIT awaits its answer, false",
+        "a function that caught it, false",
+        "a function: a write behind its own COMMIT, false",
+        "a function: lost behind its own COMMIT, false",
+        "a function: its COMMIT lost, false",
+        "a batch: its COMMIT lost, false",
+        "a batch: its COMMIT lost, true",
+        "the pool: lost, false",
+        "the pool: lost, true",
+        "the pool: without a position, false",
+        "the pool: without a position, true",
+        "the pool: rows lost, false",
+        "the pool: rows closed early, false",
+        "the pool: rows closed early, true",
+        "the pool: rows whose call was cancelled, false",
+        "the pool: rows whose call was cancelled, true"
+    })
+    void aWriteNobodyKnowsThePositionOfMakesTheNextReadCurrent(String how, boolean direct) throws Exception {
+        noted(how, direct, "0");
+    }
+
+    /** What rolled back wrote nothing, so the bounds stay. */
+    @ParameterizedTest
+    @CsvSource({"lease: rolled back, false", "lease: lost inside a transaction, false"})
+    void aWriteThatIsKnownNotToHaveHappenedChangesNoRead(String how, boolean direct) throws Exception {
+        noted(how, direct, "30000");
+    }
+
+    private static void noted(String how, boolean direct, String staleness) throws Exception {
+        String commit = how.endsWith("own COMMIT")
+                ? "['position 7, current', 'done, no transaction']"
+                : how.endsWith("a COMMIT awaits its answer")
+                        ? "[{'waitMs': 300}, 'position 7, current', 'done, no transaction']"
+                        : how.endsWith("without a position") ? "['done, no transaction']" : "['(close)']";
+        String answers = "{'KNOWN': ['position 7, current', 'done'], 'LOST': ['(close)'], 'SILENT': [],"
+                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'UNKNOWN': ['COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
+                + " 'SLOW': [{'waitMs': 300}, 'position 7, current', 'done'], 'CUT': ['schema', 'row', '(close)'],"
+                + " 'SHOW': ['schema of an outcome', 'unknown', 'end of rows'], 'COMMIT': " + commit
+                + ", 'LONG': ['schema', 'row', {'waitMs': 2000}, 'end of rows']}";
+        PoolOptions.Builder options = options(10_000, 3_000)
+                .staleness(Duration.ofSeconds(30))
+                .reads(Reads.NEAREST)
+                .direct(direct);
+        RequestOptions writes = RequestOptions.builder().reads(Reads.WRITABLE).build();
+        try (ScriptedServer.Scenario servers = alone(answers);
+                ConnectionPool pool = pool(servers, URL, options)) {
+            servers.frames.put(
+                    "COMMIT_OUTCOME_UNKNOWN",
+                    FakeServer.error(0, ErrorClass.CANCELLATION, Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN));
+            pool.execute("KNOWN");
+            pool.query("ROWS").toList();
+            assertEquals("7", String.valueOf(lastRead(servers).get("minPosition")));
+
+            switch (how) {
+                case "the pool: lost" ->
+                    // With direct a lost statement fails as on a server alone.
+                    assertEquals(
+                            direct ? ConnectionException.class : TransactionOutcomeUnknownException.class,
+                            assertThrows(MnemicException.class, () -> pool.execute("LOST"))
+                                    .getClass());
+                case "the pool: without a position" -> pool.execute("WORK");
+                case "the pool: rows lost" -> {
+                    try (Rows rows = pool.query(Statement.of("CUT"), writes)) {
+                        assertThrows(TransactionOutcomeUnknownException.class, rows::toList);
+                    }
+                }
+                case "the pool: rows closed early" -> {
+                    Rows rows = pool.query(Statement.of("LONG"), writes);
+                    assertTrue(rows.iterator().hasNext());
+                    rows.close();
+                }
+                case "the pool: rows whose call was cancelled" -> {
+                    CancelHandle cancel = new CancelHandle();
+                    Rows rows = pool.query(
+                            Statement.of("LONG"),
+                            RequestOptions.builder()
+                                    .reads(Reads.WRITABLE)
+                                    .cancelHandle(cancel)
+                                    .build());
+                    assertTrue(rows.iterator().hasNext());
+                    cancel.cancel();
+                }
+                case "a batch: its COMMIT lost" ->
+                    assertThrows(MnemicException.class, () -> pool.batch(List.of(Statement.of("WORK"))));
+                case "a function: its COMMIT lost" ->
+                    assertThrows(
+                            TransactionOutcomeUnknownException.class,
+                            () -> pool.runTransaction(transaction -> transaction.execute("WORK")));
+                case "a function: a write behind its own COMMIT" ->
+                    pool.runTransaction(transaction -> {
+                        transaction.execute("COMMIT");
+                        return transaction.execute("WORK");
+                    });
+                case "a function: lost behind its own COMMIT" ->
+                    pool.runTransaction(transaction -> {
+                        transaction.execute("COMMIT");
+                        return assertThrows(MnemicException.class, () -> transaction.execute("LOST"));
+                    });
+                case "a function that caught it" -> {
+                    try {
+                        pool.runTransaction(transaction -> {
+                            transaction.execute("WORK");
+                            return assertThrows(MnemicException.class, () -> transaction.execute("COMMIT"));
+                        });
+                    } catch (MnemicException ended) {
+                        // What the function gives is not the question here.
+                    }
+                }
+                default -> onALease(pool, servers, how);
+            }
+
+            pool.query("ROWS").toList();
+            assertEquals(staleness, String.valueOf(lastRead(servers).get("maxStalenessMs")), how);
+        }
+    }
+
+    private static void onALease(ConnectionPool pool, ScriptedServer.Scenario servers, String how) throws Exception {
+        try (Connection lease = pool.acquire()) {
+            switch (how) {
+                case "lease: lost" ->
+                    assertThrows(TransactionOutcomeUnknownException.class, () -> lease.execute("LOST"));
+                case "lease: timed out" ->
+                    assertThrows(
+                            MnemicException.class,
+                            () -> lease.execute(
+                                    Statement.of("SILENT"),
+                                    RequestOptions.builder()
+                                            .timeout(Duration.ofMillis(100))
+                                            .build()));
+                case "lease: in doubt" -> assertThrows(ServerException.class, () -> lease.execute("DOUBT"));
+                case "lease: says it is unknown" -> assertThrows(ServerException.class, () -> lease.execute("UNKNOWN"));
+                case "lease: begun and its commit lost" -> {
+                    Transaction transaction = lease.begin();
+                    transaction.execute("WORK");
+                    TransactionOutcomeUnknownException unknown =
+                            assertThrows(TransactionOutcomeUnknownException.class, transaction::commit);
+                    assertEquals(transaction.id(), unknown.transactionId());
+                }
+                case "lease: lost while another awaits its answer" -> behind(lease, servers, "SLOW");
+                case "lease: lost while a COMMIT awaits its answer" -> {
+                    lease.execute("BEGIN TRANSACTION");
+                    behind(lease, servers, "COMMIT");
+                }
+                case "lease: lost behind its own COMMIT" -> {
+                    lease.execute("BEGIN TRANSACTION");
+                    lease.execute("COMMIT");
+                    assertThrows(MnemicException.class, () -> lease.execute("LOST"));
+                }
+                case "lease: rolled back" -> {
+                    lease.execute("BEGIN TRANSACTION");
+                    lease.execute("WORK");
+                    lease.execute("ROLLBACK");
+                }
+                case "lease: lost inside a transaction" -> {
+                    lease.execute("BEGIN TRANSACTION");
+                    assertThrows(MnemicException.class, () -> lease.execute("LOST"));
+                }
+                case "lease: rows given up" -> {
+                    Rows rows = lease.query("LONG");
+                    assertTrue(rows.iterator().hasNext());
+                    rows.close();
+                    // The lease is still out, and the answer has not ended.
+                    pool.query("ROWS").toList();
+                    assertEquals(
+                            "0", String.valueOf(lastRead(servers).get("maxStalenessMs")), "while the lease is out");
+                }
+                default -> {
+                    lease.execute("BEGIN TRANSACTION");
+                    lease.execute("WORK");
+                    if (how.endsWith("lost")) {
+                        assertThrows(MnemicException.class, () -> lease.execute("COMMIT"));
+                    } else {
+                        lease.execute("COMMIT");
+                    }
+                }
+            }
+        }
+    }
+
+    /** A write that is lost, sent while a statement whose position will be known awaits its answer. */
+    private static void behind(Connection lease, ScriptedServer.Scenario servers, String first) throws Exception {
+        CompletableFuture<Outcome> before = CompletableFuture.supplyAsync(() -> lease.execute(first));
+        eventually("the first is on its way", () -> received(servers, "a").contains(first));
+        assertThrows(MnemicException.class, () -> lease.execute("LOST"));
+        before.get(10, TimeUnit.SECONDS);
+    }
+
+    private static Map<?, ?> lastRead(ScriptedServer.Scenario servers) {
+        return assertInstanceOf(
+                Map.class, servers.servers.get("a").declaredReads().getLast());
+    }
+
+    @Test
+    void aStatementThatTakesLongToSendIsNotCutOff() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                Relay relay = new Relay(servers.servers.get("a").port())) {
+            relay.upBytesPerSecond = 5 * 1024 * 1024;
+            ConnectionPool pool = pool(
+                    servers,
+                    "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop",
+                    options(10_000, 3_000)
+                            .timers(new GroupTimers(
+                                    200, 1_500, 2_000, 3_000, 20, 20, 100, 200, 10_000, 3_000, 15, 2_000)));
+            try (pool) {
+                // A Pong has 1.5 s. The statement takes 2.8 s to pass, of which the system's own buffer, whose bytes
+                // nobody
+                // sees leave, holds 0.8 s at most.
+                try (Connection lease = pool.acquire()) {
+                    eventually("the pool follows", () -> pool.servers().size() == 2);
+                    long began = System.nanoTime();
+                    lease.execute("WORK", Map.of("big", new byte[14 * 1024 * 1024]));
+                    assertTrue(Duration.ofNanos(System.nanoTime() - began).toMillis() > 1_800, "it was sent slowly");
+                }
+            }
+        }
+    }
+
+    /** A server may accept a session and end it at once. The calls that wait for one that lives do not storm it. */
+    @ParameterizedTest
+    @CsvSource({"sessions, 1", "sessions, 4", "each, 1", "each, 4"})
+    void aServerThatEndsEachSessionAsItBeginsIsNotStormed(String ends, int calls) throws Exception {
+        try (ScriptedServer.Scenario servers = servers("{'a': {'tells': " + WRITES + ", 'ends': '" + ends + "'}}");
+                ConnectionPool pool = pool(servers, URL, options(1_000, 1_000))) {
+            long began = System.nanoTime();
+            List<CompletableFuture<Outcome>> working = new ArrayList<>();
+            for (int call = 0; call < calls; call++) {
+                working.add(CompletableFuture.supplyAsync(() -> pool.execute("WORK")));
+            }
+            for (CompletableFuture<Outcome> call : working) {
+                ExecutionException ended = assertThrows(ExecutionException.class, () -> call.get(20, TimeUnit.SECONDS));
+                assertInstanceOf(MnemicException.class, ended.getCause());
+            }
+            long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+            int signedIn = servers.servers.get("a").signedIn(true);
+            int watched = servers.servers.get("a").signedIn(false);
+            String what = signedIn + " sessions and " + watched + " watches in " + took + " ms";
+            assertTrue(signedIn <= 20 * calls && took < 5_000, what);
+            assertEquals(List.of(), received(servers, "a"));
+        }
+    }
+
+    /** With a Pong due after half a second. */
+    private static PoolOptions.Builder impatient() {
+        return options(10_000, 3_000)
+                .timers(new GroupTimers(200, 500, 2_000, 3_000, 20, 20, 100, 200, 10_000, 3_000, 15, 2_000));
+    }
+
+    @Test
+    void aServerThatTakesNoByteAnyMoreIsFoundOutWhileAStatementIsBeingSent() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                Relay relay = new Relay(servers.servers.get("a").port());
+                ConnectionPool pool =
+                        pool(servers, "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop", impatient());
+                Connection lease = pool.acquire()) {
+            eventually("the pool follows", () -> pool.servers().size() == 2);
+            lease.execute("WORK");
+            relay.upBytesPerSecond = 1;
+            long began = System.nanoTime();
+            assertThrows(
+                    TransactionOutcomeUnknownException.class,
+                    () -> lease.execute("WORK", Map.of("big", new byte[14 * 1024 * 1024])));
+            long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+            assertTrue(took < 4_000, "it was found out after " + took + " ms");
+        }
+    }
+
+    /** Only what waits in front of the Ping shows that the connection lives. */
+    @Test
+    void whatIsSentToASilentServerDoesNotKeepItsConnectionAlive() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['(deaf)'], 'MORE': []}", "{}");
+                ConnectionPool pool = pool(servers, URL, impatient());
+                ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+                Connection lease = pool.acquire()) {
+            eventually("the pool follows", () -> pool.servers().size() == 2);
+            long began = System.nanoTime();
+            CompletableFuture<Outcome> work = CompletableFuture.supplyAsync(() -> lease.execute("WORK"), threads);
+            List<CompletableFuture<Outcome>> more = new ArrayList<>();
+            while (!work.isDone() && Duration.ofNanos(System.nanoTime() - began).toMillis() < 5_000) {
+                Thread.sleep(30);
+                more.add(CompletableFuture.supplyAsync(() -> lease.execute("MORE"), threads));
+            }
+            ExecutionException ended = assertThrows(ExecutionException.class, () -> work.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(TransactionOutcomeUnknownException.class, ended.getCause());
+            long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+            assertTrue(took < 2_500 && more.size() > 5, "it was found out after " + took + " ms");
+            for (CompletableFuture<Outcome> each : more) {
+                assertThrows(ExecutionException.class, () -> each.get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void theRowsOfAWriteThatWereCutLeaveItsOutcomeUnknownHoweverLateTheyAreRead() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'CUT': ['schema', 'row', '(close)']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000));
+                Connection lease = pool.acquire()) {
+            Rows late = lease.query("CUT");
+            eventually("the connection ended", () -> !lease.isOpen());
+            TransactionOutcomeUnknownException unknown =
+                    assertThrows(TransactionOutcomeUnknownException.class, late::toList);
+            assertNotEquals(new UUID(0, 0), unknown.transactionId());
+        }
+    }
+
+    @Test
+    void aLeaseGivenBackWhileItsCommitIsOnItsWayLeavesTheOutcomeUnknown() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'COMMIT': []}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            Connection lease = pool.acquire();
+            Transaction transaction = lease.begin();
+            CompletableFuture<Void> commit = CompletableFuture.runAsync(transaction::commit);
+            eventually("the COMMIT is on its way", () -> received(servers, "a").contains("COMMIT"));
+            lease.close();
+            ExecutionException ended = assertThrows(ExecutionException.class, () -> commit.get(20, TimeUnit.SECONDS));
+            TransactionOutcomeUnknownException unknown =
+                    assertInstanceOf(TransactionOutcomeUnknownException.class, ended.getCause());
+            assertEquals(transaction.id(), unknown.transactionId());
+        }
+    }
+
+    @Test
+    void aQuestionWhoseAnswerIsLostIsAskedAgainAndMarksNoWriteAsLost() throws Exception {
+        String answers = "{'KNOWN': ['position 7, current', 'done'],"
+                + " 'SHOW': [['(close)'], ['(close)'], ['schema of an outcome', 'committed', 'end of rows']]}";
+        PoolOptions.Builder options =
+                options(10_000, 3_000).staleness(Duration.ofSeconds(30)).reads(Reads.NEAREST);
+        try (ScriptedServer.Scenario servers = alone(answers);
+                ConnectionPool pool = pool(servers, URL, options)) {
+            pool.execute("KNOWN");
+            PoolTransactionOutcome outcome = pool.transactionOutcome(ASKED, Duration.ofSeconds(3));
+            assertEquals(PoolTransactionOutcome.State.COMMITTED, outcome.state());
+            pool.query("ROWS").toList();
+            assertEquals("30000", String.valueOf(lastRead(servers).get("maxStalenessMs")));
+        }
+    }
+
+    @Test
+    void aQuestionThatIsNeverAnsweredFailsWithTheTransactionAskedAbout() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'SHOW': ['(close)']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 1_000))) {
+            long began = System.nanoTime();
+            TransactionOutcomeUnknownException unknown = assertThrows(
+                    TransactionOutcomeUnknownException.class,
+                    () -> pool.transactionOutcome(ASKED, Duration.ofSeconds(3)));
+            assertEquals(ASKED, unknown.transactionId());
+            long took = Duration.ofNanos(System.nanoTime() - began).toMillis();
+            assertTrue(took >= 900 && took < 10_000, "it asked for " + took + " ms");
+        }
+    }
+
+    @Test
+    void aStreamedWriteWhoseAnswerIsLostHasAnUnknownOutcome() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['schema', 'row', '(close)']}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            try (Rows rows = pool.query("WORK")) {
+                TransactionOutcomeUnknownException unknown =
+                        assertThrows(TransactionOutcomeUnknownException.class, rows::toList);
+                assertTrue(!Objects.equals(unknown.transactionId(), new UUID(0, 0)));
+            }
+            assertEquals(List.of("WORK"), received(servers, "a"));
+        }
+    }
+
+    @Test
+    void aConnectionGivenBackServesACallThatWaitsItsTurnToOpenOne() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                Relay relay = new Relay(servers.servers.get("a").port())) {
+            ConnectionPool pool = pool(
+                    servers,
+                    "tcp://app:s3cr3t-word@127.0.0.1:" + relay.port() + "/shop",
+                    options(10_000, 3_000).maxSize(10));
+            try (pool) {
+                List<Connection> leases = new ArrayList<>();
+                for (int lease = 0; lease < 3; lease++) {
+                    leases.add(pool.acquire());
+                }
+                eventually("the pool follows", () -> pool.servers().size() == 2);
+                // From now on a new connection is accepted and hardly gets a byte through.
+                relay.upBytesPerSecond = 1;
+                List<CompletableFuture<@Nullable Outcome>> calls = new ArrayList<>();
+                for (int call = 0; call < 5; call++) {
+                    calls.add(CompletableFuture.supplyAsync(() -> pool.execute("WORK")));
+                }
+                eventually("the calls wait", () -> pool.statistics().pending() == 5);
+                relay.upBytesPerSecond = 0;
+                for (Connection lease : leases) {
+                    lease.close();
+                }
+                for (CompletableFuture<@Nullable Outcome> call : calls) {
+                    call.get(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+    }
+}

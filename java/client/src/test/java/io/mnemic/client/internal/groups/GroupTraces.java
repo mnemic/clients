@@ -164,6 +164,7 @@ final class GroupTraces {
             case "credentials" -> Failure.CREDENTIALS;
             case "certificate" -> Failure.CERTIFICATE;
             case "connectRefused" -> Failure.REFUSED_CONNECT;
+            case "connectBusy" -> Failure.REFUSED_FOR_NOW;
             default -> throw new AssertionError(failed);
         };
         GroupServer server = server(Kit.string(failed, "server"));
@@ -177,6 +178,7 @@ final class GroupTraces {
         boolean refused = how == Failure.CREDENTIALS || how == Failure.CERTIFICATE;
         // A refusal is read where the server is in use, by its check when that asks there.
         boolean check = how == Failure.OPENING
+                || how == Failure.REFUSED_FOR_NOW
                 || (refused && (server.checkAddress == null || server.address().same(server.checkAddress)));
         long number = watch ? server.watch : check ? server.check : 0;
         Address address = check && server.checkAddress != null ? server.checkAddress : server.address();
@@ -411,6 +413,9 @@ final class GroupTraces {
     private static String error(GroupCall.Reason why) {
         if (why == GroupCall.Reason.REFUSED_CONNECT) {
             return "connectRefused";
+        }
+        if (why == GroupCall.Reason.REFUSED_FOR_NOW) {
+            return "connectBusy";
         }
         return why.name().contains("SERVER") ? why.name() : why.name().toLowerCase(Locale.ROOT);
     }

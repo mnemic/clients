@@ -51,7 +51,11 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     }
 
     /** The end of an answer with rows. */
-    record End(SessionState sessionState, boolean statementOutcome, long totalCount) {}
+    record End(
+            SessionState sessionState,
+            boolean statementOutcome,
+            long totalCount,
+            @Nullable String position) {}
 
     private final ResultSchema schema;
     private final @Nullable Source source;
@@ -239,6 +243,15 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     }
 
     /**
+     * Which writes the server's data holds at least after this answer, as {@link Outcome#position()}, once the rows ran out.
+     *
+     * @throws IllegalStateException before the end of the rows
+     */
+    public Optional<String> position() {
+        return outcome != null ? outcome.position() : Optional.ofNullable(ended().position());
+    }
+
+    /**
      * Cancels the statement from any thread. Its own answer settles it: rows of a query end with a
      * {@link CancelledException}, while the rows of a statement that ran to completion are still read.
      */
@@ -246,6 +259,11 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
         if (source != null) {
             source.cancel();
         }
+    }
+
+    /** Waits for the first row or the end of the answer, whose failure it throws; the row stays the first one read. */
+    void first() {
+        advance();
     }
 
     /** Waits for the answer's end, the rows kept; the failure that ended it, or {@code null}. */
@@ -272,7 +290,7 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     /** Runs {@code action} once the rows end, fail or are closed: a pooled query's lease going back. */
     Rows onEnd(Runnable action) {
         onEnd = action;
-        if (source == null) {
+        if (closed) {
             runOnEnd();
         }
         return this;

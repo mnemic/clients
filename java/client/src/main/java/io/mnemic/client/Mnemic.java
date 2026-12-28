@@ -35,19 +35,23 @@ public final class Mnemic {
      * certificate, which trusts the server as {@link TlsOptions.Builder#fingerprint(String)} does. A host name is tried
      * at every address it resolves to, in the resolver's order, until one accepts.
      *
+     * <p>Of a server group it chooses the server that fits the URL's {@code reads}, by default the one that takes writes, and
+     * then stays on it: a {@link ConnectionPool} follows the group. The URL may name several addresses of the group.
+     *
      * @throws IllegalArgumentException for a URL the grammar refuses, and for a URL's fingerprint that the options'
      *     fingerprint, trust store or authorities contradict, before any connection opens
      * @throws ServerException when the server refused the Connect, such as {@code AUTHENTICATION_FAILED}
      * @throws ConnectionException when no address accepted, TLS failed, or the server did not answer in time
+     * @throws NoServerException when none of several servers fits in time
      * @throws CancelledException when the thread was interrupted before the server answered; the connection is closed
      */
     public static Connection connect(String url, ConnectionOptions options) {
-        return WireConnection.open(ConnectionUrl.parse(url), options);
+        return SingleConnection.open(ConnectionUrl.parse(url), options);
     }
 
     /**
-     * A pool of connections to the server a URL names, for one database, user and set of options; it opens none until
-     * an acquire needs one.
+     * A pool of connections to the server a URL names, or to every server of its group, for one database, user and set of
+     * options; it opens none until an acquire needs one.
      *
      * @throws IllegalArgumentException for a URL the grammar refuses, and for a URL's fingerprint that the options'
      *     fingerprint, trust store or authorities contradict

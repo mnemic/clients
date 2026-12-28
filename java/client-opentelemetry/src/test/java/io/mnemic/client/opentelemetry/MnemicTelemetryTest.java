@@ -18,6 +18,7 @@ import io.mnemic.client.FaultCategory;
 import io.mnemic.client.Instrumentation;
 import io.mnemic.client.Mnemic;
 import io.mnemic.client.MnemicException;
+import io.mnemic.client.NoServerException;
 import io.mnemic.client.PoolExhaustedException;
 import io.mnemic.client.PoolOptions;
 import io.mnemic.client.ProtocolException;
@@ -277,6 +278,10 @@ class MnemicTelemetryTest {
             {new ProtocolException("A bad frame.", FaultCategory.GRAMMAR, RequestOutcome.UNKNOWN, null), "ProtocolFault"
             },
             {new PoolExhaustedException("127.0.0.1:1", 1, Duration.ofMillis(1)), "PoolExhausted"},
+            {
+                new NoServerException(NoServerException.NO_WRITABLE_SERVER, Duration.ofMillis(1), List.of(), true),
+                "NoServer"
+            },
             {new IllegalArgumentException("Not strict UTF-8."), "Refused"},
             {
                 new BatchException(

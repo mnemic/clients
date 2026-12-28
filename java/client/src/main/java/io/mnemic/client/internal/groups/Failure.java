@@ -19,5 +19,10 @@ public enum Failure {
      * The server refused the Connect for another reason, such as a database it does not have yet, which says nothing about
      * the server.
      */
-    REFUSED_CONNECT
+    REFUSED_CONNECT,
+    /**
+     * The server refused the Connect for now, with an error of the class {@code Transient} or {@code ResourcePressure}, as
+     * when its places are taken, which says nothing about the server either.
+     */
+    REFUSED_FOR_NOW
 }

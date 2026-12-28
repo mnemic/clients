@@ -352,11 +352,15 @@ final class GroupWorld {
             return;
         }
         int odds = random.nextInt(40);
-        if (odds < 2 && !mending) {
+        if (odds < 4 && !mending) {
             lines.remove(line);
             fail(
                     line,
-                    odds == 0 ? Failure.CREDENTIALS : line.check != 0 ? Failure.CERTIFICATE : Failure.REFUSED_CONNECT);
+                    odds == 0
+                            ? Failure.CREDENTIALS
+                            : odds > 1
+                                    ? Failure.REFUSED_FOR_NOW
+                                    : line.check != 0 ? Failure.CERTIFICATE : Failure.REFUSED_CONNECT);
             return;
         }
         line.node = node;
@@ -380,7 +384,7 @@ final class GroupWorld {
         if (call != null
                 && calls.containsKey(call)
                 && call.given() instanceof GroupCall.Chosen chosen
-                && lines.stream().noneMatch(other -> other.call == call)) {
+                && lines.stream().noneMatch(other -> call.equals(other.call))) {
             // It chose anew: another server than the one that answered.
             lines.add(new Line(chosen.server(), chosen.address(), 0, chosen.through(), call));
         }
@@ -400,7 +404,7 @@ final class GroupWorld {
         if (call != null
                 && calls.containsKey(call)
                 && call.given() instanceof GroupCall.Chosen chosen
-                && lines.stream().noneMatch(other -> other.call == call)) {
+                && lines.stream().noneMatch(other -> call.equals(other.call))) {
             lines.add(new Line(chosen.server(), chosen.address(), 0, chosen.through(), call));
         }
     }
@@ -467,7 +471,7 @@ final class GroupWorld {
             GroupCall call = pick(new ArrayList<>(calls.keySet()));
             calls.remove(call);
             rules.left(now, call);
-            lines.removeIf(line -> line.call == call && !line.opened);
+            lines.removeIf(line -> call.equals(line.call) && !line.opened);
             carryOut();
         }
     }
@@ -504,9 +508,9 @@ final class GroupWorld {
             }
             if (call.given() instanceof GroupCall.Failed) {
                 calls.remove(call);
-                lines.removeIf(line -> line.call == call && !line.opened);
+                lines.removeIf(line -> call.equals(line.call) && !line.opened);
             } else {
-                lines.removeIf(line -> line.call == call && !line.opened);
+                lines.removeIf(line -> call.equals(line.call) && !line.opened);
                 if (call.given() instanceof GroupCall.Chosen chosen) {
                     lines.add(new Line(chosen.server(), chosen.address(), 0, chosen.through(), call));
                 }
@@ -577,6 +581,10 @@ final class GroupWorld {
             }
             if (!rules.alone() && server.watch == 0 && server.check == 0) {
                 require(rules.nextDue() <= now + TIMERS.downMostMs(), server + " is never checked again");
+                require(
+                        server.state() != GroupServer.State.SUSPECT
+                                || rules.nextDue() <= server.lastCheckAt + TIMERS.checkGapMs(),
+                        server + " is suspect and checked late");
             }
         }
         for (Address address : given) {

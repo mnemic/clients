@@ -74,6 +74,57 @@ public final class TransactionOutcomeUnknownException extends ServerException {
         return failure;
     }
 
+    /**
+     * The failure of a {@code COMMIT} that no server could tell the outcome of: one that names the transaction is itself,
+     * and any other is its cause.
+     */
+    static TransactionOutcomeUnknownException unsettled(MnemicException failure, UUID transactionId) {
+        if (failure instanceof TransactionOutcomeUnknownException known) {
+            return known;
+        }
+        if (failure instanceof ServerException answered) {
+            return new TransactionOutcomeUnknownException(
+                    answered.errorClass(),
+                    answered.code(),
+                    answered.serverMessage(),
+                    answered.sessionState().orElse(null),
+                    transactionId,
+                    answered);
+        }
+        return unanswered(transactionId, failure);
+    }
+
+    /** The failure of a question about a transaction that no server answered in time. */
+    static TransactionOutcomeUnknownException unanswerable(MnemicException failure, UUID transactionId) {
+        return new TransactionOutcomeUnknownException(
+                ErrorClass.CANCELLATION,
+                Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN,
+                "No server said in time what became of the transaction: " + failure.getMessage(),
+                null,
+                transactionId,
+                failure);
+    }
+
+    /** The failure of a {@code COMMIT} once a server told that the transaction did not commit. */
+    static MnemicException notCommitted(MnemicException failure) {
+        if (!(failure instanceof TransactionOutcomeUnknownException unknown)) {
+            return failure;
+        }
+        if (unknown.getCause() instanceof MnemicException lost) {
+            return new ConnectionException(
+                    "The connection ended before the COMMIT was answered, and the transaction did not commit: "
+                            + lost.getMessage(),
+                    RequestOutcome.NOT_SENT,
+                    lost);
+        }
+        return new ServerException(
+                unknown.errorClass(),
+                unknown.code(),
+                unknown.serverMessage(),
+                unknown.sessionState().orElse(null),
+                unknown);
+    }
+
     /** The transaction that may have committed. */
     public UUID transactionId() {
         return transactionId;

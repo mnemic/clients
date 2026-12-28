@@ -50,6 +50,27 @@ class GroupRulesTest {
     }
 
     @Test
+    void aSuspectServerIsCheckedAtOnceAlsoWhileItsNextWatchWaits() {
+        plays("""
+                {"given": ["a", "b"], "servers": ["a", "b"], "steps": [
+                  {"at": 0, "start": true, "then": {"check": ["a", "b"]}},
+                  {"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads", "staleReads"]},
+                   "then": {"writable": "a"}},
+                  {"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"},
+                   "then": {}},
+                  {"at": 2000, "failed": {"server": "a", "by": "watchEnded"}, "then": {"check": ["a"]}},
+                  {"at": 2003, "failed": {"server": "a", "by": "connectBusy"},
+                   "then": {"states": {"a": "Up"}, "check": []}},
+                  {"at": 2503, "wait": true, "then": {"check": ["a"]}},
+                  {"at": 2504, "failed": {"server": "a", "by": "connectBusy"},
+                   "then": {"states": {"a": "Up"}, "check": []}},
+                  {"at": 3100, "failed": {"server": "a", "by": "ended"},
+                   "then": {"states": {"a": "Suspect"}, "check": ["a"], "probe": ["a"]}},
+                  {"at": 3101, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}, "check": []}},
+                  {"at": 3601, "wait": true, "then": {"check": ["a"]}}]}""");
+    }
+
+    @Test
     void aServerWithoutAGroupIsCheckedUntilItTellsOfTheOneAccepted() {
         plays("""
                 {"given": ["a"], "servers": ["a"], "options": {"group": 1}, "steps": [

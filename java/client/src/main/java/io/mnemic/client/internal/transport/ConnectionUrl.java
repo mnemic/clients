@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -159,6 +160,27 @@ public record ConnectionUrl(
                 sessionParameters);
     }
 
+    /** The URL of a server-level connection to one server, which names no database and gives no session parameters. */
+    public ConnectionUrl serverLevelAt(Address address) {
+        return new ConnectionUrl(
+                tls,
+                address.host(),
+                address.port(),
+                List.of(address),
+                user,
+                password,
+                "",
+                hasUserInfo,
+                hasPassword,
+                fingerprint,
+                fingerprints,
+                null,
+                null,
+                null,
+                null,
+                List.of());
+    }
+
     /** The addresses, the user and the database; never the password, nor a session parameter's value. */
     @Override
     public String toString() {
@@ -244,13 +266,24 @@ public record ConnectionUrl(
 
     /** The addresses between the user information and the path, separated by commas, none of them given twice. */
     private static List<Address> addresses(String text) {
-        String[] parts = text.split(",", -1);
-        if (parts.length > MAX_ADDRESSES) {
+        return addresses(List.of(text.split(",", -1)));
+    }
+
+    /**
+     * Reads addresses as a URL writes them, 1 to 64 of them and none twice.
+     *
+     * @throws Refused for text that is no address, for one given twice, and for none or more than 64
+     */
+    public static List<Address> addresses(Collection<String> parts) {
+        if (parts.isEmpty()) {
+            throw new Refused("address", "Name at least one address.");
+        }
+        if (parts.size() > MAX_ADDRESSES) {
             throw new Refused(
                     "address",
-                    "A connection URL names " + parts.length + " addresses, more than " + MAX_ADDRESSES + ".");
+                    "A connection URL names " + parts.size() + " addresses, more than " + MAX_ADDRESSES + ".");
         }
-        List<Address> addresses = new ArrayList<>(parts.length);
+        List<Address> addresses = new ArrayList<>(parts.size());
         Set<String> given = new HashSet<>();
         for (String part : parts) {
             Address address = address(part);

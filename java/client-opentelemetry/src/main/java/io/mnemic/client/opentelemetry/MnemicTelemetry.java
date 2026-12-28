@@ -5,6 +5,7 @@ import io.mnemic.client.BatchException;
 import io.mnemic.client.CancelledException;
 import io.mnemic.client.ConnectionException;
 import io.mnemic.client.Instrumentation;
+import io.mnemic.client.NoServerException;
 import io.mnemic.client.PoolExhaustedException;
 import io.mnemic.client.PoolStatistics;
 import io.mnemic.client.ProtocolException;
@@ -149,6 +150,7 @@ public final class MnemicTelemetry implements Instrumentation {
             case ProtocolException fault -> "ProtocolFault";
             case ConnectionException lost -> timedOut(lost) ? "Timeout" : "ConnectionFailed";
             case PoolExhaustedException exhausted -> "PoolExhausted";
+            case NoServerException none -> "NoServer";
             case ShapeException shape -> "_OTHER";
             case IllegalArgumentException refused -> "Refused";
             case IllegalStateException finished -> "Refused";

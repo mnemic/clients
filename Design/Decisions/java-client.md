@@ -170,6 +170,7 @@ The manual's `Clients/Java/` pages are the user guide, and the build's `guide` p
 
 ## References
 
+- [The Java client and several servers](java-server-groups.md).
 - JEP 444, *Virtual Threads*. <https://openjdk.org/jeps/444>
 - JEP 491, *Synchronize Virtual Threads without Pinning*. <https://openjdk.org/jeps/491>
 - JEP 465, *String Templates (Third Preview)*, and its withdrawal. <https://openjdk.org/jeps/465>

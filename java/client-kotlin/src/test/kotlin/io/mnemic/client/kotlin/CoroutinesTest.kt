@@ -8,15 +8,23 @@ import io.mnemic.client.ConnectionOptions
 import io.mnemic.client.ConnectionPool
 import io.mnemic.client.Mnemic
 import io.mnemic.client.Outcome
+import io.mnemic.client.PoolOptions
 import io.mnemic.client.PoolStatistics
+import io.mnemic.client.PoolTransactionOutcome
+import io.mnemic.client.Reads
+import io.mnemic.client.RequestOptions
 import io.mnemic.client.ServerException
 import io.mnemic.client.Statement
 import io.mnemic.client.TransactionOutcomeUnknownException
 import io.mnemic.client.internal.protocol.Frames
 import io.mnemic.client.testing.FakeEngine
 import io.mnemic.client.testing.FakeServer
+import io.mnemic.client.testing.Json
+import io.mnemic.client.testing.Kit
+import io.mnemic.client.testing.ScriptedServer
 import java.io.IOException
 import java.time.Duration
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -313,6 +321,54 @@ class CoroutinesTest {
                 subscription.asFlow().catch { ended = it }.collect { keys += key(it) }
                 assertEquals(listOf(1, 2), keys)
                 assertEquals("COLLECTION_NOT_FOUND", assertIs<ServerException>(ended).code())
+            }
+        }
+    }
+
+    /** Two scripted servers of one group: `a` takes writes and has these answers, and `b` only reads. */
+    @Suppress("UNCHECKED_CAST")
+    private fun twoServers(answers: String): ScriptedServer.Scenario {
+        val scenario =
+            """{"servers": {
+                "a": {"tells": {"epoch": 7, "flags": ["writes", "reads", "outcomes"]}, "answers": $answers},
+                "b": {"tells": {"epoch": 7, "flags": ["reads"], "writable": "a"}}}}"""
+        return ScriptedServer.Scenario(Kit.load("groups.json"), Json.parse(scenario) as Map<String, Any>)
+    }
+
+    @Test
+    fun `a coroutine cancelled while its COMMIT runs on one of several servers has an unknown outcome`(): Unit =
+        runBlocking {
+            val options =
+                PoolOptions.builder()
+                    .connection(ConnectionOptions.builder().cancellationGrace(Duration.ofMillis(20)).build())
+                    .build()
+            twoServers("""{"COMMIT": [{"waitMs": 30000}]}""").use { servers ->
+                Mnemic.pool(servers.url("tcp://app:secret@{a}/shop"), options).use { pool ->
+                    var thrown: Throwable? = null
+                    val job = launch {
+                        thrown = runCatching { pool.transaction { awaitExecute("WORK") } }.exceptionOrNull()
+                    }
+                    waitFor { servers.servers.getValue("a").received.contains("COMMIT") }
+                    job.cancelAndJoin()
+                    assertTrue(thrown is TransactionOutcomeUnknownException, "$thrown")
+                    assertFalse(servers.servers.getValue("a").received.contains("SHOW"))
+                }
+            }
+        }
+
+    @Test
+    fun `a pool of several servers leases for reads and tells what became of a transaction`(): Unit = runBlocking {
+        val committed = """{"SHOW": ["schema of an outcome", "committed", "end of rows"]}"""
+        twoServers(committed).use { servers ->
+            val options = PoolOptions.builder().settleTimeout(Duration.ofSeconds(3)).build()
+            Mnemic.pool(servers.url("tcp://app:secret@{a}/shop"), options).use { pool ->
+                val lease = pool.awaitAcquireRead(RequestOptions.builder().reads(Reads.READ_ONLY).build())
+                assertEquals(1, lease.queryFlow("ROWS").toList().size)
+                lease.close()
+                assertEquals(listOf("ROWS"), servers.servers.getValue("b").received)
+                val transaction = UUID.fromString("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13")
+                val outcome = pool.awaitTransactionOutcome(transaction, Duration.ofMinutes(1))
+                assertEquals(PoolTransactionOutcome.State.COMMITTED, outcome.state())
             }
         }
     }

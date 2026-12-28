@@ -228,7 +228,7 @@ public final class GroupRules {
         }
         if (!alone()) {
             for (GroupCall call : calls) {
-                due = Math.min(due, call.deadline);
+                due = Math.min(due, call.pausing ? Math.min(call.deadline, call.notBefore) : call.deadline);
             }
         }
         return due;
@@ -378,7 +378,9 @@ public final class GroupRules {
         } else {
             server = answeredBy(now, expected, link.address(), report, opened);
             if (server == null) {
-                fail(now, expected, link, Failure.OPENING, null);
+                if (link.check() != 0 || GroupServer.holds(expected.addresses(), link.address())) {
+                    fail(now, expected, link, Failure.OPENING, null);
+                }
             } else {
                 accept(now, server, report, check || alone);
                 if (check) {
@@ -443,10 +445,11 @@ public final class GroupRules {
                 settle(now);
                 return;
             }
-            failedCall(call, link.server(), how, cause);
+            failedCall(now, call, link.server(), how, cause);
         }
         GroupServer server = holder(link);
-        if (server != null && how != Failure.REFUSED_CONNECT && !link.through() && !alone()) {
+        boolean silent = how == Failure.REFUSED_CONNECT || how == Failure.REFUSED_FOR_NOW;
+        if (server != null && (link.check() != 0 || !silent) && !link.through() && !alone()) {
             fail(now, server, link, how, cause);
         }
         settle(now);
@@ -479,7 +482,11 @@ public final class GroupRules {
             return;
         }
         call.deadline = before == null ? now + timers.selectMs() : before.deadline;
-        call.startedAgain = before != null && before.startedAgain;
+        if (before != null) {
+            call.startedAgain = before.startedAgain;
+            call.busy = before.busy;
+            call.busyStep = before.busyStep;
+        }
         calls.add(call);
         settle(now);
     }
@@ -639,7 +646,7 @@ public final class GroupRules {
         if (expected.id == null) {
             return true;
         }
-        if (expected.report != null && expected.report.instance() == report.instance()) {
+        if (expected.named != null && expected.named == report.instance()) {
             return true;
         }
         return listed(expected) == null
@@ -767,7 +774,10 @@ public final class GroupRules {
         if (check || server.state != State.REFUSED) {
             server.state = State.UP;
             server.mayHoldIdle = true;
-            server.step = 0;
+            if (check) {
+                server.step = 0;
+                server.putOff = false;
+            }
         }
     }
 
@@ -795,6 +805,11 @@ public final class GroupRules {
             return;
         }
         closeWatches.remove(link.check());
+        if (server.check != 0) {
+            // Another check asks at another of its addresses still, and it has answered.
+            closeWatches.add(server.check);
+            server.check = 0;
+        }
         server.watch = link.check();
         server.nextPingAt = now;
     }
@@ -823,7 +838,15 @@ public final class GroupRules {
             server.lastFailureAt = now;
         }
         if (how == Failure.CREDENTIALS || how == Failure.CERTIFICATE) {
+            // What refuses the client tells it of no group any more.
+            silent(link.address());
             refuse(now, server, link, how, cause, check);
+            return;
+        }
+        if (check && how == Failure.REFUSED_FOR_NOW && server.state == State.UP) {
+            server.check = 0;
+            putOff(now, server, server.putOff);
+            server.putOff = true;
             return;
         }
         if (check) {
@@ -880,18 +903,23 @@ public final class GroupRules {
     private void suspect(GroupServer server) {
         if (server.state == State.UP) {
             server.state = State.SUSPECT;
+            server.putOff = false;
             probes.add(server);
             dropWatch(server);
         }
     }
 
     private void down(long now, GroupServer server) {
-        server.step = server.state == State.DOWN && server.step > 0
-                ? Math.min(server.step * 2, timers.downMostMs())
-                : timers.downFirstMs();
+        putOff(now, server, server.state == State.DOWN);
         server.state = State.DOWN;
-        server.nextCheckAt = now + (long) Math.ceil(server.step * options.part().getAsDouble());
+        server.putOff = false;
         closed(server);
+    }
+
+    /** The next check waits: the first step, or one twice as long as the last. */
+    private void putOff(long now, GroupServer server, boolean again) {
+        server.step = again && server.step > 0 ? Math.min(server.step * 2, timers.downMostMs()) : timers.downFirstMs();
+        server.nextCheckAt = now + (long) Math.ceil(server.step * options.part().getAsDouble());
     }
 
     private void refuse(
@@ -989,7 +1017,8 @@ public final class GroupRules {
         if (alone() || !started || server.check != 0 || server.watch != 0) {
             return NEVER;
         }
-        long due = server.state == State.DOWN || server.state == State.REFUSED ? server.nextCheckAt : Long.MIN_VALUE;
+        boolean waits = server.putOff || server.state == State.DOWN || server.state == State.REFUSED;
+        long due = waits ? server.nextCheckAt : Long.MIN_VALUE;
         return server.checkedBefore ? Math.max(due, server.lastCheckAt + timers.checkGapMs()) : due;
     }
 
@@ -1016,6 +1045,10 @@ public final class GroupRules {
             }
             boolean moved = server.told != null && !server.told.same(listed.address());
             boolean first = server.told == null && !GroupServer.holds(server.given, listed.address());
+            if (server.told == null && server.report != null && server.report.self() == ServerReport.NONE) {
+                // Its last report named nobody, so another server may have written it.
+                dropWatch(server);
+            }
             server.told = listed.address();
             List<Address> all = server.addresses();
             if (server.state != State.UP && (moved || first) && server.check == 0) {
@@ -1177,10 +1210,17 @@ public final class GroupRules {
                     call.deadline = now + timers.selectMs();
                 }
             }
+            boolean paused = call.pausing;
             Given next = next(call);
-            if (next != null) {
+            call.pausing = next instanceof Chosen chosen
+                    && !chosen.through()
+                    && call.busyOn.contains(chosen.server())
+                    && now < call.notBefore;
+            if (call.pausing) {
+                give(call, GroupCall.WAIT);
+            } else if (next != null) {
                 give(call, next);
-            } else if (!(call.given instanceof GroupCall.Wait)) {
+            } else if (paused || !(call.given instanceof GroupCall.Wait)) {
                 wait(now, call);
             }
         }
@@ -1188,7 +1228,8 @@ public final class GroupRules {
 
     /** The call begins to wait, and the first one that does has every server that is down checked now. */
     private void wait(long now, GroupCall call) {
-        boolean first = calls.stream().noneMatch(other -> other.given instanceof GroupCall.Wait);
+        boolean first = calls.stream()
+                .noneMatch(other -> !other.equals(call) && !other.pausing && other.given instanceof GroupCall.Wait);
         give(call, GroupCall.WAIT);
         if (first) {
             for (GroupServer server : servers) {
@@ -1262,6 +1303,7 @@ public final class GroupRules {
             case CREDENTIALS -> Reason.CREDENTIALS;
             case CERTIFICATE -> Reason.CERTIFICATE;
             case REFUSED_CONNECT -> Reason.REFUSED_CONNECT;
+            case REFUSED_FOR_NOW -> Reason.REFUSED_FOR_NOW;
             default -> Reason.OPENING;
         };
     }
@@ -1269,6 +1311,9 @@ public final class GroupRules {
     private Failed expired(GroupCall call) {
         if (call.refused != null) {
             return call.refused;
+        }
+        if (call.busy != null) {
+            return call.busy;
         }
         if (call.given instanceof Chosen) {
             return new Failed(Reason.OPENING, null);
@@ -1281,10 +1326,20 @@ public final class GroupRules {
     }
 
     /** The connection being opened for a call failed. */
-    private void failedCall(GroupCall call, GroupServer server, Failure how, @Nullable Throwable cause) {
+    private void failedCall(long now, GroupCall call, GroupServer server, Failure how, @Nullable Throwable cause) {
         boolean takesWrites = server.claims(epoch);
         call.failedOn.add(server);
         call.given = null;
+        if (how == Failure.REFUSED_FOR_NOW) {
+            call.busy = new Failed(Reason.REFUSED_FOR_NOW, cause);
+            call.busyOn.add(server);
+            call.busyStep = call.busyStep == 0
+                    ? GroupTimers.PAUSE_FIRST_MS
+                    : Math.min(GroupTimers.PAUSE_MOST_MS, call.busyStep * 2);
+            call.notBefore =
+                    now + (long) Math.ceil(call.busyStep * options.part().getAsDouble());
+            return;
+        }
         boolean read = call.reads != null;
         if (how != Failure.REFUSED_CONNECT && (how != Failure.CREDENTIALS || !(takesWrites || read))) {
             return;
@@ -1330,10 +1385,15 @@ public final class GroupRules {
                 || listed(server) == null) {
             return false;
         }
-        return call.stalenessMs == 0
+        return serves(report, call.stalenessMs, timers);
+    }
+
+    /** Whether a server that told this answers a declared read of data up to this age, 0 for current data. */
+    public static boolean serves(ServerReport report, long stalenessMs, GroupTimers timers) {
+        return stalenessMs == 0
                 ? report.has(ServerReport.CURRENT_READS)
                 : report.has(ServerReport.STALE_READS)
-                        && report.stalenessMs() <= Math.max(call.stalenessMs, timers.staleFloorMs());
+                        && report.stalenessMs() <= Math.max(stalenessMs, timers.staleFloorMs());
     }
 
     /** The server that fits a call, or {@code null}. */

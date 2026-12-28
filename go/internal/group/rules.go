@@ -50,6 +50,9 @@ type Rules struct {
 	servers  []*Server
 	believed *Server
 	calls    []*Call
+	// tookWrites is the server believed last to take writes, and tookEpoch the epoch it was; nil once another took over.
+	tookWrites *Server
+	tookEpoch  int64
 
 	positions map[string]*position
 	forgotten time.Duration
@@ -190,8 +193,8 @@ func (r *Rules) Next() (time.Duration, bool) {
 	}
 	for _, c := range r.calls {
 		at(c.deadline)
-		for _, busy := range c.busy {
-			at(busy.until)
+		for _, paused := range c.paused {
+			at(paused.until)
 		}
 	}
 	return next, next != never
@@ -331,6 +334,7 @@ func (r *Rules) report(on Link, report *protocol.GroupReport) (*Server, bool) {
 	}
 	if newer || check {
 		r.count(s)
+		r.askTheOneBefore(s)
 	}
 	if check || (newer && s.state != Refused) {
 		r.up(s)
@@ -507,6 +511,23 @@ func (r *Rules) count(s *Server) {
 	r.epoch = max(r.epoch, s.last.Epoch)
 	if !r.hasList || bytes.Compare(s.last.Revision[:], r.revision[:]) > 0 {
 		r.hold(s)
+	}
+}
+
+// askTheOneBefore has the server that took writes asked for a sign of life when teller, whose report was just taken, names
+// another in a higher epoch: that one may have frozen or been cut off, and what is under way there would wait for its next
+// Ping otherwise. One that said so itself has just answered.
+func (r *Rules) askTheOneBefore(teller *Server) {
+	before := r.tookWrites
+	if before == nil || r.epoch <= r.tookEpoch {
+		return
+	}
+	if next := r.namedID(); next == "" || next == before.ID {
+		return
+	}
+	r.tookWrites = nil
+	if teller != before && (before.state == Up || before.state == Suspect) {
+		r.decide(Decision{Action: ProbeShort, Server: before})
 	}
 }
 
@@ -830,6 +851,7 @@ func (r *Rules) holdNewest(counts func(*Server) bool) {
 // the one that says so first (server-groups.md#who-takes-writes).
 func (r *Rules) believe() {
 	if r.believed != nil && r.knows(r.believed) && r.claims(r.believed) {
+		r.tookEpoch = r.epoch
 		return
 	}
 	r.believed = nil
@@ -841,6 +863,7 @@ func (r *Rules) believe() {
 	if r.believed == nil {
 		return
 	}
+	r.tookWrites, r.tookEpoch = r.believed, r.epoch
 	// Nothing needs to be carried on any more.
 	for _, s := range r.servers {
 		if s.carries {

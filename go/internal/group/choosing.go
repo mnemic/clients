@@ -23,8 +23,8 @@ const (
 	Nearest
 )
 
-// Call is one attempt that asks for a server. Its exported fields are the asker's, set before Choose; the rest is the
-// Rules' own.
+// Call is one attempt that asks for a server. Its exported fields are the asker's, set before Choose, which adds to them
+// what the attempt before it failed on; the rest is the Rules' own.
 type Call struct {
 	Reads Reads
 	// Stale is set for a read that may be up to StalenessMs old; without it a declared read is current.
@@ -37,7 +37,7 @@ type Call struct {
 	FailedOn []*Server
 	// OnWritable sends a declared read to the server that takes writes, since one that only reads refused its user.
 	OnWritable bool
-	// GoesOnFrom is the attempt before, when nothing of it was written: the two share one time to choose a server.
+	// GoesOnFrom is the attempt before, whose end Ended was told of, or nil for the first.
 	GoesOnFrom *Call
 	// Draw are two numbers drawn from 0 up to 1, 1 not included.
 	Draw [2]float64
@@ -49,28 +49,44 @@ type Call struct {
 	through, writes bool
 	waits           bool
 	carriers        []*Server
-	// restarted is set once the call's time to choose started again.
+	// restarted is set once the call's time to choose started again, or when it may not.
 	deadline  time.Duration
 	restarted bool
+	// before is what the attempts of the call's work came to that ended before it, and since Ended its own too.
+	before history
 	// refuser is the first server that only reads and refused the call's user or its Connect, and refusal which of the
 	// two; refusedBy are those that refused its Connect, which it does not ask again.
 	refuser   *Server
 	refusal   Cause
 	refusedBy []*Server
-	// busy are the servers that refused its Connect for now, which it asks again only after a pause, and pause the step
-	// the last of those was drawn from.
-	busy  []busyServer
-	pause time.Duration
+	// paused are the servers it asks only once a pause is over: those its work failed on, and those that refused its
+	// Connect for now. pause is the step the last pause of the latter was drawn from.
+	paused []pausedServer
+	pause  time.Duration
 }
 
-type busyServer struct {
+type pausedServer struct {
 	server *Server
 	until  time.Duration
+	// busy is set for one that refused the call's Connect for now.
+	busy bool
 }
 
-// isBusy reports whether the call pauses before it asks a server again.
-func (c *Call) isBusy(s *Server) bool {
-	return slices.ContainsFunc(c.busy, func(b busyServer) bool { return b.server == s })
+// history is what the attempts of a call's work came to so far (server-groups.md#how-often-it-is-sent-again).
+type history struct {
+	// conflicts counts the attempts that ended in a conflict or for a lack of resources. changes counts those in a row
+	// whose server changed or went away, up to the next conflict, and until is when the time of that row ends. unwritten
+	// counts those in a row of which nothing was written, which share deadline and restarted.
+	conflicts, changes, unwritten int
+	until, deadline               time.Duration
+	restarted                     bool
+	// pausedUntil is when the servers the work failed on may be asked again.
+	pausedUntil time.Duration
+}
+
+// pauses reports whether the call waits before it asks a server again.
+func (c *Call) pauses(s *Server) bool {
+	return slices.ContainsFunc(c.paused, func(p pausedServer) bool { return p.server == s })
 }
 
 // Given is the server the call was given, its address, and whether it is to carry the call on; nil while the call waits.
@@ -89,13 +105,103 @@ func (r *Rules) Choose(now time.Duration, call *Call) {
 		r.decide(Decision{Action: Give, Call: call, End: Closed})
 		return
 	}
+	call.goesOn()
 	call.deadline = r.now + r.timers.Select
-	if before := call.GoesOnFrom; before != nil {
+	switch before := &call.before; {
+	case before.changes != 0:
+		// The row has one time, which no move starts again.
+		call.deadline, call.restarted = before.until, true
+	case before.unwritten != 0:
 		call.deadline, call.restarted = before.deadline, before.restarted
+	}
+	if call.before.pausedUntil > r.now {
+		for _, s := range call.FailedOn {
+			call.paused = append(call.paused, pausedServer{server: s, until: call.before.pausedUntil})
+		}
 	}
 	r.started = true
 	r.calls = append(r.calls, call)
 	r.settle()
+}
+
+// goesOn takes over what the attempt before the call left behind, and lets go of it.
+func (c *Call) goesOn() {
+	from := c.GoesOnFrom
+	if from == nil {
+		return
+	}
+	c.GoesOnFrom, c.before, c.OnWritable = nil, from.before, c.OnWritable || from.OnWritable
+	for _, s := range from.FailedOn {
+		c.failsOn(s)
+	}
+}
+
+// failsOn counts s among the servers the call's work failed on.
+func (c *Call) failsOn(s *Server) {
+	if !slices.Contains(c.FailedOn, s) {
+		c.FailedOn = append(slices.Clone(c.FailedOn), s)
+	}
+}
+
+// Ended takes the end of the attempt of call, which had its connection, and what follows it, one of Again, ServerChanged,
+// Uncounted and OnWritable. It reports whether another attempt follows, whose call goes on from this one, and the pause,
+// a part of its step that unit is, a number drawn from 0 up to 1. After Again the caller waits it out. After any other it
+// asks for a server at once: the pause is then for the servers the work failed on, and the call has another in the moment
+// that one fits (server-groups.md#how-often-it-is-sent-again). The limits are for conflicts, and with one attempt nothing
+// that ran runs again.
+func (r *Rules) Ended(now time.Duration, call *Call, next Next, unit float64, limits Limits) (pause time.Duration, again bool) {
+	r.Advance(now)
+	h := &call.before
+	switch next {
+	case Again:
+		if h.conflicts+1 >= limits.Attempts {
+			return 0, false
+		}
+		*h = history{conflicts: h.conflicts + 1}
+		return limits.Pause(h.conflicts, unit), true
+	case ServerChanged:
+		until := h.until
+		if h.changes == 0 {
+			until = r.now + r.timers.Select
+		}
+		if limits.Attempts == 1 || until <= r.now {
+			return 0, false
+		}
+		*h = history{conflicts: h.conflicts, changes: h.changes + 1, until: until}
+		pause = r.timers.Limits().Pause(h.changes, unit)
+	case Uncounted:
+		// The connection may only have been idle for too long. When the next one has ended too, the server may end each as it
+		// begins, and is not to be stormed.
+		if h.unwritten != 0 {
+			pause = r.timers.Limits().Pause(h.unwritten, unit)
+		}
+		h.unwritten, h.deadline, h.restarted = h.unwritten+1, call.deadline, call.restarted
+	case OnWritable:
+		call.OnWritable, h.unwritten, h.pausedUntil = true, 0, 0
+		call.failedOnGiven()
+		return 0, true
+	default:
+		return 0, false
+	}
+	h.pausedUntil = r.now + pause
+	call.failedOnGiven()
+	return pause, true
+}
+
+// failedOnGiven counts the server the call was given among those its work failed on.
+func (c *Call) failedOnGiven() {
+	if c.server != nil {
+		c.failsOn(c.server)
+	}
+}
+
+// Pause is how long work waits after its attempt numbered attempt, counted from 1, that ended so.
+func (l Limits) Pause(attempt int, unit float64) time.Duration {
+	step := l.PauseMost
+	if doublings := attempt - 1; doublings < 30 && l.PauseFirst<<doublings > 0 {
+		step = min(step, l.PauseFirst<<doublings)
+	}
+	return time.Duration(float64(step) * unit)
 }
 
 // Left says that call has its connection, or that its caller gave up: nothing moves it any more.
@@ -112,7 +218,7 @@ func (r *Rules) moveCalls() {
 
 func (r *Rules) choose(call *Call) {
 	over := !r.single() && call.deadline <= r.now
-	call.busy = slices.DeleteFunc(call.busy, func(b busyServer) bool { return b.until <= r.now && !over })
+	call.paused = slices.DeleteFunc(call.paused, func(p pausedServer) bool { return p.until <= r.now && !over })
 	if call.server != nil {
 		if r.keeps(call) {
 			if over {
@@ -149,6 +255,8 @@ func (r *Rules) choose(call *Call) {
 		s, through = r.carrier(call), true
 	}
 	switch {
+	case s != nil && over && call.before != (history{}):
+		r.end(call, Last, nil)
 	case s != nil && over:
 		r.end(call, Opening, s)
 	case s != nil:
@@ -186,9 +294,22 @@ func (r *Rules) wait(call *Call) {
 // end ends a call without a server. NoServerAnswered stands for a call whose time is over: the reason is worked out here.
 func (r *Rules) end(call *Call, why Cause, s *Server) {
 	if why == NoServerAnswered {
+		busy := -1
+		for i := range call.paused {
+			if call.paused[i].busy {
+				busy = i
+			}
+		}
+		waitsOut := busy < 0 && len(call.paused) != 0
+		if waitsOut {
+			// Its time is over, and with it the pause.
+			call.paused = nil
+		}
 		switch refused := r.latestRefusal(); {
-		case len(call.busy) != 0:
-			why, s = ConnectBusy, call.busy[len(call.busy)-1].server
+		case busy >= 0:
+			why, s = ConnectBusy, call.paused[busy].server
+		case waitsOut && r.pick(call) != nil:
+			why = Last
 		case call.refuser != nil:
 			why, s = call.refusal, call.refuser
 		case slices.ContainsFunc(r.servers, func(s *Server) bool { return s.state == Up }):
@@ -248,14 +369,12 @@ func (r *Rules) failedCall(call *Call, by Cause) {
 		} else {
 			call.pause = min(2*call.pause, r.timers.PauseMost)
 		}
-		call.busy = append(call.busy, busyServer{s, r.now + time.Duration(float64(call.pause)*r.options.Wait())})
+		call.paused = append(call.paused, pausedServer{server: s, until: r.now + time.Duration(float64(call.pause)*r.options.Wait()), busy: true})
 	}
 	if (by == Credentials || by == ConnectRefused) && call.refuser == nil {
 		call.refuser, call.refusal = s, by
 	}
-	if !slices.Contains(call.FailedOn, s) {
-		call.FailedOn = append(slices.Clone(call.FailedOn), s)
-	}
+	call.failsOn(s)
 	call.server = nil
 }
 
@@ -310,7 +429,7 @@ func (r *Rules) pick(call *Call) *Server {
 		var readers []*Server
 		for _, s := range r.servers {
 			switch {
-			case slices.Contains(call.FailedOn, s) != failed || call.isBusy(s):
+			case slices.Contains(call.FailedOn, s) != failed || call.pauses(s):
 			case call.mayWrite() && r.claims(s):
 				if writer == nil || s == r.believed || (writer != r.believed && s.claimed < writer.claimed) {
 					writer = s
@@ -339,7 +458,7 @@ func (r *Rules) pick(call *Call) *Server {
 func (r *Rules) carrier(call *Call) *Server {
 	var carriers []*Server
 	for _, s := range r.servers {
-		if call.mayWrite() && r.carriesOn(s) && !slices.Contains(call.carriers, s) {
+		if call.mayWrite() && r.carriesOn(s) && !slices.Contains(call.carriers, s) && !call.pauses(s) {
 			carriers = append(carriers, s)
 		}
 	}
@@ -360,6 +479,11 @@ func (r *Rules) carriesOn(s *Server) bool {
 
 // named is the server that the newest report of the highest epoch names as taking writes, or nil.
 func (r *Rules) named() *Server {
+	return r.byID(r.namedID())
+}
+
+// namedID is the name of that server, which the client may not know yet, or empty.
+func (r *Rules) namedID() string {
 	var newest *Server
 	for _, s := range r.servers {
 		if s.last != nil && s.last.Epoch == r.epoch && (newest == nil || s.arrived > newest.arrived) {
@@ -367,9 +491,9 @@ func (r *Rules) named() *Server {
 		}
 	}
 	if newest == nil || newest.last.Writable < 0 {
-		return nil
+		return ""
 	}
-	return r.byID(newest.last.Servers[newest.last.Writable].ID)
+	return newest.last.Servers[newest.last.Writable].ID
 }
 
 // draw keeps those of servers that are about as fast as the fastest, draws two of them, and takes the one with fewer
@@ -395,32 +519,4 @@ func (r *Rules) draw(servers []*Server, numbers [2]float64) *Server {
 		return servers[second]
 	}
 	return servers[first]
-}
-
-// Pause is how long work waits before it is sent again after its attempt numbered attempt, counted from 1. The call is
-// that of the next attempt, and unit a number drawn from 0 up to 1.
-func (r *Rules) Pause(now time.Duration, next *Call, attempt int, unit float64) time.Duration {
-	if r.GoesOnAtOnce(now, next, attempt) {
-		return 0
-	}
-	return r.timers.pause(attempt, unit)
-}
-
-// GoesOnAtOnce reports whether the attempt after the one numbered attempt, whose call is next, needs no pause: it is the
-// second, and another server that fits is known.
-func (r *Rules) GoesOnAtOnce(now time.Duration, next *Call, attempt int) bool {
-	r.Advance(now)
-	if attempt != 1 || r.single() {
-		return false
-	}
-	s := r.pick(next)
-	return s != nil && !slices.Contains(next.FailedOn, s)
-}
-
-func (t *Timers) pause(attempt int, unit float64) time.Duration {
-	step := t.PauseMost
-	if doublings := attempt - 1; doublings < 30 {
-		step = min(step, t.PauseFirst<<doublings)
-	}
-	return time.Duration(float64(step) * unit)
 }

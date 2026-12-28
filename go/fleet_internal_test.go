@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,26 @@ func scripted(t *testing.T, url, servers string) *groupPlayer {
 	p := readGroups(t).player(t, s)
 	p.frames["subscribed"] = hex.EncodeToString(kit.SubscribeOk(0, "sub_1", protocol.SubscriptionChange))
 	p.frames["no such database"] = hex.EncodeToString(kit.Error(0, 0, protocol.ClassUser, "UNKNOWN_DATABASE", "Unknown."))
+	if busy, err := hex.DecodeString(p.frames["Transient/BUSY, nothing in doubt"]); err != nil {
+		t.Fatal(err)
+	} else {
+		busy[9] = 1 // the session's state: the transaction goes on
+		p.frames["Transient/BUSY, in the transaction"] = hex.EncodeToString(busy)
+	}
+	if strings.Contains(url, "direct=true") {
+		// Such a connection asks for no word on the outcome, so an Error to it ends with its code: one byte less.
+		for name, text := range p.frames {
+			if strings.HasSuffix(name, ", nothing in doubt") || strings.HasSuffix(name, ", in the transaction") && !strings.HasPrefix(name, "done") {
+				frame, err := hex.DecodeString(text)
+				if err != nil {
+					t.Fatal(err)
+				}
+				frame = frame[:len(frame)-1]
+				binary.LittleEndian.PutUint32(frame, binary.LittleEndian.Uint32(frame)-1)
+				p.frames[name] = hex.EncodeToString(frame)
+			}
+		}
+	}
 	return p
 }
 

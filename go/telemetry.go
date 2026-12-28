@@ -180,7 +180,7 @@ func answered(err error) *Error {
 	switch e := err.(type) {
 	case *Error:
 		return e
-	case *ConnectionError:
+	case *ConnectionError, *NoServerError:
 		return nil
 	case interface{ Unwrap() error }:
 		return answered(e.Unwrap())
@@ -218,13 +218,13 @@ func ErrorType(err error) (errorType, statusCode string) {
 		conn      *ConnectionError
 		unknown   *TxOutcomeUnknownError
 	)
-	if errors.As(err, &unknown) && unknown.Cause != nil {
-		// The server answered nothing: the failure is the connection's.
-		return ErrorType(unknown.Cause)
-	}
 	switch {
 	case errors.As(err, new(*NoServerError)):
+		// Whatever ended an attempt before.
 		return "NoServer", ""
+	case errors.As(err, &unknown) && unknown.Cause != nil:
+		// The server answered nothing: the failure is the connection's.
+		return ErrorType(unknown.Cause)
 	case errors.As(err, &batch):
 		return ErrorType(batch.Err)
 	case errors.As(err, &canceled):

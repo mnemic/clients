@@ -12,7 +12,7 @@
       "options": {"reportUnknownCommitOutcomes": true},
       "connections": [{"ROWS": ["schema", "row", "(close)"]}],
       "run": {"query": "ROWS"},
-      "then": {"outcome": "connection", "received": [["ROWS"]]}
+      "then": {"outcome": "unknown", "received": [["ROWS"]]}
     },
     {
       "name": "a statement on its own past its timeout, never answered, unknown outcomes asked for",

@@ -21,7 +21,7 @@ func className(class protocol.ErrorClass) string {
 	return class.String()
 }
 
-var nexts = map[string]Next{"fail": Fail, "unknown": Unknown, "again": Again, "uncounted": Uncounted, "onWritable": OnWritable, "settle": Settle, "return": Return, "ask": Ask}
+var nexts = map[string]Next{"fail": Fail, "unknown": Unknown, "again": Again, "changed": ServerChanged, "uncounted": Uncounted, "onWritable": OnWritable, "settle": Settle, "return": Return, "ask": Ask}
 
 // TestKitSentAgain holds what follows an attempt to the kit's table, every combination of work and end: each must be in
 // exactly one row.

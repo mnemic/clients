@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -191,6 +190,9 @@ func (c *call) next(ctx context.Context, seen int) (group.Decision, int, error) 
 // errOtherPosition refuses an After of another server group or database, and any on a server without a group.
 var errOtherPosition = errors.New("mnemic: the position to read after is not one of this server group and database")
 
+// errLast is a call that ends with what ended the attempt before it, whose server still fits.
+var errLast = errors.New("mnemic: the attempt before failed, and the time for another is over")
+
 // begin has the decision numbered n followed until the next one, which cancels the context it returns.
 func (c *call) begin(ctx context.Context, n int) (context.Context, context.CancelCauseFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -330,6 +332,8 @@ func (f *fleet) refusal(end group.Decision, c *call, waited time.Duration) error
 	switch end.End {
 	case group.Closed:
 		return ErrPoolClosed
+	case group.Last:
+		return errLast
 	case group.After:
 		return refused(errOtherPosition)
 	case group.NoWritableServer:
@@ -400,20 +404,18 @@ func attemptOf(r *request, err error) group.Attempt {
 // work is what a pool runs for one call of the application, each attempt on a server it chooses anew
 // (server-groups.md#what-is-sent-again).
 type work struct {
-	p     *Pool
-	kind  group.Work
-	asks  asked
-	op    func(*Config) Operation
-	retry RetryPolicy
-	// until, unless it is zero, bounds the attempts by a time instead of by their number.
-	until time.Time
+	p    *Pool
+	kind group.Work
+	asks asked
+	op   func(*Config) Operation
+	// limits are for attempts that end in a conflict or for a lack of resources.
+	limits group.Limits
 	// settle, of a transaction function, finds out what became of the transaction whose COMMIT ended an attempt.
 	settle func(err error) (group.Next, error)
 }
 
 func (p *Pool) newWork(kind group.Work, asks asked, op func(*Config) Operation) *work {
-	times := p.f.times
-	return &work{p: p, kind: kind, asks: asks, op: op, retry: RetryPolicy{MaxAttempts: times.Attempts, InitialDelay: times.PauseFirst, MaxDelay: times.PauseMost}}
+	return &work{p: p, kind: kind, asks: asks, op: op, limits: p.f.times.Limits()}
 }
 
 // statement is the work of one statement and the statement itself. A query is a declared read when the reads in force
@@ -443,18 +445,20 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 	f := w.p.f
 	c := f.newCall(w.asks)
 	written := false
-	// unwritten counts the attempts in a row of which nothing was written.
-	unwritten := 0
-	var refusal error
-	for number := 1; ; {
+	// last is what ended the attempt before, and refusal the refusal of a server that only reads, which stands when none
+	// takes writes.
+	var last, refusal error
+	for {
 		l, err := f.lease(ctx, c)
 		if err != nil {
 			var none *NoServerError
-			if errors.As(err, &none) {
-				none.NothingSent = !written
-				if refusal != nil {
-					err = refusal
-				}
+			switch {
+			case errors.Is(err, errLast):
+				err = last
+			case errors.As(err, &none) && refusal != nil:
+				err = refusal
+			case errors.As(err, &none):
+				none.NothingSent, none.Cause = !written, last
 			}
 			w.p.cfg.failedOperation(ctx, w.op(&w.p.cfg.Config), err)
 			return err
@@ -473,78 +477,53 @@ func (w *work) run(ctx context.Context, attempt func(*Lease, *group.Call) (group
 		if next == group.Settle {
 			next, err = w.settle(err)
 		}
-		switch {
-		case next == group.Return:
+		if next == group.Return {
 			return nil
-		case next == group.Fail || next == group.Unknown || ctx.Err() != nil:
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		var pause time.Duration
+		// A closed pool decides nothing any more: the next call then fails as any does there.
+		again := next != group.Fail && next != group.Unknown
+		f.tell(func(now time.Duration) { pause, again = f.rules.Ended(now, &c.Call, next, rand.Float64(), w.limits) })
+		if !again {
 			return err
 		}
 		if next == group.OnWritable {
 			refusal = err
 		}
-		failedOn := server
-		if tried.End == group.Answered && group.KeepsServer(tried.Class) {
-			failedOn = nil
+		// After a conflict no server is better than another. After anything else the pause is for the servers the work
+		// failed on, and the next call waits for it, or for another server that fits.
+		if next == group.Again && f.sleep(ctx, pause) != nil {
+			return err
 		}
+		last = err
 		before := c
-		c = f.elsewhere(w.asks, before, failedOn, next == group.OnWritable)
-		switch next {
-		case group.Uncounted:
-			c.GoesOnFrom, before.GoesOnFrom = &before.Call, nil
-			// The connection it was given had ended. When the next one has too, the server may end each as it begins.
-			if unwritten++; unwritten > 1 && w.retry.backoff(ctx, unwritten-1, f.ending.Done()) != nil {
-				return err
-			}
-		case group.Again, group.OnWritable:
-			if w.isLast(number) {
-				return err
-			}
-			if next == group.Again && w.pause(ctx, c, number) != nil {
-				return err
-			}
-			number++
-			unwritten = 0
-		}
+		c = f.newCall(w.asks)
+		c.GoesOnFrom = &before.Call
 	}
 }
 
-// isLast reports whether nothing follows the attempt numbered number.
-func (w *work) isLast(number int) bool {
-	if !w.until.IsZero() {
-		return !time.Now().Before(w.until)
+// sleep waits for d, until ctx ends, whose cause it returns, or until the pool closes.
+func (f *fleet) sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-f.ending.Done():
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
-	return number >= w.retry.MaxAttempts
-}
-
-// elsewhere is the call of the attempt after one that failed on a server, nil when that says nothing about it.
-func (f *fleet) elsewhere(asks asked, before *call, failedOn *group.Server, onWritable bool) *call {
-	c := f.newCall(asks)
-	c.FailedOn = slices.Clone(before.FailedOn)
-	if failedOn != nil && !slices.Contains(c.FailedOn, failedOn) {
-		c.FailedOn = append(c.FailedOn, failedOn)
-	}
-	c.OnWritable = onWritable || before.OnWritable
-	return c
-}
-
-// pause waits before the attempt after the one numbered number, which none does after the first when another server
-// that fits is known, nor once the pool closes.
-func (w *work) pause(ctx context.Context, next *call, number int) error {
-	atOnce := false
-	w.p.f.tell(func(now time.Duration) { atOnce = w.p.f.rules.GoesOnAtOnce(now, &next.Call, number) })
-	if atOnce {
-		return nil
-	}
-	return w.retry.backoff(ctx, number, w.p.f.ending.Done())
+	return nil
 }
 
 // runTx is RunTx, whose isolation is one there is.
 func (p *Pool) runTx(ctx context.Context, opts TxOptions, body func(tx *Tx) error) error {
 	begin := func(cfg *Config) Operation { return cfg.beginOperation(opts.Isolation) }
 	w := p.newWork(group.Transaction, asked{reads: ReadsWritable}, begin)
-	w.retry = opts.Retry.resolved()
-	if p.cfg.times != nil && opts.Retry == (RetryPolicy{}) {
-		w.retry = p.newWork(group.Transaction, asked{}, begin).retry
+	if p.cfg.times == nil || opts.Retry != (RetryPolicy{}) {
+		w.limits = opts.Retry.limits()
 	}
 	var began moment
 	var failed *attemptFailure
@@ -590,21 +569,29 @@ func (f *fleet) writeLost() {
 // (server-groups.md#a-lost-commit). It asks the server that takes writes until that says so, or the settling time or ctx
 // ends, and returns what follows with the error the function then fails with.
 func (p *Pool) settle(ctx context.Context, failed *attemptFailure, began moment, err error) (group.Next, error) {
-	next, position, asking := p.settled(ctx, failed.tx, failed.hasID, began)
-	switch next {
+	is := learned{next: group.Unknown}
+	if failed.hasID {
+		is = p.learn(ctx, failed.tx, func(l *Lease, left time.Duration) (age, wait time.Duration, ask bool) {
+			age = max(1, p.f.moment().since(began))
+			return age, max(0, min(mostWait, left)), age <= mostAge && p.f.answersOutcomes(l)
+		}, true)
+	}
+	switch is.next {
 	case group.Return:
-		if position == nil {
+		if is.answer.position == nil {
 			p.f.writeLost()
 			break
 		}
-		p.f.tell(func(now time.Duration) { p.f.rules.Positioned(now, p.cfg.Database, *position, false, asking) })
-	case group.Again:
-		return next, notCommitted(err)
+		p.f.tell(func(now time.Duration) {
+			p.f.rules.Positioned(now, p.cfg.Database, *is.answer.position, false, is.at)
+		})
+	case group.ServerChanged:
+		return is.next, notCommitted(err)
 	default:
 		p.f.writeLost()
-		err = p.inDoubt(ctx, failed.tx, err)
+		return group.Unknown, p.inDoubt(ctx, failed.tx, err)
 	}
-	return next, err
+	return is.next, err
 }
 
 // notCommitted is the failure of a COMMIT that ended in doubt, once a server said that nothing was committed.
@@ -651,51 +638,90 @@ func (p *Pool) inDoubt(ctx context.Context, tx UUID, err error) error {
 	return &given
 }
 
-// ask asks on a lease what became of a transaction, and gives the lease back. The question changes nothing, so a pool
-// that closes waits for no answer to it.
-func (p *Pool) ask(ctx context.Context, l *Lease, tx UUID, age, wait time.Duration) (transactionAnswer, group.Attempt, error) {
-	defer l.Release()
-	defer context.AfterFunc(p.f.ending, func() { _ = l.c.closeWith(ErrPoolClosed) })()
-	return l.c.askOutcome(ctx, tx, age, wait, l)
+// learned is what the questions about a transaction came to.
+type learned struct {
+	// next is what follows, Ask when the time to ask ended before anything else did.
+	next   group.Next
+	answer transactionAnswer
+	// asked is set once a server took a question, the last of them at at, and err is what ended that, or why no server
+	// took one.
+	asked bool
+	at    time.Duration
+	err   error
 }
 
-func (p *Pool) settled(ctx context.Context, tx UUID, hasID bool, began moment) (next group.Next, position *int64, asking time.Duration) {
-	if !hasID {
-		return group.Unknown, nil, 0
-	}
+// inquiry is how a question about a transaction is put to the server of a lease: how old the transaction is, 0 when
+// that is not known, and how long the server may wait for it, left at most. Without ask it is not put there at all.
+type inquiry func(l *Lease, left time.Duration) (age, wait time.Duration, ask bool)
+
+// learn asks the server that takes writes what became of tx, again after a pause while its answer is lost or it is
+// refused for a moment, until the settling time, ctx or the pool ends. That time alone bounds the questions, whatever is on
+// its way when it is over. settles says that the pool asks for a COMMIT of its own: it then asks on while the transaction
+// runs, and while there is no server to ask at first too.
+func (p *Pool) learn(ctx context.Context, tx UUID, put inquiry, settles bool) (is learned) {
 	settling, cancel := context.WithTimeout(ctx, p.f.times.settle)
 	defer cancel()
 	ends, _ := settling.Deadline()
-	retry := p.newWork(group.Transaction, asked{}, nil).retry
+	limits := p.f.times.Limits()
 	for number := 1; ; number++ {
-		wait := min(mostWait, time.Until(ends))
+		is.next = group.Ask
 		l, err := p.f.lease(settling, p.f.newCall(asked{reads: ReadsWritable}))
-		next = group.Ask
-		switch {
-		case errors.Is(err, ErrPoolClosed):
-			return group.Unknown, nil, 0
-		case err == nil:
-			age := max(1, p.f.moment().since(began))
-			if age > mostAge || !p.f.answersOutcomes(l) {
+		if is.err = err; err != nil {
+			if settling.Err() == nil && !errors.Is(err, ErrPoolClosed) && !settles && !is.asked {
+				is.next = group.Fail
+			}
+		} else {
+			follows := l.follows
+			age, wait, ask := put(l, time.Until(ends))
+			if !ask {
 				l.Release()
-				return group.Unknown, nil, 0
+				is.next = group.Unknown
+				return is
 			}
-			var answer transactionAnswer
 			var tried group.Attempt
-			asking = p.f.now()
-			answer, tried, err = p.ask(settling, l, tx, age, max(0, min(wait, time.Until(ends))))
-			if err == nil {
-				next, position = group.SettledBy(answer.outcome), answer.position
-			} else {
-				next = group.SettledWithout(tried.End != group.Answered, tried.Class)
+			is.asked, is.at = true, p.f.now()
+			is.answer, tried, is.err = p.ask(settling, l, tx, age, wait)
+			switch {
+			case is.err != nil:
+				is.next = group.SettledWithout(tried.End != group.Answered, tried.Class)
+			case settles:
+				is.next = group.SettledBy(is.answer.outcome)
+			default:
+				is.next = group.Return
+			}
+			if !follows {
+				return is
 			}
 		}
-		if next != group.Ask {
-			return next, position, asking
+		if is.next != group.Ask || settling.Err() != nil || p.f.ending.Err() != nil || p.f.sleep(settling, limits.Pause(number, rand.Float64())) != nil {
+			return is
 		}
-		if settling.Err() != nil || retry.backoff(settling, number, p.f.ending.Done()) != nil {
-			return group.Unknown, nil, 0
-		}
+	}
+}
+
+// ask asks on a lease what became of a transaction, and gives the lease back. It waits no longer than ctx: the question
+// changes nothing, so what becomes of it later is of no interest, and a pool that closes waits for no answer either.
+func (p *Pool) ask(ctx context.Context, l *Lease, tx UUID, age, wait time.Duration) (transactionAnswer, group.Attempt, error) {
+	type ended struct {
+		answer transactionAnswer
+		tried  group.Attempt
+		err    error
+	}
+	done := make(chan ended, 1)
+	go func() {
+		var e ended
+		func() {
+			defer l.Release()
+			defer context.AfterFunc(p.f.ending, func() { _ = l.c.closeWith(ErrPoolClosed) })()
+			e.answer, e.tried, e.err = l.c.askOutcome(ctx, tx, age, wait, l)
+		}()
+		done <- e
+	}()
+	select {
+	case e := <-done:
+		return e.answer, e.tried, e.err
+	case <-ctx.Done():
+		return transactionAnswer{}, group.Attempt{End: group.Lost}, &CanceledError{Cause: context.Cause(ctx)}
 	}
 }
 
@@ -741,21 +767,22 @@ type TransactionOutcome struct {
 // for a transaction it has no trace of. A server without a server group refuses with FEATURE_NOT_SUPPORTED.
 //
 // Where the pool follows a server group, a question whose answer was lost, or that a server refused for a moment, is asked
-// again within SettleTimeout. When nobody answers it, or the pool closes meanwhile, it fails with a *TxOutcomeUnknownError
-// that names id.
+// again until SettleTimeout is over. Then, and when the pool closes meanwhile, it fails with a *TxOutcomeUnknownError that
+// names id. When there was no server to ask within SelectTimeout, it fails as any other call does.
 func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duration) (TransactionOutcome, error) {
 	op := statement(outcomeQuestion)
 	if age < 0 || age > mostAge {
 		return TransactionOutcome{}, p.cfg.refuse(ctx, op(&p.cfg.Config), errors.New("mnemic: the age of a transaction is 0 to 24 hours"))
 	}
-	var answer transactionAnswer
-	// The question writes nothing, so it is sent again as a read is, and as often as that of a lost COMMIT.
-	w := p.newWork(group.DeclaredRead, asked{reads: ReadsWritable}, op)
-	w.until = time.Now().Add(p.f.times.settle)
+	failed := func(err error) (TransactionOutcome, error) {
+		p.cfg.failedOperation(ctx, op(&p.cfg.Config), err)
+		return TransactionOutcome{}, err
+	}
+	if p.f.ending.Err() != nil {
+		return failed(ErrPoolClosed)
+	}
 	began := p.f.moment()
-	// open is set while the last answer said nothing about the transaction.
-	open := false
-	err := w.run(ctx, func(l *Lease, _ *group.Call) (tried group.Attempt, err error) {
+	is := p.learn(ctx, id, func(*Lease, time.Duration) (time.Duration, time.Duration, bool) {
 		aged := age
 		if age > 0 {
 			aged = age + p.f.moment().since(began)
@@ -764,20 +791,25 @@ func (p *Pool) TransactionOutcome(ctx context.Context, id UUID, age time.Duratio
 			// No age makes the server answer unknown where a shorter one than the true one could make it wrong.
 			aged = 0
 		}
-		answer, tried, err = p.ask(ctx, l, id, aged, 0)
-		open = err != nil && group.SettledWithout(tried.End != group.Answered, tried.Class) == group.Ask
-		return tried, err
-	})
-	switch {
-	case err == nil:
-	case open || errors.Is(err, ErrPoolClosed):
-		return TransactionOutcome{}, &TxOutcomeUnknownError{TxID: id, Cause: err, Server: &Error{
+		return aged, 0, true
+	}, false)
+	err := is.err
+	if err != nil && is.next == group.Ask && ctx.Err() == nil {
+		if p.f.ending.Err() != nil && !errors.Is(err, ErrPoolClosed) {
+			err = errors.Join(err, ErrPoolClosed)
+		}
+		err = &TxOutcomeUnknownError{TxID: id, Cause: err, Server: &Error{
 			Class: ClassCancellation, Code: commitOutcomeUnknown, OutcomeUnknown: true, TxID: id,
 			Message: "No server said what became of the transaction, so it may have committed.",
 		}}
-	default:
+	}
+	switch {
+	case err != nil && !is.asked:
+		return failed(err)
+	case err != nil:
 		return TransactionOutcome{}, err
 	}
+	answer := is.answer
 	outcome := TransactionOutcome{Outcome: TxOutcome(answer.outcome), Reason: answer.reason}
 	if answer.position != nil {
 		outcome.Position = p.f.positionText(*answer.position)

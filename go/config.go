@@ -96,8 +96,9 @@ type Config struct {
 	Direct bool
 	// Group is the only server group to accept; zero keeps the first one a server tells of.
 	Group UUID
-	// SelectTimeout is how long a call waits for a server that fits, opening its connection included; zero means
-	// DefaultSelectTimeout.
+	// SelectTimeout is how long a call waits for a server that fits, opening its connection included, and how long it goes
+	// on after the first of its attempts that a change of its server ended (server-groups.md#how-often-it-is-sent-again);
+	// zero means DefaultSelectTimeout.
 	SelectTimeout time.Duration
 	// url holds what the URL said of all this, which the Config's own must agree with and which applies where the Config's
 	// was cleared.
@@ -134,8 +135,8 @@ type Config struct {
 	// in the resolver's order, until one connects.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
-	// ReportUnknownCommitOutcomes reports a COMMIT, and a statement sent on its own, that was written and never answered
-	// as a *TxOutcomeUnknownError naming the transaction that may have committed, in place of the connection's failure,
+	// ReportUnknownCommitOutcomes reports a COMMIT, and a statement sent on its own, that was written and never answered,
+	// or whose rows broke off, as a *TxOutcomeUnknownError naming the transaction that may have committed, in place of the connection's failure,
 	// which is its cause (conventions.md#unknown-commit-outcomes). Every request then asks for its commit's outcome, and a
 	// statement sent on its own names the transaction it commits in, which servers of the 1.0 releases refuse with
 	// MALFORMED_REQUEST. A read sent on its own is reported so too, since the client never reads a statement's text.

@@ -39,6 +39,14 @@ type NoServerError struct {
 	NothingSent bool
 	// Servers is what the client knew of each server when the call ended.
 	Servers []Server
+	// Cause is what ended the last attempt of the call, or nil when it had none: the failure since which it looked for a
+	// server again. Code, Class and Retryable are those of the call, whatever that failure says.
+	Cause error
+}
+
+// Unwrap returns the failure of the last attempt.
+func (e *NoServerError) Unwrap() error {
+	return e.Cause
 }
 
 func (e *NoServerError) Error() string {
@@ -57,6 +65,9 @@ func (e *NoServerError) Error() string {
 	text = "mnemic: " + text + ": " + strings.Join(told, ", ") + ". Waited " + seconds(e.Waited) + "."
 	if e.NothingSent {
 		text += " Nothing was sent."
+	}
+	if e.Cause != nil {
+		text += " The attempt before failed: " + e.Cause.Error()
 	}
 	return text
 }

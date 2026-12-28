@@ -40,6 +40,18 @@ type Timers struct {
 	Attempts int
 }
 
+// Limits are how often work whose attempts end in conflicts runs, the first attempt included, and how long it pauses
+// before it runs again: the application's own for a transaction function.
+type Limits struct {
+	Attempts              int
+	PauseFirst, PauseMost time.Duration
+}
+
+// Limits are those of work the application set none for.
+func (t *Timers) Limits() Limits {
+	return Limits{Attempts: t.Attempts, PauseFirst: t.PauseFirst, PauseMost: t.PauseMost}
+}
+
 // DefaultTimers are the times of the manual.
 func DefaultTimers() Timers {
 	return Timers{
@@ -123,14 +135,15 @@ const (
 	// that is Up either.
 	ConnectBusy
 
-	// The rest only ends calls: the codes of the client's own errors, a position of another group or database, and a
-	// closed pool.
+	// The rest only ends calls: the codes of the client's own errors, a position of another group or database, a closed
+	// pool, and Last for the failure that ended the last attempt of the call's work, on a server that still fits.
 	NoWritableServer
 	NoReadableServer
 	NoServerAnswered
 	NotOneGroup
 	After
 	Closed
+	Last
 
 	// anotherGroup refuses a server that tells of another group or of none.
 	anotherGroup
@@ -139,7 +152,7 @@ const (
 // String is the kit's name of the cause.
 func (c Cause) String() string {
 	return [...]string{"", "opening", "ping", "ended", "watchEnded", "credentials", "certificate", "connectRefused", "connectBusy", "NO_WRITABLE_SERVER",
-		"NO_READABLE_SERVER", "NO_SERVER_ANSWERED", "SERVERS_NOT_ONE_GROUP", "after", "closed", "another group"}[c]
+		"NO_READABLE_SERVER", "NO_SERVER_ANSWERED", "SERVERS_NOT_ONE_GROUP", "after", "closed", "last", "another group"}[c]
 }
 
 const never = time.Duration(-1)
@@ -283,8 +296,10 @@ const (
 	CloseWatch
 	// SendPing sends a Ping on the server's watch.
 	SendPing
-	// Probe sends a Ping on each connection of the server that awaits an answer.
+	// Probe sends a Ping on each connection of the server that awaits an answer. ProbeShort does so on its watch too, and
+	// has the server show a sign of life in a shorter time.
 	Probe
+	ProbeShort
 	// CloseIdle closes the server's idle connections.
 	CloseIdle
 	// CloseThrough closes the server's connections that carry work on to another.

@@ -262,9 +262,8 @@ func (r *request) outcome() (Result, error) {
 	case r.cancelling && endNotice(r.failure) != nil:
 		// The notice fails only requests the session never started, so the statement stopped without an outcome.
 		return result, &CanceledError{Cause: r.cause, Server: stopping(endNotice(r.failure))}
-	case r.named != nil && r.written && endNotice(r.failure) == nil && (r.schema == nil || r.discard || r.followed):
-		// Rows already on their way to the caller end in the connection's failure, as in every client. A pool that follows
-		// a server group says more: the statement may have committed though its rows were cut.
+	case r.named != nil && r.written && endNotice(r.failure) == nil:
+		// Rows the caller was handed say nothing of the commit: the statement may have run to its end or not.
 		return result, unanswered(*r.named, "the statement", r.failure)
 	}
 	return result, r.failure

@@ -274,8 +274,8 @@ func (p *Pool) Close() error {
 
 // Exec runs a statement on a leased connection and gives it back. It goes to the server that takes writes, unless its
 // own RequestOptions give Reads, which make it a declared read. Where the pool follows a server group, a statement that
-// certainly had no effect is sent again (server-groups.md#what-is-sent-again), and one whose answer was lost fails with
-// a *TxOutcomeUnknownError.
+// certainly had no effect, since its server changed or went away, is sent again for as long as SelectTimeout
+// (server-groups.md#what-is-sent-again), and one whose answer was lost fails with a *TxOutcomeUnknownError.
 func (p *Pool) Exec(ctx context.Context, mql string, args ...any) (Result, error) {
 	result := Result{RowsAffected: -1, TotalCount: -1}
 	w, req, err := p.statement(ctx, mql, args, false)
@@ -324,7 +324,8 @@ func (p *Pool) Query(ctx context.Context, mql string, args ...any) (*Rows, error
 //
 // Where the pool follows a server group, each attempt chooses the server that takes writes anew, and a COMMIT whose
 // answer was lost is settled (server-groups.md#a-lost-commit): the server says whether it committed, so RunTx returns
-// nil when it did and runs work again when it did not. It fails with a *TxOutcomeUnknownError when nothing says so within
+// nil when it did and runs work again when it did not. The attempts of opts.Retry are then for conflicts and a lack of
+// resources; an attempt that a change of its server ended has SelectTimeout in their place. It fails with a *TxOutcomeUnknownError when nothing says so within
 // SettleTimeout, and when ctx ends first.
 func (p *Pool) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) error) error {
 	if _, err := beginText(opts.Isolation); err != nil {

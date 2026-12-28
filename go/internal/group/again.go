@@ -59,9 +59,11 @@ const (
 	// Fail ends the work with the attempt's error, and Unknown with an outcome that is not known.
 	Fail Next = iota
 	Unknown
-	// Again sends it again, Uncounted does so without counting the attempt, and OnWritable does so once on the server
-	// that takes writes, whose answer is final.
+	// Again sends it again after a conflict or a lack of resources, ServerChanged since its server changed or went away,
+	// and Uncounted since nothing of it was written. OnWritable sends it once to the server that takes writes, whose
+	// answer is final.
 	Again
+	ServerChanged
 	Uncounted
 	OnWritable
 	// Settle asks what became of the transaction.
@@ -83,7 +85,7 @@ func (w Work) After(e Attempt) Next {
 		if e.End == NotWritten {
 			return Uncounted
 		}
-		return Again
+		return ServerChanged
 	}
 	transient := e.Class == protocol.ClassTransient
 	switch w {
@@ -92,25 +94,27 @@ func (w Work) After(e Attempt) Next {
 		case e.End == Lost || e.Outcome == InDoubt:
 			return Unknown
 		case e.Outcome == NothingWritten && transient && !e.Rows:
-			return Again
+			return ServerChanged
 		}
 	case DeclaredRead:
 		switch {
 		case e.Rows:
 		case e.End == Lost:
-			return Again
+			return ServerChanged
 		case e.RefusedUser:
 			return OnWritable
 		case e.Outcome != InDoubt && transient:
-			return Again
+			return ServerChanged
 		}
 	case Transaction:
 		switch {
 		case e.End == Lost && !e.CommitWritten:
-			return Again
+			return ServerChanged
 		case e.End == Lost || e.Outcome == InDoubt || (e.Outcome == Unsaid && e.CommitWritten):
 			return Settle
-		case transient || KeepsServer(e.Class):
+		case transient:
+			return ServerChanged
+		case KeepsServer(e.Class):
 			return Again
 		}
 	}
@@ -129,7 +133,7 @@ func SettledBy(answer string) Next {
 	case "committed":
 		return Return
 	case "not-committed":
-		return Again
+		return ServerChanged
 	case "running":
 		return Ask
 	}

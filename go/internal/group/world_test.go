@@ -103,6 +103,12 @@ type world struct {
 	began   map[*Server]time.Duration
 	checks  map[Address]int
 	calls   map[*Call]*asking
+	// ran are the calls whose attempts run on the connections they got, and later those that ask once a pause is over.
+	ran   []*Call
+	works map[*Call]*work
+	later []*Call
+	// tookWrites are the servers believed to take writes, until each is asked for a sign of life in a short time.
+	tookWrites map[*Server]bool
 
 	starts    uint32
 	believed  *Server
@@ -117,10 +123,21 @@ type asking struct {
 	told  bool
 }
 
+// work is what the attempts of a call's work came to, as the application sees it.
+type work struct {
+	attempts, conflicts, changes, unwritten int
+	// until is when the time of the attempts in a row ends whose server changed, and asks when the next attempt may ask
+	// for a server at all.
+	until, asks time.Duration
+	// failedOn are the servers its attempts ended on, but for conflicts, and paused when those may be asked again.
+	failedOn []*Server
+	paused   time.Duration
+}
+
 func newWorld(t *testing.T, seed uint64) *world {
 	w := &world{
 		T: t, random: rand.New(rand.NewPCG(seed, 7)), ports: map[Address]string{}, watches: map[*Server]Link{}, idle: map[*Server]int{},
-		through: map[*Server]int{}, began: map[*Server]time.Duration{}, checks: map[Address]int{}, calls: map[*Call]*asking{}, lowSince: never, highest: -1, forgotten: never,
+		through: map[*Server]int{}, began: map[*Server]time.Duration{}, checks: map[Address]int{}, calls: map[*Call]*asking{}, works: map[*Call]*work{}, tookWrites: map[*Server]bool{}, lowSince: never, highest: -1, forgotten: never,
 	}
 	count := 1 + w.random.IntN(4)
 	for i := range count {
@@ -255,7 +272,7 @@ func (w *world) quiet() {
 
 // happen lets one random thing happen.
 func (w *world) happen() {
-	switch m := w.any(); w.random.IntN(29) {
+	switch m := w.any(); w.random.IntN(33) {
 	case 0, 1:
 		if m.runs {
 			w.note("%s stops", m.id)
@@ -325,6 +342,8 @@ func (w *world) happen() {
 		w.used()
 	case 23:
 		w.write()
+	case 25, 26, 27, 28:
+		w.attemptEnds()
 	case 24:
 		if m.runs && w.truth.writer != m.id {
 			// Two servers that take writes in one epoch break the protocol.
@@ -446,12 +465,98 @@ func (w *world) ask() {
 		}
 	}
 	w.note("a call asks, reads %d", call.Reads)
+	w.works[call] = &work{attempts: 1 + w.random.IntN(5)}
+	w.choose(call)
+}
+
+func (w *world) choose(call *Call) {
 	asking := &asking{since: w.now}
 	w.calls[call] = asking
 	w.rules.Choose(w.now, call)
 	w.act()
 	if !asking.told {
 		w.Error("a call that asked was told nothing")
+	}
+}
+
+// attemptEnds has an attempt that ran end, and holds what follows to the model.
+func (w *world) attemptEnds() {
+	if len(w.ran) == 0 {
+		return
+	}
+	at := w.random.IntN(len(w.ran))
+	call := w.ran[at]
+	w.ran = slices.Delete(w.ran, at, at+1)
+	of := w.works[call]
+	delete(w.works, call)
+	server, _, _ := call.Given()
+	next := []Next{Again, ServerChanged, ServerChanged, ServerChanged, Uncounted, Uncounted, OnWritable, Fail}[w.random.IntN(8)]
+	if next == OnWritable && (!call.mayRead() || call.OnWritable) {
+		next = Fail
+	}
+	limits := Limits{Attempts: of.attempts, PauseFirst: 5 * time.Millisecond, PauseMost: 50 * time.Millisecond}
+	follows, most := false, time.Duration(0)
+	step := func(first, most time.Duration, n int) time.Duration {
+		return min(most, first*time.Duration(1<<min(n-1, 20)))
+	}
+	timers := w.options.Timers
+	switch next {
+	case Again:
+		of.conflicts++
+		of.changes, of.unwritten, of.paused = 0, 0, 0
+		follows, most = of.conflicts < of.attempts, step(limits.PauseFirst, limits.PauseMost, of.conflicts)
+	case ServerChanged:
+		if of.changes++; of.changes == 1 {
+			of.until = w.now + timers.Select
+		}
+		of.unwritten = 0
+		follows, most = of.attempts > 1 && w.now < of.until, step(timers.PauseFirst, timers.PauseMost, of.changes)
+	case Uncounted:
+		if follows = true; of.unwritten != 0 {
+			most = step(timers.PauseFirst, timers.PauseMost, of.unwritten)
+		}
+		of.unwritten++
+	case OnWritable:
+		follows, of.unwritten, of.paused = true, 0, 0
+	}
+	pause, again := w.rules.Ended(w.now, call, next, w.random.Float64(), limits)
+	w.note("an attempt on %s ends with %d, and another follows after %v: %t", name(server), next, pause, again)
+	switch {
+	case again != follows:
+		w.Errorf("after the end %d another attempt follows: %t, and the work is %+v", next, again, of)
+	case pause < 0 || pause > most || (pause == most && most != 0):
+		w.Errorf("after the end %d comes a pause of %v, more than %v", next, pause, most)
+	}
+	w.act()
+	if !again {
+		return
+	}
+	if next != Again && !slices.Contains(of.failedOn, server) {
+		of.failedOn = append(of.failedOn, server)
+	}
+	after := &Call{Reads: call.Reads, Stale: call.Stale, StalenessMs: call.StalenessMs, Database: "shop", Draw: call.Draw, GoesOnFrom: call}
+	w.works[after] = of
+	if next == Again {
+		of.asks = w.now + pause
+		w.later = append(w.later, after)
+		return
+	}
+	if next != OnWritable {
+		of.paused = w.now + pause
+	}
+	w.choose(after)
+	if after.GoesOnFrom != nil {
+		w.Error("a call holds the one before it")
+	}
+}
+
+// pauseOver has those ask whose pause after a conflict is over.
+func (w *world) pauseOver() {
+	for _, call := range slices.Clone(w.later) {
+		if w.works[call].asks <= w.now {
+			w.later = slices.DeleteFunc(w.later, func(other *Call) bool { return other == call })
+			w.choose(call)
+		}
 	}
 }
 
@@ -470,6 +575,7 @@ func (w *world) pass(d time.Duration) {
 		w.now = max(w.now, next)
 		w.rules.Advance(w.now)
 		w.act()
+		w.pauseOver()
 		if w.Failed() {
 			return
 		}
@@ -568,6 +674,7 @@ func (w *world) connected(f *flight, s *Server) {
 	}
 	delete(w.calls, f.call)
 	w.rules.Left(f.call)
+	w.ran = append(w.ran, f.call)
 	w.idle[s]++
 	w.rules.InUse(s, w.random.IntN(5))
 }
@@ -600,6 +707,15 @@ func (w *world) act() {
 			w.idle[d.Server] = 0
 		case CloseThrough:
 			w.through[d.Server] = 0
+		case ProbeShort:
+			w.note("%s is asked for a sign of life", name(d.Server))
+			if !w.tookWrites[d.Server] {
+				w.Errorf("%s is asked for a sign of life, and did not take writes since the last time", name(d.Server))
+			}
+			delete(w.tookWrites, d.Server)
+			if next := w.rules.namedID(); next == d.Server.ID {
+				w.Errorf("%s is asked for a sign of life, and %q takes writes", name(d.Server), next)
+			}
 		case Forget:
 			w.note("%s is forgotten", name(d.Server))
 			w.idle[d.Server] = 0
@@ -625,14 +741,24 @@ func (w *world) given(d Decision) {
 		return
 	}
 	asking.last, asking.told = d, true
+	of := w.works[d.Call]
 	switch {
 	case d.End != None:
 		w.note("a call ends: %v", d.End)
 		delete(w.calls, d.Call)
+		if d.End == Last && of.changes+of.unwritten+of.conflicts == 0 {
+			w.Error("a call ends with the failure of the attempt before it, and there was none")
+		}
+		if of.changes != 0 && w.now > max(of.until, asking.since) && !w.rules.single() {
+			w.Errorf("a call ends at %v, and the time of its row did at %v", w.now, of.until)
+		}
 	case d.Server == nil:
 		w.note("a call waits")
 	default:
 		w.note("a call gets %s at %v, through it %t", name(d.Server), d.Address, d.Through)
+		if w.now < of.paused && slices.Contains(of.failedOn, d.Server) && !w.rules.single() {
+			w.Errorf("a call gets %s, which its work failed on, and pauses until %v", name(d.Server), of.paused)
+		}
 		if d.Through {
 			w.through[d.Server]++
 		}
@@ -725,9 +851,14 @@ func (w *world) hold() {
 			w.Error("a call waits while the group is split")
 		} else if s := r.pick(call); s != nil {
 			w.Errorf("a call waits, and %s fits it", name(s))
+		} else if s := r.carrier(call); s != nil {
+			w.Errorf("a call waits, and %s would carry it on", name(s))
 		}
 		if !r.single() && w.now > asking.since+2*w.options.Timers.Select {
 			w.Errorf("a call asks since %v", asking.since)
+		}
+		if of := w.works[call]; !r.single() && of.changes != 0 && w.now >= of.until {
+			w.Errorf("a call still asks, and the time of its row ended at %v", of.until)
 		}
 	}
 	if len(r.calls) != len(w.calls) {
@@ -753,6 +884,10 @@ func (w *world) epochs() {
 		w.Errorf("%s was believed and still takes writes, and the client believes another", name(w.believed))
 	}
 	w.believed = s
+	if s != nil {
+		clear(w.tookWrites)
+		w.tookWrites[s] = true
+	}
 	low := false
 	for _, s := range r.Servers() {
 		low = low || (s.state == Up && s.says(protocol.GroupTakesWrites) && s.last.Epoch < r.epoch)
@@ -767,6 +902,8 @@ func (w *world) epochs() {
 // behave has every server behave from now on: the client then knows them all, and a write goes to the right one.
 func (w *world) behave() {
 	w.note("from now on everything behaves")
+	// What ran before is of no interest any more, and nobody asks later.
+	w.ran, w.later = nil, nil
 	w.truth.epoch, w.truth.revision, w.truth.writer = w.truth.epoch+1, w.truth.revision+1, w.any().id
 	w.truth.list = w.list(w.machines)
 	for _, m := range w.machines {

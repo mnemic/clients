@@ -143,8 +143,10 @@ func TestAFailureFromElsewhereWritesNothingTwice(t *testing.T) {
 		outcome   string
 		received  []string
 	}{
-		"a second pool that is busy for good": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, false, 5, "Transient/BUSY",
-			slices.Repeat([]string{"BEGIN", "WORK"}, 5)},
+		// The second pool tries for as long as a server may take to change, and so does the first, from the end of its first
+		// attempt on. So the second attempt ends when the time is over.
+		"a second pool that is busy for good": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, false, 2, "Transient/BUSY",
+			slices.Repeat([]string{"BEGIN", "WORK"}, 2)},
 		"a second pool that is busy for a while": {`"WORK": [["Transient/BUSY"], ["done"]]`, false, 2, "success",
 			[]string{"BEGIN", "WORK", "BEGIN", "WORK", "COMMIT"}},
 		"a second pool whose session ended": {`"COMMIT": ["SessionTerminated", "(close)"], "BEGIN": [["began"], ["User/INVALID_STATEMENT, nothing in doubt"]]`, false, 1, "User/INVALID_STATEMENT",
@@ -654,7 +656,12 @@ func TestAQuestionWhoseAnswerIsLost(t *testing.T) {
 			t.Parallel()
 			p := scripted(t, c.url, `"a": {`+takesWrites+`, "answers": {"KNOWN": ["position 7, current", "done"], "SHOW": [`+c.answers+`]}}`)
 			p.asksAtOnce = true
-			pool := p.follow(func(cfg *PoolConfig) { cfg.SettleTimeout = 1500 * time.Millisecond })
+			pool := p.follow(func(cfg *PoolConfig) {
+				cfg.SettleTimeout = 20 * time.Second
+				if c.outcome == "unknown" {
+					cfg.SettleTimeout = 1500 * time.Millisecond
+				}
+			})
 			ctx := context.Background()
 			if _, err := pool.Exec(ctx, "KNOWN"); err != nil {
 				t.Fatal(err)

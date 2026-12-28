@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,7 +94,9 @@ func readGroups(t *testing.T) *groupsFile {
 
 func (file *groupsFile) player(t *testing.T, s *scenarioOfGroups) *groupPlayer {
 	p := &groupPlayer{T: t, scenario: s, answers: file.Answers, frames: file.Frames, servers: map[string]*scriptedServer{}, relays: map[string]*relay{}, arrivals: map[string]int{}, written: map[string]int{}}
-	p.times(file.Times)
+	times := maps.Clone(file.Times)
+	maps.Copy(times, s.Times)
+	p.times(times)
 	return p
 }
 
@@ -103,10 +107,12 @@ type scenarioOfGroups struct {
 	URL     string                  `json:"url"`
 	Own     *bool                   `json:"ownWrites"`
 	Across  []string                `json:"countsAnswersAcross"`
+	Times   map[string]int          `json:"times"`
 	Servers map[string]*groupServer `json:"servers"`
 	Run     []*groupStep            `json:"run"`
 	Then    struct {
 		Received map[string][]string `json:"received"`
+		AtMost   map[string]int      `json:"atMost"`
 		Declared map[string][]any    `json:"declared"`
 	} `json:"then"`
 }
@@ -178,6 +184,7 @@ type groupStep struct {
 	PauseMs        int            `json:"pauseMs"`
 	LeaveAfterRows int            `json:"leaveAfterRows"`
 	WithinMs       int            `json:"withinMs"`
+	AtLeastMs      int            `json:"atLeastMs"`
 	Then           map[string]any `json:"then"`
 }
 
@@ -211,7 +218,8 @@ func (p *groupPlayer) times(given map[string]int) {
 		return time.Duration(ms) * time.Millisecond
 	}
 	p.timers = defaultGroupTimes()
-	p.timers.Heartbeat, p.timers.pong, p.timers.check, p.timers.signIn = of("heartbeatMs"), of("pongMs"), of("checkMs"), of("signInMs")
+	p.timers.Heartbeat, p.timers.pong, p.timers.shortPong = of("heartbeatMs"), of("pongMs"), of("shortPongMs")
+	p.timers.check, p.timers.signIn = of("checkMs"), of("signInMs")
 	p.timers.CheckGap, p.timers.DownFirst, p.timers.DownMost, p.timers.Refused = of("checkGapMs"), of("downFirstMs"), of("downMostMs"), of("refusedMs")
 	p.timers.Select, p.timers.settle = of("selectMs"), of("settleMs")
 }
@@ -281,6 +289,11 @@ func (p *groupPlayer) play() {
 		}
 		if !reflect.DeepEqual(got, want) {
 			p.Errorf("%s received %v, want %v", names, got, want)
+		}
+	}
+	for name, most := range p.scenario.Then.AtMost {
+		if n := len(received[name]); n > most {
+			p.Errorf("%s received %d statements, more than %d", name, n, most)
 		}
 	}
 	for name, want := range p.scenario.Then.Declared {
@@ -372,8 +385,11 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		})
 		got["outcome"], got["runs"] = p.outcome(err), numeral(runs)
 	}
-	if took := time.Since(began); step.WithinMs != 0 && took > time.Duration(step.WithinMs)*time.Millisecond {
+	switch took := time.Since(began); {
+	case step.WithinMs != 0 && took > time.Duration(step.WithinMs)*time.Millisecond:
 		p.Errorf("step %d took %v, more than %d ms", number, took, step.WithinMs)
+	case took < time.Duration(step.AtLeastMs)*time.Millisecond:
+		p.Errorf("step %d took %v, less than %d ms", number, took, step.AtLeastMs)
 	}
 	got["position"] = pool.Position()
 	for member, want := range step.Then {
@@ -542,6 +558,8 @@ type scriptedServer struct {
 	named       *ServerAddress
 	hangsUp     bool
 	mute        bool
+	// silent is set once the server answers nothing any more, on any connection.
+	silent atomic.Bool
 
 	mu       sync.Mutex
 	report   *protocol.GroupReport
@@ -647,6 +665,9 @@ type scriptedConn struct {
 func (c *scriptedConn) write(frames ...[]byte) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.s.silent.Load() {
+		return
+	}
 	for _, frame := range frames {
 		_, _ = c.nc.Write(frame)
 	}
@@ -876,6 +897,8 @@ func (c *scriptedConn) answer() {
 				switch name {
 				case "(close)":
 					_ = c.nc.Close()
+				case "(silent)":
+					c.s.silent.Store(true)
 				case "(deaf)":
 					c.s.mu.Lock()
 					c.deaf = true

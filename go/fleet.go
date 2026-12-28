@@ -18,13 +18,14 @@ import (
 // groupTimes are the times a pool follows a server group by (server-groups.md#timers); a test sets shorter ones.
 type groupTimes struct {
 	group.Timers
-	// pong is how long a Ping waits for its Pong, check how long a check has until its Connect is written, signIn how
-	// long it then waits for the answer, and settle how long a lost COMMIT is asked about.
-	pong, check, signIn, settle time.Duration
+	// pong is how long a Ping waits for its Pong, shortPong how long once another server took over the writes, check how
+	// long a check has until its Connect is written, signIn how long it then waits for the answer, and settle how long a
+	// lost COMMIT is asked about.
+	pong, shortPong, check, signIn, settle time.Duration
 }
 
 func defaultGroupTimes() groupTimes {
-	return groupTimes{Timers: group.DefaultTimers(), pong: 5 * time.Second, check: 5 * time.Second, signIn: 30 * time.Second, settle: DefaultSettleTimeout}
+	return groupTimes{Timers: group.DefaultTimers(), pong: 5 * time.Second, shortPong: 2 * time.Second, check: 5 * time.Second, signIn: 30 * time.Second, settle: DefaultSettleTimeout}
 }
 
 // fleet is what a pool knows of its servers and the connections it has to them: the rules of internal/group, a watch
@@ -173,8 +174,11 @@ func (f *fleet) carryOut(d group.Decision) {
 		f.discardLocked(watch)
 		f.mu.Unlock()
 	case group.SendPing:
-		f.pingWatch(d.Server)
-	case group.Probe, group.CloseIdle, group.CloseThrough, group.Forget:
+		f.pingWatch(d.Server, false)
+	case group.Probe, group.ProbeShort, group.CloseIdle, group.CloseThrough, group.Forget:
+		if d.Action == group.ProbeShort {
+			f.pingWatch(d.Server, true)
+		}
 		f.mu.Lock()
 		pool := f.pools[d.Server]
 		if d.Action == group.Forget {
@@ -347,16 +351,38 @@ func openingCause(err error, through bool) group.Cause {
 	return group.ConnectRefused
 }
 
-// pingWatch sends a Ping on a server's watch and tells the rules how long its Pong took.
-func (f *fleet) pingWatch(server *group.Server) {
+// pingWatch sends a Ping on a server's watch and tells the rules how long its Pong took. One that waits for its Pong already
+// is not sent twice: hurry only shortens its time.
+func (f *fleet) pingWatch(server *group.Server, hurry bool) {
 	f.mu.Lock()
 	watch := f.watches[server]
+	pinged := watch != nil && watch.link.pinged
+	if watch != nil {
+		watch.link.pinged = true
+	}
 	f.mu.Unlock()
-	if watch == nil {
+	switch {
+	case watch == nil:
+		return
+	case pinged:
+		if hurry {
+			watch.proveWithin(f.times.shortPong)
+		}
 		return
 	}
+	within := f.times.pong
+	if hurry {
+		within = f.times.shortPong
+	}
 	f.run(func() {
-		took, err := watch.proveAlive(f.times.pong)
+		took, err := watch.proveAlive(within)
+		f.mu.Lock()
+		watch.link.pinged = false
+		f.mu.Unlock()
+		if late, asked := watch.hurried(); asked && err == nil {
+			// It was to hurry as its Pong came.
+			took, err = watch.proveAlive(late)
+		}
 		switch {
 		case err == nil:
 			f.tell(func(now time.Duration) {
@@ -451,6 +477,8 @@ type link struct {
 	watch  bool
 	leased bool
 	over   bool
+	// pinged is set while a Ping of the watch waits for its Pong.
+	pinged bool
 }
 
 // connected takes the report of the connection's Connect-Ok, nil for none, before anything that came after it is read.

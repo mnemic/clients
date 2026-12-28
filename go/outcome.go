@@ -23,7 +23,7 @@ const commitOutcomeUnknown = "COMMIT_OUTCOME_UNKNOWN"
 // A client reports so an error the server marked with the transaction it left in doubt, which a statement asks for with
 // RequestOptions.ReportCommitOutcome, and a COMMIT answered COMMIT_OUTCOME_UNKNOWN. With the Config's
 // ReportUnknownCommitOutcomes it reports so too a COMMIT, and a statement sent on its own, that it wrote and never heard
-// answered.
+// answered, or whose rows broke off.
 type TxOutcomeUnknownError struct {
 	// TxID is the transaction that may have committed.
 	TxID UUID

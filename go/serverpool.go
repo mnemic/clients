@@ -402,6 +402,12 @@ func (p *serverPool) carryOut(action group.Action) {
 			notify(c.prove)
 		}
 		p.mu.Unlock()
+	case group.ProbeShort:
+		p.mu.Lock()
+		for c := range p.leased {
+			c.proveWithin(p.f.times.shortPong)
+		}
+		p.mu.Unlock()
 	case group.CloseIdle:
 		p.dropIdle(func(entry idleConn) bool { return !entry.c.link.at.Through })
 	case group.CloseThrough:

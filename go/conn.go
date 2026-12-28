@@ -41,10 +41,11 @@ type Conn struct {
 	// origin is the configuration the application gave, which names every address; cfg names the one connected to.
 	origin *Config
 	// followed is set while a pool that follows a server group has the connection in use, and alive once its liveness is
-	// looked after, which prove has done at once.
+	// looked after, which prove has done at once, and hurry within the time it gives, that of a Ping under way too.
 	followed  atomic.Bool
 	alive     atomic.Bool
 	prove     chan struct{}
+	hurry     chan time.Duration
 	mu        sync.Mutex
 	core      *protocol.Conn
 	reqs      map[uint32]*request
@@ -323,6 +324,7 @@ func newConn(cfg Config, nc net.Conn, l *link) *Conn {
 		requested: make(chan struct{}, 1),
 		done:      make(chan struct{}),
 		prove:     make(chan struct{}, 1),
+		hurry:     make(chan time.Duration, 1),
 		link:      l,
 	}
 	l.c = c
@@ -691,7 +693,7 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	silent := silence{step: int64(max(1, within/silenceSteps)), last: sent}
+	silent := newSilence(within, sent)
 	// left is when the last byte left, up to those of the Ping.
 	left, gone := sent, false
 	ticker := time.NewTicker(time.Duration(silent.step))
@@ -700,6 +702,10 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 		select {
 		case err := <-pong:
 			return time.Duration(c.now() - sent), err
+		case within = <-c.hurry:
+			silent = newSilence(within, c.now())
+			ticker.Reset(time.Duration(silent.step))
+			continue
 		case <-ticker.C:
 		}
 		if !gone {
@@ -719,6 +725,29 @@ const silenceSteps = 10
 // its machine stood still, the reader did too, and what waits for it in the socket is no silence of the server's.
 type silence struct {
 	step, last, counted int64
+}
+
+func newSilence(within time.Duration, now int64) silence {
+	return silence{step: int64(max(1, within/silenceSteps)), last: now}
+}
+
+// proveWithin has the server of the connection show a sign of life within so long: by the Ping that waits for its Pong, or
+// else by one that whoever looks after the connection sends for it.
+func (c *Conn) proveWithin(within time.Duration) {
+	select {
+	case c.hurry <- within:
+	default:
+	}
+}
+
+// hurried is the time proveWithin gave and nobody took yet.
+func (c *Conn) hurried() (time.Duration, bool) {
+	select {
+	case within := <-c.hurry:
+		return within, true
+	default:
+		return 0, false
+	}
 }
 
 // over counts the time up to now, given since when the reader waits for the server and when the last byte left, and reports
@@ -763,14 +792,16 @@ func (c *Conn) lookAfter(interval, within time.Duration) {
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		for {
+			sign := within
 			select {
 			case <-c.done:
 				return
 			case <-c.prove:
+			case sign = <-c.hurry:
 			case <-timer.C:
 			}
 			if c.busy() {
-				if _, err := c.proveAlive(within); errors.Is(err, ErrTimeout) {
+				if _, err := c.proveAlive(sign); errors.Is(err, ErrTimeout) {
 					_ = c.closeWith(err)
 					return
 				}

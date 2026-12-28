@@ -100,11 +100,12 @@ type step struct {
 		asked
 	} `json:"choose"`
 	Left  *struct{ Call int } `json:"left"`
-	Pause *struct {
-		asked
-		Attempt int
-		Unit    float64
-	} `json:"pause"`
+	Ended *struct {
+		Call     int
+		Next     string
+		Unit     float64
+		Attempts int
+	} `json:"ended"`
 	Position *struct {
 		Database string
 		Value    *int64
@@ -217,8 +218,8 @@ func TestKitTraces(t *testing.T) {
 		played++
 		t.Run(trace.Name, func(t *testing.T) { play(t, trace, timers) })
 	}
-	if played < 129 {
-		t.Errorf("%d traces were played, fewer than the 129 of the kit this client was written to", played)
+	if played < 147 {
+		t.Errorf("%d traces were played, fewer than the 147 of the kit this client was written to", played)
 	}
 }
 
@@ -440,9 +441,20 @@ func (p *player) step(step *step) map[string]any {
 	case step.Left != nil:
 		r.Advance(now)
 		r.Left(p.calls[step.Left.Call])
-	case step.Pause != nil:
+	case step.Ended != nil:
 		p.advance(now)
-		got["pauseMs"] = float64(r.Pause(now, p.ask(&step.Pause.asked), step.Pause.Attempt, step.Pause.Unit)) / float64(time.Millisecond)
+		next, known := nexts[step.Ended.Next]
+		if !known {
+			p.Fatalf("the step at %d has a next %q this player does not know", step.At, step.Ended.Next)
+		}
+		limits := r.timers.Limits()
+		if step.Ended.Attempts != 0 {
+			limits.Attempts = step.Ended.Attempts
+		}
+		got["pauseMs"] = nil
+		if pause, again := r.Ended(now, p.calls[step.Ended.Call], next, step.Ended.Unit, limits); again {
+			got["pauseMs"] = pause.Milliseconds()
+		}
 	case step.Position != nil:
 		database := step.Position.Database
 		switch {
@@ -508,7 +520,7 @@ func (p *player) observe(step *step, chosen *Call, got map[string]any) {
 	r := p.rules
 	decisions := r.Take()
 	p.noteChecks(decisions)
-	lists := map[Action]string{Check: "check", SendPing: "ping", Probe: "probe", CloseIdle: "close", CloseThrough: "closeThrough", Forget: "forget"}
+	lists := map[Action]string{Check: "check", SendPing: "ping", Probe: "probe", ProbeShort: "probeShort", CloseIdle: "close", CloseThrough: "closeThrough", Forget: "forget"}
 	names := map[string][]string{}
 	for _, member := range lists {
 		names[member] = []string{}

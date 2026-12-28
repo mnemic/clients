@@ -150,9 +150,9 @@ func TestACancelledWriteNeverAnsweredIsUnknown(t *testing.T) {
 	unknownOutcome(t, await(t, done).err, name, mnemic.ClassCancellation, "COMMIT_OUTCOME_UNKNOWN")
 }
 
-// TestTheEndOfTheSessionLeavesNothingUnknown reports the notice, which fails only requests that never ran, and rows cut
-// short as the connection's failure.
-func TestTheEndOfTheSessionLeavesNothingUnknown(t *testing.T) {
+// TestTheEndOfTheSession reports the notice, which fails only requests that never ran, as it is, and rows cut short as an
+// unknown outcome, however many of them the application was handed.
+func TestTheEndOfTheSession(t *testing.T) {
 	s := newFakeServer(t)
 	conn, p := s.open(reportUnknown)
 	done := execAsync(t.Context(), conn, "INSERT")
@@ -172,10 +172,13 @@ func TestTheEndOfTheSessionLeavesNothingUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := 0
 	for rows.Next() {
+		n++
 	}
-	if ce := new(mnemic.ConnectionError); !errors.As(rows.Err(), &ce) || errors.As(rows.Err(), new(*mnemic.TxOutcomeUnknownError)) {
-		t.Fatalf("rows cut short: %v", rows.Err())
+	unknown := new(mnemic.TxOutcomeUnknownError)
+	if n != 1 || !errors.As(rows.Err(), &unknown) || unknown.TxID == (mnemic.UUID{}) || !errors.As(rows.Err(), new(*mnemic.ConnectionError)) {
+		t.Fatalf("rows cut short after %d: %v", n, rows.Err())
 	}
 }
 

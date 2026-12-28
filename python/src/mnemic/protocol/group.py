@@ -21,6 +21,7 @@ __all__ = [
     "ListedServer",
     "ServerGroup",
     "address_key",
+    "ascii_lower",
     "parse_server_group",
     "read_server_group",
 ]
@@ -110,11 +111,16 @@ def _ipv6(host: str) -> bytes | None:
 _ASCII_LOWER: Final = {code: code + 32 for code in range(ord("A"), ord("Z") + 1)}
 
 
+def ascii_lower(text: str) -> str:
+    """`text` with its ASCII capital letters in lower case, and every other character as it is."""
+    return text.translate(_ASCII_LOWER)
+
+
 def address_key(host: str, port: int) -> tuple[str | bytes, int]:
     """What two addresses have in common exactly when they are the same: one port, and hosts that are equal without
     regard to ASCII case or that are one IPv6 address."""
     packed = _ipv6(host)
-    return (host.translate(_ASCII_LOWER) if packed is None else packed), port
+    return (ascii_lower(host) if packed is None else packed), port
 
 
 def _listed(reader: Reader) -> ListedServer:

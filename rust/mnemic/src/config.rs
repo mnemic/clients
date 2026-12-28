@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mnemic_protocol::{
-    Connect, Connection as Core, MAX_SERVERS, SessionParameter, Uuid, order_session_parameters, same_name,
+    Connect, Connection as Core, Features, MAX_SERVERS, SessionParameter, Uuid, order_session_parameters, same_name,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -197,6 +197,42 @@ pub(crate) struct Servers {
     pub(crate) group: Option<Uuid>,
 }
 
+/// What whoever chose the server of a connection sets for it, beside what the application configured.
+#[derive(Clone, Debug)]
+pub(crate) struct Opening {
+    /// What its `Connect` asks for.
+    pub(crate) features: Features,
+    /// Whether it tells a [`Witness`](crate::session::Witness) what it reads.
+    pub(crate) witnessed: bool,
+    /// Whether its statements ask what became of their commits once its server told of a group.
+    pub(crate) asks_outcomes: bool,
+    /// While its server told of a group: how long a request awaits its answer before the client asks with a Ping whether
+    /// the server is there, and how long nothing may arrive then.
+    pub(crate) liveness: Option<(Duration, Duration)>,
+    /// Whether the connect timeout bounds the TLS handshake too.
+    pub(crate) together: bool,
+    /// The fingerprint the server list names for this server, trusted beside the application's.
+    pub(crate) told_fingerprint: Option<CertificateFingerprint>,
+    /// Where the queries of a single connection go, which are declared reads unless it is the server that takes writes.
+    pub(crate) reads: Reads,
+    pub(crate) staleness: Option<Duration>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            features: Features::READ,
+            witnessed: false,
+            asks_outcomes: false,
+            liveness: None,
+            together: false,
+            told_fingerprint: None,
+            reads: Reads::Writable,
+            staleness: None,
+        }
+    }
+}
+
 /// How to reach a server, or several that hold the same data, as one user: what a connection URL names
 /// (`connection.md#urls`), and the options no URL carries. [`Config::parse`] makes one from a URL; a connection copies what it needs and never changes it.
 #[derive(Clone)]
@@ -232,6 +268,7 @@ pub struct Config {
     pub(crate) telemetry: Option<Arc<dyn Telemetry>>,
     pub(crate) statement_answered: Option<AnswerHandler>,
     pub(crate) unknown_commit_outcomes: bool,
+    pub(crate) opening: Opening,
 }
 
 impl fmt::Debug for Config {
@@ -618,6 +655,7 @@ impl Config {
             telemetry: None,
             statement_answered: None,
             unknown_commit_outcomes: false,
+            opening: Opening::default(),
         })
     }
 
@@ -701,10 +739,27 @@ impl Config {
         self.tls
     }
 
+    /// The configuration of a connection to the server at `address` alone, which the application's was checked for.
+    pub(crate) fn at(&self, address: &ServerAddress, opening: Opening) -> Self {
+        Self { host: address.host.clone(), port: address.port, opening, ..self.clone() }
+    }
+
+    /// Every fingerprint the certificate of the server this connection opens may have.
+    pub(crate) fn trusted_fingerprints(&self) -> Vec<CertificateFingerprint> {
+        let mut trusted = self.certificate_fingerprints().to_vec();
+        // Without one of the application's, authorities vouch for the certificates, and a told one says nothing.
+        if let Some(told) = self.opening.told_fingerprint.filter(|told| !trusted.is_empty() && !trusted.contains(told))
+        {
+            trusted.push(told);
+        }
+        trusted
+    }
+
     /// The `Connect` the configuration sends, which asks for every feature the client reads.
     pub(crate) fn connect(&self) -> Connect {
         Connect {
             parameters: self.session_parameters.clone(),
+            features: self.opening.features,
             ..Connect::new(
                 self.database.as_str(),
                 self.user.as_deref().unwrap_or(""),
@@ -968,12 +1023,6 @@ impl Config {
 
     /// Refuses, before any socket opens, what the connection could not do as asked.
     pub(crate) fn check(&self) -> Result<()> {
-        if self.host.is_empty() {
-            return Err(Error::refused("the configuration names no host"));
-        }
-        if self.port == 0 {
-            return Err(Error::refused("the port lies from 1 to 65535, not 0"));
-        }
         let authorities = !matches!(self.trust, Trust::Platform);
         let fingerprint = self.certificate_fingerprint();
         if !self.tls && (authorities || fingerprint.is_some() || self.client_certificate.is_some()) {
@@ -1016,10 +1065,6 @@ impl Config {
         }
         self.check_servers()?;
         Core::check(&self.connect()).map_err(|e| Error::refused(e.to_string()))?;
-        // The pool does not follow a group yet, so what asks for it is refused rather than passed over.
-        if self.addresses().len() > 1 || self.group().is_some() || self.reads() != Reads::Writable {
-            return Err(Error::refused("the client does not work with several servers yet"));
-        }
         Ok(())
     }
 
@@ -1064,10 +1109,18 @@ impl Config {
     }
 }
 
-/// Turns Nagle's algorithm off, as requests and answers are many small writes, and TCP keepalive on.
-pub(crate) fn tune(socket: &socket2::SockRef<'_>) {
+/// Turns Nagle's algorithm off, as requests and answers are many small writes, and TCP keepalive on. Where the silence of
+/// the server is measured, the system takes only as many bytes as leave soon, where it can be told so: it would take
+/// megabytes of a long statement otherwise, and the time for a Pong would pass while they wait for a slow line.
+pub(crate) fn tune(socket: &socket2::SockRef<'_>, opening: &Opening) {
     let _ = socket.set_tcp_nodelay(true);
     let _ = socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)));
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if opening.liveness.is_some() {
+        let _ = socket.set_tcp_notsent_lowat(128 * 1024);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = opening;
 }
 
 impl FromStr for Config {

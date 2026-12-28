@@ -1,0 +1,77 @@
+# The Rust client and several servers
+
+## Context
+
+A server group is several servers that hold the same data, of which one takes writes. [Several servers](../../spec/Clients/server-groups.md) says how every client works with one: which server a call goes to, when a server is asked again, what is sent again, and what becomes of a `COMMIT` whose answer is lost. The conformance kit plays those rules as traces, events in and decisions out, and as scenarios against scripted servers ([conformance](../../spec/Protocol/conformance.md)).
+
+The Rust client has two APIs, one async on tokio and one blocking without a runtime, over one core without I/O ([the Rust client](rust-client.md)). An async Rust call is a future its caller may drop wherever it waits, so a call can end at any `await` without running another line. A server group adds work that runs beside the calls: a watched connection to each server, timers, and settling what was lost.
+
+## Decision
+
+### The rules are a state machine without I/O
+
+`mnemic/src/groups/` holds the rules: `rules.rs` the events, the timers and what follows from them, `servers.rs` what is known of each server, `choosing.rs` which one a call goes to, and `sent_again.rs` what a failure allows. They are one `struct` that takes events with the time they happened and gives decisions, such as to check a server, to close its idle connections or to refuse a call. The traces of the kit and random worlds play them without a socket or a clock.
+
+### One hub carries them out for both APIs
+
+`groups/hub.rs` holds the rules, a pool for each server, the watches and the calls that wait, under one mutex. `groups/work.rs` holds what sends a call again and settles a lost `COMMIT`. Both are written once, as async functions generic over a `Transport`. The transport of the blocking API waits inside its futures, so each is ready at its first poll, and that API needs no runtime and no second copy of the logic.
+
+- **Nothing waits under a lock.** A decision that closes, wakes, opens or pings is noted under the hub's lock and carried out after it. Locks are taken in one order: a session's, that of its connection's place in the rules, the hub's. The code under the hub's lock is generic over the connection, so it cannot reach into one.
+- **An answer reaches the rules before its caller.** A session tells the hub while it is locked, so no caller holds an answer whose position or report the rules have not read.
+- **One task or thread for each pool, the keeper, runs the timers.** A panic ends one round of it, and it starts again, so the watches never fall silent. It and every opening hold the pool weakly, so the last handle of the pool ends them.
+
+### A dropped future leaves nothing behind
+
+What a call holds is held by a guard: its place in the rules, its ticket in a full pool, a connection being opened, a lease, a question about a transaction. The guard gives it back when the future is dropped. A statement that was written and is given up is cancelled, and it counts as a write that may have happened unless it was a declared read, so the pool's next declared read asks for current data. So does a `COMMIT` whose future is dropped after it was written, also when its failure had arrived and nobody had read it.
+
+A connection whose reading or writing task ends before the connection does, by a panic or because its runtime was shut down, counts as lost, so no call waits for an answer that cannot come.
+
+### Silence is measured in steps, from the moment the Ping leaves
+
+A connection of a group that owes an answer for 10 s asks with a Ping whether its server is there, and is given up when nothing arrives for 5 s after it. Three things that are no silence of the server do not count:
+
+- **The way of the Ping.** It waits behind the statement being written. Until it left, bytes that leave are a sign of life. The async API writes in pieces of 64 KiB, so that a long statement shows them.
+- **A pause of the process.** The 5 s are counted in ten steps, and a step counts for no more than its length however late it is, so a process that stood still reads what arrived meanwhile before it decides.
+- **Bytes the system took and has not sent.** A socket takes megabytes at once. On Linux and Android such a connection has the system take 128 KiB at most (`TCP_NOTSENT_LOWAT`), through `socket2`, which the client already depends on, with its feature `all` and from version 0.6.5.
+
+### What the shared text leaves open
+
+- **`query` follows the reads in force, `execute` only its own statement's.** `execute` is what a program writes with, so a pool's `Config::with_reads` never turns it into a declared read. `Statement::with_reads` does.
+- **`acquire_read` takes the `Reads`.** A pool whose queries go to the server that takes writes can so lease one that only reads.
+- **A batch that holds a `COMMIT` of its own** is sent again only when nothing of it was written. "It failed before its `COMMIT` was written" is true of such a batch while its first part is saved.
+- **Rows that arrived before a connection ended** are handed out before the failure, on a single server too.
+- **A full pool** answers a call whose time ends in its queue with `PoolExhausted`. A call the rules refuse there for a reason of its own, such as servers of two groups, keeps that reason.
+- **`transaction_outcome`** asks again for as long as the settle timeout when its answer is lost. It then fails with the unknown outcome of the transaction it was asked about, and no write counts as lost by it.
+
+### Errors
+
+`Error::NoServer` holds why no server was found and what was known of each, and `Error::TransactionOutcomeUnknown` the transaction. No text of an error or of `Debug` shows a password, and a refused URL is quoted nowhere, since a password that was not percent-encoded reads as a host, a port or a parameter.
+
+## Consequences
+
+- An application moves from one server to a group by its URL alone, in either API.
+- A pool for a group holds one more connection to each server, its watch. The blocking API has a reading thread for it, as for every connection.
+- On macOS and Windows a statement of many megabytes over a slow line may be cut off, since the system holds more of it unsent than the line carries within the 5 s. Neither has a call for the limit that `socket2` offers without `unsafe`.
+- A write whose future is dropped has no error to say that its outcome is unknown. `Statement::with_timeout` ends a statement with one.
+- Each opening, wait and timer exists once, so a fault mended there is mended in both APIs. The price is the generic `Transport`, which a reader has to know first.
+
+## Rejected alternatives
+
+- **A copy of the pool for each API**, as the pool for one server was written. The rules for a group have many more places where a call can end, and two copies would differ in some of them.
+- **The blocking API on a runtime of its own.** It would bring tokio to programs that chose the blocking API to be without it.
+- **An actor**: one task that owns the state and is sent messages. A dropped future would have to send its last message without waiting, and the blocking API would need a thread switch for each lease. A mutex held for microseconds needs neither.
+- **A task for each watch.** Its Pings are the session's own question whether its server is there, so an open watch needs no task.
+- **Subscribing again after a takeover.** What changed in between is not known, and only the application can read it.
+
+## Implementation
+
+- `mnemic/src/groups/scenarios.rs` plays the kit's scenarios in both APIs against scripted servers, `traces.rs` its traces, and `world.rs` random worlds.
+- `groups/drops.rs` drops a call at every place it waits, both when it begins to wait and when it was woken and has not run. After each drop the pool is at rest, the next call gets its place, no server saw a statement inside a transaction left open, and a declared read shows a write that may have happened.
+- `groups/faults.rs` holds what no trace and no scenario shows, such as an address that leads to another server, a long statement on a slow line, and a panic in the keeper.
+
+## References
+
+- Cory Benfield, *Writing I/O-Free (Sans-I/O) Protocol Implementations*. <https://sans-io.readthedocs.io/>
+- Tokio, *Cancellation and `select!`*. <https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety>
+- Linux manual pages, *tcp(7)*, `TCP_NOTSENT_LOWAT`. <https://man7.org/linux/man-pages/man7/tcp.7.html>
+- Marc Brooker, *Exponential Backoff And Jitter*, full jitter. <https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/>

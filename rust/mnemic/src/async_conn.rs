@@ -15,18 +15,18 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures_core::Stream;
-use mnemic_protocol::{ExecuteMql, ResultSchema, SessionState, SubscriptionKind};
+use mnemic_protocol::{ExecuteMql, ResultSchema, ServerReport, SessionState, SubscriptionKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-use crate::config::Config;
-use crate::config::tune;
+use crate::address::Reads;
+use crate::config::{Config, Opening, tune};
 use crate::decode::Row;
 use crate::error::{ConnectionError, Error, RequestOutcome, Result};
 use crate::notification::Notification;
 use crate::outcome::Outcome;
-use crate::session::{Session, Started, Terminal};
+use crate::session::{CarryOut, Session, Started, Terminal, Witness};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, Telemetry, leading_keyword};
 use crate::tls;
@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// The bound database, empty for a server-level connection.
     database: String,
     telemetry: Option<Arc<dyn Telemetry>>,
+    /// Where a query of its own goes, and how old its data may be.
+    reads: (Reads, Option<Duration>),
+    /// Who is told what the connection reads.
+    witness: Option<Arc<dyn Witness>>,
 }
 
 impl Shared {
@@ -60,31 +64,53 @@ impl Shared {
     /// Runs `f` on the session and then, without the lock, wakes the callers it settled, the writer when there is
     /// something to write or the connection stopped, and the reader when a full buffer has room again.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R) -> R {
-        let (result, wakers, write, resume) = {
+        self.with_writer(f, true)
+    }
+
+    /// [`with`](Self::with) for the writer while it writes: it looks for more to write once it is done, and would wake
+    /// itself for ever if it were told of what waits meanwhile.
+    fn while_writing<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R) -> R {
+        self.with_writer(f, false)
+    }
+
+    fn with_writer<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R, wakes_it: bool) -> R {
+        let (result, wakers, write, resume, after) = {
             let mut session = self.lock();
             let result = f(&mut session, Instant::now());
             while let Some((token, handler, answer)) = session.take_telling() {
                 // The callers settled so far go on, and the handler runs without the lock.
                 let wakers = session.take_wakers();
+                let after = self.tell(&mut session);
                 drop(session);
+                after.into_iter().for_each(CarryOut::carry_out);
                 wakers.into_iter().for_each(std::task::Waker::wake);
                 handler.call(&answer);
                 session = self.lock();
                 session.told(token, Instant::now());
             }
             let write = session.core().has_outgoing() || session.is_stopped() || session.take_timers_changed();
-            (result, session.take_wakers(), write, session.take_resume())
+            let after = self.tell(&mut session);
+            (result, session.take_wakers(), write, session.take_resume(), after)
         };
         for waker in wakers {
             waker.wake();
         }
-        if write {
+        if write && wakes_it {
             self.write.notify_one();
         }
         if resume {
             self.read.notify_one();
         }
+        if let Some(after) = after {
+            after.carry_out();
+        }
         result
+    }
+
+    /// Tells the witness what the session read, before anyone else sees it.
+    fn tell(&self, session: &mut Session) -> Option<Arc<dyn CarryOut>> {
+        let notices = session.take_notices();
+        if notices.is_empty() { None } else { self.witness.as_ref()?.told(notices) }
     }
 
     fn mark_closed(&self) {
@@ -160,7 +186,22 @@ async fn either(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
     .await;
 }
 
+/// Says that the connection is lost when a task that carries it ends before the connection does: its runtime was shut down,
+/// or it panicked. Whoever waits for an answer would wait for ever otherwise.
+struct Carrying(Arc<Shared>);
+
+impl Drop for Carrying {
+    fn drop(&mut self) {
+        self.0.with(|s, now| {
+            if !s.is_stopped() {
+                s.lost(std::io::Error::other("the task that carries the connection ended"), now);
+            }
+        });
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<Shared>) {
+    let _carrying = Carrying(Arc::clone(&shared));
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         // Reading stops while a result's unread rows fill its buffer, or a subscription's notifications reach their
@@ -202,7 +243,48 @@ async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<Shared>) {
     }
 }
 
+/// Writes `out` in pieces and keeps the timers while it does, so that a server that takes no more bytes is noticed. Once the
+/// connection stopped, what is left has two more seconds.
+async fn write_out<W: AsyncWrite + Unpin>(writer: &mut W, out: &[u8], shared: &Shared) -> std::io::Result<()> {
+    let mut gives_up = None;
+    let mut writing = pin!(async {
+        for (i, piece) in out.chunks(64 * 1024).enumerate() {
+            if i > 0 {
+                shared.while_writing(Session::leaving);
+            }
+            writer.write_all(piece).await?;
+        }
+        writer.flush().await
+    });
+    loop {
+        let woken = shared.write.notified();
+        let (deadline, stopped) = shared.while_writing(|s, now| {
+            s.on_timer(now);
+            (s.next_deadline(), s.is_stopped())
+        });
+        if stopped {
+            gives_up.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+        }
+        let mut written = None;
+        let done = async { written = Some(writing.as_mut().await) };
+        let due = async {
+            match gives_up.or(deadline) {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        either(done, either(woken, due)).await;
+        if let Some(written) = written {
+            return written;
+        }
+        if gives_up.is_some_and(|at| at <= Instant::now()) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
 async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, shared: Arc<Shared>) {
+    let _carrying = Carrying(Arc::clone(&shared));
     loop {
         let woken = shared.write.notified();
         let (out, deadline, stopped) = shared.with(|s, now| {
@@ -210,12 +292,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, shared: Arc<Shared>) {
             (s.take_outgoing(), s.next_deadline(), s.is_stopped())
         });
         if !out.is_empty() {
-            let written = async {
-                writer.write_all(&out).await?;
-                writer.flush().await
-            }
-            .await;
-            match written {
+            match write_out(&mut writer, &out, &shared).await {
                 Ok(()) => shared.with(super::session::Session::sent),
                 Err(e) => {
                     shared.with(|s, now| s.lost(e, now));
@@ -449,14 +526,27 @@ impl Connection {
 
     /// Opens a connection as a configuration says: the TCP connection to each address the host resolves to until
     /// one accepts, TLS for `tcps://`, and the `Connect`, all within the connect timeout.
+    ///
+    /// With several addresses, or a server that tells of its server group, it chooses the server its
+    /// [`Config::with_reads`] asks for, the one that takes writes by default, and stays on it
+    /// (`server-groups.md#connect-to-several-servers`).
     pub async fn connect_with(config: &Config) -> Result<Self> {
         config.check()?;
+        if config.is_direct() {
+            let reads = Opening { reads: config.reads(), staleness: config.staleness(), ..Opening::default() };
+            return Self::open(&config.at(&config.addresses()[0], reads), None).await;
+        }
+        crate::async_pool::connect_one(config).await
+    }
+
+    /// Opens a connection to the one server of the configuration, which tells `witness` what it reads.
+    pub(crate) async fn open(config: &Config, witness: Option<Arc<dyn Witness>>) -> Result<Self> {
         let tls = if config.tls { Some((tls::client_config(config)?, tls::server_name(&config.host)?)) } else { None };
         let deadline = Instant::now() + config.connect_timeout;
         let tcp = tokio::time::timeout_at(deadline.into(), dial(&config.host, config.port, deadline))
             .await
             .unwrap_or_else(|_| Err(timed_out(config, "the TCP connection", config.connect_timeout)))?;
-        tune(&socket2::SockRef::from(&tcp));
+        tune(&socket2::SockRef::from(&tcp), &config.opening);
         let shared = Arc::new(Shared {
             session: Mutex::new(Session::new(config, Instant::now())),
             write: Notify::new(),
@@ -468,11 +558,15 @@ impl Connection {
             // A blank database is none: the connection is a server-level one.
             database: if config.is_server_level() { String::new() } else { config.database.clone() },
             telemetry: config.telemetry.clone(),
+            reads: (config.opening.reads, config.opening.staleness),
+            witness,
         });
         match tls {
             Some((tls, name)) => {
                 let handshake = tokio_rustls::TlsConnector::from(tls).connect(name, tcp);
-                let stream = tokio::time::timeout(config.tls_handshake_timeout, handshake)
+                let own = Instant::now() + config.tls_handshake_timeout;
+                let until = if config.opening.together { deadline } else { own };
+                let stream = tokio::time::timeout_at(until.into(), handshake)
                     .await
                     .map_err(|_| timed_out(config, "the TLS handshake", config.tls_handshake_timeout))?
                     .map_err(|e| tls::handshake_error(&config.host, config.port, e))?;
@@ -520,6 +614,21 @@ impl Connection {
         self.rows_of(id, recording, hold).await
     }
 
+    /// What a statement is sent as: one of a transaction as it is, and any other as the read it declares.
+    fn request_of(&self, statement: &Statement, sender: &Sender) -> Result<ExecuteMql> {
+        let Sender::Application { collected } = sender else {
+            return statement.check_inside().and_then(|()| statement.request());
+        };
+        let shared = self.shared();
+        let session = shared.lock();
+        statement.on_session(!collected, shared.reads, session.core().server_report(), &shared.database)
+    }
+
+    /// What the server told last of its group.
+    pub(crate) fn server_report(&self) -> Option<Arc<ServerReport>> {
+        self.shared().lock().core().server_report().cloned().map(Arc::new)
+    }
+
     /// Sends a statement whose operation is being recorded and returns its identifier, or the refusal of a statement
     /// the client never sends, for what it holds or because the connection takes no more requests, which ends the
     /// record. The statement of a transaction settles its failure into the transaction's record, `watch`.
@@ -529,8 +638,8 @@ impl Connection {
         recording: &mut Recording,
         sender: &Sender,
     ) -> Result<u32> {
-        let sent = statement
-            .request()
+        let sent = self
+            .request_of(statement, sender)
             .and_then(|request| self.shared().with(|s, now| s.execute(&request, statement.timeout(), now, sender)));
         if let Err(e) = &sent {
             recording.end(Some(e));
@@ -551,6 +660,7 @@ impl Connection {
             handle: Arc::clone(&self.handle),
             id,
             done: outcome.is_some(),
+            first: None,
             schema,
             outcome,
             count: 0,
@@ -559,9 +669,9 @@ impl Connection {
         };
         match started {
             Started::Rows(schema) => Ok(rows(Some(schema), None, recording, hold)),
-            Started::Done(Terminal::Ok(ok)) => {
+            Started::Done(Terminal::Ok(ok, position)) => {
                 recording.end(None);
-                Ok(rows(None, Some(Outcome::from_ok(ok)), Recording::none(), None))
+                Ok(rows(None, Some(Outcome::from_ok(ok, position)), Recording::none(), None))
             }
             Started::Done(_) => {
                 let e = Error::connection("the statement was answered as no statement is", RequestOutcome::Unknown);
@@ -667,7 +777,7 @@ impl Connection {
         let request = statement.request()?;
         let id = self.shared().with(|s, now| s.subscribe(&request, statement.timeout(), now))?;
         match Answer::new(self.shared(), id).await? {
-            Started::Done(Terminal::Ok(ok)) => match ok.subscription {
+            Started::Done(Terminal::Ok(ok, _)) => match ok.subscription {
                 Some(made) => Ok((made.id, made.kind)),
                 None => {
                     Err(Error::connection("the SUBSCRIBE was answered without a subscription", RequestOutcome::Unknown))
@@ -756,6 +866,8 @@ pub struct Rows {
     outcome: Option<Outcome>,
     count: u64,
     done: bool,
+    /// The first row, read before the rows were handed over.
+    first: Option<Row>,
     recording: Recording,
     /// Dropped after the answer is abandoned, so a lease it holds is given back with nothing of it in flight.
     hold: Option<Hold>,
@@ -795,6 +907,12 @@ impl Rows {
         self.outcome.as_ref()
     }
 
+    /// Reads the first row, or the end of an answer without one, which a failure before may still replace.
+    pub(crate) async fn read_first(&mut self) -> Result<()> {
+        self.first = self.next().await.transpose()?;
+        Ok(())
+    }
+
     /// Reads every row left into the outcome.
     pub(crate) async fn into_outcome(mut self) -> Result<Outcome> {
         let mut read = Vec::new();
@@ -819,6 +937,9 @@ impl Stream for Rows {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if let Some(first) = this.first.take() {
+            return Poll::Ready(Some(Ok(first)));
+        }
         if this.done {
             return Poll::Ready(None);
         }
@@ -842,8 +963,8 @@ impl Stream for Rows {
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
-                if let Some(Terminal::End(end)) = end {
-                    this.outcome = Some(Outcome::from_end(&end, schema, this.count, Vec::new()));
+                if let Some(Terminal::End(end, position)) = end {
+                    this.outcome = Some(Outcome::from_end(&end, schema, this.count, Vec::new(), position));
                 }
                 this.finish(None);
                 Poll::Ready(None)

@@ -62,6 +62,19 @@ impl fmt::Display for FingerprintMismatch {
 
 impl std::error::Error for FingerprintMismatch {}
 
+/// Whether a connection failed since its server's certificate is not trusted.
+pub(crate) fn refused_certificate(error: &Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        let tls = error.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()?.downcast_ref::<rustls::Error>());
+        if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// The error of a TLS handshake that failed, naming a refused certificate's reason.
 pub(crate) fn handshake_error(host: &str, port: u16, error: std::io::Error) -> Error {
     let refused =
@@ -139,7 +152,7 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| Error::refused(format!("the TLS setup is refused: {e}")))?;
     // A fingerprint replaces every authority; `Config::check` refused it beside authorities the application named.
-    let verifier: Arc<dyn ServerCertVerifier> = match (config.certificate_fingerprints(), &config.trust) {
+    let verifier: Arc<dyn ServerCertVerifier> = match (config.trusted_fingerprints().as_slice(), &config.trust) {
         (trusted @ [_, ..], _) => Arc::new(FingerprintVerifier::new(trusted.to_vec(), Arc::clone(&provider))?),
         ([], Trust::Roots(roots)) => {
             check_root_certificates(roots)?;

@@ -56,6 +56,13 @@ pub(crate) struct Time {
     moved: bool,
 }
 
+impl Time {
+    /// The time that ends at `deadline`, whatever happens to the servers meanwhile.
+    pub(crate) fn until(deadline: u64) -> Self {
+        Self { deadline, moved: true }
+    }
+}
+
 /// What a call that has its connection, or gave up, leaves for its next attempt.
 #[derive(Clone, Debug)]
 pub(crate) struct Left {
@@ -82,6 +89,19 @@ pub(crate) enum Refusal {
     PositionOfAnother,
     /// The pool is closed.
     Closed,
+}
+
+impl Refusal {
+    /// Whether the call waited until its time was over; any other refusal has a reason of its own.
+    pub(crate) fn is_late(self) -> bool {
+        matches!(
+            self,
+            Self::NoWritableServer
+                | Self::NoReadableServer
+                | Self::NoServerAnswered
+                | Self::Server(Failure::Opening | Failure::ConnectBusy)
+        )
+    }
 }
 
 /// What a call is given.

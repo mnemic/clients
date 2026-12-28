@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use mnemic_protocol::{
-    AnnotationValue, MqlOk, ResultEnd, ResultKind, ResultSchema, SessionState, SubscriptionRef, Uuid,
+    AnnotationValue, MqlOk, Position, ResultEnd, ResultKind, ResultSchema, SessionState, SubscriptionRef, Uuid,
 };
 
 use crate::decode::Row;
@@ -37,11 +37,13 @@ pub struct Outcome {
     pub(crate) completed: bool,
     pub(crate) schema: Option<Arc<ResultSchema>>,
     pub(crate) rows: Vec<Row>,
+    pub(crate) position: Option<Position>,
 }
 
 impl Outcome {
-    pub(crate) fn from_ok(ok: MqlOk) -> Self {
+    pub(crate) fn from_ok(ok: MqlOk, position: Option<Position>) -> Self {
         Self {
+            position,
             kind: match ok.result_kind {
                 ResultKind::Affected => OutcomeKind::Affected(ok.affected_count),
                 ResultKind::Done => OutcomeKind::Done,
@@ -57,8 +59,15 @@ impl Outcome {
         }
     }
 
-    pub(crate) fn from_end(end: &ResultEnd, schema: Arc<ResultSchema>, count: u64, rows: Vec<Row>) -> Self {
+    pub(crate) fn from_end(
+        end: &ResultEnd,
+        schema: Arc<ResultSchema>,
+        count: u64,
+        rows: Vec<Row>,
+        position: Option<Position>,
+    ) -> Self {
         Self {
+            position,
             kind: OutcomeKind::Rows(count),
             session_state: end.session_state,
             message: String::new(),
@@ -133,6 +142,14 @@ impl Outcome {
     #[must_use]
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// The position of the database that covers what this answer shows or wrote, where its server told one: a server of a
+    /// server group does. Its text is what another process gives to
+    /// [`Statement::with_after`](crate::Statement::with_after) to read the same (`server-groups.md#own-writes`).
+    #[must_use]
+    pub fn position(&self) -> Option<&Position> {
+        self.position.as_ref()
     }
 
     /// The rows, taken.

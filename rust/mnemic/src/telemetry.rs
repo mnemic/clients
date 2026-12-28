@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::address::ServerAddress;
 use crate::error::Error;
 
 /// The version of the semantic conventions the client's telemetry follows.
@@ -35,6 +36,12 @@ pub trait Telemetry: Send + Sync + 'static {
 
 /// One operation's record, ended once with how the operation ended.
 pub trait OperationRecord: Send + Sync {
+    /// The operation runs on the server at this address, which may be another than its [`Operation`] named: a pool that
+    /// works with several servers chooses one after the operation began.
+    fn server(&mut self, address: &str, port: u16) {
+        let _ = (address, port);
+    }
+
     /// The operation ended: with `None` when it succeeded, otherwise with its failure.
     fn end(self: Box<Self>, error: Option<&Error>);
 }
@@ -186,6 +193,7 @@ pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
         Error::Connection(_) => "ConnectionFailed",
         Error::Protocol(_) => "ProtocolFault",
         Error::PoolExhausted(_) => "PoolExhausted",
+        Error::NoServer(_) => "NoServer",
         Error::Refused(_) => "Refused",
         Error::Batch(batch) => return error_type(batch.error()),
         Error::RollbackFailed(failed) => match failed.attempt() {
@@ -210,6 +218,13 @@ impl Recording {
     /// only then.
     pub(crate) fn start<'a>(telemetry: Option<&Arc<dyn Telemetry>>, operation: impl FnOnce() -> Operation<'a>) -> Self {
         Self(telemetry.map(|t| t.operation(&operation())))
+    }
+
+    /// The operation runs on the server at this address.
+    pub(crate) fn reached(&mut self, address: Option<&ServerAddress>) {
+        if let (Some(record), Some(address)) = (&mut self.0, address) {
+            record.server(address.host(), address.port());
+        }
     }
 
     pub(crate) fn end(&mut self, error: Option<&Error>) {

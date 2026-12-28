@@ -12,19 +12,20 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use mnemic_protocol::{ExecuteMql, ResultSchema, SessionState, SubscriptionKind};
+use mnemic_protocol::{ExecuteMql, ResultSchema, ServerReport, SessionState, SubscriptionKind};
 
-use crate::config::Config;
-use crate::config::tune;
+use crate::address::Reads;
+use crate::config::{Config, Opening, tune};
 use crate::decode::Row;
 use crate::error::{ConnectionError, Error, RequestOutcome, Result};
+use crate::groups::hub::Stop;
 use crate::notification::Notification;
 use crate::outcome::Outcome;
-use crate::session::{Session, Started, Terminal};
+use crate::session::{CarryOut, Session, Started, Terminal, Witness};
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, Telemetry, leading_keyword};
 use crate::tls;
@@ -51,11 +52,24 @@ struct Io {
     write_lock: Mutex<()>,
 }
 
+/// The bytes written at once: a server that takes no more of a long statement is noticed between two pieces.
+const PIECE: usize = 64 * 1024;
+
 impl Io {
-    /// Writes plaintext: encrypted under the TLS lock, written to the socket without it.
-    fn write(&self, data: &[u8]) -> io::Result<()> {
+    /// Writes plaintext: encrypted under the TLS lock, written to the socket without it. `leaving` is called after each
+    /// piece but the last.
+    fn write(&self, data: &[u8], leaving: impl Fn()) -> io::Result<()> {
+        let send = |data: &[u8]| {
+            for (i, piece) in data.chunks(PIECE).enumerate() {
+                if i > 0 {
+                    leaving();
+                }
+                (&self.socket).write_all(piece)?;
+            }
+            Ok(())
+        };
         match &self.tls {
-            None => (&self.socket).write_all(data),
+            None => send(data),
             Some(tls) => {
                 let mut records = Vec::with_capacity(data.len() + 64);
                 {
@@ -65,14 +79,14 @@ impl Io {
                         tls.write_tls(&mut records)?;
                     }
                 }
-                (&self.socket).write_all(&records)
+                send(&records)
             }
         }
     }
 
     /// Writes the TLS records the connection wants to send on its own, such as alerts and key updates.
     fn write_pending_tls(&self) -> io::Result<()> {
-        self.write(&[])
+        self.write(&[], || {})
     }
 
     /// Decrypts bytes read from the socket, returning the plaintext and whether the stream ended; `data` empty is
@@ -116,8 +130,10 @@ impl Io {
 
     /// Ends the client's side: a TLS `close_notify` when TLS runs, then the end of the TCP stream both ways.
     fn shutdown(&self) {
-        let _guard = lock(&self.write_lock);
-        if let Some(tls) = &self.tls {
+        let writing = self.write_lock.try_lock();
+        // A thread that writes to a server which reads no more is freed by the end of the socket, and by nothing else.
+        if let (Ok(_), Some(tls)) = (&writing, &self.tls) {
+            let _ = self.socket.set_write_timeout(Some(Duration::from_secs(1)));
             let mut records = Vec::new();
             {
                 let mut tls = lock(tls);
@@ -144,6 +160,10 @@ pub(crate) struct Inner {
     /// The bound database, empty for a server-level connection.
     database: String,
     telemetry: Option<Arc<dyn Telemetry>>,
+    /// Where a query of its own goes, and how old its data may be.
+    reads: (Reads, Option<Duration>),
+    /// Who is told what the connection reads.
+    witness: Option<Arc<dyn Witness>>,
 }
 
 impl Inner {
@@ -177,48 +197,108 @@ impl Inner {
 
     /// Runs `f` on the session, tells every waiting thread, and writes what it produced.
     fn with<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R) -> R {
-        let (result, write) = {
+        self.with_writer(f, Self::flush)
+    }
+
+    /// [`with`](Self::with) for the reader thread, which never waits for a thread that writes: it alone notices that the
+    /// server takes no more bytes.
+    fn read_with<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R) -> R {
+        self.with_writer(f, Self::flush_or_leave)
+    }
+
+    fn with_writer<R>(&self, f: impl FnOnce(&mut Session, Instant) -> R, flush: impl FnOnce(&Self)) -> R {
+        let (result, write, after) = {
             let mut session = self.lock();
             let result = f(&mut session, Instant::now());
-            let session = self.tell(session);
-            (result, session.core().has_outgoing())
+            let (session, after) = self.tell(session);
+            (result, session.core().has_outgoing(), after)
         };
         self.changed.notify_all();
         if write {
-            self.flush();
+            flush(self);
         }
+        carry_out(after);
         result
     }
 
-    /// Tells the handler of statement answers what the session has for it, without the lock.
-    fn tell<'a>(&'a self, mut session: MutexGuard<'a, Session>) -> MutexGuard<'a, Session> {
+    /// Has the session ask with a Ping whether its server is there, without waiting for a thread that writes: that one, or
+    /// the reader, sends it.
+    fn ask_whether_there(&self, awaiting: bool) {
+        let after = {
+            let mut session = self.lock();
+            let now = Instant::now();
+            if awaiting {
+                session.probe_awaiting(now);
+            } else {
+                session.probe(now);
+            }
+            self.tell(session).1
+        };
+        self.changed.notify_all();
+        self.flush_or_leave();
+        carry_out(after);
+    }
+
+    /// Tells the handler of statement answers what the session has for it, without the lock, and the witness what it read,
+    /// before anyone else sees it. The caller carries the second out once the lock is gone.
+    fn tell<'a>(
+        &'a self,
+        mut session: MutexGuard<'a, Session>,
+    ) -> (MutexGuard<'a, Session>, Option<Arc<dyn CarryOut>>) {
+        let witnessed = |session: &mut Session| {
+            let notices = session.take_notices();
+            if notices.is_empty() { None } else { self.witness.as_ref()?.told(notices) }
+        };
         while let Some((token, handler, answer)) = session.take_telling() {
+            let after = witnessed(&mut session);
             drop(session);
+            carry_out(after);
             self.changed.notify_all();
             handler.call(&answer);
             session = self.lock();
             session.told(token, Instant::now());
         }
-        session
+        let after = witnessed(&mut session);
+        (session, after)
     }
 
     /// Writes whatever the session holds to write, in order.
     fn flush(&self) {
-        let _guard = lock(&self.io.write_lock);
+        let guard = lock(&self.io.write_lock);
+        self.flush_held(&guard);
+        drop(guard);
+        self.flush_or_leave();
+    }
+
+    /// [`flush`](Self::flush) that leaves the bytes to a thread that is writing, which looks for more once it is done.
+    fn flush_or_leave(&self) {
+        while self.lock().core().has_outgoing() {
+            let guard = match self.io.write_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            self.flush_held(&guard);
+        }
+    }
+
+    /// [`flush`](Self::flush) with the lock of the writers held.
+    fn flush_held(&self, _guard: &MutexGuard<'_, ()>) {
         let out = self.lock().take_outgoing();
         if out.is_empty() {
             return;
         }
-        let written = self.io.write(&out);
-        {
+        let written = self.io.write(&out, || self.lock().leaving(Instant::now()));
+        let after = {
             let mut session = self.lock();
             match written {
                 Ok(()) => session.sent(Instant::now()),
                 Err(e) => session.lost(e, Instant::now()),
             }
-            drop(self.tell(session));
-        }
+            self.tell(session).1
+        };
         self.changed.notify_all();
+        carry_out(after);
     }
 
     /// Waits until `poll` is ready, or until `deadline`. A waiting thread runs the timers that fall due while it
@@ -240,9 +320,11 @@ impl Inner {
             }
             if session.next_deadline().is_some_and(|at| at <= now) {
                 session.on_timer(now);
-                drop(self.tell(session));
+                let (session_after, after) = self.tell(session);
+                drop(session_after);
+                carry_out(after);
                 self.changed.notify_all();
-                self.flush();
+                self.flush_or_leave();
                 session = self.lock();
                 continue;
             }
@@ -257,6 +339,13 @@ impl Inner {
     }
 }
 
+/// Does what the witness left to do, with no lock held.
+fn carry_out(after: Option<Arc<dyn CarryOut>>) {
+    if let Some(after) = after {
+        after.carry_out();
+    }
+}
+
 /// How long the reader thread may block in one read: until the next timer, at most a second, so a close is seen.
 fn read_timeout(next: Option<Instant>, now: Instant) -> Duration {
     next.map_or(Duration::from_secs(1), |at| at.saturating_duration_since(now))
@@ -267,7 +356,7 @@ fn read_loop(inner: &Inner, mut socket: TcpStream) {
     let mut raw = vec![0u8; 64 * 1024];
     let mut plain = Vec::with_capacity(64 * 1024);
     loop {
-        let (stopped, held, next) = inner.with(|s, now| {
+        let (stopped, held, next) = inner.read_with(|s, now| {
             s.on_timer(now);
             s.process(now);
             (s.is_stopped(), s.is_paused() || s.saw_end(), s.next_deadline())
@@ -285,7 +374,7 @@ fn read_loop(inner: &Inner, mut socket: TcpStream) {
             continue;
         }
         if socket.set_read_timeout(Some(read_timeout(next, Instant::now()))).is_err() {
-            inner.with(|s, now| s.lost(io::Error::other("the socket refused a read timeout"), now));
+            inner.read_with(|s, now| s.lost(io::Error::other("the socket refused a read timeout"), now));
             break;
         }
         let read = match socket.read(&mut raw) {
@@ -299,14 +388,14 @@ fn read_loop(inner: &Inner, mut socket: TcpStream) {
                 continue;
             }
             Err(e) => {
-                inner.with(|s, now| s.lost(e, now));
+                inner.read_with(|s, now| s.lost(e, now));
                 break;
             }
         };
         plain.clear();
         match inner.io.decrypt(&raw[..read], &mut plain) {
             Ok((ended, wants_write)) => {
-                inner.with(|s, now| {
+                inner.read_with(|s, now| {
                     if !plain.is_empty() {
                         s.receive(&plain, now);
                     }
@@ -317,11 +406,11 @@ fn read_loop(inner: &Inner, mut socket: TcpStream) {
                 if wants_write {
                     let _guard = lock(&inner.io.write_lock);
                     if let Err(e) = inner.io.write_pending_tls() {
-                        inner.with(|s, now| s.lost(e, now));
+                        inner.read_with(|s, now| s.lost(e, now));
                     }
                 }
             }
-            Err(e) => inner.with(|s, now| s.lost(e, now)),
+            Err(e) => inner.read_with(|s, now| s.lost(e, now)),
         }
     }
     inner.io.shutdown();
@@ -368,11 +457,11 @@ fn resolve(host: &str, port: u16, deadline: Instant, lookup: Lookup) -> Option<i
 /// started, and the first to connect kept, all within `deadline`, the connect timeout's end (`conventions.md#defaults`);
 /// past it the connection fails as that timeout, as the async API's does. An attempt that connects once the race is
 /// decided finds nobody to hand its connection to, and closes it.
-fn dial(config: &Config, deadline: Instant) -> Result<TcpStream> {
-    dial_with(config, deadline, system_lookup, TcpStream::connect_timeout)
+fn dial(config: &Config, deadline: Instant, stop: &Stop) -> Result<TcpStream> {
+    dial_with(config, deadline, system_lookup, TcpStream::connect_timeout, stop)
 }
 
-fn dial_with(config: &Config, deadline: Instant, lookup: Lookup, attempt: Attempt) -> Result<TcpStream> {
+fn dial_with(config: &Config, deadline: Instant, lookup: Lookup, attempt: Attempt, stop: &Stop) -> Result<TcpStream> {
     let (host, port) = (config.host.as_str(), config.port);
     let missed = || timed_out(config, "the TCP connection", config.connect_timeout);
     let addresses = resolve(host, port, deadline, lookup).ok_or_else(missed)?.map_err(|e| {
@@ -382,13 +471,15 @@ fn dial_with(config: &Config, deadline: Instant, lookup: Lookup, attempt: Attemp
     })?;
     let addresses = crate::race::interleave(addresses);
     let (outcome, outcomes) = mpsc::channel::<io::Result<TcpStream>>();
+    let given_up = outcome.clone();
+    stop.on_raise(move || drop(given_up.send(Err(io::ErrorKind::Interrupted.into()))));
     let mut last = None;
     let mut started = 0;
     let mut running = 0usize;
     let mut next_start = Instant::now();
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || stop.is_raised() {
             return Err(missed());
         }
         if started < addresses.len() && (running == 0 || now >= next_start) {
@@ -418,7 +509,7 @@ fn dial_with(config: &Config, deadline: Instant, lookup: Lookup, attempt: Attemp
         match outcomes.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => {
-                running -= 1;
+                running = running.saturating_sub(1);
                 last = Some(e);
                 // A failed attempt starts the next at once.
                 next_start = Instant::now();
@@ -530,18 +621,45 @@ impl Connection {
 
     /// Opens a connection as a configuration says: the TCP connection to each address the host resolves to until
     /// one accepts, TLS for `tcps://`, and the `Connect`, all within the connect timeout.
+    ///
+    /// With several addresses, or a server that tells of its server group, it chooses the server its
+    /// [`Config::with_reads`] asks for, the one that takes writes by default, and stays on it
+    /// (`server-groups.md#connect-to-several-servers`).
     pub fn connect_with(config: &Config) -> Result<Self> {
         config.check()?;
+        if config.is_direct() {
+            let reads = Opening { reads: config.reads(), staleness: config.staleness(), ..Opening::default() };
+            return Self::open(&config.at(&config.addresses()[0], reads), None, &Stop::default(), None);
+        }
+        pool::connect_one(config)
+    }
+
+    /// Opens a connection to the one server of the configuration, which tells `witness` what it reads. It fails once `stop`
+    /// is raised, and at `until`.
+    pub(crate) fn open(
+        config: &Config,
+        witness: Option<Arc<dyn Witness>>,
+        stop: &Stop,
+        until: Option<Instant>,
+    ) -> Result<Self> {
+        let within = |bound: Duration| {
+            let own = Instant::now() + bound;
+            until.map_or(own, |until| own.min(until))
+        };
         if config.tls {
             // Refuses a TLS setup it cannot make before any socket opens.
             tls::client_config(config)?;
             tls::server_name(&config.host)?;
         }
-        let deadline = Instant::now() + config.connect_timeout;
-        let socket = dial(config, deadline)?;
-        tune(&socket2::SockRef::from(&socket));
+        let deadline = within(config.connect_timeout);
+        let socket = dial(config, deadline, stop)?;
+        if let Ok(socket) = socket.try_clone() {
+            stop.on_raise(move || drop(socket.shutdown(Shutdown::Both)));
+        }
+        tune(&socket2::SockRef::from(&socket), &config.opening);
         let tls = if config.tls {
-            Some(Mutex::new(handshake(config, &socket, Instant::now() + config.tls_handshake_timeout)?))
+            let own = within(config.tls_handshake_timeout);
+            Some(Mutex::new(handshake(config, &socket, if config.opening.together { deadline } else { own })?))
         } else {
             None
         };
@@ -559,6 +677,8 @@ impl Connection {
             // A blank database is none: the connection is a server-level one.
             database: if config.is_server_level() { String::new() } else { config.database.clone() },
             telemetry: config.telemetry.clone(),
+            reads: (config.opening.reads, config.opening.staleness),
+            witness,
         });
         let thread_inner = Arc::clone(&inner);
         std::thread::Builder::new()
@@ -571,7 +691,7 @@ impl Connection {
             })?;
         let handle = Arc::new(Handle { inner });
         let id = handle.inner.with(|s, _| s.connect(&config.connect()))?;
-        let deadline = Instant::now() + config.connect_answer_timeout;
+        let deadline = within(config.connect_answer_timeout);
         match handle.inner.wait(Some(deadline), |s| s.poll_answer(id, None)) {
             Some(Ok(_)) => Ok(Self { handle }),
             Some(Err(e)) => Err(connect_failure(e)),
@@ -609,6 +729,21 @@ impl Connection {
         self.rows_of(id, recording, hold)
     }
 
+    /// What a statement is sent as: one of a transaction as it is, and any other as the read it declares.
+    fn request_of(&self, statement: &Statement, sender: &Sender) -> Result<ExecuteMql> {
+        let Sender::Application { collected } = sender else {
+            return statement.check_inside().and_then(|()| statement.request());
+        };
+        let shared = self.inner();
+        let session = shared.lock();
+        statement.on_session(!collected, shared.reads, session.core().server_report(), &shared.database)
+    }
+
+    /// What the server told last of its group.
+    pub(crate) fn server_report(&self) -> Option<Arc<ServerReport>> {
+        self.inner().lock().core().server_report().cloned().map(Arc::new)
+    }
+
     /// Sends a statement whose operation is being recorded and returns its identifier, or the refusal of a statement
     /// the client never sends, for what it holds or because the connection takes no more requests, which ends the
     /// record. The statement of a transaction settles its failure into the transaction's record, `watch`.
@@ -618,8 +753,8 @@ impl Connection {
         recording: &mut Recording,
         sender: &Sender,
     ) -> Result<u32> {
-        let sent = statement
-            .request()
+        let sent = self
+            .request_of(statement, sender)
             .and_then(|request| self.inner().with(|s, now| s.execute(&request, statement.timeout(), now, sender)));
         if let Err(e) = &sent {
             recording.end(Some(e));
@@ -637,6 +772,7 @@ impl Connection {
             handle: Arc::clone(&self.handle),
             id,
             done: outcome.is_some(),
+            first: None,
             schema,
             outcome,
             count: 0,
@@ -645,9 +781,9 @@ impl Connection {
         };
         match started {
             Ok(Started::Rows(schema)) => Ok(rows(Some(schema), None, recording, hold)),
-            Ok(Started::Done(Terminal::Ok(ok))) => {
+            Ok(Started::Done(Terminal::Ok(ok, position))) => {
                 recording.end(None);
-                Ok(rows(None, Some(Outcome::from_ok(ok)), Recording::none(), None))
+                Ok(rows(None, Some(Outcome::from_ok(ok, position)), Recording::none(), None))
             }
             Ok(Started::Done(_)) => {
                 let e = Error::connection("the statement was answered as no statement is", RequestOutcome::Unknown);
@@ -718,7 +854,7 @@ impl Connection {
             .wait(None, |s| s.poll_answer(id, None))
             .unwrap_or_else(|| Err(Error::connection("the answer did not arrive", RequestOutcome::Unknown)))?;
         match answered {
-            Started::Done(Terminal::Ok(ok)) => match ok.subscription {
+            Started::Done(Terminal::Ok(ok, _)) => match ok.subscription {
                 Some(made) => Ok((made.id, made.kind)),
                 None => {
                     Err(Error::connection("the SUBSCRIBE was answered without a subscription", RequestOutcome::Unknown))
@@ -857,6 +993,8 @@ pub struct Rows {
     outcome: Option<Outcome>,
     count: u64,
     done: bool,
+    /// The first row, read before the rows were handed over.
+    first: Option<Row>,
     recording: Recording,
     /// Dropped after the answer is abandoned, so a lease it holds is given back with nothing of it in flight.
     hold: Option<Hold>,
@@ -881,6 +1019,12 @@ impl Rows {
         self.outcome.as_ref()
     }
 
+    /// Reads the first row, or the end of an answer without one, which a failure before may still replace.
+    pub(crate) fn read_first(&mut self) -> Result<()> {
+        self.first = self.next().transpose()?;
+        Ok(())
+    }
+
     /// Reads every row left into the outcome.
     pub(crate) fn into_outcome(mut self) -> Result<Outcome> {
         let read = self.by_ref().collect::<Result<Vec<_>>>()?;
@@ -901,6 +1045,9 @@ impl Iterator for Rows {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(first) = self.first.take() {
+            return Some(Ok(first));
+        }
         if self.done {
             return None;
         }
@@ -924,8 +1071,8 @@ impl Iterator for Rows {
                 Some(Err(e))
             }
             None => {
-                if let Some(Terminal::End(end)) = end {
-                    self.outcome = Some(Outcome::from_end(&end, schema, self.count, Vec::new()));
+                if let Some(Terminal::End(end, position)) = end {
+                    self.outcome = Some(Outcome::from_end(&end, schema, self.count, Vec::new(), position));
                 }
                 self.finish(None);
                 None
@@ -1061,6 +1208,7 @@ impl Drop for Subscription {
 
 #[cfg(test)]
 mod tests {
+    use crate::groups::hub::Stop;
     use std::io;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -1096,7 +1244,8 @@ mod tests {
             [("a lookup that hangs", hung, real), ("an address that never answers", one, silent)]
         {
             let started = Instant::now();
-            let failure = dial_with(&config("db.invalid", 5150), started + BOUND, lookup, attempt).unwrap_err();
+            let failure =
+                dial_with(&config("db.invalid", 5150), started + BOUND, lookup, attempt, &Stop::default()).unwrap_err();
             assert!(started.elapsed() < BOUND + Duration::from_secs(1), "{what} waited {:?}", started.elapsed());
             assert!(matches!(&failure, Error::Connection(c) if c.is_timeout()), "{what}: {failure:?}");
             assert_eq!(error_type(&failure).0, "Timeout", "{what}");
@@ -1119,8 +1268,14 @@ mod tests {
             TcpStream::connect_timeout(address, share)
         };
         let started = Instant::now();
-        let stream =
-            dial_with(&config("db.invalid", port), started + Duration::from_secs(5), two, silent_first).unwrap();
+        let stream = dial_with(
+            &config("db.invalid", port),
+            started + Duration::from_secs(5),
+            two,
+            silent_first,
+            &Stop::default(),
+        )
+        .unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "the answering address waited {:?}", started.elapsed());
         assert_eq!(stream.peer_addr().unwrap().port(), port);
     }
@@ -1131,6 +1286,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let never: Lookup = |host, _| panic!("{host} is an address, which needs no lookup");
         let deadline = Instant::now() + BOUND;
-        assert!(dial_with(&config("127.0.0.1", port), deadline, never, TcpStream::connect_timeout).is_ok());
+        assert!(
+            dial_with(&config("127.0.0.1", port), deadline, never, TcpStream::connect_timeout, &Stop::default())
+                .is_ok()
+        );
     }
 }

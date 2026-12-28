@@ -186,6 +186,37 @@ impl Next {
     }
 }
 
+/// Whether a run of a transaction function ended the call or failed.
+pub(crate) enum Attempt<T, E> {
+    Done(Result<T, E>),
+    Failed(Box<FailedRun<T, E>>),
+}
+
+/// A run of a transaction function that failed.
+pub(crate) struct FailedRun<T, E> {
+    /// What the call returns when nothing runs it again.
+    pub(crate) error: E,
+    /// The failure that decided it.
+    pub(crate) deciding: Error,
+    /// What the work returned and its transaction, when the `COMMIT` failed.
+    pub(crate) commit: Option<(T, Option<Uuid>)>,
+    /// Whether nothing runs it again, whatever class the failure is of.
+    pub(crate) stops: bool,
+}
+
+impl<T, E> FailedRun<T, E> {
+    /// Whether the client wrote the `COMMIT`, so that it may have taken effect.
+    pub(crate) fn wrote_commit(&self) -> bool {
+        self.commit.is_some() && self.deciding.outcome() != Some(RequestOutcome::NotSent)
+    }
+
+    /// Whether the function runs again on a server alone.
+    pub(crate) fn next(&self) -> Next {
+        let unanswered = self.commit.is_some() && self.deciding.outcome() == Some(RequestOutcome::Unknown);
+        after_failure(&self.deciding, unanswered, self.stops)
+    }
+}
+
 /// Whether the attempt whose deciding failure is `failure` runs again (`conventions.md#retrying-transactions`): an
 /// error of a retryable class runs it again; the end of the connection runs it again on another connection unless it
 /// left a written `COMMIT` without its answer, whose outcome is unknown; `stops` it does as its record says
@@ -405,8 +436,11 @@ pub(crate) enum Sender {
     /// A transaction or a batch, its `BEGIN TRANSACTION` and `ROLLBACK` included, which names none. The statement of a
     /// transaction settles its failure into the transaction's record.
     Transaction(Option<Shared>),
-    /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named.
-    Commit(Option<Uuid>),
+    /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named; `settles` when the client
+    /// asks what became of it where the answer is lost.
+    Commit { begun: Option<Uuid>, settles: bool },
+    /// The client, its question what became of a transaction.
+    Question,
 }
 
 /// A fresh transaction identifier, a version 4 UUID whose bits the standard library's hasher gives, which the operating

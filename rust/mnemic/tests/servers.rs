@@ -13,11 +13,16 @@ fn parse(url: &str) -> Config {
     Config::parse(url).unwrap()
 }
 
-/// The refusal a pool gives before it opens anything.
-fn refusal(config: Config) -> String {
+/// Makes a pool, which opens nothing before its first call.
+fn pool(config: Config) -> Result<mnemic::Pool, Error> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _inside = runtime.enter();
-    match mnemic::Pool::with_config(PoolConfig::new(config)) {
+    mnemic::Pool::with_config(PoolConfig::new(config))
+}
+
+/// The refusal a pool gives before it opens anything.
+fn refusal(config: Config) -> String {
+    match pool(config) {
         Err(Error::Refused(refused)) => refused.message().to_owned(),
         other => panic!("not refused: {other:?}"),
     }
@@ -55,7 +60,7 @@ fn a_url_and_an_option_that_differ_are_refused() {
     assert!(refusal(parse("tcp://a/shop").with_addresses([("c", 5150)])).contains("different addresses"));
     // The same in both, in another order and another case, is no disagreement.
     let same = parse(&url).with_reads(Reads::Nearest).with_addresses([("B", 5150), ("A", 5150)]);
-    assert!(!refusal(same).contains("different"));
+    assert!(pool(same).is_ok());
 }
 
 #[test]
@@ -65,6 +70,8 @@ fn what_no_client_can_do_is_refused() {
     assert!(refusal(one().with_addresses((0..65).map(|i| ("a", 5150 + i)))).contains("at most 64"));
     assert!(refusal(one().with_addresses([("a", 5150), ("[::1]", 5150)])).contains("no host"));
     assert!(refusal(one().with_addresses([("a", 5150), ("b", 0)])).contains("port"));
+    assert!(refusal(one().with_addresses([("a", 0)])).contains("port"));
+    assert!(refusal(one().with_addresses([("", 5150)])).contains("host"));
     assert!(refusal(one().with_addresses([("a", 5150), ("b", 5150)]).with_direct(true)).contains("several"));
     assert!(refusal(one().with_staleness(Duration::ZERO)).contains("staleness"));
     assert!(refusal(one().with_staleness(Duration::from_secs(3601))).contains("staleness"));

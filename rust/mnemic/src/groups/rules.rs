@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mnemic_protocol::{DeclaredRead, ListedServer, ServerReport, Uuid};
+use mnemic_protocol::{DeclaredRead, ListedServer, Position, ServerReport, Uuid};
 
 use super::choosing::{Answer, Ask, Call, CallKey, Left, OwnWrites, Refusal};
 use super::servers::{Entry, Failure, Link, Server, ServerKey, ServerState, State, View, Way};
@@ -189,6 +189,22 @@ impl Rules {
         self.group
     }
 
+    /// Whether the server is known still.
+    pub(crate) fn knows(&self, server: ServerKey) -> bool {
+        self.at(server).is_some()
+    }
+
+    /// When the time of the call to choose a server ends; `None` for one that is over, and with one server alone.
+    pub(crate) fn deadline(&self, call: CallKey) -> Option<u64> {
+        if self.alone() { None } else { self.call(call).map(|call| call.deadline) }
+    }
+
+    /// The highest position of the database that any answer told.
+    pub(crate) fn position(&self, database: &str) -> Option<Position> {
+        let value = self.own_writes.get(&database.to_ascii_lowercase())?.highest?;
+        Some(Position { group: self.group?, value, database: database.to_owned() })
+    }
+
     /// When [`act`](Self::act) has something to do, `None` while nothing is due.
     pub(crate) fn due(&self) -> Option<u64> {
         if self.closed || self.alone() {
@@ -349,6 +365,12 @@ impl Rules {
             _ => return false,
         }
         true
+    }
+
+    /// Whether no call waits for a server.
+    #[cfg(all(test, feature = "tokio", feature = "blocking"))]
+    pub(crate) fn is_at_rest(&self) -> bool {
+        self.calls.is_empty()
     }
 
     /// The watch read the Pong of its Ping after `round_trip` milliseconds.

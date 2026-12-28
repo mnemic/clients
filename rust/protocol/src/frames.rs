@@ -248,7 +248,8 @@ impl ErrorFrame {
         let error = ServerError::new(self.class, self.code.clone(), self.message.clone(), Some(self.session_state));
         match self.commit {
             Some(CommitOutcome::InDoubt(transaction)) => error.with_transaction_in_doubt(transaction),
-            _ => error,
+            Some(CommitOutcome::Known) => error.with_nothing_committed(),
+            None => error,
         }
     }
 }

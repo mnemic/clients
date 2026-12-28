@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::known::NoServer;
 use mnemic_protocol::{
     COMMIT_OUTCOME_UNKNOWN, ErrorClass, FaultCategory, ProtocolError, ServerError, SessionEnded, SessionState, Uuid,
 };
@@ -346,6 +347,8 @@ pub enum Error {
     Refused(Refusal),
     /// A pool leased no connection within its wait.
     PoolExhausted(PoolExhausted),
+    /// No server fits the call, or none answered, within its wait: a client of several servers makes it itself.
+    NoServer(Box<NoServer>),
     /// A batch stopped at its first failure.
     Batch(Box<BatchError>),
     /// A transaction's `ROLLBACK` failed after its attempt failed.
@@ -385,6 +388,28 @@ impl Error {
             error,
             cause: Some(cause),
         }))
+    }
+
+    /// The error of a transaction function that could not learn what became of its `COMMIT`.
+    pub(crate) fn unsettled(self, transaction: Option<Uuid>) -> Self {
+        match (self, transaction) {
+            (error @ Self::TransactionOutcomeUnknown(_), _) | (error, None) => error,
+            (cause, Some(transaction)) => Self::unanswered(transaction, cause),
+        }
+    }
+
+    /// The error that ended the attempt of a transaction which turned out not to have committed: no longer one of unknown
+    /// outcome.
+    pub(crate) fn not_committed(self) -> Self {
+        match self {
+            Self::TransactionOutcomeUnknown(unknown) => {
+                let error = unknown.error;
+                unknown.cause.unwrap_or_else(|| {
+                    Self::Server(ServerError::new(error.class(), error.code(), error.message(), error.session_state()))
+                })
+            }
+            error => error,
+        }
     }
 
     /// The failure of the `COMMIT` of a transaction, which its `BEGIN TRANSACTION` named: one answered
@@ -436,20 +461,28 @@ impl Error {
             Self::Cancelled(c) => c.server.as_ref(),
             Self::Batch(b) => b.error.server_error(),
             Self::RollbackFailed(r) => r.attempt().and_then(Self::server_error),
-            Self::Protocol(_) | Self::Connection(_) | Self::Refused(_) | Self::PoolExhausted(_) => None,
+            Self::Protocol(_) | Self::Connection(_) | Self::Refused(_) | Self::PoolExhausted(_) | Self::NoServer(_) => {
+                None
+            }
         }
     }
 
-    /// The [server error](Self::server_error)'s class.
+    /// The [server error](Self::server_error)'s class, or that of a [`NoServer`].
     #[must_use]
     pub fn class(&self) -> Option<ErrorClass> {
-        self.server_error().map(ServerError::class)
+        match self {
+            Self::NoServer(none) => Some(none.class()),
+            _ => self.server_error().map(ServerError::class),
+        }
     }
 
-    /// The [server error](Self::server_error)'s code, such as `UNIQUE_VIOLATION`.
+    /// The [server error](Self::server_error)'s code, such as `UNIQUE_VIOLATION`, or that of a [`NoServer`].
     #[must_use]
     pub fn code(&self) -> Option<&str> {
-        self.server_error().map(ServerError::code)
+        match self {
+            Self::NoServer(none) => Some(none.code()),
+            _ => self.server_error().map(ServerError::code),
+        }
     }
 
     /// Whether the [server error](Self::server_error) is of a class a retried transaction runs again on: `Transient`,
@@ -459,6 +492,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Cancelled(_) => false,
+            Self::NoServer(none) => none.is_retryable(),
             Self::Batch(b) => b.error.is_retryable(),
             Self::RollbackFailed(r) => r.attempt().is_some_and(Self::is_retryable),
             _ => self.server_error().is_some_and(ServerError::is_retryable),
@@ -473,7 +507,8 @@ impl Error {
             Self::Connection(c) => Some(c.outcome),
             Self::TransactionOutcomeUnknown(u) if u.cause.is_some() => Some(RequestOutcome::Unknown),
             Self::Cancelled(c) if !c.sent => Some(RequestOutcome::NotSent),
-            Self::Refused(_) | Self::PoolExhausted(_) => Some(RequestOutcome::NotSent),
+            Self::NoServer(none) if none.sent => None,
+            Self::Refused(_) | Self::PoolExhausted(_) | Self::NoServer(_) => Some(RequestOutcome::NotSent),
             Self::Batch(b) => b.error.outcome(),
             _ => None,
         }
@@ -525,6 +560,7 @@ impl fmt::Display for Error {
                 "mnemic: the pool of {} connections to {}/{} leased none within {:?}: every one was leased",
                 p.max_connections, p.address, p.database, p.waited
             ),
+            Self::NoServer(none) => write!(f, "mnemic: {none}"),
             Self::Batch(b) => {
                 let at = match b.step {
                     BatchStep::Begin => "its BEGIN TRANSACTION".to_owned(),
@@ -557,7 +593,7 @@ impl std::error::Error for Error {
             Self::Protocol(p) => Some(&p.fault),
             Self::Connection(c) => c.source.as_deref().map(|s| s as &(dyn std::error::Error + 'static)),
             Self::Cancelled(c) => c.server.as_ref().map(|s| s as &(dyn std::error::Error + 'static)),
-            Self::Refused(_) | Self::PoolExhausted(_) => None,
+            Self::Refused(_) | Self::PoolExhausted(_) | Self::NoServer(_) => None,
             Self::Batch(b) => Some(&b.error),
             Self::RollbackFailed(r) => Some(&*r.failure),
         }

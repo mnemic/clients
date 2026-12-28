@@ -183,6 +183,14 @@ struct Record {
 }
 
 impl OperationRecord for Record {
+    fn server(&mut self, address: &str, port: u16) {
+        let reached =
+            [KeyValue::new("server.address", address.to_owned()), KeyValue::new("server.port", i64::from(port))];
+        self.attributes.retain(|known| reached.iter().all(|new| known.key != new.key));
+        self.attributes.extend(reached.clone());
+        self.span.set_attributes(reached);
+    }
+
     fn end(mut self: Box<Self>, error: Option<&Error>) {
         let mut attributes = std::mem::take(&mut self.attributes);
         if let Some(error) = error {

@@ -500,6 +500,33 @@ fn a_split_ends_whichever_address_of_the_server_answered_first() {
     assert_eq!(played(&read("group-rules.json"), &trace), None);
 }
 
+/// A server without a place for its watch works on, and when a connection to it ends then, it is checked at once and not
+/// when its watch was to be opened again.
+#[test]
+fn a_suspect_server_is_checked_at_once() {
+    let trace = json!({
+        "name": "a suspect server whose watch waits",
+        "given": ["a", "b"],
+        "servers": ["a", "b"],
+        "options": {},
+        "steps": [
+            {"at": 0, "start": true, "then": {"check": ["a", "b"]}},
+            {"at": 1, "report": {"from": "a", "epoch": 7, "flags": ["writes", "reads", "staleReads"]},
+                "then": {"writable": "a"}},
+            {"at": 2, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+            {"at": 2000, "failed": {"server": "a", "by": "watchEnded"}, "then": {"check": ["a"]}},
+            {"at": 2003, "failed": {"server": "a", "by": "connectBusy"}, "then": {"states": {"a": "Up"}, "check": []}},
+            {"at": 2503, "wait": true, "then": {"check": ["a"]}},
+            {"at": 2504, "failed": {"server": "a", "by": "connectBusy"}, "then": {"states": {"a": "Up"}, "check": []}},
+            {"at": 3100, "failed": {"server": "a", "by": "ended"},
+                "then": {"states": {"a": "Suspect"}, "check": ["a"], "probe": ["a"]}},
+            {"at": 3101, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}, "check": []}},
+            {"at": 3601, "wait": true, "then": {"check": ["a"]}}
+        ]
+    });
+    assert_eq!(played(&read("group-rules.json"), &trace), None);
+}
+
 #[test]
 fn every_trace_is_followed() {
     let kit = read("group-rules.json");

@@ -6,10 +6,13 @@
 //! wakes waiters as this says.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::groups::Timers;
+use crate::known::KnownServer;
 use crate::telemetry::PoolStats;
 
 /// The most connections a pool holds, leased and idle together, by default.
@@ -27,6 +30,9 @@ pub const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a returned connection's reset may take before it is closed, by default.
 pub const DEFAULT_RESET_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a pool asks what became of a transaction function's `COMMIT` whose answer was lost, by default.
+pub const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How a pool connects and how it keeps its connections: the [`Config`] every connection opens with, and the
 /// pool's size and bounds, each one a convention's default (`conventions.md#defaults`).
 #[derive(Clone, Debug)]
@@ -41,6 +47,49 @@ pub struct PoolConfig {
     pub(crate) reset_timeout: Duration,
     pub(crate) eviction_interval: Duration,
     pub(crate) name: Option<String>,
+    pub(crate) own_writes: bool,
+    pub(crate) settle_timeout: Duration,
+    pub(crate) servers_changed: Option<ServersChanged>,
+    /// The timers of the rules, which only the conformance kit sets.
+    pub(crate) timers: GroupTimers,
+    /// Whether it opens a single connection, which it then lets go.
+    pub(crate) single: bool,
+}
+
+/// The application's callback for a change of the servers.
+#[derive(Clone)]
+pub(crate) struct ServersChanged(pub(crate) Arc<Changed>);
+
+type Changed = dyn Fn(&[KnownServer]) + Send + Sync;
+
+impl std::fmt::Debug for ServersChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServersChanged")
+    }
+}
+
+/// The timers of working with several servers that are no part of the public API: those of the rules, how long a
+/// connection awaits an answer before it asks whether its server is there, how long nothing may arrive then, and how long a
+/// check has until its `Connect` is written and then for the answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GroupTimers {
+    pub(crate) rules: Timers,
+    pub(crate) liveness: Duration,
+    pub(crate) silence: Duration,
+    pub(crate) check: Duration,
+    pub(crate) sign_in: Duration,
+}
+
+impl Default for GroupTimers {
+    fn default() -> Self {
+        Self {
+            rules: Timers::default(),
+            liveness: Duration::from_secs(10),
+            silence: Duration::from_secs(5),
+            check: Duration::from_secs(5),
+            sign_in: Duration::from_secs(30),
+        }
+    }
 }
 
 impl PoolConfig {
@@ -58,6 +107,11 @@ impl PoolConfig {
             reset_timeout: DEFAULT_RESET_TIMEOUT,
             eviction_interval: DEFAULT_EVICTION_INTERVAL,
             name: None,
+            own_writes: true,
+            settle_timeout: DEFAULT_SETTLE_TIMEOUT,
+            servers_changed: None,
+            timers: GroupTimers::default(),
+            single: false,
         }
     }
 
@@ -131,6 +185,31 @@ impl PoolConfig {
         self
     }
 
+    /// Whether a declared read shows what this pool wrote before (`server-groups.md#read-your-own-writes`); on by default.
+    /// Turn it off when many unrelated users share the pool and read more than they write.
+    #[must_use]
+    pub fn with_own_writes(mut self, own_writes: bool) -> Self {
+        self.own_writes = own_writes;
+        self
+    }
+
+    /// How long a transaction function asks a server group what became of a `COMMIT` whose answer was lost before it fails
+    /// with [`Error::TransactionOutcomeUnknown`]; 30 seconds by default.
+    #[must_use]
+    pub fn with_settle_timeout(mut self, timeout: Duration) -> Self {
+        self.settle_timeout = timeout;
+        self
+    }
+
+    /// Calls `changed` with the servers the pool knows whenever one of them changed its state, address or role. One call
+    /// runs at a time, away from the statements of the application, and one that a newer view replaced meanwhile is passed
+    /// over. A panic in it is caught.
+    #[must_use]
+    pub fn with_servers_changed(mut self, changed: impl Fn(&[KnownServer]) + Send + Sync + 'static) -> Self {
+        self.servers_changed = Some(ServersChanged(Arc::new(changed)));
+        self
+    }
+
     /// The pool's name in its metrics, `db.client.connection.pool.name`; by default its host, port and database.
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -151,19 +230,13 @@ impl PoolConfig {
         if self.max_connections == 0 {
             return Err(Error::refused("a pool holds at least one connection"));
         }
+        if self.settle_timeout.is_zero() {
+            return Err(Error::refused("the time to settle a lost commit is positive"));
+        }
         if self.health_check_timeout.is_zero() || self.reset_timeout.is_zero() || self.eviction_interval.is_zero() {
             return Err(Error::refused("the probe, reset and eviction intervals of a pool are positive"));
         }
         Ok(())
-    }
-
-    /// The server's host and port, as a refusal names them.
-    pub(crate) fn address(&self) -> String {
-        if self.config.host.contains(':') {
-            format!("[{}]:{}", self.config.host, self.config.port)
-        } else {
-            format!("{}:{}", self.config.host, self.config.port)
-        }
     }
 }
 
@@ -197,6 +270,10 @@ struct Idle<C> {
 /// One pool's connections, by state. `W` is how a waiting lease is woken.
 pub(crate) struct PoolState<C, W> {
     max: usize,
+    /// How many connections are opened at once at most.
+    most_opening: usize,
+    /// Rises when every connection the pool holds is to be closed: one leased before is closed when it comes back.
+    generation: u64,
     idle: Vec<Idle<C>>,
     used: usize,
     opening: usize,
@@ -210,6 +287,8 @@ impl<C, W> PoolState<C, W> {
     pub(crate) fn new(max: usize) -> Self {
         Self {
             max,
+            most_opening: usize::MAX,
+            generation: 0,
             idle: Vec::new(),
             used: 0,
             opening: 0,
@@ -224,6 +303,56 @@ impl<C, W> PoolState<C, W> {
         self.idle.len() + self.used + self.opening
     }
 
+    fn has_room(&self) -> bool {
+        !self.closed && self.total() < self.max && self.opening < self.most_opening
+    }
+
+    /// Has at most `most` connections opened at once, waking the leases a higher number gives room to.
+    pub(crate) fn open_at_most(&mut self, most: usize) -> Vec<W> {
+        self.most_opening = most;
+        self.grant_room()
+    }
+
+    /// Whether every connection is leased or being opened, so that only the application's own limit holds a lease back.
+    pub(crate) fn is_full(&self) -> bool {
+        self.used + self.opening >= self.max
+    }
+
+    /// The connections leased or being opened.
+    pub(crate) fn in_use(&self) -> usize {
+        self.used + self.opening
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Takes every idle connection out of the pool to close, and has the leased ones closed when they come back.
+    pub(crate) fn retire(&mut self) -> (Vec<C>, Vec<W>) {
+        self.generation += 1;
+        let idle = self.idle.drain(..).map(|idle| idle.conn).collect();
+        (idle, self.grant_room())
+    }
+
+    /// The idle connections.
+    pub(crate) fn idle(&self) -> impl Iterator<Item = &C> {
+        self.idle.iter().map(|idle| &idle.conn)
+    }
+
+    /// Whether leases wait for a connection, or were handed one they did not take yet.
+    pub(crate) fn is_awaited(&self) -> bool {
+        !self.waiters.is_empty() || !self.grants.is_empty()
+    }
+
+    /// Takes in a connection opened elsewhere, unless there is no place for it.
+    pub(crate) fn adopt(&mut self, conn: C, now: Instant) -> std::result::Result<Option<W>, C> {
+        if self.closed || self.total() >= self.max {
+            return Err(conn);
+        }
+        self.used += 1;
+        self.give_back(conn, now)
+    }
+
     /// A lease asks for a connection: the most recently returned idle one, room to open one while the pool holds
     /// fewer than its size, or a place in the queue, `wake` waking it once something is handed to it.
     pub(crate) fn acquire(&mut self, wake: impl FnOnce() -> W) -> Acquire<C> {
@@ -235,7 +364,7 @@ impl<C, W> PoolState<C, W> {
                 self.used += 1;
                 return Acquire::Idle(idle.conn);
             }
-            if self.total() < self.max {
+            if self.has_room() {
                 self.opening += 1;
                 return Acquire::Open;
             }
@@ -257,32 +386,36 @@ impl<C, W> PoolState<C, W> {
         self.grants.remove(&ticket)
     }
 
-    /// A connection being opened opened, and is leased to its opener.
-    pub(crate) fn opened(&mut self) {
+    /// A connection being opened opened, and is leased to its opener; the next waiting lease may open one.
+    pub(crate) fn opened(&mut self) -> Vec<W> {
         self.opening -= 1;
         self.used += 1;
+        self.grant_room()
     }
 
     /// A connection being opened failed to open; its room goes to the next waiting lease.
-    pub(crate) fn open_failed(&mut self) -> Option<W> {
+    pub(crate) fn open_failed(&mut self) -> Vec<W> {
         self.opening -= 1;
         self.grant_room()
     }
 
     /// A leased connection was closed and leaves the pool; its room goes to the next waiting lease.
-    pub(crate) fn discard(&mut self) -> Option<W> {
+    pub(crate) fn discard(&mut self) -> Vec<W> {
         self.used -= 1;
         self.grant_room()
     }
 
-    fn grant_room(&mut self) -> Option<W> {
-        if self.closed || self.total() >= self.max {
-            return None;
+    fn grant_room(&mut self) -> Vec<W> {
+        let mut wakes = Vec::new();
+        while self.has_room() {
+            let Some((ticket, wake)) = self.waiters.pop_front() else {
+                break;
+            };
+            self.opening += 1;
+            self.grants.insert(ticket, Grant::Open);
+            wakes.push(wake);
         }
-        let (ticket, wake) = self.waiters.pop_front()?;
-        self.opening += 1;
-        self.grants.insert(ticket, Grant::Open);
-        Some(wake)
+        wakes
     }
 
     /// A leased connection comes back fit for reuse: to the next waiting lease, or to the idle ones; once the pool
@@ -320,10 +453,6 @@ impl<C, W> PoolState<C, W> {
             wake
         });
         (idle, waiters.collect())
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed
     }
 
     /// Whether every connection left the pool: none idle, leased or being opened.

@@ -44,10 +44,9 @@ pub mod blocking;
 mod config;
 mod decode;
 mod error;
-// The pools are the ones to use it, once they work with several servers.
-#[allow(dead_code, unused_imports)]
 mod groups;
 mod integrations;
+mod known;
 mod notification;
 mod outcome;
 mod pool_state;
@@ -79,11 +78,12 @@ pub use crate::error::{
     BatchError, BatchStep, CancelReason, Cancelled, ConnectionError, Error, PoolExhausted, ProtocolFault, Refusal,
     RequestOutcome, Result, RollbackFailed, TransactionOutcomeUnknown,
 };
+pub use crate::known::{KnownServer, NoServer, NoServerKind, ServerState, TransactionOutcome};
 pub use crate::notification::{Change, Notification, PluginEvent};
 pub use crate::outcome::{Outcome, OutcomeKind, StatementAnswer};
 pub use crate::pool_state::{
     DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_EVICTION_INTERVAL, DEFAULT_HEALTH_CHECK_BYPASS, DEFAULT_HEALTH_CHECK_TIMEOUT,
-    DEFAULT_IDLE_TIMEOUT, DEFAULT_POOL_SIZE, DEFAULT_RESET_TIMEOUT, PoolConfig,
+    DEFAULT_IDLE_TIMEOUT, DEFAULT_POOL_SIZE, DEFAULT_RESET_TIMEOUT, DEFAULT_SETTLE_TIMEOUT, PoolConfig,
 };
 pub use crate::statement::{Interpolate, Name, Statement, StatementBuilder, quote_name};
 pub use crate::transaction::{

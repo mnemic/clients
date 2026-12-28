@@ -15,7 +15,9 @@ pub(crate) enum Work {
     DeclaredRead,
     /// A transaction function, and whether its `COMMIT` was written.
     Transaction { commit_written: bool },
-    /// What runs on a lease, in a transaction begun by hand or on a single connection.
+    /// What runs on a lease, in a transaction begun by hand or on a single connection. Nothing sends it again, so only the
+    /// kit's table names it.
+    #[cfg_attr(not(test), allow(dead_code))]
     Pinned,
 }
 

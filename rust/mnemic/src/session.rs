@@ -12,9 +12,9 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use mnemic_protocol::{
-    AnnotationValue, Cancel, CommandError, Connect, Connection as Core, Event, ExecuteMql, Failure, MqlOk, Param,
-    Parameter, Phase, RequestOptions, ResetOk, ResultEnd, ResultSchema, Row as CoreRow, ServerError, SessionState,
-    Uuid, Value,
+    AnnotationValue, COMMIT_OUTCOME_UNKNOWN, Cancel, CommandError, CommitOutcome, Connect, Connection as Core, Event,
+    ExecuteMql, Failure, MqlOk, Param, Parameter, Phase, Position, RequestOptions, ResetOk, ResultEnd, ResultSchema,
+    Row as CoreRow, ServerError, ServerReport, SessionState, Uuid, Value, leading_word,
 };
 
 use crate::config::Config;
@@ -23,13 +23,53 @@ use crate::notification::Notification;
 use crate::outcome::{AnswerHandler, StatementAnswer};
 use crate::transaction::{Sender, Shared as Watch, fresh_transaction, holds_transaction};
 
-/// The terminal answer of a request.
+/// The terminal answer of a request, with the position its server told.
 #[derive(Clone, Debug)]
 pub(crate) enum Terminal {
     Connected,
     Reset(ResetOk),
-    Ok(MqlOk),
-    End(ResultEnd),
+    Ok(MqlOk, Option<Position>),
+    End(ResultEnd, Option<Position>),
+}
+
+/// What a connection tells the pool that opened it, as it reads it (`server-groups.md#events`).
+#[derive(Clone, Debug)]
+pub(crate) enum Notice {
+    /// Its server told of its group anew.
+    Report(Arc<ServerReport>),
+    /// An answer to a statement sent at `sent_at` told a position.
+    Position { value: i64, current: bool, sent_at: Instant },
+    /// Nobody knows the position of a write.
+    WriteLost,
+    /// The Pong of a [`Session::probe`] came after this time.
+    Ponged(Duration),
+    /// The connection ended.
+    Ended(Ending),
+}
+
+/// How a connection ended, which the client did not close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The server said so.
+    Noticed,
+    /// While a request awaited its answer.
+    InUse,
+    /// While nothing did.
+    Idle,
+    /// The client closed it, since nothing arrived after a Ping.
+    Silent,
+}
+
+/// Who is told what a connection reads.
+pub(crate) trait Witness: Send + Sync {
+    /// Takes what was read, under the session's lock, so that no caller sees an answer before; it uses and drops no
+    /// connection. What it returns is carried out, and dropped, once the lock is gone.
+    fn told(&self, notices: Vec<Notice>) -> Option<Arc<dyn CarryOut>>;
+}
+
+/// What follows from a notice.
+pub(crate) trait CarryOut: Send + Sync {
+    fn carry_out(self: Arc<Self>);
 }
 
 /// How an answer began: with rows, or with its terminal frame.
@@ -40,6 +80,7 @@ pub(crate) enum Started {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct Slot {
     schema: Option<Arc<ResultSchema>>,
     /// Each row with its memory and the body of the frame it arrived in.
@@ -75,6 +116,14 @@ struct Slot {
     commits: Option<Uuid>,
     /// Whether the client reads the whole answer before its caller sees any of it.
     collected: bool,
+    /// When it was sent.
+    sent_at: Option<Instant>,
+    /// Whether it may have written to the database on its own, so that the position of what it wrote counts.
+    writes: bool,
+    /// Whether the client asks what became of it where its answer is lost.
+    settles: bool,
+    /// Whether a transaction is open behind it, for a statement that begins or ends one.
+    leaves_open: Option<bool>,
 }
 
 /// How a subscription ended: by the application, quietly, or by the server or the connection, with an error read
@@ -148,6 +197,69 @@ pub(crate) struct Session {
     teller: Option<std::thread::ThreadId>,
     /// Whether a commit that was written and never answered is reported as one of unknown outcome.
     unknown_commit_outcomes: bool,
+    /// Whether every request asks so once the server told of its group.
+    asks_outcomes: bool,
+    database: String,
+    /// What the witness is still to be told, `None` without one.
+    notices: Option<Vec<Notice>>,
+    end_told: bool,
+    /// Whether the connection's end failed a request that awaited its answer.
+    failed_in_use: bool,
+    liveness: Option<(Duration, Duration)>,
+    /// When a connection that awaits an answer asks whether its server is there.
+    probe_due: Option<Instant>,
+    /// The Ping that asks it.
+    probing: Option<Probe>,
+    /// Whether reading was held back when the frames read so far were handled.
+    held_back: bool,
+    /// Whether the connection was closed since nothing came after such a Ping.
+    silent: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    token: u64,
+    sent: Instant,
+    /// How long nothing arrived up to `last`, counted in steps.
+    silent: Duration,
+    last: Instant,
+    way: PingWay,
+}
+
+/// How far a Ping has come: behind other bytes to write, with those being written, or on its way to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingWay {
+    Waiting,
+    Leaving,
+    Left,
+}
+
+/// In how many steps the silence of a server is counted.
+const SILENCE_STEPS: u32 = 10;
+
+impl Probe {
+    fn heard(&mut self, now: Instant) {
+        (self.silent, self.last) = (Duration::ZERO, now);
+    }
+
+    /// Counts the time up to `now` and returns whether the silence has lasted `within`. No step counts for more than its
+    /// length, and a late one never is the last: when the process or its machine stood still, what waits in the socket
+    /// has not been read yet and is no silence of the server's.
+    fn is_silent(&mut self, now: Instant, within: Duration) -> bool {
+        let (step, passed) = (within / SILENCE_STEPS, now.saturating_duration_since(self.last));
+        let most = if passed < step * 2 { within } else { within.saturating_sub(step) };
+        (self.silent, self.last) = ((self.silent + passed.min(step)).min(most), now);
+        self.silent >= within
+    }
+}
+
+/// Whether an answer ended since its connection did.
+fn is_cut(error: &Error) -> bool {
+    match error {
+        Error::Connection(_) | Error::Protocol(_) => true,
+        Error::TransactionOutcomeUnknown(unknown) => unknown.cause().is_some(),
+        _ => false,
+    }
 }
 
 fn outcome(written: bool) -> RequestOutcome {
@@ -190,6 +302,16 @@ impl Session {
             tellings: 0,
             teller: None,
             unknown_commit_outcomes: config.unknown_commit_outcomes,
+            asks_outcomes: config.opening.asks_outcomes,
+            database: config.database.clone(),
+            notices: config.opening.witnessed.then(Vec::new),
+            end_told: false,
+            failed_in_use: false,
+            liveness: config.opening.liveness,
+            probe_due: None,
+            probing: None,
+            held_back: false,
+            silent: false,
         }
     }
 
@@ -214,6 +336,82 @@ impl Session {
         std::mem::take(&mut self.wakers)
     }
 
+    /// What the witness is to be told, since the last call.
+    pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
+        self.notices.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn notice(&mut self, notice: Notice) {
+        if let Some(notices) = &mut self.notices {
+            notices.push(notice);
+        }
+    }
+
+    /// Tells once how the connection ended, unless the client closed it.
+    fn tell_end(&mut self) {
+        if std::mem::replace(&mut self.end_told, true) {
+            return;
+        }
+        let ending = match self.core.failure() {
+            Some(Failure::Terminated(_) | Failure::Ended(_)) => Ending::Noticed,
+            Some(Failure::Closed(_)) if self.silent => Ending::Silent,
+            Some(Failure::Closed(_)) if !self.grace_lapsed => return,
+            _ if self.failed_in_use => Ending::InUse,
+            _ => Ending::Idle,
+        };
+        self.notice(Notice::Ended(ending));
+    }
+
+    /// Whether the server told of its group.
+    fn is_of_a_group(&self) -> bool {
+        self.core.server_report().is_some()
+    }
+
+    fn awaits_an_answer(&self) -> bool {
+        self.slots.values().any(|s| s.terminal.is_none())
+    }
+
+    /// Asks with a Ping whether the server is there, unless one is under way: when nothing arrives in time, the connection
+    /// is closed (`server-groups.md#timers`).
+    pub(crate) fn probe(&mut self, now: Instant) {
+        if self.probing.is_some() || self.core.phase() != Phase::Ready {
+            return;
+        }
+        let token = self.next_token;
+        if self.core.ping(&token.to_le_bytes()).is_ok() {
+            self.next_token += 1;
+            self.pings.push_back(Some(token));
+            self.probing = Some(Probe { token, sent: now, silent: Duration::ZERO, last: now, way: PingWay::Waiting });
+            (self.probe_due, self.timers_changed) = (None, true);
+        }
+    }
+
+    /// [`probe`](Self::probe)s the server while a request awaits its answer.
+    pub(crate) fn probe_awaiting(&mut self, now: Instant) {
+        if self.awaits_an_answer() {
+            self.probe(now);
+        }
+    }
+
+    /// Has the next such Ping sent once a request awaited its answer long enough.
+    fn await_a_probe(&mut self, now: Instant) {
+        if let Some((every, _)) = self.liveness
+            && self.probing.is_none()
+            && self.probe_due.is_none()
+            && self.is_of_a_group()
+            && self.awaits_an_answer()
+        {
+            (self.probe_due, self.timers_changed) = (Some(now + every), true);
+        }
+    }
+
+    /// When the next step of the silence after a Ping is counted; time in which the client reads nothing does not count.
+    fn silence_counted(&self) -> Option<Instant> {
+        let ((_, within), probing) = (self.liveness?, self.probing?);
+        (!self.held_back && self.told_of.is_none() && !self.is_paused())
+            .then(|| probing.last + (within / SILENCE_STEPS).min(within.saturating_sub(probing.silent)))
+    }
+
     /// Whether a caller took rows from a buffer that held reading back, since the last call.
     pub(crate) fn take_resume(&mut self) -> bool {
         std::mem::take(&mut self.resume)
@@ -228,12 +426,27 @@ impl Session {
 
     /// The bytes to write.
     pub(crate) fn take_outgoing(&mut self) -> Vec<u8> {
+        if let Some(probing) = self.probing.as_mut().filter(|probing| probing.way == PingWay::Waiting) {
+            probing.way = PingWay::Leaving;
+        }
         self.core.take_outgoing()
     }
 
-    /// Records that bytes were written at `now`.
-    pub(crate) fn sent(&mut self, now: Instant) {
+    /// Records that a part of the bytes to write has left at `now`. Up to the Ping, which waits behind them, that is a sign
+    /// of life: no Pong can come yet.
+    pub(crate) fn leaving(&mut self, now: Instant) {
         self.last_sent = now;
+        if let Some(probing) = self.probing.as_mut().filter(|probing| probing.way != PingWay::Left) {
+            probing.heard(now);
+        }
+    }
+
+    /// Records that the bytes taken last were written at `now`.
+    pub(crate) fn sent(&mut self, now: Instant) {
+        self.leaving(now);
+        if let Some(probing) = self.probing.as_mut().filter(|probing| probing.way == PingWay::Leaving) {
+            probing.way = PingWay::Left;
+        }
     }
 
     /// Whether a result's unread rows fill its buffer, or a subscription's unread notifications reach their bound,
@@ -399,16 +612,39 @@ impl Session {
     ) -> Result<u32> {
         self.refuse_teller()?;
         let mut commits = None;
-        let sent = if self.unknown_commit_outcomes {
+        let held = [SessionState::TRANSACTION, SessionState::JOINED_TRANSACTION, SessionState::MIGRATION];
+        // Of the statements sent before it and not answered yet, the last that begins or ends a transaction decides.
+        let last = self.slots.iter().filter(|(_, s)| s.terminal.is_none() && s.leaves_open.is_some());
+        let last = last.max_by_key(|(id, _)| **id).and_then(|(_, s)| s.leaves_open);
+        let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
+        let first = |word: &str| leading_word(&request.mql).is_some_and(|w| w.eq_ignore_ascii_case(word));
+        let writes = match sender {
+            Sender::Application { .. } | Sender::Transaction(_) => {
+                request.options.read.is_none()
+                    && if inside { first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
+            }
+            Sender::Question => false,
+            Sender::Commit { .. } => true,
+        };
+        let leaves_open = match sender {
+            Sender::Commit { .. } => Some(false),
+            Sender::Question => None,
+            _ if first("BEGIN") => Some(true),
+            _ if first("COMMIT") || first("ROLLBACK") => Some(false),
+            _ => None,
+        };
+        let settles = matches!(sender, Sender::Commit { settles: true, .. });
+        let sent = if self.unknown_commit_outcomes || (self.asks_outcomes && self.is_of_a_group()) {
             let mut asking = request.clone();
             asking.options.report_commit_outcome = true;
             if matches!(sender, Sender::Application { .. })
                 && asking.options.transaction_id.is_none()
+                && asking.options.read.is_none()
                 && self.commits_alone()
             {
                 asking.options.transaction_id = Some(fresh_transaction());
             }
-            commits = if let Sender::Commit(begun) = sender { *begun } else { asking.options.transaction_id };
+            commits = if let Sender::Commit { begun, .. } = sender { *begun } else { asking.options.transaction_id };
             self.core.execute(&asking)
         } else {
             self.core.execute(request)
@@ -419,7 +655,11 @@ impl Session {
         self.timers_changed |= timeout.is_some();
         let paused = self.is_paused();
         let mql = self.handler.is_some().then(|| request.mql.clone());
-        self.slots.insert(id, Slot { timeout, mql, commits, collected, ..slot });
+        self.slots.insert(
+            id,
+            Slot { timeout, mql, commits, collected, sent_at: Some(now), writes, settles, leaves_open, ..slot },
+        );
+        self.await_a_probe(now);
         // A request awaiting its answer makes the connection read past a full subscription.
         if paused && !self.is_paused() {
             self.resume = true;
@@ -559,8 +799,10 @@ impl Session {
         let Some(slot) = self.slots.get_mut(&id) else {
             return Poll::Ready(Err(Error::connection("the request is unknown", RequestOutcome::Unknown)));
         };
+        // Rows that arrived before the connection ended are read before its failure.
+        let failed = matches!(&slot.terminal, Some(Err(error)) if slot.rows.is_empty() || !is_cut(error));
         if let Some(schema) = &slot.schema
-            && !matches!(slot.terminal, Some(Err(_)))
+            && !failed
         {
             return Poll::Ready(Ok(Started::Rows(Arc::clone(schema))));
         }
@@ -620,8 +862,14 @@ impl Session {
         slot.bytes = 0;
         slot.undelivered = 0;
         slot.waker = None;
-        if slot.terminal.is_some() {
+        if let Some(terminal) = &slot.terminal {
+            // Nobody asks any more what became of the transaction whose `COMMIT` this was.
+            let doubtful = |error: &Error| is_cut(error) || matches!(error, Error::TransactionOutcomeUnknown(_));
+            let lost = slot.settles && terminal.as_ref().is_err_and(doubtful);
             self.slots.remove(&id);
+            if lost {
+                self.write_lost();
+            }
             return;
         }
         self.cancel(id, CancelReason::Abandoned, now);
@@ -645,6 +893,10 @@ impl Session {
                 let grace = now + self.cancel_grace;
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.grace = Some(grace);
+                    // The caller waits no more for the position of what it wrote.
+                    if slot.writes {
+                        self.write_lost();
+                    }
                 }
                 self.timers_changed = true;
             }
@@ -655,6 +907,31 @@ impl Session {
             Ok(Cancel::Withdrawn | Cancel::Nothing) | Err(_) => {}
         }
         self.dispatch(now);
+    }
+
+    /// Tells that nobody knows the position of a write, to a server that has positions.
+    fn write_lost(&mut self) {
+        if self.is_of_a_group() {
+            self.notice(Notice::WriteLost);
+        }
+    }
+
+    /// Tells what the answer to a statement says of positions, and returns the one it told.
+    fn note_answer(&mut self, id: u32, succeeded: bool) -> Option<Position> {
+        let group = self.core.server_report()?.group;
+        let holds = holds_transaction(self.core.session_state());
+        let slot = self.slots.get(&id)?;
+        let sent_at = slot.sent_at?;
+        if let Some(AnnotationValue::Int(value)) = slot.annotations.get("mnemic.position") {
+            let value = *value;
+            let current = slot.annotations.get("mnemic.current") == Some(&AnnotationValue::Bool(true));
+            self.notice(Notice::Position { value, current, sent_at });
+            return Some(Position { group, value, database: self.database.clone() });
+        }
+        if succeeded && slot.writes && !holds {
+            self.write_lost();
+        }
+        None
     }
 
     /// Runs what is due at `now`: request timeouts, lapsed cancellation graces, which close the connection, and the
@@ -672,6 +949,19 @@ impl Session {
             self.release(now);
             self.grace_lapsed = true;
             self.core.close(Some("a cancelled request's answer did not arrive within the cancellation grace"));
+            self.dispatch(now);
+        }
+        if self.probe_due.is_some_and(|at| at <= now) {
+            self.probe_due = None;
+            self.probe_awaiting(now);
+        }
+        if self.silence_counted().is_some_and(|at| at <= now)
+            && let (Some((_, within)), Some(probing)) = (self.liveness, &mut self.probing)
+            && probing.is_silent(now, within)
+        {
+            self.release(now);
+            self.silent = true;
+            self.core.close(Some("nothing arrived after a Ping, so the server is taken for gone"));
             self.dispatch(now);
         }
         if let Some(interval) = self.heartbeat
@@ -705,12 +995,18 @@ impl Session {
         {
             consider(self.last_sent + interval);
         }
+        if self.core.phase() == Phase::Ready {
+            [self.probe_due, self.silence_counted()].into_iter().flatten().for_each(consider);
+        }
         next
     }
 
     /// Takes bytes read from the stream and handles the frames they complete, stopping while a buffer is full.
     pub(crate) fn receive(&mut self, data: &[u8], now: Instant) {
         self.last_received = now;
+        if let Some(probing) = &mut self.probing {
+            probing.heard(now);
+        }
         self.core.feed(data);
         self.process(now);
     }
@@ -728,6 +1024,11 @@ impl Session {
 
     /// Handles the frames already read, one at a time, while no buffer is full.
     pub(crate) fn process(&mut self, now: Instant) {
+        if self.held_back
+            && let Some(probing) = &mut self.probing
+        {
+            probing.heard(now);
+        }
         while self.told_of.is_none() && !self.is_paused() && self.core.process_frame() {
             self.dispatch(now);
         }
@@ -735,6 +1036,9 @@ impl Session {
             self.core.receive_end();
         }
         self.dispatch(now);
+        let held_back = self.is_paused() || self.told_of.is_some();
+        self.timers_changed |= self.held_back && !held_back && self.probing.is_some();
+        self.held_back = held_back;
     }
 
     /// Takes a failure of the transport.
@@ -774,7 +1078,7 @@ impl Session {
         }
         if let (
             Some(watch),
-            Ok(Terminal::Ok(MqlOk { session_state, .. }) | Terminal::End(ResultEnd { session_state, .. })),
+            Ok(Terminal::Ok(MqlOk { session_state, .. }, _) | Terminal::End(ResultEnd { session_state, .. }, _)),
         ) = (&slot.watch, &terminal)
             && !holds_transaction(*session_state)
         {
@@ -784,8 +1088,9 @@ impl Session {
             self.slots.remove(&id);
             return;
         }
-        if terminal.is_err() {
-            // The rows of an answer that ends in an error are no result.
+        // The rows of an answer the server ends in an error are no result. Those of a connection that ended are read before
+        // its failure.
+        if terminal.as_ref().is_err_and(|error| !is_cut(error)) {
             slot.rows.clear();
             slot.held.clear();
             slot.bytes = 0;
@@ -796,14 +1101,15 @@ impl Session {
     }
 
     /// The failure of a request that got no answer, of unknown outcome when it was written and carries a commit the
-    /// connection reports on, cancelled or not. The notice that ends a session fails only requests that never ran, and rows
-    /// already on their way to the caller end in the connection's failure itself.
+    /// connection reports on, cancelled or not. The notice that ends a session fails only requests that never ran. Rows
+    /// already on their way to the caller end in the connection's failure itself, and in a pool that follows a group in the
+    /// unknown outcome too, since there every statement that declared no read may have written.
     fn in_doubt(&self, id: u32, error: Error) -> Error {
         let unanswered = matches!(error, Error::Connection(_) | Error::Protocol(_))
             && error.outcome() == Some(RequestOutcome::Unknown);
         match self.slots.get(&id) {
             Some(Slot { commits: Some(transaction), schema, collected, .. })
-                if unanswered && (*collected || schema.is_none()) =>
+                if unanswered && (*collected || schema.is_none() || (self.asks_outcomes && self.is_of_a_group())) =>
             {
                 Error::unanswered(*transaction, error)
             }
@@ -822,7 +1128,7 @@ impl Session {
         self.handler.as_ref()?;
         let slot = self.slots.get_mut(&id)?;
         let mql = slot.mql.take()?;
-        Some(StatementAnswer { mql, succeeded, annotations: std::mem::take(&mut slot.annotations) })
+        Some(StatementAnswer { mql, succeeded, annotations: slot.annotations.clone() })
     }
 
     /// The handler with the answer to tell it of, once, by whoever holds the session's lock and lets it go to call it:
@@ -881,6 +1187,7 @@ impl Session {
         }
         if !matches!(self.core.phase(), Phase::Ready | Phase::Unauthenticated) {
             self.fail_pings();
+            self.tell_end();
         }
         if (self.slots.is_empty() || self.core.is_stopped())
             && let Some(waker) = self.idle_waker.take()
@@ -951,21 +1258,35 @@ impl Session {
                         });
                         self.settle(id, Err(error));
                     } else {
+                        let position = self.note_answer(id, true);
+                        let Some(slot) = self.slots.get_mut(&id) else {
+                            return;
+                        };
                         let held = std::mem::take(&mut slot.held);
                         for (row, cost, body) in held {
                             slot.bytes += cost;
                             slot.rows.push_back((row, cost, body));
                         }
-                        self.settle(id, Ok(Terminal::End(end)));
+                        self.settle(id, Ok(Terminal::End(end, position)));
                     }
                 }
             }
             Event::MqlOk(ok) => {
                 self.answered(&ok, now);
-                self.settle(ok.request_id, Ok(Terminal::Ok(ok)));
+                let position = self.note_answer(ok.request_id, true);
+                self.settle(ok.request_id, Ok(Terminal::Ok(ok, position)));
             }
             Event::Error { frame, cancelled } => {
                 let id = frame.request_id;
+                self.note_answer(id, false);
+                let in_doubt = match frame.commit {
+                    Some(CommitOutcome::InDoubt(_)) => true,
+                    Some(_) => false,
+                    None => frame.code == COMMIT_OUTCOME_UNKNOWN,
+                };
+                if in_doubt && self.slots.get(&id).is_some_and(|s| s.writes && !s.settles) {
+                    self.write_lost();
+                }
                 let error = if cancelled {
                     let reason = self.slots.get(&id).and_then(|s| s.reason).unwrap_or(CancelReason::Abandoned);
                     Error::Cancelled(Cancelled {
@@ -983,7 +1304,12 @@ impl Session {
                 if !written && !matches!(failure, Failure::Withdrawn) {
                     self.unwritten.insert(request_id);
                 }
+                self.failed_in_use |= !matches!(failure, Failure::Withdrawn);
                 let reason = self.slots.get(&request_id).and_then(|s| s.reason);
+                let never_ran = matches!(failure, Failure::Withdrawn | Failure::Terminated(_) | Failure::Ended(_));
+                if written && !never_ran && self.slots.get(&request_id).is_some_and(|s| s.writes && !s.settles) {
+                    self.write_lost();
+                }
                 let error = self.failure_error(&failure, written, reason);
                 // The notice that ends a session fails a cancelled request as its cancellation: the session never
                 // ran it to an outcome, whether a caller still awaits it or dropped it, which is how it cancelled.
@@ -1000,7 +1326,13 @@ impl Session {
                 self.settle(request_id, Err(self.in_doubt(request_id, error)));
             }
             Event::Pong(_) => {
-                if let Some(Some(token)) = self.pings.pop_front()
+                let token = self.pings.pop_front().flatten();
+                if let Some(probe) = self.probing.filter(|probe| Some(probe.token) == token) {
+                    self.probing = None;
+                    self.notice(Notice::Ponged(now.saturating_duration_since(probe.sent)));
+                    self.await_a_probe(now);
+                }
+                if let Some(token) = token
                     && let Some(wait) = self.ping_waits.get_mut(&token)
                 {
                     wait.result = Some(Ok(now.saturating_duration_since(wait.sent)));
@@ -1031,8 +1363,8 @@ impl Session {
             | Event::Faulted(_)
             | Event::Closed(_)
             | Event::StreamEnded
-            | Event::SchemaChanged(_)
-            | Event::ServerGroup(_) => {}
+            | Event::SchemaChanged(_) => {}
+            Event::ServerGroup(report) => self.notice(Notice::Report(Arc::new(report))),
         }
     }
 
@@ -1109,7 +1441,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use mnemic_protocol::{Connect, Connection as Core, Options};
 
@@ -1142,5 +1474,129 @@ mod tests {
         assert_eq!(error_type(&refused), ("Refused".into(), None), "{refused:?}");
         assert!(!refused.ended_connection(), "{refused:?}");
         assert!(session.is_open() && !session.is_reusable(), "the connection has not ended, and is never reused");
+    }
+
+    const WITHIN: Duration = Duration::from_secs(5);
+    /// A little less.
+    const NEARLY: Duration = Duration::from_millis(4700);
+
+    fn frame(opcode: u8, body: &[u8]) -> Vec<u8> {
+        let mut frame = u32::try_from(body.len() + 1).unwrap().to_le_bytes().to_vec();
+        frame.push(opcode);
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A signed-in connection that sent a Ping at the time given, and the Pong that answers it.
+    fn probing(now: Instant) -> (Session, Vec<u8>) {
+        let mut config = Config::parse("tcp://app:secret@127.0.0.1:5150/shop").unwrap();
+        config.opening.liveness = Some((Duration::from_secs(2), WITHIN));
+        config.heartbeat_interval = None;
+        let mut session = Session::new(&config, now);
+        let id = session.connect(&Connect::new("shop", "app", "secret")).unwrap();
+        let mut ok = id.to_le_bytes().to_vec();
+        ok.extend_from_slice(&[1, 0, 0, 0, 1, 0, 4, 0]);
+        ok.extend_from_slice(b"test");
+        session.receive(&frame(0x80, &ok), now);
+        let token = session.next_token;
+        session.probe(now);
+        assert!(session.is_open() && session.probing.is_some());
+        (session, frame(0x71, &token.to_le_bytes()))
+    }
+
+    /// Runs the timers when they are due, up to the time given.
+    fn run_until(session: &mut Session, until: Instant) {
+        while let Some(at) = session.next_deadline().filter(|at| *at <= until && session.is_open()) {
+            session.on_timer(at);
+        }
+    }
+
+    #[test]
+    fn a_server_that_sends_nothing_after_a_ping_is_taken_for_gone() {
+        let start = Instant::now();
+        let (mut session, _) = probing(start);
+        run_until(&mut session, start + NEARLY);
+        assert!(session.is_open(), "it closed too early");
+        run_until(&mut session, start + WITHIN);
+        assert!(!session.is_open(), "it waits for longer than it may");
+    }
+
+    #[test]
+    fn what_arrives_starts_the_silence_anew() {
+        let start = Instant::now();
+        let (mut session, _) = probing(start);
+        let heard = start + Duration::from_secs(4);
+        run_until(&mut session, heard);
+        session.receive(&[], heard);
+        run_until(&mut session, heard + NEARLY);
+        assert!(session.is_open(), "it closed too early");
+        run_until(&mut session, heard + WITHIN);
+        assert!(!session.is_open(), "it waits for longer than it may");
+    }
+
+    /// A process that stood still, as in a debugger or on a laptop that slept, finds its timers due before it has read
+    /// what waits in the socket. That is no silence of the server's, however long it already had been silent.
+    #[test]
+    fn a_pause_of_the_process_is_no_silence() {
+        for silent in [0, 100, 2000, 4400, 4700, 4900] {
+            let start = Instant::now();
+            let (mut session, pong) = probing(start);
+            let stopped = start + Duration::from_millis(silent);
+            run_until(&mut session, stopped);
+            assert!(session.is_open(), "{silent}: it closed too early");
+            let woke = stopped + Duration::from_secs(3600);
+            session.on_timer(woke);
+            assert!(session.is_open(), "{silent}: the pause was taken for silence");
+            session.receive(&pong, woke);
+            assert!(session.is_open() && session.probing.is_none(), "{silent}: the Pong was not read");
+        }
+    }
+
+    /// A Ping waits behind the bytes of a long statement, so no Pong can come while they are being sent: what leaves says
+    /// that the server is there, and the time for the Pong starts once the Ping has left.
+    #[test]
+    fn a_statement_that_takes_long_to_send_is_not_cut_off() {
+        let start = Instant::now();
+        let (mut session, pong) = probing(start);
+        session.take_outgoing();
+        let mut now = start;
+        for _ in 0..30 {
+            now += Duration::from_secs(1);
+            run_until(&mut session, now);
+            assert!(session.is_open(), "{:?}: the time for the Pong ran while bytes left", now - start);
+            session.leaving(now);
+        }
+        session.sent(now);
+        run_until(&mut session, now + NEARLY);
+        assert!(session.is_open(), "the time for the Pong starts when the Ping has left");
+        session.receive(&pong, now + WITHIN);
+        assert!(session.is_open() && session.probing.is_none());
+    }
+
+    #[test]
+    fn a_server_that_takes_no_more_bytes_is_taken_for_gone() {
+        let start = Instant::now();
+        let (mut session, _) = probing(start);
+        session.take_outgoing();
+        session.leaving(start + Duration::from_secs(1));
+        run_until(&mut session, start + Duration::from_secs(1) + WITHIN);
+        assert!(!session.is_open(), "nothing left and nothing came for {WITHIN:?}");
+    }
+
+    /// Later requests of others say nothing of the server: only what leaves up to the Ping counts.
+    #[test]
+    fn what_leaves_after_the_ping_is_no_sign_of_life() {
+        let start = Instant::now();
+        let (mut session, _) = probing(start);
+        session.take_outgoing();
+        session.sent(start);
+        for second in 1..5 {
+            let now = start + Duration::from_secs(second);
+            run_until(&mut session, now);
+            session.leaving(now);
+            session.sent(now);
+        }
+        run_until(&mut session, start + WITHIN);
+        assert!(!session.is_open(), "the server was silent for {WITHIN:?}");
     }
 }

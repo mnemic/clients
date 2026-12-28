@@ -243,6 +243,7 @@ pub struct ServerError {
     message: String,
     session_state: Option<SessionState>,
     in_doubt: Option<Uuid>,
+    nothing_committed: bool,
 }
 
 /// The server's code for a commit whose outcome it cannot know.
@@ -257,7 +258,14 @@ impl ServerError {
         message: impl Into<String>,
         session_state: Option<SessionState>,
     ) -> Self {
-        Self { class, code: code.into(), message: message.into(), session_state, in_doubt: None }
+        Self {
+            class,
+            code: code.into(),
+            message: message.into(),
+            session_state,
+            in_doubt: None,
+            nothing_committed: false,
+        }
     }
 
     /// The error naming the transaction whose commit it leaves in doubt.
@@ -265,6 +273,19 @@ impl ServerError {
     pub fn with_transaction_in_doubt(mut self, transaction: Uuid) -> Self {
         self.in_doubt = Some(transaction);
         self
+    }
+
+    /// The error with the server's word that nothing of the request committed, which answers a request that asked for it.
+    #[must_use]
+    pub fn with_nothing_committed(mut self) -> Self {
+        self.nothing_committed = true;
+        self
+    }
+
+    /// Whether the server said that nothing of the request committed; false also where nobody asked it.
+    #[must_use]
+    pub fn nothing_committed(&self) -> bool {
+        self.nothing_committed
     }
 
     /// The transaction that may have committed all the same, for an error that leaves a commit in doubt

@@ -15,7 +15,7 @@ use crate::outcome::Outcome;
 use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
-    Backoff, Isolation, Next, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record, TransactionOptions, after_failure,
+    Attempt, Backoff, FailedRun, Isolation, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record, TransactionOptions,
     holds_transaction, plain, rollback_failed,
 };
 
@@ -31,6 +31,8 @@ pub struct Transaction<'l> {
     record: Record,
     id: Option<Uuid>,
     open: bool,
+    /// Whether the client asks what became of the commit when its answer is lost.
+    settles: bool,
     lease: PhantomData<&'l ()>,
 }
 
@@ -60,6 +62,7 @@ impl Connection {
             record: Record::default(),
             id: begun.transaction_id(),
             open: true,
+            settles: false,
             lease: PhantomData,
         })
     }
@@ -75,11 +78,11 @@ impl Connection {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match attempt(self, options.isolation(), &mut work, None) {
+            match attempt(self, options.isolation(), &mut work, None, false) {
                 Attempt::Done(result) => return result,
-                Attempt::Again(failure, next) => {
-                    if !next.here(self.is_open()) || attempts >= options.retry().max_attempts() {
-                        return Err(failure);
+                Attempt::Failed(failed) => {
+                    if !failed.next().here(self.is_open()) || attempts >= options.retry().max_attempts() {
+                        return Err(failed.error);
                     }
                 }
             }
@@ -163,7 +166,9 @@ impl Connection {
             rollback(self).ok();
             return Err(stop(BatchStep::Statement(i), outcomes, error));
         }
-        match self.execute_unrecorded(&plain("COMMIT"), &Sender::Commit(begun.transaction_id())) {
+        match self
+            .execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: begun.transaction_id(), settles: false })
+        {
             Ok(_) => Ok(outcomes),
             Err(error) => {
                 rollback(self).ok();
@@ -178,32 +183,28 @@ impl Connection {
     }
 }
 
-/// Whether a failed attempt ends the call or runs again.
-pub(crate) enum Attempt<T, E> {
-    Done(Result<T, E>),
-    Again(E, Next),
-}
-
-/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, with what its deciding failure
-/// says follows.
+/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, and how it failed; `settles` when the
+/// caller asks what became of a `COMMIT` without an answer.
 pub(crate) fn attempt<T, E, F>(
     conn: &Connection,
     isolation: Isolation,
     work: &mut F,
     begin: Option<Recording>,
+    settles: bool,
 ) -> Attempt<T, E>
 where
     F: FnMut(&Transaction<'_>) -> Result<T, E>,
     E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
 {
     let begin = begin.unwrap_or_else(|| conn.inner().record(isolation.begin()));
-    let tx = match conn.begin_recorded(isolation, begin) {
+    let failed =
+        |error, deciding, commit, stops| Attempt::Failed(Box::new(FailedRun { error, deciding, commit, stops }));
+    let mut tx = match conn.begin_recorded(isolation, begin) {
         Ok(tx) => tx,
-        Err(e) => {
-            let next = after_failure(&e, false, false);
-            return Attempt::Again(E::from(e), next);
-        }
+        Err(e) => return failed(E::from(e.clone()), e, None, false),
     };
+    tx.settles = settles;
+    let transaction = tx.id;
     let worked = work(&tx);
     let record = tx.record.clone();
     if record.ended_by_work() {
@@ -213,15 +214,8 @@ where
     match worked {
         Ok(value) => match tx.finish() {
             Ok(()) => Attempt::Done(Ok(value)),
-            Err(Finish::RolledBack(failure)) => {
-                let next = after_failure(&failure, false, record.stops());
-                Attempt::Again(E::from(failure), next)
-            }
-            Err(Finish::Commit(failure)) => {
-                let written = failure.outcome() == Some(RequestOutcome::Unknown);
-                let next = after_failure(&failure, written, record.stops());
-                Attempt::Again(E::from(failure), next)
-            }
+            Err(Finish::RolledBack(e)) => failed(E::from(e.clone()), e, None, record.stops()),
+            Err(Finish::Commit(e)) => failed(E::from(e.clone()), e, Some((value, transaction)), record.stops()),
             Err(Finish::RollbackFailed(error)) => Attempt::Done(Err(E::from(error))),
         },
         Err(failure) => {
@@ -229,10 +223,7 @@ where
                 return Attempt::Done(Err(rollback_failed(failure, rollback)));
             }
             match record.deciding(&failure) {
-                Some(deciding) => {
-                    let next = after_failure(&deciding, false, record.stops());
-                    Attempt::Again(failure, next)
-                }
+                Some(deciding) => failed(failure, deciding, None, record.stops()),
                 None => Attempt::Done(Err(failure)),
             }
         }
@@ -336,7 +327,7 @@ impl Transaction<'_> {
                 Err(rollback) => Err(failed(failure, rollback)),
             };
         }
-        match self.conn.execute_plain("COMMIT", &Sender::Commit(self.id)) {
+        match self.conn.execute_plain("COMMIT", &Sender::Commit { begun: self.id, settles: self.settles }) {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
             Err(failure) => {

@@ -39,6 +39,9 @@ fn next_statement(peer: &mut Peer) -> Option<(Vec<u8>, u32, String)> {
 
 // Session parameters at connect
 
+/// What a connection asks for: every feature the core reads, and that the server serves it itself, which the client chose.
+const ASKED: Features = Features::READ.with(Features::SERVED_HERE);
+
 #[test]
 fn session_parameters_of_the_url_and_the_configuration_go_together_in_the_order_of_their_names() {
     let (url, server) = serve(|peer| {
@@ -48,6 +51,7 @@ fn session_parameters_of_the_url_and_the_configuration_go_together_in_the_order_
                 SessionParameter::optional("kit.p", "x"),
                 SessionParameter::new("Slow_Query_Threshold", "250ms"),
             ],
+            features: ASKED,
             ..Connect::new("shop", "sa", "pw")
         };
         let (opcode, body) = peer.read().unwrap();
@@ -84,7 +88,7 @@ fn session_parameters_no_server_takes_are_refused_before_a_socket_opens() {
 #[test]
 fn a_connection_asks_for_every_feature_it_reads_and_for_none_where_a_server_of_the_first_releases_refuses_them() {
     let (url, server) = serve(|peer| {
-        for (id, features) in [(1, Features::READ), (2, Features::NONE)] {
+        for (id, features) in [(1, ASKED), (2, Features::NONE)] {
             let expected = Connect { features, ..Connect::new("shop", "sa", "pw") };
             assert_eq!(peer.expect(CONNECT), connect_body(id, &expected).unwrap());
             if id == 1 {

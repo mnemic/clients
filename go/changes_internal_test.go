@@ -521,3 +521,27 @@ func TestWhatAPoolMeasuresWithoutAServerAndWithOne(t *testing.T) {
 		t.Errorf("a lost COMMIT at one server was measured as %q and %v", waits, counts)
 	}
 }
+
+// The server another one took the writes over from has the short time also where the list names it no more: the call that
+// waits there ends soon, though its connection is all that is left of that server.
+func TestAForgottenServerAnswersInTheShortTimeToo(t *testing.T) {
+	for name, silent := range map[string]string{"at once": `"(silent)"`, "with a Ping on its way": `"(silent)", {"waitMs": 300}`} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := scripted(t, "{b}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": [`+silent+`, {"change": {"b": {"revision": 2, "epoch": 8, "flags": ["writes", "reads"], "servers": ["b"]}}}]}}, "b": {`+onlyReads+`}`)
+			p.timers.Heartbeat, p.timers.pong, p.timers.shortPong = 20*time.Second, 20*time.Second, 300*time.Millisecond
+			if name != "at once" {
+				p.timers.Heartbeat = 100 * time.Millisecond
+			}
+			pool := p.follow(nil)
+			began := time.Now()
+			_, err := pool.Exec(t.Context(), "WORK")
+			if took := time.Since(began); !errors.As(err, new(*TxOutcomeUnknownError)) || !errors.Is(err, ErrTimeout) || took > 10*time.Second {
+				t.Errorf("after %v: %v", took, err)
+			}
+			if servers := pool.Servers(); len(servers) != 1 {
+				t.Errorf("the pool knows %v", servers)
+			}
+		})
+	}
+}

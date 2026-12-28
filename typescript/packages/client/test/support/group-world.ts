@@ -443,6 +443,8 @@ export class GroupWorld {
       if (watched === machine && machine.alive && machine.group !== 0) {
         this.#heard.add(String(machine.instance));
         this.#rules.report(this.#now, { server, address: server.address, check: null, through: false }, this.#report(machine));
+        // As the client does, after each of them: the next may change what this one decided on.
+        this.#act();
       }
     }
   }

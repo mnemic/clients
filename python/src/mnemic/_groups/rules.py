@@ -1084,7 +1084,11 @@ class GroupRules:
             return
         fitting = self._fitting(call)
         through = not fitting
-        servers = fitting or self._carrying(call)
+        servers = fitting
+        if through:
+            # Of those that may carry it, the ones it failed on count only when no other may.
+            carriers = self._carrying(call)
+            servers = [server for server in carriers if server not in call.failed_on] or carriers
         if servers:
             server = self._draw(servers, call.draw)
             server.carries = server.carries or through

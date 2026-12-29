@@ -173,6 +173,7 @@ class Ticket(Generic[C]):
         "full_until",
         "gave_up",
         "held",
+        "opens",
         "place",
         "queued",
         "route",
@@ -206,6 +207,8 @@ class Ticket(Generic[C]):
         self.place: Place[C] | None = None
         """The pool it opens a connection for, along `route`."""
         self.route: Route | None = None
+        self.opens = False
+        """Whether it began to open a connection, which is what fails when its time ends then."""
         self.abort: Callable[[], None] | None = None
         """Ends the opening, whose server the call gave up."""
         self.ended = False
@@ -540,6 +543,7 @@ class Fleet(Generic[C]):
         place.opening += 1
         ticket.place = place
         ticket.route = Route(given.server.now, given.address, through=given.through)
+        ticket.opens = True
         return ticket.route
 
     def _use(self, held: Held[C], now: float) -> None:
@@ -682,6 +686,9 @@ class Fleet(Generic[C]):
                 error = copy.copy(answer.error)
                 error.__cause__ = answer.error.__cause__
                 return error
+            case FailureCode.OPENING if ticket.after is not None and not ticket.opens:
+                # Its pause was over just before its time was, so nothing failed after its last attempt.
+                return ticket.after
             case FailureCode.OPENING:
                 return ConnectionFailedError(f"No connection to a server opened within {waited:.3g} s.")
             case FailureCode.LAST if ticket.after is not None:

@@ -20,8 +20,9 @@ import pytest
 import mnemic
 from mnemic import _sockets
 from mnemic._groups import servers as group_servers
+from mnemic._groups.fleet import Fleet
 from mnemic._groups.repeats import Work
-from mnemic._groups.servers import Failed
+from mnemic._groups.servers import Failed, Given
 from mnemic._servers import clock
 from mnemic.errors import ErrorClass, server_error
 from mnemic.protocol.group import GroupFlags
@@ -686,6 +687,30 @@ def test_the_position_a_batch_reached_by_itself_counts_when_it_fails_afterwards(
 
 
 # What an answer that is lost is reported as
+
+
+@both
+def test_a_call_whose_time_ends_with_its_pause_fails_with_what_its_last_attempt_met(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pause is over just before the time is, and a busy machine takes the call up after both. It opens no
+    connection then, since the one it had lies ready."""
+    step = Fleet.step
+
+    def late(self: Fleet[Any], ticket: Any, now: float) -> Any:
+        if ticket.after is not None and isinstance(ticket.call.answer, Given):
+            time.sleep(max(ticket.call.deadline - clock(), 0) / 1000 + 0.01)
+            now = clock()
+        return step(self, ticket, now)
+
+    monkeypatch.setattr(Fleet, "step", late)
+    with (
+        _servers({"WORK": ["Transient/BUSY, nothing in doubt"]}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), select_timeout=0.5) as pool,
+    ):
+        with pytest.raises(mnemic.TransientError):
+            pool.execute("WORK")
+        assert _words(group, "a") == ["WORK"]
 
 
 @both

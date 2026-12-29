@@ -10,7 +10,6 @@ use Mnemic\Exception\ServerException;
 use Mnemic\Internal\Link;
 use Mnemic\Internal\Observer;
 use Mnemic\Internal\Pending;
-use Mnemic\Mql\Scanner;
 use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\MqlOk;
 use Mnemic\Protocol\ResultEnd;
@@ -91,7 +90,7 @@ final class Member implements Observer
 
     public function givenUp(Pending $statement): void
     {
-        if (!$statement->declared && !$statement->followedUp && $statement->wasSent() && ($statement->lasts || self::endedByHand($statement))) {
+        if (!$statement->declared && !$statement->followedUp && $statement->wasSent() && $statement->lasts) {
             $this->servers->note(static fn(GroupRules $rules, int $now) => $rules->ownWrites->lost($now, $statement->database));
         }
     }
@@ -112,10 +111,9 @@ final class Member implements Observer
     {
         $terminal = $statement->terminal;
         if ($terminal instanceof MqlOk || $terminal instanceof ResultEnd) {
-            return !\is_int($statement->annotations['mnemic.position'] ?? null) && !$terminal->sessionState->holdsTransaction()
-                && ($statement->lasts || self::endedByHand($statement));
+            return $statement->lasts && !\is_int($statement->annotations['mnemic.position'] ?? null) && !$terminal->sessionState->holdsTransaction();
         }
-        if ($statement->followedUp || !($statement->lasts || self::endedByHand($statement))) {
+        if ($statement->followedUp || !$statement->lasts) {
             return false;
         }
         if ($terminal instanceof ErrorFrame) {
@@ -123,12 +121,6 @@ final class Member implements Observer
         }
         // The notice that ends a session fails only what never ran.
         return $statement->wasSent() && $statement->failure !== null && !$statement->failure instanceof ServerException;
-    }
-
-    /** Whether the statement is the `COMMIT` an application wrote itself, which ends the transaction the session held. */
-    private static function endedByHand(Pending $statement): bool
-    {
-        return $statement->held && $statement->text !== null && strtoupper((string) Scanner::leadingWord($statement->text)) === 'COMMIT';
     }
 
     /** Has what the rules decided done once nothing runs the connection, since some of it uses connections. */

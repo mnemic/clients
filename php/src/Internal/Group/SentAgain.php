@@ -43,6 +43,12 @@ final class SentAgain
         return false;
     }
 
+    /** Whether a statement only takes back what its transaction did. */
+    public static function isRollback(string $text): bool
+    {
+        return strtoupper(Scanner::leadingWord($text) ?? '') === 'ROLLBACK';
+    }
+
     public static function after(Work $work, AttemptEnd $end): Next
     {
         return match ($work) {

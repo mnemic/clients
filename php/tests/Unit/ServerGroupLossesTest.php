@@ -20,7 +20,9 @@ use Mnemic\ServerState;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
 use Mnemic\Tests\Support\PlaysServers;
+use Mnemic\Tests\Support\ScriptedConnection;
 use Mnemic\Tests\Support\ScriptedGroup;
+use Mnemic\Tests\Support\ScriptedServer;
 use Mnemic\Transaction;
 use Mnemic\TransactionOptions;
 use Mnemic\TransactionOutcome;
@@ -136,7 +138,7 @@ final class ServerGroupLossesTest extends TestCase
             'a lease, a COMMIT without a position' => ['done'],
             'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT', 'a batch, a write after its own COMMIT' => ['position 7, current', 'done'],
             default => ['(close)'],
-        }, 'ROLLBACK' => ['done, no transaction'], 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
+        }, 'ROLLBACK' => ['done, no transaction'], 'INSERT' => ['(close)'], 'GRANT' => ['(close)'], 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
         $servers = ['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]];
         self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($direct, $way): void {
             $pool = new Pool(self::url($group, 'a') . ($direct ? '?direct=true' : ''), self::poolOptions($waiter, cancelGrace: 0.1));
@@ -173,7 +175,8 @@ final class ServerGroupLossesTest extends TestCase
                     'a lease, a batch with a write after its own ROLLBACK' => $lease?->batch(['ROLLBACK', 'WORK']),
                     'a lease, a COMMIT without a position' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('COMMIT')],
                     'a lease, rolled back' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('ROLLBACK')],
-                    'a lease, lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('WORK')],
+                    'a lease, lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('INSERT')],
+                    'a lease, a GRANT lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('GRANT')],
                     'a lease, a write after its own COMMIT' => [$lease?->execute('BEGIN'), $lease?->execute('COMMIT'), $lease?->execute('WORK')],
                     'a function, a write after its own COMMIT' => $pool->runTransaction(static function (Transaction $transaction): void {
                         $transaction->execute('COMMIT');
@@ -195,6 +198,107 @@ final class ServerGroupLossesTest extends TestCase
             unset($rows);
             $pool->close();
         });
+    }
+
+    /**
+     * What a batch that failed had saved by itself, and where: the statements, what the server answers to each of them, and the
+     * position the next read must have, or null for one that must be current, since nobody told where the write is.
+     */
+    private const array SAVED_BY_ITSELF = [
+        [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], 7],
+        [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['Transient/BUSY, nothing in doubt']], 7],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['position 9, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], 9],
+        // The last was sent before the client knew of the refusal, and is saved behind it.
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['position 9, current', 'done, no transaction']], 9],
+        [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], null],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['done, no transaction'], ['done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], null],
+        [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['Transient/BUSY, in doubt']], null],
+        [['INSERT 1', 'GRANT'], [['done, in the transaction'], ['Transient/BUSY, in doubt']], null],
+        [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['Transient/BUSY, in doubt']], null],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['Transient/BUSY, in doubt']], null],
+        [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['(close)']], null],
+        [['INSERT 1', 'GRANT'], [['done, in the transaction'], ['(close)']], null],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['(close)']], null],
+    ];
+
+    #[DataProvider('waiters')]
+    public function testWhatAFailedBatchSavedByItselfIsNotMissedByTheNextRead(bool $loop): void
+    {
+        $missed = [];
+        foreach (self::SAVED_BY_ITSELF as [$statements, $answers, $position]) {
+            foreach (['pool', 'lease'] as $how) {
+                $read = self::readAfterBatch($loop, $how, $statements, $answers);
+                // A current read has every write, and needs no position.
+                if ($read['maxStalenessMs'] !== 0 && ($position === null || $read['minPosition'] < $position)) {
+                    $missed[] = $how . ': ' . json_encode([$statements, $answers, $read], \JSON_THROW_ON_ERROR);
+                }
+            }
+        }
+        self::assertSame([], $missed);
+    }
+
+    #[DataProvider('waiters')]
+    public function testAFailedBatchThatSavedNothingLetsTheNextReadBeAsOldAsItAsks(bool $loop): void
+    {
+        foreach (['User/INVALID_STATEMENT, nothing in doubt', '(close)'] as $answer) {
+            foreach (['pool', 'lease'] as $how) {
+                $read = self::readAfterBatch($loop, $how, ['INSERT 1', 'INSERT 2'], [['done, in the transaction'], [$answer]]);
+                // The pool sends one whose connection was lost again, which then succeeds.
+                self::assertSame(['maxStalenessMs' => 60_000, 'minPosition' => $how === 'pool' && $answer === '(close)' ? 7 : null], $read, $how . ', ' . $answer);
+            }
+        }
+    }
+
+    #[DataProvider('waiters')]
+    public function testABatchCancelledAsACommitOfItsOwnWasLostIsNotMissedByTheNextRead(bool $loop): void
+    {
+        foreach (['pool', 'lease'] as $how) {
+            $read = self::readAfterBatch($loop, $how, ['INSERT 1', 'COMMIT'], [['done, in the transaction'], [['waitMs' => 300], '(close)']], 0.05);
+            self::assertSame(['maxStalenessMs' => 0, 'minPosition' => null], $read, $how);
+        }
+    }
+
+    /**
+     * What a read that may be a minute old is declared with after a batch, to whose statements the server gave each its answer.
+     *
+     * @param list<string> $statements
+     * @param list<list<mixed>> $answers
+     *
+     * @return array<string, mixed>
+     */
+    private static function readAfterBatch(bool $loop, string $how, array $statements, array $answers, ?float $cancelsAfter = null): array
+    {
+        $bounds = [];
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($how, $statements, $answers, $cancelsAfter, &$bounds): void {
+            $begun = false;
+            $group->decides = static function (ScriptedServer $server, ScriptedConnection $connection, string $text) use (&$begun, &$answers): array {
+                if ($text === 'ROWS') {
+                    return ['schema', 'row', 'end of rows'];
+                }
+                if (!$begun) {
+                    $begun = true;
+                    return ['began'];
+                }
+                return array_shift($answers) ?? match (explode(' ', $text)[0]) {
+                    'BEGIN' => ['began'],
+                    'INSERT' => ['done, in the transaction'],
+                    'COMMIT' => ['position 7, current', 'done, no transaction'],
+                    default => ['done, no transaction'],
+                };
+            };
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $lease = $how === 'lease' ? $pool->acquire() : null;
+            $cancel = new CancelHandle();
+            if ($cancelsAfter !== null) {
+                self::later($waiter, $cancelsAfter, $cancel->cancel(...));
+            }
+            self::failureOrNull(static fn() => ($lease ?? $pool)->batch($statements, cancel: $cancel));
+            $lease?->release();
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 60.0))->toList());
+            $bounds = Kit::object(self::lastOrder($group)[2]);
+            $pool->close();
+        });
+        return $bounds;
     }
 
     /** The position of its COMMIT was told, so its failure afterwards hides nothing. */
@@ -223,7 +327,7 @@ final class ServerGroupLossesTest extends TestCase
             'a lease', 'a lease, in doubt', 'a lease, no answer in time', 'a lease, rows', 'a lease, COMMIT as text', 'a transaction by hand',
             'a function that sends its COMMIT', 'a function, never settled', 'a function, cancelled at its COMMIT', 'a batch', 'the pool', 'the pool, rows', 'the pool, no answer in time',
             'the pool, answered without a position', 'the pool, answered as unknown', 'a lease, a COMMIT without a position', 'a lease, rolled back',
-            'a lease, lost in a transaction', 'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT',
+            'a lease, lost in a transaction', 'a lease, a GRANT lost in a transaction', 'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT',
             'the pool, rows closed early', 'the pool, rows left', 'the pool, rows cancelled', 'a batch, a write after its own COMMIT',
             'a batch, a write after its own ROLLBACK', 'a lease, a batch with a write after its own ROLLBACK',
         ];

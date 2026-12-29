@@ -211,9 +211,9 @@ final class Link
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
         $pending->declared = $options?->maxStalenessMs !== null;
         $pending->text = $mql;
-        $pending->held = $this->core->sessionState()->holdsTransaction();
-        $pending->lasts = $alone || $commits !== null || $this->mayHaveEnded;
-        $this->mayHaveEnded = $this->mayHaveEnded || ($pending->held && $this->observer !== null && SentAgain::maySave([$mql]));
+        $byItself = $this->observer !== null && $this->core->sessionState()->holdsTransaction() && SentAgain::maySave([$mql]);
+        $pending->lasts = $alone || $commits !== null || $this->mayHaveEnded || ($byItself && !SentAgain::isRollback($mql));
+        $this->mayHaveEnded = $this->mayHaveEnded || $byItself;
         $pending->followedUp = $followedUp;
         $pending->group = $this->core->serverGroup()?->groupId;
         $pending->database = $this->database;

@@ -126,9 +126,9 @@ def attempt_of(
     only_reads: bool = False,
     begun: bool = False,
 ) -> Attempt | None:
-    """How an attempt ended whose last request, a `ROLLBACK` left out, has the `answer`, `None` when none was made; on a
-    server that `only_reads` or not. A batch had `begun` once its `BEGIN` was answered. `None` for what nothing follows:
-    a failure of the client's own, and a call its caller stopped."""
+    """How an attempt ended whose last request, a `ROLLBACK` left out, or the one a batch failed at, has the `answer`,
+    `None` when none was made; on a server that `only_reads` or not. A batch had `begun` once its `BEGIN` was answered.
+    `None` for what nothing follows: a failure of the client's own, and a call its caller stopped."""
     if isinstance(error, BatchError):
         error = error.error
     if work is Work.BATCH and begun:

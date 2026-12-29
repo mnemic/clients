@@ -602,7 +602,7 @@ class AsyncConnection:
         self._features = options.features
         self._observer: Observer[AsyncConnection] | None = None
         self._latest: PendingAnswer | None = None
-        """The statement sent last, a `ROLLBACK` of the client's own left out."""
+        """The statement sent last, a `ROLLBACK` of the client's own left out, or the one a batch failed at."""
         self._declares: DeclaredRead | None = None
         """What each statement sent on its own says of its data, on a connection opened to read only."""
         self._wire = transport
@@ -1171,6 +1171,8 @@ class AsyncConnection:
             try:
                 outcomes.append(await self._outcome(answer))
             except MnemicError as error:
+                # What the client cancels behind it decides nothing.
+                self._latest = answer
                 self._statement_ended(answer)
                 await self._stop(answers[index + 1 :])
                 if answer.reason is not None and isinstance(error, CancellationError):

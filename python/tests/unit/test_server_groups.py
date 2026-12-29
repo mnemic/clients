@@ -268,6 +268,26 @@ def test_a_batch_cut_before_its_commit_is_sent_again_and_one_cut_after_it_is_in_
 
 
 @both
+@pytest.mark.parametrize("fails", ["Transient/BUSY, nothing in doubt", "(close)"])
+def test_a_batch_whose_first_statement_failed_is_sent_again(kind: str, fails: str) -> None:
+    """The client cancels the statements behind the one that failed, which decides nothing."""
+    answers = {"INSERT": [[fails], ["done"]]}
+    with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
+        assert len(pool.batch(["INSERT 1", "INSERT 2"])) == 2
+        words = _words(group, "a")
+        assert words[-4:] == ["BEGIN", "INSERT", "INSERT", "COMMIT"]
+        assert words.count("BEGIN") == 2
+
+
+@both
+def test_a_batch_an_iterator_gives_is_sent_again_whole(kind: str) -> None:
+    answers = {"INSERT": [["done"], ["(close)"], ["done"]]}
+    with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
+        assert len(pool.batch(f"INSERT {number}" for number in range(2))) == 2
+        assert _words(group, "a") == ["BEGIN", "INSERT", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"]
+
+
+@both
 def test_a_batch_that_committed_itself_is_not_sent_again_when_its_server_stops(kind: str) -> None:
     """The notice says that the last statement did not run, and nothing of the ones before it."""
     answers = {"INSERT": [["done"], ["SessionTerminated", "(close)"], ["done"]]}

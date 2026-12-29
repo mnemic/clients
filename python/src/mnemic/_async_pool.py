@@ -647,6 +647,9 @@ class AsyncConnectionPool:
             if self._telemetry is not None:
                 self._telemetry.start_batch([]).end()
             return []
+        if not isinstance(statements, (str, bytes)):
+            # An iterator would have nothing left for a second attempt.
+            statements = tuple(statements)
 
         async def run(lease: AsyncLease, left: float | None) -> list[Outcome]:
             return await lease.batch(statements, timeout=left, cancel=cancel)

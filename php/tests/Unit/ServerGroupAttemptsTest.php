@@ -18,6 +18,7 @@ use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\RetryPolicy;
 use Mnemic\SessionState;
+use Mnemic\Statement;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\PlaysServers;
 use Mnemic\Tests\Support\RecordingTelemetry;
@@ -112,6 +113,52 @@ final class ServerGroupAttemptsTest extends TestCase
                 $pool->close();
             });
         }
+    }
+
+    /** The statement that failed first decides, whatever became of those behind it. */
+    #[DataProvider('waiters')]
+    public function testABatchIsSentAgainOrNotByTheStatementThatFailedFirst(bool $loop): void
+    {
+        $own = 'User/INVALID_STATEMENT, nothing in doubt';
+        $passes = 'Transient/BUSY, nothing in doubt';
+        foreach ([[$passes, 'done', 2], [$passes, $own, 2], [$own, $passes, 1]] as [$insert, $delete, $begun]) {
+            $answers = ['INSERT' => [[$insert], ['done']], 'DELETE' => [[$delete], ['done']]];
+            self::play(['a' => ['tells' => self::WRITES, 'answers' => $answers]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($begun): void {
+                $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+                $error = self::failureOrNull(static fn() => $pool->batch(['INSERT 1', 'DELETE 2']));
+                self::assertCount($begun, array_keys($group->servers['a']->received, 'BEGIN', true));
+                self::assertSame($begun === 2 ? null : [0, 'INVALID_STATEMENT'], $error instanceof BatchException ? [$error->index, Failures::server($error)?->errorCode] : $error);
+                $pool->close();
+            });
+        }
+    }
+
+    /** The server refuses the first statement and ends the session while the client still queues the others. */
+    #[DataProvider('waiters')]
+    public function testABatchWhoseSessionEndsAsItIsQueuedFailsByTheStatementThatWasRefused(bool $loop): void
+    {
+        $answers = ['INSERT' => [['User/INVALID_STATEMENT, nothing in doubt', '(close)'], ['done']], 'DELETE' => ['done']];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => $answers]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            // The server gets on with its work as this parameter is written.
+            $slow = new class ($group) extends \DateTimeImmutable {
+                public function __construct(private readonly ScriptedGroup $group)
+                {
+                    parent::__construct('2026-12-29T00:00:00Z');
+                }
+
+                public function format(string $format): string
+                {
+                    $this->group->tick();
+                    return parent::format($format);
+                }
+            };
+            $error = self::failure(static fn() => $pool->batch(['INSERT 1', Statement::of('DELETE @at', ['at' => $slow]), 'DELETE 3', 'DELETE 4']));
+            self::assertInstanceOf(BatchException::class, $error);
+            self::assertSame([0, 'INVALID_STATEMENT'], [$error->index, Failures::server($error)?->errorCode], (string) $error->getPrevious()?->getMessage());
+            self::assertCount(1, array_keys($group->servers['a']->received, 'BEGIN', true));
+            $pool->close();
+        });
     }
 
     public function testABatchMaySaveSomethingByItselfUnlessEachOfItsStatementsIsOneTheEndOfASessionTakesBack(): void

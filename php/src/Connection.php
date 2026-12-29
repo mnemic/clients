@@ -818,16 +818,15 @@ final class Connection implements Session
                 break;
             }
         }
+        // One that fails stops the batch, rather than one behind it that could not be sent any more.
         $outcomes = [];
         foreach ($requests as $index => $request) {
-            if ($failure !== null) {
-                break;
-            }
             try {
                 $this->settleInBatch($requests, $index, $deadline, $cancel);
                 $outcomes[] = $request->outcome();
             } catch (\Throwable $error) {
                 [$failedAt, $failure] = [$index, $error];
+                break;
             }
         }
         if ($failure !== null && $failedAt !== null) {

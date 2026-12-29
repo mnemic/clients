@@ -134,9 +134,9 @@ final class ServerGroupLossesTest extends TestCase
         }, 'COMMIT' => match ($way) {
             'a function, cancelled at its COMMIT' => [['waitMs' => 100], '(close)'],
             'a lease, a COMMIT without a position' => ['done'],
-            'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT' => ['position 7, current', 'done'],
+            'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT', 'a batch, a write after its own COMMIT' => ['position 7, current', 'done'],
             default => ['(close)'],
-        }, 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
+        }, 'ROLLBACK' => ['done, no transaction'], 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
         $servers = ['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]];
         self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($direct, $way): void {
             $pool = new Pool(self::url($group, 'a') . ($direct ? '?direct=true' : ''), self::poolOptions($waiter, cancelGrace: 0.1));
@@ -168,6 +168,9 @@ final class ServerGroupLossesTest extends TestCase
                         self::later($waiter, 0.05, $cancel->cancel(...));
                     }, cancel: $cancel),
                     'a batch' => $pool->batch(['WORK']),
+                    'a batch, a write after its own COMMIT' => $pool->batch(['COMMIT', 'WORK']),
+                    'a batch, a write after its own ROLLBACK' => $pool->batch(['ROLLBACK', 'WORK']),
+                    'a lease, a batch with a write after its own ROLLBACK' => $lease?->batch(['ROLLBACK', 'WORK']),
                     'a lease, a COMMIT without a position' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('COMMIT')],
                     'a lease, rolled back' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('ROLLBACK')],
                     'a lease, lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('WORK')],
@@ -221,7 +224,8 @@ final class ServerGroupLossesTest extends TestCase
             'a function that sends its COMMIT', 'a function, never settled', 'a function, cancelled at its COMMIT', 'a batch', 'the pool', 'the pool, rows', 'the pool, no answer in time',
             'the pool, answered without a position', 'the pool, answered as unknown', 'a lease, a COMMIT without a position', 'a lease, rolled back',
             'a lease, lost in a transaction', 'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT',
-            'the pool, rows closed early', 'the pool, rows left', 'the pool, rows cancelled',
+            'the pool, rows closed early', 'the pool, rows left', 'the pool, rows cancelled', 'a batch, a write after its own COMMIT',
+            'a batch, a write after its own ROLLBACK', 'a lease, a batch with a write after its own ROLLBACK',
         ];
         foreach ($ways as $way) {
             foreach (['on an event loop' => true, 'blocking' => false] as $name => $loop) {
@@ -390,16 +394,6 @@ final class ServerGroupLossesTest extends TestCase
             self::assertGreaterThan(0, $done);
             $pool->close();
         });
-    }
-
-    private static function failureOrNull(\Closure $call): ?\Throwable
-    {
-        try {
-            $call();
-            return null;
-        } catch (\Throwable $error) {
-            return $error;
-        }
     }
 
     /** A call that pauses before it tries again ends with the pool, and says so rather than what it met before. */

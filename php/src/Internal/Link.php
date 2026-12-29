@@ -13,6 +13,7 @@ use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\TimeoutException;
+use Mnemic\Internal\Group\SentAgain;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\ClientProtocol;
 use Mnemic\Protocol\ConnectionState;
@@ -87,6 +88,8 @@ final class Link
     private ?MnemicException $end = null;
     private float $lastSend;
     private float $lastReceive;
+    /** Whether a statement that awaits its answer may have ended the transaction the session held, as a `ROLLBACK` does. */
+    private bool $mayHaveEnded = false;
     /** How often something was read. */
     private int $heard = 0;
     private ?string $heartbeat = null;
@@ -200,6 +203,7 @@ final class Link
     {
         $this->refuseHandler();
         $reports = $this->reports;
+        $this->mayHaveEnded = $this->mayHaveEnded && $this->core->pendingRequests() > 0;
         $alone = !$own && $options?->maxStalenessMs === null && $this->commitsAlone();
         if ($reports) {
             $options = ($options ?? new RequestOptions())->reporting($alone ? self::freshTransaction() : null);
@@ -208,7 +212,8 @@ final class Link
         $pending->declared = $options?->maxStalenessMs !== null;
         $pending->text = $mql;
         $pending->held = $this->core->sessionState()->holdsTransaction();
-        $pending->lasts = $alone || $commits !== null;
+        $pending->lasts = $alone || $commits !== null || $this->mayHaveEnded;
+        $this->mayHaveEnded = $this->mayHaveEnded || ($pending->held && $this->observer !== null && SentAgain::maySave([$mql]));
         $pending->followedUp = $followedUp;
         $pending->group = $this->core->serverGroup()?->groupId;
         $pending->database = $this->database;

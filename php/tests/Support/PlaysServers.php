@@ -60,6 +60,16 @@ trait PlaysServers
         );
     }
 
+    private static function failureOrNull(\Closure $call): ?\Throwable
+    {
+        try {
+            $call();
+            return null;
+        } catch (\Throwable $error) {
+            return $error;
+        }
+    }
+
     private static function failure(\Closure $call): \Throwable
     {
         try {

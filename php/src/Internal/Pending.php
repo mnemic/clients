@@ -99,7 +99,10 @@ final class Pending
     public bool $declared = false;
     /** Whether the session held a transaction as it was sent. */
     public bool $held = false;
-    /** Whether its effect lasts once it is answered: it commits alone, or it is the `COMMIT` of a transaction. */
+    /**
+     * Whether its effect may last once it is answered: it commits alone, it is the `COMMIT` of a transaction, or it was sent
+     * behind one that may have ended the transaction.
+     */
     public bool $lasts = false;
     /** Whether whoever sent it finds out what became of it, and notes the position of what it wrote. */
     public bool $followedUp = false;

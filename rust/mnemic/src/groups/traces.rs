@@ -580,6 +580,34 @@ fn a_server_that_carries_a_call_on_is_held_back_by_the_pause() {
     assert_eq!(played(&read("group-rules.json"), &trace), None);
 }
 
+/// "The servers this call already failed on count only when no other fits" is said of those that carry it on too, whatever is
+/// drawn, when no pause follows the attempt and when it is over.
+#[test]
+fn a_server_that_carried_a_call_on_and_failed_goes_last() {
+    let draws = [[0.0, 0.0], [0.0, 0.9], [0.9, 0.0], [0.9, 0.9]];
+    let ends = [("uncounted", 0, 12), ("changed", 10, 40)];
+    for (draw, (next, pause, then)) in draws.iter().flat_map(|draw| ends.map(|end| (draw, end))) {
+        let trace = json!({
+            "name": "a call that failed on one of two servers that carry it on",
+            "given": ["a", "b", "c"],
+            "servers": ["a", "b", "c"],
+            "options": {},
+            "steps": [
+                {"at": 0, "start": true, "then": {"check": ["a", "b", "c"]}},
+                {"at": 1, "report": {"from": "b", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+                {"at": 2, "report": {"from": "c", "epoch": 7, "flags": ["reads", "staleReads"], "writable": "a"}, "then": {}},
+                {"at": 3, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}}},
+                {"at": 10, "choose": {"call": 1}, "then": {"chosen": {"1": {"through": "b"}}}},
+                {"at": 11, "left": {"call": 1}, "then": {}},
+                {"at": 12, "ended": {"call": 1, "next": next, "unit": 0.5}, "then": {"pauseMs": pause}},
+                {"at": then, "choose": {"call": 2, "goesOnFrom": 1, "draw": draw},
+                    "then": {"chosen": {"2": {"through": "c"}}}}
+            ]
+        });
+        assert_eq!(played(&read("group-rules.json"), &trace), None, "{draw:?}, {next}");
+    }
+}
+
 /// The first attempt of which nothing was written is followed by the next at once, and the second in a row by a pause.
 #[test]
 fn a_second_attempt_in_a_row_that_was_not_written_is_followed_by_a_pause() {

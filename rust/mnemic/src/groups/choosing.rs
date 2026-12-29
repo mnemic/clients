@@ -386,11 +386,13 @@ impl Rules {
     }
 
     /// A server that may carry the call on to the one that takes writes, which is named and cannot be reached. One the
-    /// call failed on is held back by the pause like any other.
+    /// call failed on is held back by the pause like any other, and then goes last like any other.
     fn carrier(&self, call: &Call) -> Option<&Server> {
         let may = |s: &&Server| !call.not_carried_by.contains(&s.key) && !call.is_paused_on(s.key);
         let carriers = self.servers.iter().filter(|s| self.carries_on(s)).filter(may);
-        if call.ask.wants_writable() { self.draw(carriers.collect(), call.ask.draw) } else { None }
+        let (failed, others): (Vec<_>, Vec<_>) = carriers.partition(|s| call.ask.failed_on.contains(&s.key));
+        let first = if others.is_empty() { failed } else { others };
+        if call.ask.wants_writable() { self.draw(first, call.ask.draw) } else { None }
     }
 
     /// Whether the server may carry calls on: the one that takes writes is named, and only others can be reached.

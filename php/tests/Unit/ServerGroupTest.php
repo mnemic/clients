@@ -33,6 +33,7 @@ use Mnemic\Tests\Support\GroupTrace;
 use Mnemic\Tests\Support\GroupWaiter;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
+use Mnemic\Tests\Support\LateLoop;
 use Mnemic\Tests\Support\PlaysServers;
 use Mnemic\Tests\Support\RecordingTelemetry;
 use Mnemic\Tests\Support\ScriptedConnection;
@@ -302,6 +303,39 @@ final class ServerGroupTest extends TestCase
             self::assertCount(1, $pool->query('ROWS')->toList());
             self::assertGreaterThan(0, $stalls);
             self::assertSame([$connects, ServerState::Up, null], [$server->connects, $pool->servers()[0]->state, $pool->servers()[0]->lastFailure]);
+            $pool->close();
+        });
+    }
+
+    /**
+     * The time for a Pong is counted in steps. What arrives in the moment one ends belongs to the next, also when that ends a
+     * little late: a loop that goes on after it stood still reads everything in just that moment.
+     */
+    public function testWhatArrivesAsAStepOfTheTimeForAPongEndsIsASignOfLifeToo(): void
+    {
+        self::play(['a' => ['tells' => self::WRITES]], true, static function (ScriptedGroup $group): void {
+            $server = $group->servers['a'];
+            $loop = new LateLoop();
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($loop));
+            $pool->execute('WORK');
+            $connects = $server->connects;
+            $held = null;
+            $server->onPing = static function (\Closure $pong) use (&$held): void {
+                $held === null ? $held = $pong : $pong();
+            };
+            // The kit's Pong may take 500 ms, counted in ten steps.
+            $loop->after = static function (float $seconds) use ($server): void {
+                if ($seconds === 0.05) {
+                    $server->change(self::WRITES);
+                }
+            };
+            $loop->wait(null, 0, $loop->now() + 1.5);
+            self::assertInstanceOf(\Closure::class, $held);
+            self::assertSame([$connects, ServerState::Up, null], [$server->connects, $pool->servers()[0]->state, $pool->servers()[0]->lastFailure]);
+            // Once it says nothing more, it is given up as before.
+            $loop->after = null;
+            $loop->wait(null, 0, $loop->now() + 0.9);
+            self::assertStringContainsString('no Pong within', (string) $pool->servers()[0]->lastFailure);
             $pool->close();
         });
     }

@@ -87,6 +87,8 @@ final class Link
     private ?MnemicException $end = null;
     private float $lastSend;
     private float $lastReceive;
+    /** How often something was read. */
+    private int $heard = 0;
     private ?string $heartbeat = null;
     /** Wakes the fiber running the connection, to write what another fiber queued. */
     private readonly object $runner;
@@ -279,6 +281,12 @@ final class Link
             $this->probeLeaves = $this->taken + \strlen($this->out) - $this->outOffset;
         }
         $this->waiter->notify($this->runner);
+    }
+
+    /** A number that grows with everything read, for one who asks whether something arrived since. */
+    public function heard(): int
+    {
+        return $this->heard;
     }
 
     /** Read what already arrived, waiting for nothing, when nothing else runs the connection. */
@@ -702,6 +710,7 @@ final class Link
             }
             $read += \strlen($data);
             $this->lastReceive = $this->waiter->now();
+            $this->heard++;
             // Whatever it sent shows that the server answers. One that another took over from is asked on until its Pong comes,
             // since what it sent may have been on its way for a while.
             $this->probed = $this->probed && $this->patience < $this->pongWithin && $this->asked?->answeredAt === null;

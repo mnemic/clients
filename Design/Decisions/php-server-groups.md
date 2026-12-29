@@ -60,7 +60,7 @@ A server's certificate is checked for the host of the address it is reached at, 
 
 A connection whose call waits for a silent server is closed after a Ping without a Pong. Two things are no silence.
 
-- **A process that stood still.** The time for the Pong is counted in ten steps, and a step counts for no more than its length however late it ends.
+- **A process that stood still.** The time for the Pong is counted in ten steps, and a step counts for no more than its length however late it ends. A watch compares the number of its reads with what it was as the step before ended, since a loop that goes on reads everything in the moment after that. A call reads what is there before it counts, and each read begins its count anew.
 - **A statement that takes long to send,** behind which the Ping waits. Until the Ping has left, each byte that leaves begins the silence anew. On Linux the system may take megabytes at once, so a Ping that has left the client may still wait there. PHP cannot ask how much that is. It has seen how fast the rest of the statement went, and gives the Pong twice the time that what the system took at first needs at that speed, at most 30 s more. A statement the system took whole gives no such measure and gets no more time.
 
 When another server takes over, the one before is asked at once, on its watch and on each connection that awaits an answer, with 2 s for a sign of life. A Ping that waits already gets that time from then on. A normal question ends with the first byte that arrives. This one ends only with its Pong, and each byte begins the 2 s anew, since rows that were on their way when the server froze say nothing of it.

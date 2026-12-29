@@ -61,7 +61,7 @@ final class Watch implements Observer
         $this->stopTimer();
         $this->patience = $within;
         $this->ping ??= $this->connection->link()->ping();
-        $this->expect();
+        $this->expect(self::STEPS, $this->connection->link()->heard());
     }
 
     /** Read what the server wrote, as before anything is judged after the loop stood still. */
@@ -127,18 +127,21 @@ final class Watch implements Observer
         });
     }
 
-    private function expect(int $steps = self::STEPS): void
+    /** Wait one of the `$steps` left for the Pong, where `$heard` is what the link had heard as the step before ended. */
+    private function expect(int $steps, int $heard): void
     {
-        $this->timer = $this->loop->delay($this->patience / self::STEPS, function () use ($steps): void {
+        $this->timer = $this->loop->delay($this->patience / self::STEPS, function () use ($steps, $heard): void {
             $this->timer = null;
             $this->read();
             if ($this->closed || $this->ping === null) {
                 return;
             }
-            // Whatever it sent since is a sign of life, too.
-            $steps = $this->connection->link()->quietFor() < $this->patience / self::STEPS ? self::STEPS : $steps - 1;
+            // Whatever it sent since is a sign of life, too, also what arrived in the moment the step before ended.
+            $before = $heard;
+            $heard = $this->connection->link()->heard();
+            $steps = $heard !== $before ? self::STEPS : $steps - 1;
             if ($steps > 0) {
-                $this->expect($steps);
+                $this->expect($steps, $heard);
                 return;
             }
             $this->servers->failed($this->server, new \RuntimeException(\sprintf('no Pong within %.3F s', $this->patience)));

@@ -87,6 +87,24 @@ final class GroupRulesTest extends TestCase
             JSON, true, 32, \JSON_THROW_ON_ERROR)), new Timers());
     }
 
+    /** Of several servers that could carry a call on, those it failed on go last, also once the pause for them is over. */
+    public function testAServerACallFailedOnCarriesItOnOnlyWhenNoOtherCan(): void
+    {
+        GroupTrace::play(Kit::object(json_decode(<<<'JSON'
+            {"name": "carried on by one it did not fail on", "given": ["a", "b", "c"], "servers": ["a", "b", "c"], "steps": [
+                {"at": 0, "start": true, "then": {}},
+                {"at": 1, "report": {"from": "b", "epoch": 7, "flags": [], "writable": "a"}, "then": {}},
+                {"at": 2, "report": {"from": "c", "epoch": 7, "flags": [], "writable": "a"}, "then": {}},
+                {"at": 3, "failed": {"server": "a", "by": "opening"}, "then": {"states": {"a": "Down"}}},
+                {"at": 10, "choose": {"call": 1}, "then": {"chosen": {"1": {"through": "b"}}}},
+                {"at": 11, "left": {"call": 1}, "then": {}},
+                {"at": 20, "ended": {"call": 1, "next": "changed", "unit": 0.5}, "then": {"pauseMs": 10}},
+                {"at": 40, "choose": {"call": 2, "goesOnFrom": 1}, "then": {"chosen": {"2": {"through": "c"}}}},
+                {"at": 41, "choose": {"call": 3, "failedOn": ["b", "c"]}, "then": {"chosen": {"3": {"through": "b"}}}}
+            ]}
+            JSON, true, 32, \JSON_THROW_ON_ERROR)), new Timers());
+    }
+
     /** The same without watches, where an `Up` server is asked again while a call waits and nobody hears it. */
     public function testASuspectServerIsCheckedAtOnceWithoutWatches(): void
     {

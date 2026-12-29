@@ -66,7 +66,9 @@ final readonly class Choosing
             return null;
         }
         $carriers = array_values(array_filter($this->known->servers, fn(KnownServer $server): bool => !\in_array($server, $call->notCarriedBy, true) && !$call->isPausedAt($server) && $this->carriesOn($server)));
-        return $carriers === [] ? null : $this->draw($carriers, $call->draw);
+        // Those the call already failed on go last, as any other server does.
+        $fresh = array_values(array_filter($carriers, static fn(KnownServer $server): bool => !\in_array($server, $call->failedOn, true)));
+        return $carriers === [] ? null : $this->draw($fresh === [] ? $carriers : $fresh, $call->draw);
     }
 
     public function carriesOn(KnownServer $server): bool

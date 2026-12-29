@@ -127,6 +127,8 @@ final class ServerGroupLossesTest extends TestCase
     {
         $answers = ['OTHER' => ['position 7, current', 'done'], 'WORK' => match ($way) {
             'a lease, in doubt' => ['Transient/BUSY, in doubt'],
+            'a lease, in doubt after its position', 'the pool, in doubt after its position' => ['position 9, current', 'Transient/BUSY, in doubt'],
+            'a lease, broken off after its position', 'the pool, broken off after its position' => ['position 9, current', '(close)'],
             'a lease, no answer in time', 'the pool, no answer in time' => ['(deaf)', ['waitMs' => 60_000]],
             'the pool, answered without a position' => ['done'],
             'a lease, COMMIT as text', 'a transaction by hand', 'a function that sends its COMMIT', 'a function, never settled', 'a function, cancelled at its COMMIT', 'a batch' => ['done'],
@@ -151,7 +153,7 @@ final class ServerGroupLossesTest extends TestCase
             $rows = null;
             $error = self::failureOrNull(static function () use ($way, $lease, $pool, $waiter, $cancel, &$rows): mixed {
                 return match ($way) {
-                    'a lease', 'a lease, in doubt' => $lease?->execute('WORK'),
+                    'a lease', 'a lease, in doubt', 'a lease, in doubt after its position', 'a lease, broken off after its position' => $lease?->execute('WORK'),
                     'a lease, no answer in time' => $lease?->execute('WORK', timeout: 0.05),
                     'a lease, rows' => $lease?->query('GONE')->toList(),
                     'a lease, COMMIT as text' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('COMMIT')],
@@ -214,6 +216,8 @@ final class ServerGroupLossesTest extends TestCase
         [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['done, no transaction'], ['done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], null],
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['Transient/BUSY, in doubt']], null],
         [['INSERT 1', 'GRANT'], [['done, in the transaction'], ['Transient/BUSY, in doubt']], null],
+        [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['position 9, current', 'Transient/BUSY, in doubt']], null],
+        [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['position 9, current', '(close)']], null],
         [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['Transient/BUSY, in doubt']], null],
         [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['Transient/BUSY, in doubt']], null],
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['(close)']], null],
@@ -330,6 +334,8 @@ final class ServerGroupLossesTest extends TestCase
             'a lease, lost in a transaction', 'a lease, a GRANT lost in a transaction', 'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT',
             'the pool, rows closed early', 'the pool, rows left', 'the pool, rows cancelled', 'a batch, a write after its own COMMIT',
             'a batch, a write after its own ROLLBACK', 'a lease, a batch with a write after its own ROLLBACK',
+            'a lease, in doubt after its position', 'the pool, in doubt after its position',
+            'a lease, broken off after its position', 'the pool, broken off after its position',
         ];
         foreach ($ways as $way) {
             foreach (['on an event loop' => true, 'blocking' => false] as $name => $loop) {

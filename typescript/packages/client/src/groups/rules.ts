@@ -1320,7 +1320,10 @@ export class GroupRules {
       return;
     }
     const fitting = this.#fitting(call);
-    const carrying = fitting.length > 0 ? [] : this.#carrying(call).filter((server) => !this.#isPaused(call, server));
+    const carriers = fitting.length > 0 ? [] : this.#carrying(call).filter((server) => !this.#isPaused(call, server));
+    // Those the call already failed on go last, as any other server does.
+    const fresh = carriers.filter((server) => !call.failedOn.has(server));
+    const carrying = fresh.length > 0 ? fresh : carriers;
     if (fitting.length > 0 || carrying.length > 0) {
       const through = fitting.length === 0;
       const server = this.#draw(through ? carrying : fitting, call.draw);

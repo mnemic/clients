@@ -97,6 +97,22 @@ describe('the rules for several servers', () => {
     new TracePlayer({ name: 'a pause for a server that carries on', given: ['a', 'b'], servers: ['a', 'b'], steps }, GROUP_TIMERS).play();
   });
 
+  it('have a call carried on by a server it failed on only when no other can, also once the pause for that one is over', () => {
+    const steps = [
+      { at: 0, start: true, then: {} },
+      { at: 1, report: { from: 'b', epoch: 7, flags: [], writable: 'a' }, then: {} },
+      { at: 2, report: { from: 'c', epoch: 7, flags: [], writable: 'a' }, then: {} },
+      { at: 3, failed: { server: 'a', by: 'opening' }, then: { states: { a: 'Down' } } },
+      { at: 10, choose: { call: 1 }, then: { chosen: { 1: { through: 'b' } } } },
+      { at: 11, left: { call: 1 }, then: {} },
+      { at: 20, ended: { call: 1, next: 'changed', unit: 0.5 }, then: { pauseMs: 10 } },
+      { at: 40, choose: { call: 2, goesOnFrom: 1 }, then: { chosen: { 2: { through: 'c' } } } },
+      { at: 41, choose: { call: 3, failedOn: ['b', 'c'] }, then: { chosen: { 3: { through: 'b' } } } },
+    ];
+    const servers = ['a', 'b', 'c'];
+    new TracePlayer({ name: 'carried on by one it did not fail on', given: servers, servers, steps }, GROUP_TIMERS).play();
+  });
+
   it('have a suspect server checked at once, though its next watch was to wait', () => {
     const flags = ['reads', 'staleReads'];
     const steps = [

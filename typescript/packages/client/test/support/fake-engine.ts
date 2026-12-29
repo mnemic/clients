@@ -31,11 +31,12 @@ export type Answer =
   | { readonly kind: 'ok'; readonly affected?: bigint; readonly position?: bigint }
   | { readonly kind: 'rows'; readonly ids: readonly number[]; readonly statementOutcome?: boolean; readonly position?: bigint }
   /** With `outcome`, the error says that nothing, or that the engine's transaction, may have taken effect. */
-  | { readonly kind: 'error'; readonly errorClass: ErrorClass; readonly code: string; readonly outcome?: 0 | 1 }
+  | { readonly kind: 'error'; readonly errorClass: ErrorClass; readonly code: string; readonly outcome?: 0 | 1; readonly position?: bigint }
   /** What became of a transaction. */
   | { readonly kind: 'outcome'; readonly state: string; readonly position?: bigint; readonly reason?: string }
   | { readonly kind: 'hold' }
-  | { readonly kind: 'close' }
+  /** The server is gone, with a `position` after it told that one. */
+  | { readonly kind: 'close'; readonly position?: bigint }
   /** The server ends the session: SessionTerminated, then the end of the stream. */
   | { readonly kind: 'terminate' }
   /** A server plugin ends the session: SessionEnded, then the end of the stream. */
@@ -157,6 +158,7 @@ export class FakeEngine {
         this.held.set(requestId, mql);
         return;
       case 'close':
+        this.#tellPosition(requestId, answer.position);
         server.end();
         return;
       case 'terminate':
@@ -172,6 +174,7 @@ export class FakeEngine {
         if (mql === 'COMMIT') {
           this.inTransaction = false;
         }
+        this.#tellPosition(requestId, answer.position);
         server.send(
           Opcode.Error,
           errorBody(

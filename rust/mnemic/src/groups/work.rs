@@ -73,12 +73,20 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Whether it is a batch with a `COMMIT` of its own.
-    fn commits_itself(&self) -> bool {
-        let commits = |statement: &Statement| {
-            leading_word(statement.text()).is_some_and(|word| word.eq_ignore_ascii_case("COMMIT"))
+    /// Whether it is a batch of which a part may be saved although its transaction is not: a statement of it is none that
+    /// is known to be safe.
+    fn may_commit_by_itself(&self) -> bool {
+        let safe = |statement: &Statement| {
+            leading_word(statement.text())
+                .is_some_and(|word| COMMIT_WITH_THEIR_TRANSACTION.iter().any(|safe| word.eq_ignore_ascii_case(safe)))
         };
-        matches!(self, Self::Batch(statements, _) if statements.iter().any(commits))
+        matches!(self, Self::Batch(statements, _) if !statements.iter().all(safe))
+    }
+
+    /// Whether an attempt that ended so may be followed by another. What a statement of a batch saved by itself is not undone
+    /// with the rest.
+    fn may_run_again(&self, end: End) -> bool {
+        end == End::NotWritten || !self.may_commit_by_itself()
     }
 
     /// The same job with its statement sent as this declared read, and within this time.
@@ -95,6 +103,13 @@ impl<'a> Job<'a> {
         }
     }
 }
+
+/// The first words of the statements that take effect only with the transaction they run in
+/// (`server-groups.md#what-is-sent-again`). A `COMMIT` saves what stands before it, what follows a `ROLLBACK` commits by
+/// itself, and others commit beside the transaction, such as `GRANT` or a statement a plugin adds. No list of those stays
+/// complete, so this one names the safe ones.
+const COMMIT_WITH_THEIR_TRANSACTION: [&str; 8] =
+    ["FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"];
 
 /// How the attempt that failed with `error` ended, and `None` for a failure of the client's own, which nothing follows.
 /// `only_reads` says that its server did not take writes.
@@ -117,7 +132,7 @@ fn end_of(error: &Error, only_reads: bool) -> Option<End> {
         Error::Connection(_) | Error::Protocol(_) => lost(error.outcome()),
         // The session may hold the transaction still.
         Error::Batch(batch) if batch.rollback().is_some() => return None,
-        // Until its COMMIT is written, nothing of a batch takes effect.
+        // Until its COMMIT is written, nothing of a batch takes effect but what its statements commit by themselves.
         Error::Batch(batch) => match end_of(batch.error(), only_reads)? {
             End::NotWritten if batch.step() == BatchStep::Begin => End::NotWritten,
             End::NotWritten => End::NotRun,
@@ -376,8 +391,7 @@ impl<T: Runner> Hub<T> {
             };
             let work = if want.reads == Reads::Writable { Work::Statement } else { Work::DeclaredRead };
             let end = end_of(&error, only_reads).filter(|_| follows && !matches!(job, Job::Subscribe(_)));
-            // What a COMMIT among the statements of a batch saved is not undone with the rest.
-            let Some(end) = end.filter(|end| *end == End::NotWritten || !job.commits_itself()) else {
+            let Some(end) = end.filter(|end| job.may_run_again(*end)) else {
                 return Err(error);
             };
             // Only a transaction function runs again after a conflict, so no statement waits for a pause.
@@ -555,6 +569,8 @@ impl<T: Runner> Hub<T> {
 
 #[cfg(test)]
 mod tests {
+    use mnemic_protocol::ErrorClass;
+
     use super::*;
 
     /// The first clock may stand still while the machine sleeps, and the second may be set back, so the age is the longer
@@ -572,5 +588,50 @@ mod tests {
             format!("SHOW TRANSACTION OUTCOME '{id}' OPTION(AGE '12s', WAIT '5000ms')")
         );
         assert_eq!(text(None, None), format!("SHOW TRANSACTION OUTCOME '{id}'"));
+    }
+
+    /// A batch is safe to send again by what every one of its statements begins with, past comments and in any case.
+    #[test]
+    fn a_batch_commits_only_with_its_transaction_when_each_statement_is_known_to() {
+        let may = |texts: &[&str]| {
+            let statements: Vec<Statement> = texts.iter().map(|text| Statement::new(*text)).collect();
+            Job::Batch(&statements, Isolation::Default).may_commit_by_itself()
+        };
+        let safe = ["FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"];
+        assert!(!may(&safe));
+        for word in safe {
+            let small = word.to_lowercase();
+            assert!(!may(&[word, &format!("\r\n\t/*one/*in*/another*/--line\n{small}[A].[B]")]), "{word}");
+            assert!(may(&[&format!("{word}1")]) && may(&[&format!("{word}ED")]), "{word}");
+        }
+        for text in [
+            "COMMIT",
+            "/*half*/commit;",
+            "ROLLBACK",
+            "BEGIN",
+            "GRANT",
+            "CREATE",
+            "EXPLAIN",
+            "PLUGIN",
+            "",
+            "--FROM",
+            "1",
+        ] {
+            assert!(may(&["INSERT", text, "INSERT"]), "{text}");
+            assert!(may(&[text]), "{text}");
+        }
+        assert!(!Job::Execute(Cow::Owned(Statement::new("GRANT"))).may_commit_by_itself());
+    }
+
+    /// Whatever ended it, a batch that may have saved a part of itself is not sent again, unless nothing of it was written.
+    #[test]
+    fn a_batch_that_may_commit_by_itself_runs_again_only_when_nothing_was_written() {
+        let nothing = End::Answered { class: Some(ErrorClass::Transient), told: Told::Nothing, refused_user: false };
+        let (safe, unsafe_) = ([Statement::new("INSERT")], [Statement::new("INSERT"), Statement::new("COMMIT")]);
+        for end in [End::NotWritten, End::NotRun, End::Lost, nothing] {
+            assert!(Job::Batch(&safe, Isolation::Default).may_run_again(end), "{end:?}");
+            let again = Job::Batch(&unsafe_, Isolation::Default).may_run_again(end);
+            assert_eq!(again, end == End::NotWritten, "{end:?}");
+        }
     }
 }

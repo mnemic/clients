@@ -232,8 +232,8 @@ pub enum BatchStep {
 }
 
 /// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
-/// batch committed nothing, unless a statement of it was a `COMMIT` of its own. A `COMMIT` whose outcome the client cannot
-/// know is no such error: the batch then fails with [`Error::TransactionOutcomeUnknown`] or, for one written and never
+/// batch committed nothing but what its statements commit by themselves, as a `COMMIT` of its own or a `GRANT` does. A
+/// `COMMIT` whose outcome the client cannot know is no such error: the batch then fails with [`Error::TransactionOutcomeUnknown`] or, for one written and never
 /// answered on a connection that does not report unknown commit outcomes, with the connection's failure, whose message
 /// says that the batch may have committed.
 #[derive(Clone, Debug)]

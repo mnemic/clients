@@ -109,6 +109,7 @@ struct Session {
     out: Arc<Mutex<TcpStream>>,
     features: AtomicU32,
     in_transaction: AtomicBool,
+    closed: AtomicBool,
     deaf: AtomicBool,
 }
 
@@ -372,13 +373,22 @@ impl Play {
             out: Arc::new(Mutex::new(stream.try_clone().unwrap())),
             features: AtomicU32::new(0),
             in_transaction: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             deaf: AtomicBool::new(false),
         });
-        let (ask, asked) = mpsc::channel::<(u32, String)>();
+        let (ask, asked) = mpsc::channel::<(u32, String, _)>();
         let worker = {
             let (play, server, session) = (Arc::clone(self), Arc::clone(server), Arc::clone(&session));
             std::thread::spawn(move || {
-                for (id, mql) in asked {
+                for (id, mql, read) in asked {
+                    // Behind a (close) it neither answers nor counts what came with the statement before.
+                    if session.closed.load(Ordering::SeqCst) || server.silent.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let word = mql.split(' ').next().unwrap();
+                    if !matches!(word, "ROLLBACK" | RESET) {
+                        lock(&server.received).push((word.to_owned(), read));
+                    }
                     play.answer(&server, &session, id, &mql);
                 }
             })
@@ -402,7 +412,7 @@ impl Play {
             match body[0] {
                 0x60 | 0x63 => self.connect(server, &session, &mut fields),
                 // After the statements before it, whose transaction it ends.
-                0x61 => ask.send((fields.u32(), RESET.to_owned())).unwrap(),
+                0x61 => ask.send((fields.u32(), RESET.to_owned(), None)).unwrap(),
                 0x70 if !session.deaf.load(Ordering::SeqCst) => drop(session.write(&frame(0x71, fields.0))),
                 0xA0 => {
                     let (id, flags) = (fields.u32(), fields.take(1)[0]);
@@ -420,17 +430,15 @@ impl Play {
                     if of_a_group && flags & 0x08 == 0 {
                         self.complain(format!("{mql} asked for no outcome"));
                     }
-                    if of_a_group && !named && !own {
+                    // What a batch sends at once may end its transaction on the way, so nothing in it names one.
+                    if of_a_group && !named && !own && !self.sends_batches() {
                         self.complain(format!("{mql} names no transaction"));
                     }
                     if flags & 0x10 != 0 && session.in_transaction.load(Ordering::SeqCst) {
                         self.complain(format!("{mql} commits alone inside a transaction somebody left open"));
                     }
                     self.note(server, &word);
-                    if word != "ROLLBACK" {
-                        lock(&server.received).push((word, read));
-                    }
-                    ask.send((id, mql)).unwrap();
+                    ask.send((id, mql, read)).unwrap();
                 }
                 _ => {}
             }
@@ -497,6 +505,12 @@ impl Play {
         }
     }
 
+    /// Whether the application gives the pool a batch.
+    fn sends_batches(&self) -> bool {
+        let steps = self.scenario.get("run").and_then(Json::as_array);
+        steps.is_some_and(|steps| steps.iter().any(|step| step.get("batch").is_some()))
+    }
+
     /// The answer to the `nth` arrival of a statement.
     fn script(&self, server: &Server, word: &str) -> Option<Vec<Json>> {
         let own = server.fields.get("answers").and_then(|answers| answers.get(word));
@@ -542,6 +556,7 @@ impl Play {
             let written = match &entry {
                 Json::String(name) => match name.as_str() {
                     "(close)" => {
+                        session.closed.store(true, Ordering::SeqCst);
                         let _ = lock(&session.out).shutdown(Shutdown::Both);
                         return;
                     }
@@ -1226,6 +1241,10 @@ impl<C: Client> Steps<'_, C> {
             }
         } else if let Some(statements) = step.get("transaction") {
             client.transaction(&texts(statements), ms("cancelAfterMs"))
+        } else if let Some(statements) = step.get("batch") {
+            let texts = texts(statements);
+            let given = client.batch(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+            Given { error: given.err(), rows: 0, runs: 0 }
         } else if let Some(statements) = step.get("lease") {
             client.on_a_lease(texts(statements).into_iter().map(Statement::new).collect());
             return (None, None);
@@ -1288,7 +1307,10 @@ impl<C: Client> Steps<'_, C> {
         };
         if let Some(given) = &given {
             if let Some(want) = then.get("outcome") {
-                check("the outcome", outcome(given.error.as_ref()).into(), want);
+                let got = outcome(given.error.as_ref());
+                // Any error, where clients report the same end in different ways.
+                let failed = want == "failed" && given.error.is_some();
+                check("the outcome", if failed { want.clone() } else { got.into() }, want);
             }
             if let Some(want) = then.get("rows") {
                 check("the number of rows", given.rows.into(), want);
@@ -1428,11 +1450,11 @@ fn play_all<C: Client>() {
     let kit = Arc::new(mnemic_kit::read("groups.json"));
     let only = std::env::var("SCENARIO").ok();
     let mut scenarios: Vec<Json> = kit["scenarios"].as_array().unwrap().clone();
-    assert_eq!(scenarios.len(), 82, "the scenarios of the kit");
+    assert_eq!(scenarios.len(), 94, "the scenarios of the kit");
     // A function that is given a connection without a transaction: this client offers none.
     scenarios.retain(|scenario| scenario["run"].as_array().unwrap().iter().all(|step| step.get("function").is_none()));
     let count = scenarios.len();
-    assert_eq!(count, 80, "every other scenario is for this client");
+    assert_eq!(count, 92, "every other scenario is for this client");
     let apart = std::env::var_os(APART).is_some();
     // The first scenario of a process that runs in an emulator pays for the translation of the code, which no time of the
     // kit allows for.

@@ -413,7 +413,9 @@ impl Pool {
     }
 
     /// [`batch`](Self::batch) in a transaction of `isolation`. With a server group, a batch that failed before its `COMMIT`
-    /// was written is sent again as a lone statement is.
+    /// was written is sent again as a lone statement is, when each of its statements begins with `FROM`, `WITH`, `INSERT`,
+    /// `UPDATE`, `REPLACE`, `DELETE`, `SEAL` or `UNSEAL`. Any other may commit by itself, as `COMMIT` and `GRANT` do, so a
+    /// batch with one is sent again only when nothing of it was written.
     pub fn batch_with<I>(&self, statements: I, isolation: Isolation) -> Result<Vec<Outcome>>
     where
         I: IntoIterator,

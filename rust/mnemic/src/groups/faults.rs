@@ -382,8 +382,8 @@ fn a_streamed_write_whose_answer_is_lost_has_an_unknown_outcome<C: Client>() {
 
 fn a_batch_is_sent_again_until_its_commit_is_written<C: Client>() {
     let cases = [
-        (json!({"WORK": [["(close)"], ["done"]]}), "success", 2),
-        (json!({"WORK": [["Transient/BUSY, nothing in doubt"], ["done"]]}), "success", 2),
+        (json!({"INSERT": [["(close)"], ["done"]]}), "success", 2),
+        (json!({"INSERT": [["Transient/BUSY, nothing in doubt"], ["done"]]}), "success", 2),
         (json!({"COMMIT": ["(close)"]}), "unknown", 1),
     ];
     for (answers, want, times) in cases {
@@ -392,10 +392,10 @@ fn a_batch_is_sent_again_until_its_commit_is_written<C: Client>() {
             "servers": {"a": {"tells": writes(), "answers": answers}}
         }));
         let client = C::open(play.config());
-        let given = client.batch(&["WORK"]);
+        let given = client.batch(&["INSERT"]);
         assert_eq!(outcome(given.err().as_ref()), want, "{answers}");
         client.close();
-        assert_eq!(play.received("a").iter().filter(|word| *word == "WORK").count(), times, "{answers}");
+        assert_eq!(play.received("a").iter().filter(|word| *word == "INSERT").count(), times, "{answers}");
     }
 }
 
@@ -895,13 +895,13 @@ fn a_batch_that_may_still_be_open_is_not_sent_again<C: Client>() {
             "url": "tcp://app:secret@{a}/shop",
             "servers": {"a": {
                 "tells": writes(),
-                "answers": {"WORK": [[BUSY_INSIDE], ["done"]], "ROLLBACK": rollback}
+                "answers": {"INSERT": [[BUSY_INSIDE], ["done"]], "ROLLBACK": rollback}
             }}
         }));
         let client = C::open(play.config());
-        let ran = client.batch(&["WORK"]);
+        let ran = client.batch(&["INSERT"]);
         client.close();
-        assert_eq!(play.received("a").iter().filter(|word| *word == "WORK").count(), times, "{rollback}");
+        assert_eq!(play.received("a").iter().filter(|word| *word == "INSERT").count(), times, "{rollback}");
         if times == 2 {
             assert!(ran.is_ok(), "{ran:?}");
             continue;

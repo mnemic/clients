@@ -61,6 +61,7 @@ in_both! {
     a_failure_from_elsewhere_saves_nothing_twice
     a_function_that_committed_itself_never_runs_again
     a_write_that_may_have_happened_is_never_forgotten
+    a_position_told_with_a_doubt_does_not_end_it
     a_write_through_a_direct_pool_is_never_forgotten
     a_question_whose_answer_is_lost_is_put_again
     a_question_that_finds_no_server_any_more_names_its_transaction
@@ -232,6 +233,43 @@ fn a_write_that_may_have_happened_is_never_forgotten<C: Client>() {
         assert_eq!(outcome(read.error.as_ref()), "success", "{way}");
         client.close();
         assert_eq!(play.declared("b"), [Some((5000, 7)), Some((0, -1))], "{way}");
+    }
+}
+
+/// A kind of work, the statement of it whose answer the test is about, and how it is run.
+type Work<C> = (&'static str, &'static str, fn(&C));
+
+/// The answer tells a position and then that its outcome is in doubt, or breaks off. Nobody can be sure of that write, so the
+/// next read asks for current data, whatever kind of work it was.
+fn a_position_told_with_a_doubt_does_not_end_it<C: Client>() {
+    let ways: [Work<C>; 6] = [
+        ("a statement", "INSERT", |client| drop(client.execute("INSERT".into(), None))),
+        ("a statement on a lease", "INSERT", |client| client.on_a_lease(vec!["INSERT".into()])),
+        ("a COMMIT on a lease", "COMMIT", |client| {
+            client.on_a_lease(vec!["BEGIN".into(), "INSERT".into(), "COMMIT".into()]);
+        }),
+        ("a batch", "COMMIT", |client| assert!(client.batch(&["INSERT"]).is_err())),
+        ("a batch with a COMMIT of its own", "COMMIT", |client| assert!(client.batch(&["INSERT", "COMMIT"]).is_err())),
+        ("a transaction function", "COMMIT", |client| {
+            assert!(client.transaction(&["INSERT".to_owned()], None).error.is_some());
+        }),
+    ];
+    for end in ["Transient/BUSY, in doubt", "Cancellation/COMMIT_OUTCOME_UNKNOWN", "(close)"] {
+        for (way, last, work) in ways {
+            let refused = json!(["User/INVALID_STATEMENT, nothing in doubt"]);
+            let mut answers = json!({"WORK": ["position 7, current", "done"], "SHOW": refused});
+            answers[last] = json!(["position 9, current", end]);
+            let play = started(&json!({
+                "url": "tcp://app:secret@{a}/shop",
+                "servers": {"a": {"tells": writes(), "answers": answers}, "b": {"tells": only_reads()}}
+            }));
+            let client = C::open(play.config());
+            assert!(client.execute("WORK".into(), None).error.is_none());
+            work(&client);
+            assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
+            client.close();
+            assert_eq!(play.declared("b"), [Some((0, -1))], "{way}, {end}: {}", play.seen());
+        }
     }
 }
 

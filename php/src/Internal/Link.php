@@ -165,7 +165,7 @@ final class Link
      */
     public function isOpen(): bool
     {
-        return $this->open;
+        return $this->open && !$this->socket->isInherited();
     }
 
     /** Why the connection ended, when a failure ended it. */
@@ -634,8 +634,17 @@ final class Link
         return $this->outOffset < \strlen($this->out);
     }
 
+    /** In a process forked from the one that opened it, a connection is lost: it stays its parent's, and nothing is sent on it. */
+    private function leaveToParent(): void
+    {
+        if ($this->open && $this->socket->isInherited()) {
+            $this->lost(new \RuntimeException('The connection belongs to the process this one was forked from.'));
+        }
+    }
+
     private function writeSome(): void
     {
+        $this->leaveToParent();
         while ($this->open && $this->hasOutput()) {
             try {
                 $written = $this->socket->write(substr($this->out, $this->outOffset, self::WRITE_CHUNK));
@@ -674,6 +683,7 @@ final class Link
 
     private function readAvailable(): void
     {
+        $this->leaveToParent();
         $read = 0;
         while ($this->open && $read < self::READ_STEP) {
             try {

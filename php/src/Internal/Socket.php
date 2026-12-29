@@ -53,6 +53,14 @@ final class Socket
      */
     public static ?\Closure $resolveForTests = null;
 
+    /**
+     * The TLS streams this process inherited from the one it was forked from, which nothing uses any more. They are kept,
+     * since PHP ends the TLS session of each stream it frees, which is its parent's.
+     *
+     * @var array<int, resource>
+     */
+    private static array $inherited = [];
+
     /** How long an attempt that has neither connected nor failed holds the next one back (RFC 8305, section 5). */
     private const ATTEMPT_DELAY = 0.25;
 
@@ -63,7 +71,17 @@ final class Socket
         private mixed $stream,
         /** The server as a URL's authority writes it. */
         public readonly string $address,
+        /** The process that opened it. */
+        private readonly int $process,
+        private readonly bool $secure,
     ) {}
+
+    public function __destruct()
+    {
+        if ($this->isInherited()) {
+            $this->close();
+        }
+    }
 
     /**
      * Open the TCP connection the URL names within the connect timeout, and run TLS over it within the handshake
@@ -84,8 +102,9 @@ final class Socket
             'ssl' => $tls !== null ? self::sslOptions($url->host, $tls) : [],
         ]);
         $terms->check();
+        $process = self::process();
         $stream = yield from self::connect($url->host, $url->port, $context, $waiter, $terms->until($waiter->now(), $options->connectTimeout, false), $terms);
-        $socket = new self($stream, self::authority($url->host, $url->port));
+        $socket = new self($stream, self::authority($url->host, $url->port), $process, $tls !== null);
         if ($tls !== null) {
             try {
                 yield from $socket->handshake($url->host, $tls, $waiter, $terms->until($waiter->now(), $options->tlsHandshakeTimeout, false), $terms);
@@ -193,10 +212,24 @@ final class Socket
         return $written;
     }
 
-    /** Close the stream, after a TLS close_notify on a TLS connection. */
+    /** Whether another process opened it, which this one was forked from and which goes on with it. */
+    public function isInherited(): bool
+    {
+        return self::process() !== $this->process;
+    }
+
+    /** The number of this process, or 0 on a PHP whose settings disable the function that tells it. */
+    private static function process(): int
+    {
+        return \function_exists('getmypid') ? (int) getmypid() : 0;
+    }
+
+    /** Close the stream, after a TLS close_notify on a TLS connection; one that another process opened stays open there. */
     public function close(): void
     {
-        if (\is_resource($this->stream)) {
+        if ($this->secure && $this->isInherited()) {
+            self::$inherited[get_resource_id($this->stream)] ??= $this->stream;
+        } elseif (\is_resource($this->stream)) {
             Io::call(fn(): bool => fclose($this->stream));
         }
     }
@@ -428,6 +461,9 @@ final class Socket
         $timeout = max(0.001, $deadline - $waiter->now());
         $method = \STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | \STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
         while (true) {
+            if ($this->isInherited()) {
+                throw new ConnectionFailedException('The connection to ' . $this->address . ' was being opened as this process was forked.');
+            }
             [$done, $message] = Io::call(fn(): bool|int => stream_socket_enable_crypto($this->stream, true, $method));
             if ($done === true) {
                 break;

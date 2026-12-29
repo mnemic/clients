@@ -618,6 +618,8 @@ export class Client implements AsyncDisposable {
 
   /** Runs statements as one atomic batch on a leased connection; an empty batch sends nothing and leases none. */
   async batch(statements: readonly BatchStatement[], options?: BatchOptions): Promise<ExecuteResult[]> {
+    // Each attempt sends what the caller gave, also when the caller empties the list meanwhile to fill it anew.
+    const given = [...statements];
     const telemetry = await this.#settings.telemetry;
     const signal = options?.signal;
     const attempts = new Attempts(this.#host, this.#writes, signal);
@@ -633,7 +635,7 @@ export class Client implements AsyncDisposable {
               ending = how;
             },
           },
-          statements,
+          given,
           options ?? {},
         );
       } catch (error) {

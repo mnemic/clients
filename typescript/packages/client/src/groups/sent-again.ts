@@ -86,6 +86,11 @@ export function maySave(texts: readonly string[]): boolean {
   return !texts.every((text) => TAKEN_BACK.has(leadingWord(text)?.toUpperCase() ?? ''));
 }
 
+/** Whether a statement only takes back what its transaction did. */
+export function isRollback(text: string): boolean {
+  return leadingWord(text)?.toUpperCase() === 'ROLLBACK';
+}
+
 /** Whether an end says nothing about the server, which then does not count as one the work failed on. */
 export function saysNothingOfTheServer(ending: Ending): boolean {
   return ending.end === 'answered' && (ending.errorClass === 'Conflict' || ending.errorClass === 'ResourcePressure');

@@ -724,7 +724,7 @@ export interface BatchHost {
  */
 export async function runBatch(host: BatchHost, statements: readonly BatchStatement[], options: BatchOptions): Promise<ExecuteResult[]> {
   const signal = options.signal;
-  const resolved = statements.map(batchStatement);
+  const resolved = [...statements].map(batchStatement);
   const texts = resolved.map((statement) => statement.mql);
   let operation: Operation | null = null;
   let lease: AttemptConnection | null = null;

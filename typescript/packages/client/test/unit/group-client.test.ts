@@ -568,6 +568,44 @@ describe('a batch of a client that follows a group', () => {
     }
   });
 
+  it('is the one its caller gave, whatever becomes of the list meanwhile', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { DELETE: [{ kind: 'close' }] });
+    const statements = ['INSERT 1', 'DELETE 2'];
+    const running = client.batch(statements);
+    statements.length = 0;
+    expect(await running).toHaveLength(2);
+    // Out of JavaScript it may be something that can be read only once.
+    const once = ['INSERT 1', 'DELETE 2'].values() as unknown as readonly string[];
+    script(network, { DELETE: [{ kind: 'close' }] });
+    expect(await client.batch(once)).toHaveLength(2);
+    expect(sent(network, 'INSERT')).toHaveLength(4);
+    expect(sent(network, 'COMMIT')).toHaveLength(2);
+    await using lease = await client.acquire();
+    expect(await lease.batch(['INSERT 1', 'DELETE 2'].values() as unknown as readonly string[])).toHaveLength(2);
+  });
+
+  it('is sent again or not by the statement that failed first, whatever became of those behind it', async () => {
+    const own: Answer = { kind: 'error', errorClass: 'User', code: 'UNIQUE_VIOLATION' };
+    for (const [insert, remove, begun] of [
+      [transient, { kind: 'ok' }, 2],
+      [transient, own, 2],
+      [own, transient, 1],
+    ] as const) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network);
+      script(network, { INSERT: [insert], DELETE: [remove] });
+      const outcome = await client.batch(['INSERT 1', 'DELETE 2']).catch((error: unknown) => error);
+      expect(sent(network, 'BEGIN')).toHaveLength(begun);
+      if (begun === 2) {
+        expect(outcome).toHaveLength(2);
+      } else {
+        expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: 0, cause: { code: 'UNIQUE_VIOLATION' } });
+      }
+    }
+  });
+
   it('is sent again once begun only when each of its statements is one the end of a session takes back', async () => {
     const takenBack = [
       'FROM [T]',
@@ -1467,6 +1505,27 @@ describe('positions', () => {
     ],
     ['the COMMIT of a batch', all, { COMMIT: { kind: 'close' } }, (client) => client.batch(['UPDATE'])],
     [
+      'a write of a batch behind a COMMIT of its own',
+      all,
+      { COMMIT: { kind: 'ok', position: POSITION }, UPDATE: { kind: 'close' } },
+      (client) => client.batch(['COMMIT', 'UPDATE']),
+    ],
+    [
+      'a write of a batch behind a ROLLBACK of its own',
+      all,
+      { ROLLBACK: { kind: 'close' }, UPDATE: { kind: 'close' } },
+      (client) => client.batch(['ROLLBACK', 'UPDATE']),
+    ],
+    [
+      'a write of a batch behind a ROLLBACK of its own on a lease',
+      all,
+      { ROLLBACK: { kind: 'close' }, UPDATE: { kind: 'close' } },
+      async (client) => {
+        await using lease = await client.acquire();
+        await lease.batch(['ROLLBACK', 'UPDATE']);
+      },
+    ],
+    [
       'a write after the COMMIT a function sent itself',
       all,
       { UPDATE: { kind: 'close' } },
@@ -1517,6 +1576,70 @@ describe('positions', () => {
     script(network, answers);
     await work(client).catch(() => undefined);
     expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 0 });
+  });
+
+  const ok: Answer = { kind: 'ok' };
+  const told: Answer = { kind: 'ok', position: POSITION };
+  const later: Answer = { kind: 'ok', position: POSITION + 2n };
+  const own: Answer = { kind: 'error', errorClass: 'User', code: 'UNIQUE_VIOLATION', outcome: 0 };
+  const passes: Answer = { kind: 'error', errorClass: 'Transient', code: 'SHUTTING_DOWN', outcome: 0 };
+  /** What a read that may be 100 ms old is declared with after a batch, to whose statements the server gave each its answer. */
+  const readAfterBatch = async (
+    on: 'client' | 'lease',
+    statements: readonly string[],
+    answers: readonly Answer[],
+    signal?: AbortSignal,
+  ): Promise<Marks['read']> => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, all, { cancellationGrace: 5 });
+    const left = [...answers];
+    network.script = (mql) =>
+      mql.startsWith('BEGIN') || mql.startsWith('FROM') ? undefined : (left.shift() ?? (mql === 'COMMIT' ? told : undefined));
+    const lease = on === 'lease' ? await client.acquire() : null;
+    await (lease ?? client).batch(statements, signal === undefined ? {} : { signal }).catch(() => undefined);
+    await lease?.release();
+    return nextRead(network, client);
+  };
+
+  // The statements, what the server answers to each, and the position the next read must have, or null for one that must be current.
+  it.each<[readonly string[], readonly Answer[], bigint | null]>([
+    [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, own], POSITION],
+    [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, passes], POSITION],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, later, own], POSITION + 2n],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, later], POSITION + 2n],
+    [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, ok, own], null],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [ok, ok, own], null],
+    [['INSERT 1', 'COMMIT'], [ok, inDoubt], null],
+    [['INSERT 1', 'GRANT'], [ok, inDoubt], null],
+    [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, inDoubt], null],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, inDoubt], null],
+    [['INSERT 1', 'COMMIT'], [ok, { kind: 'close' }], null],
+    [['INSERT 1', 'GRANT'], [ok, { kind: 'close' }], null],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, { kind: 'close' }], null],
+  ])('of what a failed batch saved by itself are not missed by the next read: %j', async (statements, answers, position) => {
+    for (const on of ['client', 'lease'] as const) {
+      const read = await readAfterBatch(on, statements, answers);
+      // A current read has every write, and needs no position.
+      const holds = read?.maxStalenessMs === 0 || (position !== null && (read?.minPosition ?? -1n) >= position);
+      expect(holds, `${on}: ${String(read?.maxStalenessMs)} ms, from ${String(read?.minPosition)}`).toBe(true);
+    }
+  });
+
+  it('leave the next read as old as it asks after a failed batch that saved nothing', async () => {
+    for (const answer of [own, { kind: 'close' }] as const) {
+      for (const on of ['client', 'lease'] as const) {
+        const read = await readAfterBatch(on, ['INSERT 1', 'INSERT 2'], [ok, answer]);
+        // The client sends one whose connection was lost again, which then succeeds.
+        expect(read).toMatchObject({ maxStalenessMs: 100, minPosition: on === 'client' && answer.kind === 'close' ? POSITION : -1n });
+      }
+    }
+  });
+
+  it('of a batch that was cancelled as a COMMIT of its own was lost are not missed by the next read', async () => {
+    for (const on of ['client', 'lease'] as const) {
+      const read = await readAfterBatch(on, ['INSERT 1', 'COMMIT'], [ok, { kind: 'hold' }], AbortSignal.timeout(20));
+      expect(read).toMatchObject({ maxStalenessMs: 0 });
+    }
   });
 
   it('that nobody knows after a COMMIT in doubt whose ROLLBACK was lost have the next read current', async () => {

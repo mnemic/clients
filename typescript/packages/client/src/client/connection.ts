@@ -15,12 +15,12 @@ import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '..
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
 import { foldCase } from '../protocol/fold.ts';
 import { positionText } from '../groups/position.ts';
+import { isRollback, maySave } from '../groups/sent-again.ts';
 import type { GroupTimers } from '../groups/timers.ts';
 import { trustedFingerprints } from '../transport/fingerprint.ts';
 import type { TlsOptions, Transport, TransportFactory } from '../transport/transport.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf } from './abort.ts';
-import { leadingWord } from './brackets.ts';
 import { resolveServers, type ServerOptions, type ServerSettings } from './server-options.ts';
 import { ExecuteSink, ResultStream, type ExecuteResult, type QueryOptions, type QueryResult, type RequestSink } from './results.ts';
 import { Statement, statementText } from './statement.ts';
@@ -243,6 +243,8 @@ interface Pending {
   readonly control?: () => void;
   /** Where a transaction follows the statement's delivery. */
   readonly delivery?: Delivery;
+  /** Whether it may commit by itself in a transaction, as a `COMMIT` does, or was sent behind one that may have ended the transaction. */
+  readonly byItself?: boolean;
   readonly sentAt: number;
 }
 
@@ -475,6 +477,8 @@ export class Connection implements AsyncDisposable {
   declares: (() => DeclaredRead | null) | null = null;
   /** Whether the session held a transaction or a migration after the last answer read. */
   #holding = false;
+  /** Whether a statement that awaits its answer may have ended the transaction the session held, as a `ROLLBACK` does. */
+  #mayHaveEnded = false;
   /** How often a connection that awaits an answer asks whether its server lives, and how long it waits for that; `null` for never. */
   #liveness: { readonly everyMs: number; readonly withinMs: number } | null = null;
   #livenessTimer: Timer | null = null;
@@ -987,6 +991,8 @@ export class Connection implements AsyncDisposable {
     if (delivery !== undefined) {
       delivery.state = 'sent';
     }
+    this.#mayHaveEnded &&= this.#requests.size > 0;
+    const byItself = this.#holding && this.listener !== null && maySave([mql]);
     const pending: Pending = {
       mql,
       annotations: NO_ANNOTATIONS,
@@ -1000,8 +1006,10 @@ export class Connection implements AsyncDisposable {
       grace: null,
       operation,
       ...(delivery === undefined ? {} : { delivery }),
+      byItself: this.#mayHaveEnded || (byItself && !isRollback(mql)),
       sentAt: performance.now(),
     };
+    this.#mayHaveEnded ||= byItself;
     if (signal !== undefined) {
       pending.onAbort = () => {
         this.#cancelRequests([id], abortReason(signal));
@@ -1472,14 +1480,14 @@ export class Connection implements AsyncDisposable {
 
   /**
    * Whether a statement may have written as far as the client can know, which never reads one: it declares no read, is no question of
-   * the client's own and, inside a transaction, is its `COMMIT`.
+   * the client's own and, inside a transaction, may commit by itself, as its `COMMIT` does.
    */
   #mayHaveWritten(pending: Pending | undefined): boolean {
     if (pending === undefined || pending.mql === null) {
       return false;
     }
     const { read, asks } = pending.delivery ?? {};
-    return read === undefined && asks !== true && (!this.#holding || leadingWord(pending.mql)?.toUpperCase() === 'COMMIT');
+    return read === undefined && asks !== true && (!this.#holding || pending.byItself === true);
   }
 
   /** The position an answer told, as text, `null` when it told none. */

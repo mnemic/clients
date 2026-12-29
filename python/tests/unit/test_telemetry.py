@@ -964,7 +964,9 @@ def test_operation_duration_is_recorded_with_its_attributes(engine: FakeEngine) 
 
 
 def test_pool_records_its_connection_metrics(engine: FakeEngine) -> None:
-    with mnemic.ConnectionPool(engine.url, heartbeat_interval=None, max_size=1, acquire_timeout=0.05) as pool:
+    # Named, since a pool before it in this process may have had a server on the same port, and with it the same name.
+    options: Any = {"name": "measured", "heartbeat_interval": None, "max_size": 1, "acquire_timeout": 0.05}
+    with mnemic.ConnectionPool(engine.url, **options) as pool:
         with pool.connection():
             counts = {
                 point.attributes["db.client.connection.state"]: point.value

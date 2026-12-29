@@ -51,13 +51,14 @@ final class ServerGroupStormTest extends TestCase
             ));
             $succeeded = 0;
             for ($number = 1; $number <= 150; $number++) {
-                $error = self::call($pool, $storm->draw(0, 5), $number, $isWrite);
+                $error = self::call($pool, $kind = $storm->draw(0, 6), $number, $isWrite);
                 self::assertSame([], $storm->wrong);
                 $told = \sprintf('write %d: %s', $number, $error === null ? 'success' : $error::class . ': ' . $error->getMessage());
                 if ($error !== null) {
                     self::assertInstanceOf(MnemicException::class, $error, $told);
                 }
-                if ($isWrite && !$error instanceof TransactionOutcomeUnknownException) {
+                // Of a batch that failed after a COMMIT of its own, what stands before that may be saved.
+                if ($isWrite && !$error instanceof TransactionOutcomeUnknownException && ($kind !== 6 || $error === null)) {
                     self::assertSame($error === null ? 1 : 0, $storm->applied[$number] ?? 0, $told);
                 }
                 $succeeded += $error === null ? 1 : 0;
@@ -78,12 +79,13 @@ final class ServerGroupStormTest extends TestCase
     private static function call(Pool $pool, int $kind, int $number, ?bool &$isWrite): ?\Throwable
     {
         $work = 'WORK ' . $number;
-        $isWrite = $kind < 5;
+        $isWrite = $kind !== 5;
         try {
             match ($kind) {
                 0, 1, 2 => $pool->execute($work),
                 3 => $pool->runTransaction(static fn(Transaction $transaction) => $transaction->execute($work)),
-                4 => $pool->batch([$work]),
+                4 => $pool->batch(['INSERT ' . $number]),
+                6 => $pool->batch(['INSERT ' . $number, 'COMMIT', 'ROWS']),
                 default => $pool->query('ROWS', options: new RequestOptions(reads: $number % 2 === 0 ? 'nearest' : 'prefer-read-only', staleness: $number % 3 === 0 ? 5.0 : null))->toList(),
             };
         } catch (\Throwable $error) {

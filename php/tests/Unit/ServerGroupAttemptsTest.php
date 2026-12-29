@@ -12,6 +12,7 @@ use Mnemic\Exception\BatchException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Internal\Failures;
+use Mnemic\Internal\Group\SentAgain;
 use Mnemic\Outcome;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
@@ -96,11 +97,11 @@ final class ServerGroupAttemptsTest extends TestCase
     public function testABatchRunsAgainAfterALostRollbackAndNotAfterOneAnsweredWithAnError(bool $loop): void
     {
         foreach ([['(close)', 2], ['User/INVALID_STATEMENT, nothing in doubt', 1]] as [$rollback, $begun]) {
-            $answers = ['WORK' => [[self::busyInItsTransaction()], ['done']], 'ROLLBACK' => [$rollback]];
+            $answers = ['INSERT' => [[self::busyInItsTransaction()], ['done']], 'ROLLBACK' => [$rollback]];
             self::play(['a' => ['tells' => self::WRITES, 'answers' => $answers]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($begun): void {
                 $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
                 try {
-                    self::assertCount(1, $pool->batch(['WORK']));
+                    self::assertCount(1, $pool->batch(['INSERT 1']));
                     self::assertSame(2, $begun, 'It ran again though its session may hold the transaction.');
                 } catch (BatchException $error) {
                     self::assertSame(1, $begun, $error->getMessage());
@@ -111,6 +112,27 @@ final class ServerGroupAttemptsTest extends TestCase
                 $pool->close();
             });
         }
+    }
+
+    public function testABatchMaySaveSomethingByItselfUnlessEachOfItsStatementsIsOneTheEndOfASessionTakesBack(): void
+    {
+        $takenBack = ['FROM [T]', 'with [x]', 'Insert 1', 'UPDATE', 'REPLACE', 'DELETE', 'SEAL', 'UNSEAL', "/* a /* b */ */ -- c\n INSERT"];
+        self::assertFalse(SentAgain::maySave($takenBack));
+        foreach (['COMMIT', 'ROLLBACK', 'GRANT', 'CREATE INDEX', 'INSERTED', 'INSERT1', 'POLISH [T]', "-- INSERT\n commit;", '', "\u{a0}INSERT"] as $other) {
+            self::assertTrue(SentAgain::maySave([...$takenBack, $other]), $other);
+            self::assertTrue(SentAgain::maySave([$other, ...$takenBack]), $other);
+        }
+    }
+
+    #[DataProvider('waiters')]
+    public function testABatchIsNeverSentAgainToAServerOfNoGroup(bool $loop): void
+    {
+        self::play(['a' => ['answers' => ['INSERT' => [['(close)'], ['done']]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            self::assertInstanceOf(BatchException::class, self::failure(static fn() => $pool->batch(['INSERT 1', 'INSERT 2'])));
+            self::assertSame(['BEGIN', 'INSERT'], $group->servers['a']->received);
+            $pool->close();
+        });
     }
 
     #[DataProvider('waiters')]

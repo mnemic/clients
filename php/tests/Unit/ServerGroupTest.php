@@ -179,11 +179,11 @@ final class ServerGroupTest extends TestCase
     public function testACallerThatCancelsBetweenTwoAttemptsIsToldSoAndNotOfTheFailureBefore(bool $loop): void
     {
         foreach (['Transient/BUSY, nothing in doubt', 'Conflict/WRITE_CONFLICT, in the transaction'] as $answer) {
-            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => [$answer]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($answer): void {
+            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => [$answer], 'INSERT' => [$answer]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($answer): void {
                 /** @var ?CancelHandle $cancel */
                 $cancel = null;
                 $options = new ConnectionOptions(heartbeatInterval: 0.0, waiter: $waiter, onStatementAnswered: static function (StatementAnswer $answered) use (&$cancel): void {
-                    if ($answered->mql === 'WORK') {
+                    if ($answered->mql === 'WORK' || $answered->mql === 'INSERT') {
                         $cancel?->cancel();
                     }
                 });
@@ -195,14 +195,15 @@ final class ServerGroupTest extends TestCase
                     $ways += [
                         'a statement' => static fn(CancelHandle $cancel) => $pool->execute('WORK', cancel: $cancel),
                         'a query' => static fn(CancelHandle $cancel) => $pool->query('WORK', cancel: $cancel)->toList(),
-                        'a batch' => static fn(CancelHandle $cancel) => $pool->batch(['WORK'], cancel: $cancel),
+                        'a batch' => static fn(CancelHandle $cancel) => $pool->batch(['INSERT'], cancel: $cancel),
                     ];
                 }
                 foreach ($ways as $way => $call) {
                     $cancel = new CancelHandle();
-                    $before = \count(\array_keys($group->servers['a']->received, 'WORK', true));
+                    $sent = static fn(): int => \count(\array_intersect($group->servers['a']->received, ['WORK', 'INSERT']));
+                    $before = $sent();
                     self::assertInstanceOf(CancelledException::class, self::failure(static fn() => $call($cancel)), $way);
-                    self::assertCount($before + 1, \array_keys($group->servers['a']->received, 'WORK', true), $way);
+                    self::assertSame($before + 1, $sent(), $way);
                 }
                 $pool->close();
             });

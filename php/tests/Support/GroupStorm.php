@@ -164,7 +164,8 @@ final class GroupStorm
         $fate = $this->calm ? 99 : $this->draw(0, 99);
         switch ($word) {
             case 'WORK':
-                $number = (int) substr($text, 5);
+            case 'INSERT':
+                $number = (int) explode(' ', $text)[1];
                 $held = $this->open[$connection] ?? null;
                 if ($held === null) {
                     return $this->lone($writes, $number, $fate);
@@ -182,6 +183,10 @@ final class GroupStorm
                 $this->open[$connection] = [$id, []];
                 return [str_replace((string) hex2bin('0193f2a17b5c7d118e2a91b7c4d05f13'), $id, $this->group->frames['began'])];
             case 'COMMIT':
+                if (!isset($this->open[$connection])) {
+                    // The batch committed by itself before.
+                    return $fate < 15 ? ['(close)'] : ['done, no transaction'];
+                }
                 [$id, $numbers] = $this->open[$connection];
                 unset($this->open[$connection]);
                 $commits = $writes && $fate >= 15;

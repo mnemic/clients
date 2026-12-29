@@ -43,6 +43,12 @@ final class GroupsKitTest extends TestCase
         'a Ping that waits already as another server takes over',
     ];
 
+    /** What a step may say, so that one the player does not know fails rather than passes unplayed. */
+    private const array MEMBERS = [
+        'execute', 'query', 'transaction', 'batch', 'lease', 'transactionOutcome', 'change', 'leads', 'together', 'parameterBytes', 'read',
+        'during', 'cancelAfterMs', 'pauseMs', 'leaveAfterRows', 'atLeastMs', 'withinMs', 'then',
+    ];
+
     private ?\Throwable $last = null;
 
     /**
@@ -128,6 +134,7 @@ final class GroupsKitTest extends TestCase
      */
     private function step(ScriptedGroup $group, Pool $pool, Waiter $waiter, array $step, string $where): void
     {
+        self::assertSame([], array_diff(array_keys($step), self::MEMBERS), 'what this player does not know');
         $then = Kit::object($step['then'] ?? []);
         if (isset($step['change'])) {
             $group->change(Kit::object($step['change']));
@@ -188,6 +195,8 @@ final class GroupsKitTest extends TestCase
                         $transaction->execute(Kit::string($statement));
                     }
                 }, cancel: $cancel);
+            } elseif (isset($step['batch'])) {
+                $pool->batch(array_map(Kit::string(...), Kit::list($step['batch'])), cancel: $cancel);
             } elseif (isset($step['lease'])) {
                 $lease = $pool->acquire();
                 try {
@@ -211,7 +220,8 @@ final class GroupsKitTest extends TestCase
         }
         $told = $where . ($error === null ? '' : ': ' . $error::class . ': ' . $error->getMessage());
         if (isset($then['outcome'])) {
-            self::assertSame($then['outcome'], self::outcome($error), $told);
+            // Any error, where clients report the same end in different ways.
+            self::assertSame($then['outcome'], $then['outcome'] === 'failed' && $error !== null ? 'failed' : self::outcome($error), $told);
         }
         if (isset($then['answer'])) {
             self::assertSame($then['answer'], $answer, $told);

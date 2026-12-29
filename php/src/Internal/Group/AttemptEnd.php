@@ -11,6 +11,7 @@ use Mnemic\Exception\BatchException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Internal\BatchProgress;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\Pending;
 
@@ -60,13 +61,21 @@ final readonly class AttemptEnd
 
     /**
      * How the attempt of a batch ended, which is one transaction and, for the table, one statement: until its `COMMIT` was
-     * written, nothing of it can have taken effect.
+     * written, nothing of it can have taken effect. Null when nothing runs again whatever the table says: its session may hold
+     * the transaction, or it was begun and a statement of it may have saved something by itself.
+     *
+     * @param list<string> $texts its statements
      */
-    public static function ofBatch(\Throwable $error, bool $committed): ?self
+    public static function ofBatch(\Throwable $error, BatchProgress $progress, array $texts): ?self
     {
+        if ($progress->mayHold || ($progress->begun && SentAgain::maySave($texts))) {
+            return null;
+        }
+        $committed = $progress->committed;
         $end = self::ofTransaction($error instanceof BatchException ? $error->getPrevious() ?? $error : $error, false, $committed);
         return match (true) {
             $end === null => null,
+            !$progress->begun => new self(EndKind::NotWritten),
             $end->kind === EndKind::Lost && !$committed => new self(EndKind::NotRun),
             $end->kind === EndKind::Answered && $end->outcome === null && !$committed => new self(EndKind::Answered, $end->class, false),
             default => $end,

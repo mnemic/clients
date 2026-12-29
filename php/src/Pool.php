@@ -16,6 +16,7 @@ use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\BatchProgress;
 use Mnemic\Internal\ConnectPlan;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\Group\AttemptEnd;
@@ -365,11 +366,11 @@ final class Pool
                 throw $this->unbegun($attempts, $this->batchOperation($texts), $error);
             }
             $follows = $this->servers->follows();
-            $committed = $mayHold = false;
+            $progress = new BatchProgress();
             try {
-                return $connection->batchOn($lease, $statements, $isolation, $this->left($deadline, $timeout), $cancel, $committed, $mayHold);
+                return $connection->batchOn($lease, $statements, $isolation, $this->left($deadline, $timeout), $cancel, $progress);
             } catch (\Throwable $error) {
-                $end = $follows && !$mayHold ? AttemptEnd::ofBatch($error, $committed) : null;
+                $end = $follows ? AttemptEnd::ofBatch($error, $progress, $texts) : null;
             } finally {
                 $lease->release();
             }

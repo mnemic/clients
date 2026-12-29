@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Internal\Group;
 
 use Mnemic\ErrorClass;
+use Mnemic\Mql\Scanner;
 
 /**
  * The one table that says what is sent again on servers that hold the same data, so that no write is ever sent twice.
@@ -17,7 +18,30 @@ use Mnemic\ErrorClass;
  */
 final class SentAgain
 {
+    /**
+     * The first words of the statements that the end of a session takes back with their transaction. Any other may commit by
+     * itself: a `COMMIT`, what stands behind a `ROLLBACK`, and what commits beside an open transaction, such as `GRANT` or a
+     * statement a plugin adds. No list of those stays complete.
+     */
+    private const array TAKEN_BACK = ['FROM', 'WITH', 'INSERT', 'UPDATE', 'REPLACE', 'DELETE', 'SEAL', 'UNSEAL'];
+
     private function __construct() {}
+
+    /**
+     * Whether something of a batch of these statements may be saved before the `COMMIT` its client sends, so that all of it sent
+     * again might be saved twice. Such a batch is sent again only when nothing of it was written.
+     *
+     * @param list<string> $texts
+     */
+    public static function maySave(array $texts): bool
+    {
+        foreach ($texts as $text) {
+            if (!\in_array(strtoupper(Scanner::leadingWord($text) ?? ''), self::TAKEN_BACK, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static function after(Work $work, AttemptEnd $end): Next
     {

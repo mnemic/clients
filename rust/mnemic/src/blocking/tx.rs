@@ -141,8 +141,10 @@ impl Connection {
     }
 
     fn run_batch(&self, statements: &[Statement], isolation: Isolation) -> Result<Vec<Outcome>> {
-        let stop =
-            |step, outcomes, error, rollback| Error::Batch(Box::new(BatchError { step, outcomes, error, rollback }));
+        let record = Record::default();
+        let stop = |step, outcomes, error, rollback| {
+            Error::Batch(Box::new(BatchError { step, outcomes, error, rollback, stops: record.stops() }))
+        };
         let requests = batch_requests(statements)?;
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -153,7 +155,10 @@ impl Connection {
         let mut ids = Vec::with_capacity(requests.len());
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch)) {
+            match self
+                .inner()
+                .with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone())))
+            {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));

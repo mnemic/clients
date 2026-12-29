@@ -71,6 +71,7 @@ in_both! {
     a_batch_that_commits_itself_is_not_sent_again
     what_a_failed_batch_saved_is_never_forgotten
     what_a_batch_given_up_may_save_is_never_forgotten
+    a_batch_whose_time_ran_out_is_not_sent_again
     a_current_answer_right_after_a_lost_write_ends_the_doubt
     an_address_that_leads_to_another_server_keeps_no_call_busy
     a_statement_that_takes_long_to_send_is_not_cut_off
@@ -447,7 +448,8 @@ fn read_after_each<C: Client>(batches: &[FailedBatch<'_>], on: &[bool], cancel: 
         }));
         let client = C::open(play.config());
         let what = format!("{batch:?} {answers}, on a lease: {lease}");
-        assert!(client.batch_on(lease, batch, cancel).is_err(), "{what}");
+        let statements = batch.iter().map(|text| Statement::new(*text)).collect();
+        assert!(client.batch_on(lease, statements, cancel).is_err(), "{what}");
         assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
         client.close();
         let read = play.declared("b");
@@ -518,10 +520,28 @@ fn what_a_batch_given_up_may_save_is_never_forgotten<C: Client>() {
         (&["INSERT", "COMMIT", "BEGIN", "UPDATE"], json!({"COMMIT": told, "UPDATE": []}), KNOWN),
         (&["ROLLBACK", "INSERT"], json!({"INSERT": []}), UNKNOWN),
         (&["INSERT", "GRANT"], json!({"GRANT": []}), UNKNOWN),
+        (&["INSERT", "UPDATE"], json!({"UPDATE": []}), NOTHING),
     ];
-    let after = Some(Duration::from_millis(300));
-    read_after_each::<C>(batches, &[false, true], after);
-    read_after_each::<C>(&[(&["INSERT", "UPDATE"], json!({"UPDATE": []}), NOTHING)], &[true], after);
+    read_after_each::<C>(batches, &[false, true], Some(Duration::from_millis(300)));
+}
+
+/// The caller stopped the work with the statement's timeout, whatever comes of the statement then, so only the caller starts it
+/// again.
+fn a_batch_whose_time_ran_out_is_not_sent_again<C: Client>() {
+    let late = |answer: &str| json!([{"waitMs": 400}, answer]);
+    let ends = [json!([]), late("(close)"), late("Transient/BUSY, nothing in doubt"), late("SessionTerminated")];
+    for end in ends {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "times": {"graceMs": 1000},
+            "servers": {"a": {"tells": writes(), "answers": {"INSERT": [end, ["done"]]}}}
+        }));
+        let client = C::open(play.config());
+        let statement = Statement::new("INSERT").with_timeout(Duration::from_millis(200));
+        assert!(client.batch_on(false, vec![statement], None).is_err(), "{end}: {}", play.seen());
+        client.close();
+        assert_eq!(play.received("a"), ["BEGIN", "INSERT"], "{end}");
+    }
 }
 
 /// The read has its connection already, so it is sent within the same millisecond as the client learned of the loss.

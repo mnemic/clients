@@ -120,8 +120,8 @@ fn end_of(error: &Error, only_reads: bool) -> Option<End> {
             refused_user: only_reads && matches!(server.code(), "AUTHENTICATION_FAILED" | "INSUFFICIENT_PRIVILEGE"),
         },
         Error::Connection(_) | Error::Protocol(_) => lost(error.outcome()),
-        // The session may hold the transaction still.
-        Error::Batch(batch) if batch.rollback().is_some() => return None,
+        // The session may hold the transaction still, or the caller stopped the work, which only the caller starts again.
+        Error::Batch(batch) if batch.rollback().is_some() || batch.stops => return None,
         // Until its COMMIT is written, nothing of a batch takes effect but what its statements commit by themselves.
         Error::Batch(batch) => match end_of(batch.error(), only_reads)? {
             End::NotWritten if batch.step() == BatchStep::Begin => End::NotWritten,

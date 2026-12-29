@@ -243,6 +243,8 @@ pub struct BatchError {
     pub(crate) error: Error,
     /// The error the server answered the `ROLLBACK` with.
     pub(crate) rollback: Option<Error>,
+    /// Whether nothing sends it again, whatever class its failure is of, as its caller stopped the statement it failed at.
+    pub(crate) stops: bool,
 }
 
 impl BatchError {

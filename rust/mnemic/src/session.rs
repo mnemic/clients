@@ -601,7 +601,11 @@ impl Session {
         now: Instant,
         sender: &Sender,
     ) -> Result<u32> {
-        let watch = if let Sender::Transaction(watch) = sender { watch.clone() } else { None };
+        let watch = match sender {
+            Sender::Transaction(watch) => watch.clone(),
+            Sender::Batch(record) => Some(record.clone()),
+            _ => None,
+        };
         self.send(request, timeout, now, sender, Slot { watch, ..Slot::default() })
     }
 
@@ -656,10 +660,10 @@ impl Session {
         let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
         let first = |word: &str| leading_word(&request.mql).is_some_and(|w| w.eq_ignore_ascii_case(word));
         // What commits beside the transaction of a batch is saved whatever becomes of the batch.
-        let beside = inside && matches!(sender, Sender::Batch) && may_commit_beside_its_transaction(&request.mql);
+        let beside = inside && matches!(sender, Sender::Batch(_)) && may_commit_beside_its_transaction(&request.mql);
         let writes = match sender {
             _ if beside => true,
-            Sender::Application { .. } | Sender::Transaction(_) | Sender::Batch => {
+            Sender::Application { .. } | Sender::Transaction(_) | Sender::Batch(_) => {
                 request.options.read.is_none()
                     && if inside { first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
             }

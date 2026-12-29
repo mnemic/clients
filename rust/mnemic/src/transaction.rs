@@ -331,8 +331,8 @@ pub(crate) fn after_failure(failure: &Error, commit_written: bool, stops: bool) 
     if failure.is_retryable() { Next::Retry } else { Next::Stop }
 }
 
-/// What a transaction remembers of its statements (`conventions.md#retrying-transactions`): the first failure of a
-/// statement the server received, first by the order the statements were written, which decides the attempt even when
+/// What a transaction or a batch remembers of its statements (`conventions.md#retrying-transactions`): the first failure
+/// of a statement the server received, first by the order the statements were written, which decides the attempt even when
 /// the work caught it, since a failed statement makes the transaction abort-only and the connection's end rolls it
 /// back; the first statement the client failed because the connection had ended before it was written, which reports
 /// that end should the work let it through; and whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
@@ -554,8 +554,8 @@ pub(crate) enum Sender {
     /// A transaction or a batch, its `BEGIN TRANSACTION` and `ROLLBACK` included, which names none. The statement of a
     /// transaction settles its failure into the transaction's record.
     Transaction(Option<Shared>),
-    /// A batch, a statement the application gave it.
-    Batch,
+    /// A batch, a statement the application gave it, whose failure is settled into the batch's record.
+    Batch(Shared),
     /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named; `settles` when the client
     /// asks what became of it where the answer is lost.
     Commit { begun: Option<Uuid>, settles: bool },

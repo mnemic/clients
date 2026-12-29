@@ -503,6 +503,8 @@ WAYS = [
     "the pool, rows out of time",
     "the pool, unknown",
     "a batch, COMMIT lost",
+    "a batch, a write lost behind its ROLLBACK",
+    "a batch, its first statement lost, which may commit by itself",
     "a lease, begun, COMMIT lost",
     "a lease, begun, behind COMMIT without a position",
     "a lease, begun, lost behind COMMIT",
@@ -620,7 +622,9 @@ def _writes_somehow(pool: Any, how: str) -> None:
         _function(pool, how)
     elif who == "a batch":
         with pytest.raises(mnemic.MnemicError):
-            pool.batch(["WORK"])
+            pool.batch(
+                ["ROLLBACK", "WORK", "LOST"] if "ROLLBACK" in what else ["LOST"] if "first" in what else ["WORK"]
+            )
     elif who == "a lease":
         with pool.connection() as lease:
             _on_a_lease(lease, what)
@@ -659,6 +663,26 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
         assert group.received("a")[-1].declared == ((30_000, 7) if how in KEEPS else (0, None))
         # A lease whose rows nobody reads never comes back.
         pool.close(0.1)
+
+
+@both
+def test_the_position_a_batch_reached_by_itself_counts_when_it_fails_afterwards(kind: str) -> None:
+    """Its own `COMMIT` tells the position, and no answer to one of the client's comes behind it."""
+    answers = {
+        "KNOWN": ["position 7, current", "done"],
+        "COMMIT": ["position 9, current", "done, no transaction"],
+        "REFUSED": ["User/INVALID_STATEMENT, nothing in doubt"],
+    }
+    more = "?reads=nearest&staleness=30s"
+    with (
+        _servers(answers, {"dead": True}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port, more)) as pool,
+    ):
+        pool.execute("KNOWN")
+        with pytest.raises(mnemic.BatchError):
+            pool.batch(["INSERT 1", "COMMIT", "REFUSED"])
+        list(pool.query("ROWS"))
+        assert group.received("a")[-1].declared == (30_000, 9)
 
 
 # What an answer that is lost is reported as

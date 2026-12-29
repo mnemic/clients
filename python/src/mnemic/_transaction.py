@@ -6,7 +6,7 @@ from __future__ import annotations
 import enum
 import random
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
@@ -175,16 +175,23 @@ def batch_in_doubt(error: ConnectionLostError | ProtocolError) -> MnemicError:
     )
 
 
+def nothing_committed(answers: Iterable[PendingAnswer]) -> str:
+    """What the error of a batch that sent these statements says of what it committed before its own `COMMIT`."""
+    itself = may_commit_itself(answer.mql or "" for answer in answers)
+    return "nothing was committed" + (" but what its statements commit by themselves" if itself else "")
+
+
 def batch_failure(
     index: int, answers: Sequence[PendingAnswer], outcomes: Sequence[object], error: MnemicError
 ) -> BatchError:
     """The error of a batch whose statement `index` failed. It says that nothing was committed unless a statement before
-    it, such as a `COMMIT` of the batch's own, had left the session without the transaction."""
+    it, such as a `COMMIT` of the batch's own, had left the session without the transaction, or one of them may have
+    committed something by itself."""
     ended = any(
         isinstance(answer.terminal, (MqlOk, ResultEnd)) and not holds_transaction(answer.terminal.session_state)
         for answer in answers[:index]
     )
-    known = ", after a statement before it had ended the transaction" if ended else ", so nothing was committed"
+    known = ", after a statement before it had ended the transaction" if ended else f", so {nothing_committed(answers)}"
     return BatchError(
         f"Statement {index} of the batch failed{known}: {error}", index=index, outcomes=tuple(outcomes), error=error
     )
@@ -394,6 +401,17 @@ def compile_batch(statements: Sequence[BatchStatement]) -> list[tuple[str, Mappi
             raise ValueError(f"Statement {index} of the batch does not fit a frame.")
         compiled.append((mql, bound))
     return compiled
+
+
+_COMMITS_NOTHING_ITSELF: Final = frozenset({"FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"})
+
+
+def may_commit_itself(texts: Iterable[str]) -> bool:
+    """Whether a statement of a batch may commit something by itself: a `COMMIT` or a `ROLLBACK` of the batch's own, or
+    one that commits beside the open transaction, such as `GRANT`. No list of those stays complete, so every statement
+    counts whose first word is none of the few known to be safe. What it committed outlives the session, so such a
+    batch is never sent a second time."""
+    return any((leading_word(text) or "").upper() not in _COMMITS_NOTHING_ITSELF for text in texts)
 
 
 def batch_texts(statements: Sequence[BatchStatement]) -> list[str]:

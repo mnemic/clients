@@ -118,15 +118,25 @@ class Repeats:
 
 
 def attempt_of(
-    work: Work, answer: PendingAnswer | None, error: BaseException, *, rows: bool = False, only_reads: bool = False
+    work: Work,
+    answer: PendingAnswer | None,
+    error: BaseException,
+    *,
+    rows: bool = False,
+    only_reads: bool = False,
+    begun: bool = False,
 ) -> Attempt | None:
     """How an attempt ended whose last request, a `ROLLBACK` left out, has the `answer`, `None` when none was made; on a
-    server that `only_reads` or not. `None` for what nothing follows: a failure of the client's own, and a call its
-    caller stopped."""
+    server that `only_reads` or not. A batch had `begun` once its `BEGIN` was answered. `None` for what nothing follows:
+    a failure of the client's own, and a call its caller stopped."""
     if isinstance(error, BatchError):
         error = error.error
+    if work is Work.BATCH and begun:
+        # Whatever became of its last request, a statement before it may have committed.
+        return Attempt(work, End.LOST)
     if answer is None or answer.unsent:
-        return Attempt(work, End.NOT_WRITTEN, rows=rows) if isinstance(error, _ENDED) else None
+        end = End.NOT_RUN if begun else End.NOT_WRITTEN
+        return Attempt(work, end, rows=rows) if isinstance(error, _ENDED) else None
     terminal = answer.terminal
     commits = answer.commits is not None
     # Before its COMMIT, a batch or a transaction committed nothing whatever became of the statement.

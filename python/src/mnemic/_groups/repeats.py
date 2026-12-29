@@ -16,7 +16,11 @@ class Work(enum.Enum):
     """What an attempt ran."""
 
     STATEMENT = "statement"
-    """A statement that is no declared read, or a batch, which is one transaction and one request."""
+    """A statement that is no declared read, or a batch, which is one transaction and one request, unless it is a
+    `BATCH`."""
+    BATCH = "batch"
+    """A batch whose statements may commit by themselves. The end of the session takes back a transaction, and nothing
+    they have committed."""
     DECLARED_READ = "declaredRead"
     TRANSACTION = "transaction"
     """A transaction function."""
@@ -93,6 +97,8 @@ def what_follows(attempt: Attempt) -> Next:
     """The table of the server group page, each combination of work and end in one place."""
     if attempt.work is Work.PINNED:
         return Next.FAIL
+    if attempt.work is Work.BATCH:
+        return Next.UNCOUNTED if attempt.end is End.NOT_WRITTEN else Next.FAIL
     if attempt.work is Work.TRANSACTION:
         return _after_transaction(attempt)
     match attempt.end:

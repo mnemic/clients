@@ -101,7 +101,9 @@ class Session:
         return body[0], body[1:]
 
     def frame(self) -> tuple[int, bytes]:
-        """The next frame to answer."""
+        """The next frame to answer, of which there is none once the script closed the connection."""
+        if self.sock.fileno() < 0:
+            raise EOFError
         return self._later.popleft() if self._later else self._received(None)
 
     def wait(self, seconds: float) -> None:

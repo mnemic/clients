@@ -315,11 +315,18 @@ class ServersBase(ABC, Generic[C]):
             return self.fleet.bounds(ask)
 
     def follows(
-        self, repeats: Repeats, work: Work, answer: PendingAnswer | None, error: BaseException, *, rows: bool = False
+        self,
+        repeats: Repeats,
+        work: Work,
+        answer: PendingAnswer | None,
+        error: BaseException,
+        *,
+        rows: bool = False,
+        begun: bool = False,
     ) -> bool:
         """Whether the work is sent again, on another server at once and on one it failed on after a pause."""
         with self._fleet() as fleet:
-            return fleet.follows(repeats, work, answer, error, clock(), rows=rows)
+            return fleet.follows(repeats, work, answer, error, clock(), rows=rows, begun=begun)
 
     def after_transaction(
         self, repeats: Repeats, ending: Ending, error: BaseException, policy: RetryPolicy

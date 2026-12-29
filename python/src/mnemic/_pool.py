@@ -85,6 +85,10 @@ class Lease:
         self._connection = connection
         self._ask = ask
         """What the lease was asked for, when its statements are declared reads."""
+        self._commits_itself = False
+        """Whether statements of its last batch may commit by themselves, so that it is not sent a second time."""
+        self._begun = False
+        """Whether the `BEGIN` of a batch on it was answered."""
         self._released = False
         self._releasing = threading.RLock()
         connection._hold_for(self)
@@ -493,8 +497,11 @@ class ConnectionPool:
                 keeps = holds
                 return result
             except MnemicError as error:
-                work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
-                if not servers.follows(repeats, work, lease._connection._latest, error):
+                if lease._commits_itself:
+                    work = Work.BATCH
+                else:
+                    work = Work.STATEMENT if servers.bounds(ask) is None else Work.DECLARED_READ
+                if not servers.follows(repeats, work, lease._connection._latest, error, begun=lease._begun):
                     servers.failed(error)
                     raise
             finally:
@@ -683,7 +690,10 @@ class ConnectionPool:
     ) -> list[Outcome]:
         """Run statements as one pipelined transaction on a lease; see `Connection.batch`.
 
-        An empty batch leases nothing and sends nothing, and returns an empty list.
+        An empty batch leases nothing and sends nothing, and returns an empty list. On a server group a batch that
+        certainly had no effect is sent again. One with a statement that may commit by itself, which is any whose first
+        word is not `FROM`, `WITH`, `INSERT`, `UPDATE`, `REPLACE`, `DELETE`, `SEAL` or `UNSEAL`, is sent again only when
+        nothing of it was written.
         """
         if not statements and not isinstance(statements, (str, bytes)):
             if self._telemetry is not None:

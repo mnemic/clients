@@ -82,7 +82,9 @@ from mnemic._transaction import (
     commit_failure,
     compile_batch,
     holds_transaction,
+    may_commit_itself,
     note_rollback,
+    nothing_committed,
     transaction_not_active,
     went_with_the_session,
 )
@@ -1107,11 +1109,16 @@ class AsyncConnection:
         def given_back() -> bool:
             return lease is not None and lease.released
 
+        commits_itself = may_commit_itself(mql for mql, _ in compiled)
+        if lease is not None:
+            lease._commits_itself = commits_itself
         if given_back():
             raise lease_released()
         begun = await self._execute(
             begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True
         )
+        if lease is not None:
+            lease._begun = True
         answers: list[PendingAnswer] = []
         unregister = nothing
         try:
@@ -1120,6 +1127,7 @@ class AsyncConnection:
             self._session.check_open()
             for mql, bound in compiled:
                 answer = self._session.execute(mql, bound, None, own=True)
+                answer.own = not commits_itself
                 answer.sent_at = time.monotonic() * 1000
                 answer.deadline = deadline
                 answers.append(answer)
@@ -1129,7 +1137,7 @@ class AsyncConnection:
                 unregister = cancel.register(lambda: self._on_loop(self._cancel_all, answers))
             outcomes = await self._batch_answers(answers)
             if cancel is not None and cancel.cancelled:
-                raise batch_cancelled()
+                raise batch_cancelled(nothing_committed(answers))
         except MnemicError:
             unregister()
             # A lease given back meanwhile ended the transaction: the pool's reset rolled it back.
@@ -1163,13 +1171,20 @@ class AsyncConnection:
             try:
                 outcomes.append(await self._outcome(answer))
             except MnemicError as error:
-                self._settled(answer)
+                self._statement_ended(answer)
                 await self._stop(answers[index + 1 :])
                 if answer.reason is not None and isinstance(error, CancellationError):
                     raise
                 raise batch_failure(index, answers, outcomes, error) from error
-            self._settled(answer)
+            self._statement_ended(answer)
         return outcomes
+
+    def _statement_ended(self, answer: PendingAnswer) -> None:
+        """A statement of a batch ended, or its caller stopped waiting: a pool hears of one that may have committed by
+        itself, whose position no answer to the batch's last `COMMIT` tells when the batch fails."""
+        self._settled(answer)
+        if self._observer is not None and not answer.own and not answer.unsent:
+            self._observer.answered(self, answer)
 
     async def _stop(self, answers: list[PendingAnswer]) -> None:
         """Cancel the statements still unanswered and read each answer to its terminal frame."""
@@ -1177,7 +1192,7 @@ class AsyncConnection:
         for answer in answers:
             with contextlib.suppress(MnemicError):
                 await self._outcome(answer)
-            self._settled(answer)
+            self._statement_ended(answer)
 
     def _cancel_all(self, answers: list[PendingAnswer]) -> None:
         """Cancel every statement of a batch still unanswered, in one write."""
@@ -1192,6 +1207,8 @@ class AsyncConnection:
             if self._session.abandon(answer):
                 self._arm_grace(answer)
         self._roll_back_behind()
+        for answer in answers:
+            self._statement_ended(answer)
 
     def _roll_back_behind(self) -> None:
         """Send a ROLLBACK behind what is pending, whose answer is read and dropped."""

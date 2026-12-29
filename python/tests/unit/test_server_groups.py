@@ -259,12 +259,82 @@ def test_a_text_that_is_no_position_is_refused_before_anything_is_sent(kind: str
 
 @both
 def test_a_batch_cut_before_its_commit_is_sent_again_and_one_cut_after_it_is_in_doubt(kind: str) -> None:
-    answers = {"WORK": [["(close)"], ["done"]], "COMMIT": ["(close)"]}
+    answers = {"INSERT": [["(close)"], ["done"]], "COMMIT": ["(close)"]}
     with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
         with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
-            pool.batch(["WORK"])
+            pool.batch(["INSERT 1"])
         assert raised.value.tx_id == TRANSACTION
-        assert _words(group, "a") == ["BEGIN", "WORK", "BEGIN", "WORK", "COMMIT"]
+        assert _words(group, "a") == ["BEGIN", "INSERT", "BEGIN", "INSERT", "COMMIT"]
+
+
+@both
+def test_a_batch_that_committed_itself_is_not_sent_again_when_its_server_stops(kind: str) -> None:
+    """The notice says that the last statement did not run, and nothing of the ones before it."""
+    answers = {"INSERT": [["done"], ["SessionTerminated", "(close)"], ["done"]]}
+    with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
+        with pytest.raises(mnemic.BatchError, match="after a statement before it had ended the transaction"):
+            pool.batch(["INSERT 1", "COMMIT", "INSERT 2"])
+        assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT", "INSERT"]
+
+
+@both
+@pytest.mark.parametrize("itself", [False, True])
+def test_a_batch_whose_connection_ended_before_the_last_commit_was_written(
+    kind: str, itself: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That `COMMIT` has no answer, since it was never sent, which says nothing of what was sent before it."""
+    first = [True]
+
+    def answered(self: mnemic.Connection, answers: Any) -> Any:
+        outcomes = blocking(self, answers)
+        if first.pop() if first else False:
+            with contextlib.suppress(mnemic.MnemicError):
+                self.ping()
+        return outcomes
+
+    async def answered_async(self: mnemic.AsyncConnection, answers: Any) -> Any:
+        outcomes = await asynchronous(self, answers)
+        if first.pop() if first else False:
+            with contextlib.suppress(mnemic.MnemicError):
+                await self.ping()
+        return outcomes
+
+    blocking, asynchronous = mnemic.Connection._batch_answers, mnemic.AsyncConnection._batch_answers
+    monkeypatch.setattr(mnemic.Connection, "_batch_answers", answered)
+    monkeypatch.setattr(mnemic.AsyncConnection, "_batch_answers", answered_async)
+    batch = ["INSERT 1", "COMMIT", "INSERT 2"] if itself else ["INSERT 1", "INSERT 2"]
+    answers = {"INSERT": [["done"], ["done", "(close)"], ["done"]]}
+    with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
+        if itself:
+            with pytest.raises(mnemic.MnemicError):
+                pool.batch(batch)
+            assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT", "INSERT"]
+        else:
+            assert len(pool.batch(batch)) == 2
+            assert _words(group, "a") == ["BEGIN", "INSERT", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"]
+
+
+@both
+@pytest.mark.parametrize("batch", [["INSERT 1", "INSERT 2"], ["INSERT 1", "COMMIT", "BEGIN TRANSACTION", "INSERT 2"]])
+@pytest.mark.parametrize("ends", ["(close)", "Transient/BUSY, nothing in doubt"])
+def test_a_pool_of_one_server_never_sends_a_batch_again(kind: str, ends: str, batch: list[str]) -> None:
+    answers = {"INSERT": [["done"], [ends], ["done"]]}
+    with (
+        _group({"tells": None, "answers": answers}) as group,
+        pool_of(kind, url=_url(group, "{a}")) as pool,
+    ):
+        with pytest.raises(mnemic.BatchError):
+            pool.batch(batch)
+        assert _words(group, "a").count("INSERT") == 2
+
+
+@both
+def test_a_batch_on_a_lease_is_never_sent_again(kind: str) -> None:
+    answers = {"INSERT": [["(close)"], ["done"]]}
+    with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
+        with pool.connection() as lease, pytest.raises(mnemic.BatchError):
+            lease.batch(["INSERT 1"])
+        assert _words(group, "a") == ["BEGIN", "INSERT"]
 
 
 @both

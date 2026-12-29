@@ -49,7 +49,7 @@ def _attempts(work: Work) -> list[tuple[dict[str, Any], Attempt]]:
     return found
 
 
-@pytest.mark.parametrize("work", Work)
+@pytest.mark.parametrize("work", [each for each in Work if each is not Work.BATCH])
 def test_what_is_sent_again(work: Work) -> None:
     for facts, attempt in _attempts(work):
         rows = [
@@ -73,6 +73,17 @@ def test_which_answers_say_nothing_about_the_server() -> None:
     for work, end in itertools.product(Work, End):
         if end is not End.ANSWERED:
             assert what_follows(Attempt(work, end)) is not Next.AGAIN
+
+
+@pytest.mark.parametrize("end", End)
+@pytest.mark.parametrize("outcome", [None, 0, 1])
+def test_a_batch_that_may_commit_itself_is_sent_again_only_when_nothing_was_written(
+    end: End, outcome: int | None
+) -> None:
+    """The table of the kit leaves such a batch out."""
+    for error_class in (*ErrorClass, None):
+        follows = what_follows(Attempt(Work.BATCH, end, error_class, outcome))
+        assert follows is (Next.UNCOUNTED if end is End.NOT_WRITTEN else Next.FAIL)
 
 
 def test_what_follows_the_question_about_a_transaction() -> None:

@@ -784,6 +784,7 @@ class Fleet(Generic[C]):
         now: float,
         *,
         rows: bool = False,
+        begun: bool = False,
     ) -> bool:
         """Whether the work is sent again, at once on another server that fits: the rules hold back the ones it failed
         on."""
@@ -792,7 +793,7 @@ class Fleet(Generic[C]):
         server = repeats.server
         report = None if server is None else server.now.report
         only_reads = report is not None and not report.flags & GroupFlags.TAKES_WRITES
-        attempt = attempt_of(work, answer, error, rows=rows, only_reads=only_reads)
+        attempt = attempt_of(work, answer, error, rows=rows, only_reads=only_reads, begun=begun)
         if attempt is None:
             return False
         return self._goes_on(repeats, repeats.ended(attempt, error), now) is not None

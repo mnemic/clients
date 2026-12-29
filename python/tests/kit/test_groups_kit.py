@@ -140,6 +140,10 @@ def _compare(step: Json, got: Got, took: float, position: str | None) -> None:
     values = {"outcome": got.outcome, "runs": got.runs, "rows": got.rows, "answer": got.answer}
     values["position"] = position
     then = {name: value for name, value in step.get("then", {}).items() if name != "writable"}
+    if then.get("outcome") == "failed":
+        # Any error.
+        assert got.error is not None
+        del then["outcome"]
     assert {name: values[name] for name in then} == then, got.error
 
 
@@ -187,6 +191,8 @@ def _play(pool: mnemic.ConnectionPool, step: Json, group: ScriptedGroup, asked: 
                         time.sleep(step.get("pauseMs", 0) / 1000)
                     if got.rows == step.get("leaveAfterRows"):
                         break
+        elif "batch" in step:
+            pool.batch(step["batch"], cancel=cancel)
         elif "transaction" in step:
             pool.run_transaction(work)
         elif "transactionOutcome" in step:
@@ -228,6 +234,8 @@ async def _play_async(
                         await asyncio.sleep(step.get("pauseMs", 0) / 1000)
                     if got.rows == step.get("leaveAfterRows"):
                         break
+        elif "batch" in step:
+            await pool.batch(step["batch"])
         elif "transaction" in step:
             await pool.run_transaction(work)
         elif "transactionOutcome" in step:

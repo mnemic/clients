@@ -358,9 +358,9 @@ def nothing() -> None:
     return None
 
 
-def batch_cancelled() -> CancellationError:
+def batch_cancelled(nothing_committed: str) -> CancellationError:
     return CancellationError(
-        "The batch was cancelled, so nothing was committed.",
+        f"The batch was cancelled, so {nothing_committed}.",
         error_class=ErrorClass.CANCELLATION,
         code="CANCELLED",
         answered=False,

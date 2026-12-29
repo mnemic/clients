@@ -13,6 +13,7 @@ from typing import cast
 import pytest
 
 import mnemic
+from mnemic._transaction import may_commit_itself
 from support.fake_engine import FakeEngine
 
 FAST = mnemic.RetryPolicy(attempts=4, initial_delay=0.001, max_delay=0.01)
@@ -498,6 +499,36 @@ def test_batch_whose_begin_fails_sends_nothing_else(engine: FakeEngine) -> None:
         engine.log.statements.clear()
         with pytest.raises(mnemic.MnemicError):
             connection.batch(["FAIL USER INVALID_TRANSACTION_STATE"])
+
+
+@pytest.mark.parametrize(
+    ("texts", "itself"),
+    [
+        ([], False),
+        (["FROM [A]", "WITH x AS (1)", "INSERT INTO [A]", "UPDATE [A]", "REPLACE [A]"], False),
+        (["DELETE FROM [A]", "SEAL [A]", "UNSEAL [A]"], False),
+        (["-- COMMIT\n /* a /* nested */ comment */ insert INTO [A]", "\tdelete[A]"], False),
+        (["INSERT INTO [A]", "COMMIT"], True),
+        (["ROLLBACK"], True),
+        (["BEGIN TRANSACTION"], True),
+        (["/*half*/commit;"], True),
+        (["GRANT [Writer] TO [app]"], True),
+        (["CREATE INDEX [B] ON [A]"], True),
+        (["EXPLODE A PLUGIN"], True),
+        (["INSERTS INTO [A]"], True),
+        (["\u00a0INSERT INTO [A]"], True),
+        (["[INSERT]"], True),
+        ([""], True),
+    ],
+)
+def test_a_batch_may_commit_itself_unless_every_first_word_is_known_to_be_safe(texts: list[str], itself: bool) -> None:
+    assert may_commit_itself(texts) is itself
+
+
+def test_the_error_of_a_batch_speaks_of_what_its_statements_commit_by_themselves(engine: FakeEngine) -> None:
+    alone = "so nothing was committed but what its statements commit by themselves"
+    with _connect(engine) as connection, pytest.raises(mnemic.BatchError, match=alone):
+        connection.batch(["INSERT A", "FAIL USER UNIQUE_VIOLATION"])
 
 
 def test_batch_timeout_stops_it_and_commits_nothing(engine: FakeEngine) -> None:

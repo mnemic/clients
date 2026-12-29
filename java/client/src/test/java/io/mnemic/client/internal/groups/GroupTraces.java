@@ -229,7 +229,7 @@ final class GroupTraces {
     private void position(long at, Map<String, Object> told) {
         String database = Kit.string(told, "database");
         if (Boolean.TRUE.equals(told.get("lost"))) {
-            rules.positionLost(at, database);
+            rules.positionLost(at, database, at * 1_000_000);
             return;
         }
         rules.positioned(
@@ -237,7 +237,7 @@ final class GroupTraces {
                 database,
                 number(told, "value").longValueExact(),
                 Boolean.TRUE.equals(told.get("current")),
-                told.containsKey("sentAt") ? number(told, "sentAt").longValueExact() : at);
+                told.containsKey("sentAt") ? number(told, "sentAt").longValueExact() * 1_000_000 : at * 1_000_000);
     }
 
     /** The connection at an address: the check that runs there, or else one of the pool. */

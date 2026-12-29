@@ -1550,10 +1550,10 @@ final class ServerConnections {
         for (WireConnection.Answered next = noted.poll(); next != null; next = noted.poll()) {
             notedSize.decrementAndGet();
             if (next.position() < 0) {
-                rules.positionLost(at(next.at()), url.boundDatabase());
+                rules.positionLost(at(next.at()), url.boundDatabase(), next.at() - origin);
             } else {
                 rules.positioned(
-                        at(next.at()), url.boundDatabase(), next.position(), next.current(), at(next.sentAt()));
+                        at(next.at()), url.boundDatabase(), next.position(), next.current(), next.sentAt() - origin);
             }
         }
     }

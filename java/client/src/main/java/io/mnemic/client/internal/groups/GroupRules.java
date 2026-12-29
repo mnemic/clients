@@ -606,12 +606,12 @@ public final class GroupRules {
     /**
      * An answer told a position.
      *
-     * @param sentAt when its statement was sent
+     * @param sentAt when its statement was sent, in nanoseconds, since a read may follow a lost write within the millisecond
      * @param current whether the position covers every write acknowledged before the answer
      */
     public void positioned(long now, String database, long value, boolean current, long sentAt) {
         advance(now);
-        if (sentAt < forgotAt || closed) {
+        if (Math.floorDiv(sentAt, 1_000_000L) < forgotAt || closed) {
             return;
         }
         Known known = positions.computeIfAbsent(Position.key(database), name -> new Known());
@@ -621,12 +621,16 @@ public final class GroupRules {
         }
     }
 
-    /** The client learned that the position of a write is unknown. */
-    public void positionLost(long now, String database) {
+    /**
+     * The client learned that the position of a write is unknown.
+     *
+     * @param at when it did, in nanoseconds
+     */
+    public void positionLost(long now, String database, long at) {
         advance(now);
         Known known = positions.computeIfAbsent(Position.key(database), name -> new Known());
         known.unknown = true;
-        known.unknownSince = now;
+        known.unknownSince = at;
     }
 
     /** The application closes the pool, after which no event changes anything. */

@@ -10,7 +10,7 @@ Java adds forces of its own. Every call blocks its thread, many threads share on
 
 ### The rules are one part that knows only events
 
-`internal.groups.GroupRules` decides everything the manual's rules decide: the state of each server, who takes writes, what to check and when, which server a call goes to, and what a read is declared with. It is told events with the time in whole milliseconds, and it gives out decisions. It opens nothing, waits for nothing, reads no clock and holds no lock. An event changes facts only, and one method then derives all the rest from them, so no order of events needs a case of its own. Every trace of the kit plays against it directly, and random worlds of a million steps hold it to what must never happen. What is sent again is one table, `SentAgain`, checked against every row of the kit's.
+`internal.groups.GroupRules` decides everything the manual's rules decide: the state of each server, who takes writes, what to check and when, which server a call goes to, and what a read is declared with. It is told events with the time in whole milliseconds, and when a write was lost and a statement sent in nanoseconds, since a read may follow a lost write within the millisecond. It gives out decisions. It opens nothing, waits for nothing, reads no clock and holds no lock. An event changes facts only, and one method then derives all the rest from them, so no order of events needs a case of its own. Every trace of the kit plays against it directly, and random worlds of a million steps hold it to what must never happen. What is sent again is one table, `SentAgain`, checked against every row of the kit's.
 
 ### One pool, whether one server or many
 

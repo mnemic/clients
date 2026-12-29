@@ -474,6 +474,66 @@ class SeveralServersLossTest {
         }
     }
 
+    /** The caller stopped the batch, whatever comes of its statement then, so only the caller starts it again. */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            quoteCharacter = '"',
+            value = {
+                "[]",
+                "[{'waitMs': 200}, '(close)']",
+                "[{'waitMs': 200}, 'Transient/BUSY, nothing in doubt']",
+                "[{'waitMs': 200}, 'SessionTerminated']"
+            })
+    void aBatchItsCallerStoppedIsNotSentAgain(String end) throws Exception {
+        for (boolean byTimeout : new boolean[] {false, true}) {
+            try (ScriptedServer.Scenario servers = alone("{'INSERT': [" + end + ", ['done']]}");
+                    ConnectionPool pool = pool(
+                            servers,
+                            URL,
+                            options(10_000, 3_000)
+                                    .connection(ConnectionOptions.builder()
+                                            .cancellationGrace(Duration.ofMillis(500))
+                                            .build()))) {
+                CancelHandle handle = new CancelHandle();
+                BatchOptions options = byTimeout
+                        ? BatchOptions.none().timeout(Duration.ofMillis(100))
+                        : BatchOptions.none().cancelHandle(handle);
+                if (!byTimeout) {
+                    Thread.startVirtualThread(() -> {
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException over) {
+                            throw new IllegalStateException(over);
+                        }
+                        handle.cancel();
+                    });
+                }
+                assertThrows(MnemicException.class, () -> pool.batch(List.of(Statement.of("INSERT")), options));
+                assertEquals(List.of("BEGIN", "INSERT"), received(servers, "a"), "by timeout: " + byTimeout);
+            }
+        }
+    }
+
+    /** A read whose connection is there already leaves within the same millisecond as the client learned of the loss. */
+    @Test
+    void aCurrentAnswerRightAfterALostWriteEndsTheDoubt() throws Exception {
+        String reader = "{'ROWS': ['schema', 'position 9, current', 'end of rows']}";
+        PoolOptions.Builder options =
+                options(10_000, 3_000).staleness(Duration.ofSeconds(30)).reads(Reads.READ_ONLY);
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['(close)']}", reader);
+                ConnectionPool pool = pool(servers, URL, options)) {
+            pool.query("ROWS").toList();
+            for (int round = 0; round < 10; round++) {
+                assertThrows(MnemicException.class, () -> pool.execute("WORK"));
+                pool.query("ROWS").toList();
+                assertEquals("0", String.valueOf(lastRead(servers, "b").get("maxStalenessMs")));
+                pool.query("ROWS").toList();
+                assertEquals("30000", String.valueOf(lastRead(servers, "b").get("maxStalenessMs")), "round " + round);
+            }
+        }
+    }
+
     private static void stops(ConnectionPool pool, String... batch) {
         assertThrows(
                 BatchException.class,

@@ -39,6 +39,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -241,6 +242,11 @@ class SeveralServersLossTest {
         "a function: its COMMIT lost, false",
         "a batch: its COMMIT lost, false",
         "a batch: its COMMIT lost, true",
+        "a batch: lost behind its own COMMIT, false",
+        "a batch: refused behind its own COMMIT without a position, false",
+        "a batch: lost behind its own ROLLBACK, false",
+        "a batch: refused behind a write behind its own ROLLBACK, false",
+        "a batch: refused ahead of a write behind its own ROLLBACK, false",
         "the pool: lost, false",
         "the pool: lost, true",
         "the pool: without a position, false",
@@ -257,7 +263,11 @@ class SeveralServersLossTest {
 
     /** What rolled back wrote nothing, so the bounds stay. */
     @ParameterizedTest
-    @CsvSource({"lease: rolled back, false", "lease: lost inside a transaction, false"})
+    @CsvSource({
+        "lease: rolled back, false",
+        "lease: lost inside a transaction, false",
+        "a batch: lost inside its transaction, false"
+    })
     void aWriteThatIsKnownNotToHaveHappenedChangesNoRead(String how, boolean direct) throws Exception {
         noted(how, direct, "30000");
     }
@@ -269,7 +279,7 @@ class SeveralServersLossTest {
                         ? "[{'waitMs': 300}, 'position 7, current', 'done, no transaction']"
                         : how.endsWith("without a position") ? "['done, no transaction']" : "['(close)']";
         String answers = "{'KNOWN': ['position 7, current', 'done'], 'LOST': ['(close)'], 'SILENT': [],"
-                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'UNKNOWN': ['Cancellation/COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
+                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'BUSY': ['Transient/BUSY, nothing in doubt'], 'UNKNOWN': ['Cancellation/COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
                 + " 'SLOW': [{'waitMs': 300}, 'position 7, current', 'done'], 'CUT': ['schema', 'row', '(close)'],"
                 + " 'SHOW': ['schema of an outcome', 'unknown', 'end of rows'], 'COMMIT': " + commit
                 + ", 'LONG': ['schema', 'row', {'waitMs': 2000}, 'end of rows']}";
@@ -315,6 +325,15 @@ class SeveralServersLossTest {
                 }
                 case "a batch: its COMMIT lost" ->
                     assertThrows(MnemicException.class, () -> pool.batch(List.of(Statement.of("WORK"))));
+                case "a batch: lost behind its own COMMIT" -> stops(pool, "WORK", "COMMIT", "LOST");
+                case "a batch: refused behind its own COMMIT without a position" ->
+                    stops(pool, "WORK", "COMMIT", "BUSY");
+                case "a batch: lost behind its own ROLLBACK" -> stops(pool, "ROLLBACK", "LOST");
+                case "a batch: refused behind a write behind its own ROLLBACK" ->
+                    stops(pool, "ROLLBACK", "WORK", "BUSY");
+                case "a batch: refused ahead of a write behind its own ROLLBACK" ->
+                    stops(pool, "ROLLBACK", "BUSY", "WORK");
+                case "a batch: lost inside its transaction" -> stops(pool, "WORK", "LOST");
                 case "a function: its COMMIT lost" ->
                     assertThrows(
                             TransactionOutcomeUnknownException.class,
@@ -345,6 +364,12 @@ class SeveralServersLossTest {
             pool.query("ROWS").toList();
             assertEquals(staleness, String.valueOf(lastRead(servers).get("maxStalenessMs")), how);
         }
+    }
+
+    private static void stops(ConnectionPool pool, String... batch) {
+        assertThrows(
+                BatchException.class,
+                () -> pool.batch(Stream.of(batch).map(Statement::of).toList()));
     }
 
     private static void onALease(ConnectionPool pool, ScriptedServer.Scenario servers, String how) throws Exception {
@@ -658,6 +683,34 @@ class SeveralServersLossTest {
             pool.batch(List.of(Statement.of("WORK"), Statement.of("COMMIT"), Statement.of("BEGIN TRANSACTION")));
             assertNull(first.get());
             assertEquals(List.of("WORK", "BEGIN", "WORK", "COMMIT", "BEGIN", "COMMIT"), received(servers, "a"));
+        }
+    }
+
+    /** Those behind the one that failed are refused or cancelled, which says nothing of why the batch ended. */
+    @Test
+    void theStatementABatchFailedAtDecidesWhetherItIsSentAgain() throws Exception {
+        String behind = "User/INVALID_STATEMENT, nothing in doubt";
+        try (ScriptedServer.Scenario servers = two(
+                        "{'INSERT': [['done'], ['Transient/BUSY, in the transaction'], ['" + behind + "'], ['" + behind
+                                + "'], ['done']]}",
+                        "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            Statement insert = Statement.of("INSERT");
+            assertEquals(4, pool.batch(List.of(insert, insert, insert, insert)).size());
+            assertEquals(2, Collections.frequency(received(servers, "a"), "BEGIN"));
+            assertEquals(1, Collections.frequency(received(servers, "a"), "COMMIT"));
+        }
+    }
+
+    /** An application may use its list again once a call has it. */
+    @Test
+    void aBatchSentAgainHasTheStatementsItWasGiven() throws Exception {
+        List<Statement> given = new ArrayList<>(List.of(Statement.of("INSERT"), Statement.of("INSERT")));
+        try (ScriptedServer.Scenario servers = two("{'INSERT': [['(close)'], ['done']]}", "{}");
+                ConnectionPool pool =
+                        pool(servers, URL, options(10_000, 3_000).connection(whenItFails(given::clear)))) {
+            assertEquals(2, pool.batch(given).size());
+            assertEquals(List.of("BEGIN", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"), received(servers, "a"));
         }
     }
 

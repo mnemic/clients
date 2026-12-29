@@ -348,8 +348,10 @@ public final class ConnectionPool implements AutoCloseable {
      * itself, and the batch is then sent again only when nothing of it was written.
      */
     public List<Outcome> batch(List<Statement> statements, BatchOptions batchOptions) {
-        if (statements.isEmpty()) {
-            reportUnleased(() -> WireConnection.batchOperation(url, statements), null);
+        // Another attempt sends what the first one did, whatever the caller does with its list.
+        List<Statement> kept = List.copyOf(statements);
+        if (kept.isEmpty()) {
+            reportUnleased(() -> WireConnection.batchOperation(url, kept), null);
             return List.of();
         }
         PoolCall call = PoolCall.writing(
@@ -359,14 +361,14 @@ public final class ConnectionPool implements AutoCloseable {
                         batchOptions.timeout().orElse(null),
                         batchOptions.cancelHandle().orElse(null)));
         while (true) {
-            Lease lease = leaseFor(call, () -> WireConnection.batchOperation(url, statements));
+            Lease lease = leaseFor(call, () -> WireConnection.batchOperation(url, kept));
             RuntimeException failed;
             try (lease) {
-                return lease.batch(statements, call.remaining(batchOptions));
+                return lease.batch(kept, call.remaining(batchOptions));
             } catch (RuntimeException failure) {
                 failed = failure;
             }
-            counted(() -> call.batchFailed(failed, lease.member(), statements));
+            counted(() -> call.batchFailed(failed, lease.member(), kept));
         }
     }
 

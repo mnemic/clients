@@ -23,6 +23,8 @@ interface Step {
   readonly execute?: string;
   readonly query?: string;
   readonly transaction?: readonly string[];
+  /** Statements the application gives the client as one batch. */
+  readonly batch?: readonly string[];
   /** Statements on a connection the application takes and gives back. */
   readonly lease?: readonly string[];
   /** The application asks what became of the transaction the last step left unknown. */
@@ -62,6 +64,7 @@ const MEMBERS = new Set([
   'execute',
   'query',
   'transaction',
+  'batch',
   'lease',
   'transactionOutcome',
   'change',
@@ -151,6 +154,8 @@ async function play(played: Played, step: Step): Promise<void> {
     if (step.execute !== undefined) {
       const parameters = step.parameterBytes === undefined ? undefined : { Big: new Uint8Array(step.parameterBytes) };
       await client.execute(step.execute, parameters, { signal });
+    } else if (step.batch !== undefined) {
+      await client.batch(step.batch, { signal });
     } else if (step.lease !== undefined) {
       await using lease = await client.acquire({ signal });
       for (const statement of step.lease) {
@@ -194,7 +199,9 @@ async function play(played: Played, step: Step): Promise<void> {
   const took = performance.now() - began;
   await changed;
   const { writable, ...expected } = step.then ?? {};
-  const actual: Record<string, unknown> = { outcome: outcomeOf(failure, signal), runs, rows, answer, position: client.position };
+  // Any error, where clients report the same end in different ways.
+  const outcome = expected['outcome'] === 'failed' && failure !== null ? 'failed' : outcomeOf(failure, signal);
+  const actual: Record<string, unknown> = { outcome, runs, rows, answer, position: client.position };
   expect(Object.fromEntries(Object.keys(expected).map((member) => [member, actual[member]])), String(failure)).toEqual(expected);
   expect(took).toBeGreaterThanOrEqual(step.atLeastMs ?? 0);
   expect(took).toBeLessThanOrEqual(step.withinMs ?? Number.POSITIVE_INFINITY);

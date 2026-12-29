@@ -568,6 +568,49 @@ describe('a batch of a client that follows a group', () => {
     }
   });
 
+  it('is sent again once begun only when each of its statements is one the end of a session takes back', async () => {
+    const takenBack = [
+      'FROM [T]',
+      'with [x]',
+      'Insert 1',
+      'UPDATE',
+      'REPLACE',
+      'DELETE',
+      'SEAL',
+      'UNSEAL',
+      '/* a /* b */ */ -- c\n INSERT',
+    ];
+    const others = [
+      'COMMIT',
+      'ROLLBACK',
+      'GRANT',
+      'CREATE INDEX',
+      'INSERTED',
+      'INSERT1',
+      'POLISH [T]',
+      '-- INSERT\n commit;',
+      '',
+      '\u00a0INSERT',
+    ];
+    for (const [statements, begun] of [
+      ...takenBack.map((text) => [[text, 'DELETE FROM [Last]'], 2] as const),
+      ...others.map((text) => [[text, 'DELETE FROM [Last]'], 1] as const),
+      ...others.map((text) => [['DELETE FROM [Last]', text], 1] as const),
+    ]) {
+      const network = new GroupNetwork('a', 'b');
+      const client = clientOf(network);
+      script(network, { 'DELETE FROM [Last]': [{ kind: 'close' }] });
+      const outcome = await client.batch(statements).catch((error: unknown) => error);
+      expect(sent(network, 'BEGIN'), JSON.stringify(statements)).toHaveLength(begun);
+      if (begun === 1) {
+        expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: statements.indexOf('DELETE FROM [Last]') });
+      } else {
+        expect(outcome).toHaveLength(2);
+      }
+      await client.close();
+    }
+  });
+
   it('is not sent again for an error of its own', async () => {
     const network = new GroupNetwork('a', 'b');
     const client = clientOf(network);
@@ -1520,6 +1563,9 @@ describe('one address', () => {
     script(network, { INSERT: transient });
     await expect(client.execute('INSERT')).rejects.toMatchObject({ code: 'SHUTTING_DOWN' });
     expect(sent(network, 'INSERT')).toHaveLength(2);
+    script(network, { DELETE: [{ kind: 'close' }] });
+    await expect(client.batch(['DELETE 1', 'DELETE 2'])).rejects.toMatchObject({ name: 'MnemicBatchError', index: 0 });
+    expect(sent(network, 'BEGIN')).toHaveLength(1);
     expect(client.position).toBeNull();
     expect(client.servers).toMatchObject([{ id: null, state: 'Up' }]);
   });

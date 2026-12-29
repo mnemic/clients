@@ -87,11 +87,18 @@ class Session {
   /** Whether its server fell silent and sends nothing any more. */
   mute = false;
   inTransaction = false;
+  /** Whether the script closed it. */
+  ended = false;
   /** The frames read and not yet answered, one after another. */
   work: Promise<void> = Promise.resolve();
 
   constructor(socket: net.Socket) {
     this.socket = socket;
+  }
+
+  end(): void {
+    this.ended = true;
+    this.socket.destroySoon();
   }
 
   write(opcode: number, payload: Uint8Array): void {
@@ -230,6 +237,10 @@ export class ScriptedServer {
   }
 
   async #answer(session: Session, { opcode, payload }: Frame): Promise<void> {
+    if (session.ended) {
+      // What the client sent behind the statement it was closed at is neither answered nor counted.
+      return;
+    }
     switch (opcode) {
       case Opcode.Connect:
       case Opcode.ConnectWithSessionParameters:
@@ -254,7 +265,7 @@ export class ScriptedServer {
       // It is no statement of the script's, unless that says how it is answered.
       const [entry = 'done, no transaction'] = this.#answerTo(word);
       if (entry === '(close)') {
-        session.socket.destroySoon();
+        session.end();
       } else if (typeof entry === 'string') {
         this.#send(session, entry, requestId);
       } else {
@@ -277,7 +288,7 @@ export class ScriptedServer {
           await new Promise((resolve) => setTimeout(resolve, entry.waitMs));
         }
       } else if (entry === '(close)') {
-        session.socket.destroySoon();
+        session.end();
         return;
       } else if (entry === '(deaf)') {
         session.deaf = true;

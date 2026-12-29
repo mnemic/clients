@@ -11,7 +11,7 @@ import {
   refusedWithoutEnding,
   type ErrorClass,
 } from '../errors.ts';
-import type { Ending } from '../groups/sent-again.ts';
+import { maySave, type Ending } from '../groups/sent-again.ts';
 import { SessionState } from '../protocol/constants.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { abortReason, isAbortOf, pause } from './abort.ts';
@@ -57,10 +57,11 @@ export interface BatchOptions {
 export type BatchStatement = Statement | string | readonly [text: string, parameters: Parameters];
 
 /**
- * A batch that stopped: the statement at `index` failed, or was cancelled, and nothing the batch sent committed. `index` is -1
- * when `BEGIN TRANSACTION` failed and the number of statements when `COMMIT` did; `results` holds the answers before it. A `COMMIT` whose
- * outcome the client cannot know is no such error: the batch then throws a `MnemicTransactionOutcomeUnknownError` or, for one written
- * and never answered without `reportUnknownCommitOutcomes`, the connection's failure, whose message says that it may have committed.
+ * A batch that stopped: the statement at `index` failed, or was cancelled, and nothing the batch sent committed, but for what its
+ * statements commit by themselves, as a `COMMIT` or a `GRANT` among them does. `index` is -1 when `BEGIN TRANSACTION` failed and the
+ * number of statements when `COMMIT` did; `results` holds the answers before it. A `COMMIT` of the client's whose outcome it cannot
+ * know is no such error: the batch then throws a `MnemicTransactionOutcomeUnknownError` or, for one written and never answered without
+ * `reportUnknownCommitOutcomes`, the connection's failure, whose message says that it may have committed.
  */
 export class MnemicBatchError extends Error {
   override readonly name: string = 'MnemicBatchError';
@@ -708,7 +709,10 @@ export interface BatchHost {
   lease(): Promise<AttemptConnection>;
   /** The application's lease the batch runs on, which once given back refuses what the batch would send next. */
   readonly guard?: LeaseGuard;
-  /** Told how the batch ended when it failed, by which a pool that follows a server group sends it again. */
+  /**
+   * Told how the batch ended when it failed, by which a pool that follows a server group sends it again. `null` says that it is not to be
+   * sent again, as once anything was written of a batch whose statements may have saved something by themselves.
+   */
   readonly ended?: (ending: Ending | null) => void;
 }
 
@@ -782,13 +786,16 @@ async function batchOn(
   { guard, ended }: BatchHost,
 ): Promise<ExecuteResult[]> {
   const lease = guard ?? null;
-  // Nothing of a batch whose COMMIT was not written takes effect, so a connection that ends before it leaves nothing in doubt.
+  const opened = delivery();
+  const tell = (ending: Ending | null): void => {
+    ended?.(opened.state === 'sent' && maySave(statements.map(({ mql }) => mql)) ? null : ending);
+  };
+  // The end of a session takes back what a batch did before its COMMIT was written, so a connection that ends leaves nothing in doubt.
   const failed = (error: unknown, how: Delivery): void => {
     const ending = endingOf(error, how);
-    ended?.(ending?.end === 'lost' ? { end: 'notRun' } : ending);
+    tell(ending?.end === 'lost' ? { end: 'notRun' } : ending);
   };
   let begin: ExecuteResult;
-  const opened = delivery();
   try {
     refuseReleased(connection, lease, text, false);
     begin = await control(connection, text, signal, false, opened);
@@ -856,7 +863,7 @@ async function batchOn(
   } catch (answered) {
     const error = commitFailure(answered, begin.txId);
     await rollback(connection, false, lease);
-    ended?.(sent.state === 'ended' ? { end: 'notRun' } : endingOf(error, sent));
+    tell(sent.state === 'ended' ? { end: 'notRun' } : endingOf(error, sent));
     // A batch's error says that nothing committed, which an unknown outcome does not.
     if (isAbortOf(error, signal) || error instanceof MnemicTransactionOutcomeUnknownError) {
       throw error;

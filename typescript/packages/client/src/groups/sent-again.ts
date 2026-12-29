@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // What follows an attempt that ended without its result, for a pool that follows a server group (server-groups.md#what-is-sent-again):
 // nothing is sent a second time unless it is known not to have happened, or to have read alone.
+import { leadingWord } from '../client/brackets.ts';
 import type { ErrorClass } from '../errors.ts';
 
 /**
- * What ran: a `statement` that declares no read, or a batch, a `declaredRead`, a `transaction` function, or what is `pinned` to its
- * connection, on a lease, in a transaction begun by hand or on a connection alone.
+ * What ran: a `statement` that declares no read, or a batch that saves nothing by itself (`maySave`), a `declaredRead`, a
+ * `transaction` function, or what is `pinned` to its connection, on a lease, in a transaction begun by hand or on a connection alone.
  */
 export type Work = 'statement' | 'declaredRead' | 'transaction' | 'pinned';
 
@@ -68,6 +69,21 @@ export function whatFollows({ work, ending, rows, refusedUser, commitWritten }: 
     return 'fail';
   }
   return refusedUser ? 'onWritable' : outcome !== 1 && errorClass === 'Transient' ? 'changed' : 'fail';
+}
+
+/**
+ * The first words of the statements that the end of a session takes back with their transaction. Any other may commit by itself: a
+ * `COMMIT`, what stands behind a `ROLLBACK`, and what commits beside an open transaction, such as `GRANT` or a statement a plugin adds.
+ * No list of those stays complete.
+ */
+const TAKEN_BACK = new Set(['FROM', 'WITH', 'INSERT', 'UPDATE', 'REPLACE', 'DELETE', 'SEAL', 'UNSEAL']);
+
+/**
+ * Whether something of a batch of these statements may be saved before the `COMMIT` its client sends, so that all of it sent again might
+ * be saved twice. Such a batch is sent again only when nothing of it was written.
+ */
+export function maySave(texts: readonly string[]): boolean {
+  return !texts.every((text) => TAKEN_BACK.has(leadingWord(text)?.toUpperCase() ?? ''));
 }
 
 /** Whether an end says nothing about the server, which then does not count as one the work failed on. */

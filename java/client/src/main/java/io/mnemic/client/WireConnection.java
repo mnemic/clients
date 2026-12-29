@@ -282,7 +282,7 @@ final class WireConnection implements Connection {
      *
      * @param position the position it names, or -1 when that of a write is unknown
      * @param current whether the position covers every write acknowledged before the answer
-     * @param sentAt when the statement was sent, as {@link System#nanoTime()}
+     * @param sentAt when the statement was sent, as {@link System#nanoTime()}, exactly
      * @param at when that was found out
      */
     record Answered(long position, boolean current, long sentAt, long at) {}
@@ -485,7 +485,8 @@ final class WireConnection implements Connection {
 
     /**
      * Notes what an answer says of positions, for the pool. Inside a transaction only the answer to its {@code COMMIT}
-     * counts, and a declared read and the client's own question write nothing. Called under {@link #lock}.
+     * counts, and a lost one or one in doubt to what may commit beside it. A declared read and the client's own question
+     * write nothing. A position in an answer that is in doubt or broke off is not the write's. Called under {@link #lock}.
      */
     private void notePosition(Pending request, Event.Terminal terminal) {
         Listener pool = listener;
@@ -494,10 +495,11 @@ final class WireConnection implements Connection {
             return;
         }
         long now = System.nanoTime();
+        boolean told = false;
         if (request.annotations.get("mnemic.position") instanceof Long position && position >= 0) {
             boolean current = Boolean.TRUE.equals(request.annotations.get("mnemic.current"));
             pool.answered(new Answered(position, current, request.sentAt, now));
-            return;
+            told = true;
         }
         Delivery delivery = request.delivery;
         if (request.read != null) {
@@ -506,18 +508,16 @@ final class WireConnection implements Connection {
         if (delivery != null && delivery.settled && (delivery.commits == null || !(terminal instanceof Event.MqlOk))) {
             return;
         }
-        String keyword = MqlLexer.leadingKeyword(mql);
-        boolean commit = "COMMIT".equalsIgnoreCase(keyword);
         boolean lost = switch (terminal) {
-            case Event.MqlOk ok -> !ok.sessionState().holdsTransaction() && !"ROLLBACK".equalsIgnoreCase(keyword);
-            case Event.ResultEnd end -> !end.sessionState().holdsTransaction();
+            case Event.MqlOk ok -> !told && !ok.sessionState().holdsTransaction() && !isRollback(mql);
+            case Event.ResultEnd end -> !told && !end.sessionState().holdsTransaction();
             case Event.ErrorFrame error ->
                 error.txId() != null
                         || error.code().equals(Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN)
                         || Boolean.TRUE.equals(error.outcomeUnknown())
-                        || (request.reason != null && error.outcomeUnknown() == null && (commit || !request.inside));
+                        || (request.reason != null && error.outcomeUnknown() == null && !request.inside);
             case Event.RequestFailed failed ->
-                failed.written() && failed.error() instanceof ConnectionException && (commit || !request.inside);
+                failed.written() && failed.error() instanceof ConnectionException && !request.inside;
             default -> false;
         };
         if (lost) {
@@ -802,9 +802,13 @@ final class WireConnection implements Connection {
                 && !held.holdsMigration();
     }
 
+    private static boolean isRollback(String mql) {
+        return "ROLLBACK".equalsIgnoreCase(MqlLexer.leadingKeyword(mql));
+    }
+
     /**
-     * Whether a statement sent now surely runs inside a transaction, whose end alone makes its writes last: the session holds
-     * one, and nothing that may end it is on its way. Called under {@link #lock}.
+     * Whether a statement sent now surely runs inside a transaction: the session holds one, and nothing that may end it is on
+     * its way. Called under {@link #lock}.
      */
     private boolean staysInside(SessionState held) {
         if (!held.holdsTransaction() && !held.holdsJoinedTransaction() && !held.holdsMigration()) {
@@ -845,7 +849,8 @@ final class WireConnection implements Connection {
         try {
             admit(via);
             SessionState holds = core.sessionState();
-            boolean inside = staysInside(holds);
+            boolean inside = staysInside(holds)
+                    && (isRollback(statement.text()) || Batches.leavesNothingBehind(List.of(statement)));
             // Inside a transaction the server that runs it has every write it reads, and refuses a declared read.
             Frames.ReadBounds read = delivery == null || holds.holdsTransaction() ? null : delivery.read;
             if (asks && named == null && alone && read == null && commitsAlone()) {
@@ -2104,7 +2109,7 @@ final class WireConnection implements Connection {
         /** The bounds it was sent with as a declared read; none for any other statement. */
         Frames.@Nullable ReadBounds read;
 
-        /** Whether it surely runs inside a transaction, whose {@code COMMIT} alone makes its writes last. */
+        /** Whether the {@code COMMIT} of the transaction it surely runs in alone makes what it writes last. */
         boolean inside;
 
         final long sentAt = System.nanoTime();

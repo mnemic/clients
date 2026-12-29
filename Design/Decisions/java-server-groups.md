@@ -40,7 +40,7 @@ The work of a transaction function may fail by its own while every statement it 
 
 A `ROLLBACK` lost with its connection is no failure of its own, with one server as with several: the end of the session rolls the transaction back. One the server answered with an error stops everything, since the session may still hold the transaction, and a batch notes it on its exception. A batch is sent again after something of it was written only when `Batches` knows each of its statements, by the first word, as one that the end of the session takes back: no list of those that commit by themselves (`COMMIT`, `GRANT`, a plugin's) stays complete.
 
-A write whose position nobody knows is noted at the connection, whoever sent it: a statement of the pool, of a lease or of a function, a `COMMIT` sent as text, and rows the caller stopped reading. A lost statement inside a transaction is none, unless a `COMMIT` or `ROLLBACK` was still on its way when it was sent, since it may have run behind it. So the next declared read is current also when the application never told the pool of the loss.
+A write whose position nobody knows is noted at the connection, whoever sent it: a statement of the pool, of a lease or of a function, a `COMMIT` sent as text, and rows the caller stopped reading. A lost statement inside a transaction is none, unless it may commit beside it, as each may whose first word is not known to be safe, or a `COMMIT` or `ROLLBACK` was still on its way when it was sent, since it may have run behind it. So the next declared read is current also when the application never told the pool of the loss.
 
 ### What a server is asked, and what is ended for it
 

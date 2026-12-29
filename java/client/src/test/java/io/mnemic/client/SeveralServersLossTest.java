@@ -278,11 +278,12 @@ class SeveralServersLossTest {
                 : how.endsWith("a COMMIT awaits its answer")
                         ? "[{'waitMs': 300}, 'position 7, current', 'done, no transaction']"
                         : how.endsWith("without a position") ? "['done, no transaction']" : "['(close)']";
-        String answers = "{'KNOWN': ['position 7, current', 'done'], 'LOST': ['(close)'], 'SILENT': [],"
-                + " 'DOUBT': ['Transient/BUSY, in doubt'], 'BUSY': ['Transient/BUSY, nothing in doubt'], 'UNKNOWN': ['Cancellation/COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
-                + " 'SLOW': [{'waitMs': 300}, 'position 7, current', 'done'], 'CUT': ['schema', 'row', '(close)'],"
-                + " 'SHOW': ['schema of an outcome', 'unknown', 'end of rows'], 'COMMIT': " + commit
-                + ", 'LONG': ['schema', 'row', {'waitMs': 2000}, 'end of rows']}";
+        String answers =
+                "{'KNOWN': ['position 7, current', 'done'], 'LOST': ['(close)'], 'DELETE': ['(close)'], 'SILENT': [],"
+                        + " 'DOUBT': ['Transient/BUSY, in doubt'], 'BUSY': ['Transient/BUSY, nothing in doubt'], 'UNKNOWN': ['Cancellation/COMMIT_OUTCOME_UNKNOWN'], 'WORK': ['done'],"
+                        + " 'SLOW': [{'waitMs': 300}, 'position 7, current', 'done'], 'CUT': ['schema', 'row', '(close)'],"
+                        + " 'SHOW': ['schema of an outcome', 'unknown', 'end of rows'], 'COMMIT': " + commit
+                        + ", 'LONG': ['schema', 'row', {'waitMs': 2000}, 'end of rows']}";
         PoolOptions.Builder options = options(10_000, 3_000)
                 .staleness(Duration.ofSeconds(30))
                 .reads(Reads.NEAREST)
@@ -333,7 +334,7 @@ class SeveralServersLossTest {
                     stops(pool, "ROLLBACK", "WORK", "BUSY");
                 case "a batch: refused ahead of a write behind its own ROLLBACK" ->
                     stops(pool, "ROLLBACK", "BUSY", "WORK");
-                case "a batch: lost inside its transaction" -> stops(pool, "WORK", "LOST");
+                case "a batch: lost inside its transaction" -> stops(pool, "WORK", "DELETE");
                 case "a function: its COMMIT lost" ->
                     assertThrows(
                             TransactionOutcomeUnknownException.class,
@@ -385,7 +386,10 @@ class SeveralServersLossTest {
                 "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], [DOUBT]] | 0 | null",
                 "INSERT COMMIT | 'COMMIT': [['(close)']] | 0 | null",
                 "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], ['(close)']] | 0 | null",
-                "INSERT INSERT | 'INSERT': [['done'], [WRONG]] | 30000 | 7"
+                "INSERT INSERT | 'INSERT': [['done'], [WRONG]] | 30000 | 7",
+                "INSERT GRANT | 'GRANT': [[DOUBT]] | 0 | null",
+                "INSERT GRANT | 'GRANT': [['(close)']] | 0 | null",
+                "INSERT GRANT | 'GRANT': [[WRONG]] | 30000 | 7"
             })
     void whatAFailedBatchSavedByItselfIsNotMissedByTheNextRead(
             String batch, String answers, String staleness, String position) throws Exception {
@@ -419,12 +423,19 @@ class SeveralServersLossTest {
         }
     }
 
-    /** The answer to its own COMMIT is on its way as the caller gives up, and is lost then. */
+    /** The answer to its own COMMIT, or to what commits beside its transaction, is on its way as the caller gives up, and is lost then. */
     @ParameterizedTest
-    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
-    void aBatchGivenUpAsItsOwnCommitIsLostIsNotMissedByTheNextRead(boolean leased, boolean byInterrupt)
-            throws Exception {
-        try (ScriptedServer.Scenario servers = alone("{'COMMIT': [[{'waitMs': 300}, '(close)']]}");
+    @CsvSource({
+        "COMMIT, false, false",
+        "COMMIT, false, true",
+        "COMMIT, true, false",
+        "COMMIT, true, true",
+        "GRANT, false, false",
+        "GRANT, true, true"
+    })
+    void aBatchGivenUpAsWhatItSavesItselfIsLostIsNotMissedByTheNextRead(
+            String saves, boolean leased, boolean byInterrupt) throws Exception {
+        try (ScriptedServer.Scenario servers = alone("{'" + saves + "': [[{'waitMs': 300}, '(close)']]}");
                 ConnectionPool pool = pool(
                         servers,
                         URL,
@@ -434,8 +445,8 @@ class SeveralServersLossTest {
             Thread giver = Thread.startVirtualThread(() -> {
                 try {
                     eventually(
-                            "its COMMIT is on its way",
-                            () -> received(servers, "a").contains("COMMIT"));
+                            "its " + saves + " is on its way",
+                            () -> received(servers, "a").contains(saves));
                 } catch (InterruptedException over) {
                     throw new IllegalStateException(over);
                 }
@@ -445,7 +456,7 @@ class SeveralServersLossTest {
                     handle.cancel();
                 }
             });
-            List<Statement> statements = List.of(Statement.of("INSERT"), Statement.of("COMMIT"));
+            List<Statement> statements = List.of(Statement.of("INSERT"), Statement.of(saves));
             BatchOptions options = BatchOptions.none().cancelHandle(handle);
             assertThrows(MnemicException.class, () -> {
                 if (leased) {
@@ -508,7 +519,7 @@ class SeveralServersLossTest {
                 }
                 case "lease: lost inside a transaction" -> {
                     lease.execute("BEGIN TRANSACTION");
-                    assertThrows(MnemicException.class, () -> lease.execute("LOST"));
+                    assertThrows(MnemicException.class, () -> lease.execute("DELETE"));
                 }
                 case "lease: rows given up" -> {
                     Rows rows = lease.query("LONG");
@@ -541,8 +552,12 @@ class SeveralServersLossTest {
     }
 
     private static Map<?, ?> lastRead(ScriptedServer.Scenario servers) {
+        return lastRead(servers, "a");
+    }
+
+    private static Map<?, ?> lastRead(ScriptedServer.Scenario servers, String letter) {
         return assertInstanceOf(
-                Map.class, servers.servers.get("a").declaredReads().getLast());
+                Map.class, servers.servers.get(letter).declaredReads().getLast());
     }
 
     /** The caller gave up, so work that would go on ends as cancelled, and not with what ended its last attempt. */

@@ -39,7 +39,7 @@ A connection whose reading or writing task ends before the connection does, by a
 A connection of a group that owes an answer for 10 s asks with a Ping whether its server is there, and is given up when nothing arrives for 5 s after it. Three things that are no silence of the server do not count:
 
 - **The way of the Ping.** It waits behind the statement being written. Until it left, bytes that leave are a sign of life. The async API writes in pieces of 64 KiB, so that a long statement shows them.
-- **A pause of the process.** The 5 s are counted in ten steps, and a step counts for no more than its length however late it is, so a process that stood still reads what arrived meanwhile before it decides.
+- **A pause of the process.** The 5 s are counted in ten steps, and a step counts for no more than its length however late it is, so a process that stood still reads what arrived meanwhile before it decides. The last step ends with a look of 0.1 s, which comes again when it is late. Without it a pause shorter than a step, at the end, closed a connection whose answer waited in the socket, since the timers may run before the reader.
 - **Bytes the system took and has not sent.** A socket takes megabytes at once. From the moment a connection counts its server's silence, it has the system take 128 KiB. On Linux and Android these are bytes not yet sent (`TCP_NOTSENT_LOWAT`), through `socket2`, which the client already depends on, with its feature `all` and from version 0.6.5. On macOS, Windows and the others they are the send buffer (`SO_SNDBUF`). A connection to a server without a group, or one with `direct`, is left to the system.
 
 ### What the shared text leaves open

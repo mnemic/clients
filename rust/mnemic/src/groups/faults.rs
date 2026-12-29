@@ -12,7 +12,7 @@ use mnemic_kit::{Json, json, str_of};
 
 use super::scenarios::{Async, Blocking, Client, NO_ANSWER, Placed, Play, lock, outcome};
 use crate::address::Reads;
-use crate::config::{DEFAULT_CANCEL_GRACE, DEFAULT_SELECT_TIMEOUT};
+use crate::config::{Config, DEFAULT_CANCEL_GRACE, DEFAULT_SELECT_TIMEOUT};
 use crate::error::Error;
 use crate::known::TransactionOutcome;
 use crate::pool_state::{DEFAULT_SETTLE_TIMEOUT, GroupTimers, PoolConfig};
@@ -95,6 +95,8 @@ in_both! {
     a_transaction_function_ends_with_its_time
     a_time_that_ends_between_two_runs_begins_no_other
     a_long_write_goes_through_though_another_server_took_over
+    #[cfg(unix)]
+    an_answer_that_comes_while_the_process_stands_still_is_read
     a_function_that_may_run_once_never_runs_again
     a_pool_tells_what_its_calls_meet
 }
@@ -1079,6 +1081,45 @@ fn a_long_write_goes_through_though_another_server_took_over<C: Client>() {
     assert!(took > Duration::from_secs(3), "the server reads too fast to show anything: {took:?}");
     client.close();
     assert_eq!(play.received("a"), ["WORK"]);
+}
+
+/// The client runs in a process of its own, which stands still for half a second in the last step of the silence it counts.
+/// The answer comes meanwhile, before the time is over, so it waits in the socket when the process goes on.
+#[cfg(unix)]
+fn an_answer_that_comes_while_the_process_stands_still_is_read<C: Client>() {
+    const URL: &str = "MNEMIC_STANDS_STILL_AT";
+    // The Ping leaves this long after the statement, and its silence is counted from then on.
+    let ping = Duration::from_millis(100);
+    if let Ok(url) = std::env::var(URL) {
+        let mut config = PoolConfig::new(Config::parse(&url).unwrap());
+        config.timers.liveness = ping;
+        assert_eq!(config.timers.silence, Duration::from_secs(5));
+        let client = C::open(config);
+        let given = client.execute(Statement::new("WORK"), None);
+        assert_eq!(outcome(given.error.as_ref()), "success");
+        client.close();
+        return;
+    }
+    let play = started(&json!({
+        "url": "",
+        "servers": {"a": {"tells": writes(), "answers": {"WORK": ["(deaf)", {"waitMs": 4850}, "done"]}}}
+    }));
+    let test =
+        format!("groups::faults::an_answer_that_comes_while_the_process_stands_still_is_read::in_the_{}_api", C::NAME);
+    let process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&test, "--exact"])
+        .env(URL, format!("tcp://app:secret@127.0.0.1:{}/shop", play.port("a")))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the statement is there", || !play.received("a").is_empty());
+    std::thread::sleep(ping + Duration::from_millis(4600));
+    let script = format!("kill -STOP {0}; sleep 0.5; kill -CONT {0}", process.id());
+    assert!(std::process::Command::new("sh").args(["-c", &script]).status().unwrap().success());
+    let ran = process.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
 }
 
 /// With a number of attempts of 1, a function that ran never runs again, whatever ended it.

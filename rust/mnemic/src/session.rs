@@ -237,22 +237,37 @@ enum PingWay {
 /// In how many steps the silence of a server is counted.
 const SILENCE_STEPS: u32 = 10;
 
+/// Which part of a step the last look is, with which the last of them ends.
+const LAST_LOOK: u32 = 5;
+
 impl Probe {
     fn heard(&mut self, now: Instant) {
         (self.silent, self.last) = (Duration::ZERO, now);
     }
 
-    /// Counts the time up to `now` and returns whether the silence has lasted too long. No step counts for more than its
-    /// length, and a late one never is the last: when the process or its machine stood still, what waits in the socket
-    /// has not been read yet and is no silence of the server's.
+    /// How long the next step is, of a silence that may last this long.
+    fn step(&self, within: Duration) -> Duration {
+        let (step, left) = (within / SILENCE_STEPS, within.saturating_sub(self.silent));
+        let look = step / LAST_LOOK;
+        left.checked_sub(look).filter(|before| !before.is_zero()).map_or(look, |before| step.min(before))
+    }
+
+    /// Counts the step that is due at `now` and returns whether the silence has lasted too long. No step counts for more than
+    /// its length. When the process or its machine stood still, what waits in the socket has not been read yet and is no
+    /// silence of the server's, and whoever runs the timers may come before whoever reads. So the last step is a short
+    /// look, which gives the reader a turn after the step before, and a late look comes again.
     fn is_silent(&mut self, now: Instant) -> bool {
         let Some(within) = self.within else {
             return false;
         };
-        let (step, passed) = (within / SILENCE_STEPS, now.saturating_duration_since(self.last));
-        let most = if passed < step * 2 { within } else { within.saturating_sub(step) };
-        (self.silent, self.last) = ((self.silent + passed.min(step)).min(most), now);
-        self.silent >= within
+        let (step, passed) = (self.step(within), now.saturating_duration_since(self.last));
+        let is_last = self.silent + step >= within;
+        self.last = now;
+        if is_last && passed > step * 2 {
+            return false;
+        }
+        self.silent += step;
+        is_last
     }
 }
 
@@ -427,8 +442,7 @@ impl Session {
     fn silence_counted(&self) -> Option<Instant> {
         let probing = self.probing?;
         let within = probing.within?;
-        (!self.held_back && self.told_of.is_none() && !self.is_paused())
-            .then(|| probing.last + (within / SILENCE_STEPS).min(within.saturating_sub(probing.silent)))
+        (!self.held_back && self.told_of.is_none() && !self.is_paused()).then(|| probing.last + probing.step(within))
     }
 
     /// Whether a caller took rows from a buffer that held reading back, since the last call.
@@ -1585,6 +1599,27 @@ mod tests {
             assert!(session.is_open(), "{silent}: the pause was taken for silence");
             session.receive(&pong, woke);
             assert!(session.is_open() && session.probing.is_none(), "{silent}: the Pong was not read");
+        }
+    }
+
+    /// The same when it stood still for less than a step of the silence: whoever runs the timers may come before whoever reads.
+    #[test]
+    fn a_short_pause_of_the_process_is_no_silence_either() {
+        for silent in (0..4900).step_by(50) {
+            for pause in (100..1500).step_by(50) {
+                let start = Instant::now();
+                let (mut session, pong) = probing(start);
+                let stopped = start + Duration::from_millis(silent);
+                run_until(&mut session, stopped);
+                assert!(session.is_open(), "{silent}: it closed too early");
+                let woke = stopped + Duration::from_millis(pause);
+                session.on_timer(woke);
+                // Two threads may wait for the timers.
+                session.on_timer(woke);
+                assert!(session.is_open(), "{silent}: a pause of {pause} ms was taken for silence");
+                session.receive(&pong, woke + Duration::from_millis(1));
+                assert!(session.is_open() && session.probing.is_none(), "{silent}: the Pong was not read");
+            }
         }
     }
 

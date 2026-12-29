@@ -154,13 +154,17 @@ func (r *request) position() (value int64, current bool) {
 }
 
 // mayWrite reports whether the statement may have written something that lasts, as far as the client can know: it is no
-// declared read and not the client's own question, and inside a transaction only its COMMIT writes.
+// declared read and not the client's own question, and inside a transaction only its COMMIT writes, and what may commit
+// beside it.
 func (r *request) mayWrite() bool {
 	if r.declared || r.question {
 		return false
 	}
 	word := leadingWord(r.mql)
-	return strings.EqualFold(word, "COMMIT") || !r.inside && !(r.inTx && strings.EqualFold(word, "BEGIN"))
+	if r.inside {
+		return !strings.EqualFold(word, "ROLLBACK") && !savesNothingItself(r.mql)
+	}
+	return !(r.inTx && strings.EqualFold(word, "BEGIN"))
 }
 
 // losesPosition reports whether the statement, which settled and whose answer told a position when known is set, may

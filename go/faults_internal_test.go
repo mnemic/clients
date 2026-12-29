@@ -438,15 +438,6 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		}
 	}
 	const committed = `, "COMMIT": ["position 7, current", "done, no transaction"]`
-	batch := func(statements ...string) func(*Pool) error {
-		return func(pool *Pool) error {
-			given := make([]BatchStatement, len(statements))
-			for i, mql := range statements {
-				given[i].MQL = mql
-			}
-			return fails(pool.Batch(ctx, given, BatchOptions{}))
-		}
-	}
 	for name, c := range map[string]struct {
 		more string
 		does func(*Pool) error
@@ -476,7 +467,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 			tx, err := lease.Begin(ctx, "")
 			return errors.Join(err, fails(nil, tx.Commit(ctx)))
 		}), false},
-		"on a lease, lost inside a transaction": {plain, leased(func(lease *Lease) error { return fails(nil, inTransaction(lease, "LOST")) }), true},
+		"on a lease, lost inside a transaction": {plain + `, "INSERT": ["(close)"]`, leased(func(lease *Lease) error { return fails(nil, inTransaction(lease, "INSERT")) }), true},
 		"rows of a write that were lost": {plain, func(pool *Pool) error {
 			rows, err := pool.Query(ctx, "ROWSLOST", writes)
 			if err != nil {
@@ -531,11 +522,6 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		"a batch whose COMMIT was lost": {closes, func(pool *Pool) error {
 			return fails(pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{}))
 		}, false},
-		"a batch lost behind its own COMMIT":                           {committed, batch("WORK", "COMMIT", "BEGIN TRANSACTION", "LOST"), false},
-		"a batch lost behind its own ROLLBACK":                         {plain, batch("ROLLBACK", "LOST"), false},
-		"a batch refused behind a write that its own ROLLBACK let out": {`, "MORE": ["User/INVALID_STATEMENT, nothing in doubt"]`, batch("ROLLBACK", "WORK", "MORE"), false},
-		"a batch lost at its own COMMIT":                               {closes, batch("WORK", "COMMIT", "WORK"), false},
-		"a batch lost inside its transaction":                          {plain, batch("WORK", "LOST"), true},
 		"a transaction function whose COMMIT was lost": {closes + `, "SHOW": ["schema of an outcome", "unknown", "end of rows"]`, func(pool *Pool) error {
 			return fails(nil, pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil }))
 		}, false},
@@ -1021,5 +1007,112 @@ func TestContextsThatEndAtAnyMoment(t *testing.T) {
 				t.Error("nothing was saved, which shows nothing")
 			}
 		})
+	}
+}
+
+// What a batch saved before it failed, by a COMMIT or a ROLLBACK of its own or beside its transaction, is not missed by the
+// next read, whoever ran it. One whose statements all go with their transaction leaves that read as it was.
+func TestWhatAFailedBatchSavedByItselfIsNotMissed(t *testing.T) {
+	const refused, doubt, closes = `["User/INVALID_STATEMENT, nothing in doubt"]`, `["Transient/BUSY, in doubt"]`, `["(close)"]`
+	const committed, untold = `["position 9, current", "done, no transaction"]`, `["done, no transaction"]`
+	const current, nine, before = "map[maxStalenessMs:0 minPosition:<nil>]", "map[maxStalenessMs:60000 minPosition:9]", "map[maxStalenessMs:60000 minPosition:7]"
+	ways := map[string]func(context.Context, *Pool, []BatchStatement) error{
+		"a pool": func(ctx context.Context, pool *Pool, batch []BatchStatement) error {
+			_, err := pool.Batch(ctx, batch, BatchOptions{})
+			return err
+		},
+		"a lease": func(ctx context.Context, pool *Pool, batch []BatchStatement) error {
+			lease, err := pool.Acquire(context.Background())
+			if err != nil {
+				return nil
+			}
+			defer lease.Release()
+			_, err = lease.Batch(ctx, batch, BatchOptions{})
+			return err
+		},
+		// A function has no batch, so it sends the statements one by one, and sees to their failures itself.
+		"a function": func(ctx context.Context, pool *Pool, batch []BatchStatement) error {
+			return pool.RunTx(context.Background(), TxOptions{Retry: RetryPolicy{MaxAttempts: 1}}, func(tx *Tx) error {
+				for _, st := range batch {
+					_, _ = tx.Exec(ctx, st.MQL)
+				}
+				return errors.New("the function's own")
+			})
+		},
+	}
+	for name, c := range map[string]struct {
+		batch   string
+		answers string
+		// want is what the next read asks for.
+		want string
+		// cancels is the statement at whose arrival the caller gives up, if any.
+		cancels string
+	}{
+		"refused behind its COMMIT":                   {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ` + refused, nine, ""},
+		"refused for a moment behind its COMMIT":      {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ["Transient/BUSY, nothing in doubt"]`, nine, ""},
+		"refused behind a COMMIT without a position":  {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + untold + `, "UPDATE": ` + refused, current, ""},
+		"refused behind what its ROLLBACK let out":    {"ROLLBACK|INSERT|UPDATE", `"INSERT": ` + committed + `, "UPDATE": ` + refused, nine, ""},
+		"its COMMIT in doubt":                         {"INSERT|COMMIT", `"COMMIT": ` + doubt, current, ""},
+		"in doubt behind its COMMIT":                  {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ` + doubt, current, ""},
+		"in doubt behind its ROLLBACK and a refusal":  {"ROLLBACK|INSERT|UPDATE", `"INSERT": ` + refused + `, "UPDATE": ` + doubt, current, ""},
+		"its COMMIT lost":                             {"INSERT|COMMIT", `"COMMIT": ` + closes, current, ""},
+		"lost behind its COMMIT":                      {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ` + closes, current, ""},
+		"lost behind its ROLLBACK and a refusal":      {"ROLLBACK|INSERT|UPDATE", `"INSERT": ` + refused + `, "UPDATE": ` + closes, current, ""},
+		"cancelled at its COMMIT":                     {"INSERT|COMMIT", `"COMMIT": []`, current, "COMMIT"},
+		"cancelled behind its COMMIT":                 {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": []`, current, "UPDATE"},
+		"lost at what commits beside its transaction": {"INSERT|GRANT", `"GRANT": ` + closes, current, ""},
+		"in doubt at what commits beside it":          {"INSERT|GRANT", `"GRANT": ` + doubt, current, ""},
+		"cancelled at what commits beside it":         {"INSERT|GRANT", `"GRANT": []`, current, "GRANT"},
+		"refused at what commits beside it":           {"INSERT|GRANT", `"GRANT": ` + refused, before, ""},
+		"refused, and nothing saved":                  {"INSERT|UPDATE", `"UPDATE": ` + refused, before, ""},
+		"cancelled, and nothing saved":                {"INSERT|UPDATE", `"UPDATE": []`, before, "UPDATE"},
+		"lost, and nothing saved":                     {"INSERT|UPDATE", `"UPDATE": ` + closes, before, ""},
+	} {
+		for way, run := range ways {
+			if name == "lost, and nothing saved" && way == "a pool" {
+				// It sends such a batch again (TestABatchAmongSeveralServers).
+				continue
+			}
+			t.Run(name+" on "+way, func(t *testing.T) {
+				p, pool := following(t, "{a},{b}/shop", `"a": {`+takesWrites+`, "answers": {"KNOWN": ["position 7, current", "done"], `+c.answers+`}}, "b": {`+onlyReads+`}`,
+					func(cfg *PoolConfig) { cfg.CancelGrace = 50 * time.Millisecond })
+				if _, err := pool.Exec(context.Background(), "KNOWN"); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if c.cancels != "" {
+					go func() {
+						for ; ctx.Err() == nil; time.Sleep(time.Millisecond) {
+							if slices.Contains(p.servers["a"].words(), c.cancels) {
+								cancel()
+							}
+						}
+					}()
+				}
+				var batch []BatchStatement
+				for mql := range strings.SplitSeq(c.batch, "|") {
+					batch = append(batch, BatchStatement{MQL: mql})
+				}
+				if err := run(ctx, pool, batch); err == nil {
+					t.Fatal("it did not fail")
+				}
+				rows, err := pool.Query(context.Background(), "ROWS", RequestOptions{Reads: ReadsReadOnly, Staleness: time.Minute})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for rows.Next() {
+				}
+				if rows.Err() != nil {
+					t.Fatal(rows.Err())
+				}
+				b := p.servers["b"]
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				if got := fmt.Sprint(b.declared[len(b.declared)-1]); got != c.want {
+					t.Errorf("the next read went out with %v, want %v", got, c.want)
+				}
+			})
+		}
 	}
 }

@@ -773,7 +773,10 @@ class Fleet(Generic[C]):
             self.rules.positioned(
                 now, database, position, answer.annotations.get("mnemic.current") is True, answer.sent_at
             )
-        elif _may_have_written(answer):
+            if isinstance(answer.terminal, (MqlOk, ResultEnd)):
+                return
+        # The position an error tells, or an answer that broke off, says nothing of a write in doubt.
+        if _may_have_written(answer):
             self.rules.position_lost(now, database)
 
     def position_text(self, value: int, database: str) -> str | None:
@@ -984,7 +987,7 @@ class Fleet(Generic[C]):
 
 
 def _may_have_written(answer: PendingAnswer) -> bool:
-    """Whether a statement whose answer told no position may have made a write visible, a `COMMIT` the application
+    """Whether a statement may have made a write visible of which nobody told the position, a `COMMIT` the application
     wrote itself among them."""
     if answer.only_reads or answer.settled_later or (answer.own and answer.commits is None and not is_commit(answer)):
         # What the client sends between a `BEGIN` and a `COMMIT` of its own commits nothing, and neither does its

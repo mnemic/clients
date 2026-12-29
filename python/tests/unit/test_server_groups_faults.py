@@ -499,6 +499,8 @@ WAYS = [
     "a function's own COMMIT, without a position",
     "the pool, rows dropped unread",
     "the pool, rows cut",
+    "the pool, rows cut after a position",
+    "the pool, in doubt with a position",
     "the pool, rows closed early",
     "the pool, rows cancelled",
     "the pool, rows out of time",
@@ -596,7 +598,10 @@ def _through_the_pool(pool: Any, how: str) -> None:
         case "rows dropped unread":
             pool.query("RETURNING", reads="writable")
             gc.collect()
-        case "rows cut":
+        case "in doubt with a position":
+            with pytest.raises(mnemic.MnemicError):
+                pool.execute("DOUBTED")
+        case "rows cut" | "rows cut after a position":
             with pytest.raises(mnemic.MnemicError):
                 list(pool.query("CUT", reads="writable"))
         case "rows closed early":
@@ -643,7 +648,8 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
         "SILENT": [],
         "DOUBT": ["Transient/BUSY, in doubt"],
         "RETURNING": ["schema", "row", "end of rows"],
-        "CUT": ["schema", "row", "(close)"],
+        "DOUBTED": ["position 9, current", "Transient/BUSY, in doubt"],
+        "CUT": ["schema", "row", *(["position 9, current"] if "after" in how else []), "(close)"],
         "LATE": ["schema", "row", {"waitMs": 300}, "end of rows"],
         "UNKNOWN": ["Cancellation/COMMIT_OUTCOME_UNKNOWN"],
         "BEGIN": ["(close)"] if "BEGIN lost" in how else ["began"],
@@ -666,24 +672,147 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
         pool.close(0.1)
 
 
-@both
-def test_the_position_a_batch_reached_by_itself_counts_when_it_fails_afterwards(kind: str) -> None:
-    """Its own `COMMIT` tells the position, and no answer to one of the client's comes behind it."""
-    answers = {
-        "KNOWN": ["position 7, current", "done"],
-        "COMMIT": ["position 9, current", "done, no transaction"],
-        "REFUSED": ["User/INVALID_STATEMENT, nothing in doubt"],
-    }
+REFUSED = ["User/INVALID_STATEMENT, nothing in doubt"]
+BUSY = ["Transient/BUSY, nothing in doubt"]
+DOUBT = ["Transient/BUSY, in doubt"]
+SAVED = ["position 9, current", "done, no transaction"]
+OVER = ["done, no transaction"]
+ENDED = ["position 7, current", *OVER]
+
+
+@contextlib.contextmanager
+def _batches_on(kind: str, where: str, answers: Json, **options: Any) -> Iterator[tuple[ScriptedGroup, Any, Any]]:
+    """A pool that knows the position 7, and what runs a batch: the pool itself or a lease of it."""
     more = "?reads=nearest&staleness=30s"
     with (
-        _servers(answers, {"dead": True}) as group,
-        pool_of(kind, url=_url(group.servers["a"].port, more)) as pool,
+        _servers({"KNOWN": ["position 7, current", "done"], **answers}, {"dead": True}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port, more), **options) as pool,
     ):
         pool.execute("KNOWN")
-        with pytest.raises(mnemic.BatchError):
-            pool.batch(["INSERT 1", "COMMIT", "REFUSED"])
-        list(pool.query("ROWS"))
-        assert group.received("a")[-1].declared == (30_000, 9)
+        if where == "pool":
+            yield group, pool, pool
+        else:
+            with pool.connection() as lease:
+                yield group, pool, lease
+
+
+def _next_read(group: ScriptedGroup, pool: Any) -> tuple[int, int | None] | None:
+    list(pool.query("ROWS"))
+    declared: tuple[int, int | None] | None = group.received("a")[-1].declared
+    return declared
+
+
+@both
+@pytest.mark.parametrize("where", ["pool", "lease"])
+@pytest.mark.parametrize(
+    ("batch", "answers", "read"),
+    [
+        # Each statement's answer. A position known counts, and one that nobody told asks for current data.
+        ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, REFUSED], (30_000, 9)),
+        ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, BUSY], (30_000, 9)),
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, SAVED, REFUSED], (30_000, 9)),
+        # Sent before the client knew of the refusal, and saved behind it.
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, SAVED], (30_000, 9)),
+        ("INSERT 1|COMMIT|INSERT 2", [["done"], OVER, REFUSED], (0, None)),
+        ("INSERT 1|COMMIT", [["done"], DOUBT], (0, None)),
+        ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, DOUBT], (0, None)),
+        # An error tells a position too, which says nothing of a write that is in doubt.
+        ("INSERT 1|COMMIT", [["done"], ["position 9, current", *DOUBT]], (0, None)),
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, DOUBT], (0, None)),
+        ("INSERT 1|COMMIT", [["done"], ["(close)"]], (0, None)),
+        ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, ["(close)"]], (0, None)),
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, ["(close)"]], (0, None)),
+        # One that commits by itself beside the open transaction.
+        ("GRANT 1", [DOUBT], (0, None)),
+        ("INSERT 1|GRANT 1", [["done"], ["(close)"]], (0, None)),
+        # None of these saves anything before the last `COMMIT`, which is never sent.
+        ("INSERT 1|INSERT 2", [["done"], REFUSED], (30_000, 7)),
+        ("INSERT 1|INSERT 2", [["done"], ["(close)"]], (30_000, 7)),
+    ],
+)
+def test_the_next_read_does_not_miss_what_a_failed_batch_saved_by_itself(
+    kind: str, where: str, batch: str, answers: list[list[str]], read: tuple[int, int | None]
+) -> None:
+    given: Json = {}
+    for statement, answer in zip(batch.split("|"), answers, strict=True):
+        given.setdefault(statement.split()[0], []).append(answer)
+    # The pool sends a batch of safe statements again.
+    given["INSERT"] = [*given.get("INSERT", []), REFUSED]
+    with _batches_on(kind, where, given) as (group, pool, runs):
+        with pytest.raises(mnemic.MnemicError):
+            runs.batch(batch.split("|"))
+        assert _next_read(group, pool) == read
+
+
+@both
+@pytest.mark.parametrize("where", ["pool", "lease"])
+@pytest.mark.parametrize("how", ["cancelled, then lost", "cancelled, never answered", "out of time"])
+@pytest.mark.parametrize("itself", [True, False])
+def test_the_next_read_does_not_miss_what_a_batch_its_caller_stopped_saved(
+    kind: str, where: str, how: str, itself: bool
+) -> None:
+    waits: list[Any] = [{"waitMs": 300}, "(close)"] if how == "cancelled, then lost" else []
+    batch = ["INSERT 1", "COMMIT"] if itself else ["DELETE 1", "INSERT 1"]
+    given: Json = {"COMMIT": waits} if itself else {"INSERT": waits}
+    with _batches_on(kind, where, given, cancel_grace=0.1) as (group, pool, runs):
+        stopped = pytest.raises((mnemic.MnemicError, asyncio.CancelledError, TimeoutError))
+        if how == "out of time":
+            with stopped:
+                runs.batch(batch, timeout=0.2)
+        else:
+            cancel = mnemic.CancelHandle()
+            with ThreadPoolExecutor(1) as threads:
+                call = threads.submit(runs.batch, batch, cancel=cancel)
+                word = batch[-1].split()[0]
+                assert eventually(lambda: word in _words(group, "a"))
+                cancel.cancel()
+                with stopped:
+                    call.result(10)
+        assert _next_read(group, pool) == ((0, None) if itself else (30_000, 7))
+
+
+@pytest.mark.parametrize("where", ["pool", "lease"])
+@pytest.mark.parametrize("itself", [True, False])
+def test_the_next_read_does_not_miss_what_a_batch_of_a_cancelled_task_saved(where: str, itself: bool) -> None:
+    batch = ["INSERT 1", "COMMIT"] if itself else ["DELETE 1", "INSERT 1"]
+    word = batch[-1].split()[0]
+    with _servers({"KNOWN": ["position 7, current", "done"], word: []}, {"dead": True}) as group:
+
+        async def run() -> None:
+            url = _url(group.servers["a"].port, "?reads=nearest&staleness=30s")
+            async with mnemic.AsyncConnectionPool(url, cancel_grace=0.1) as pool:
+                await pool.execute("KNOWN")
+                async with pool.connection() as lease:
+                    call = asyncio.create_task((lease if where == "lease" else pool).batch(batch))
+                    assert await asyncio.to_thread(eventually, lambda: word in _words(group, "a"))
+                    call.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await call
+                    async with await pool.query("ROWS") as rows:
+                        assert len([row async for row in rows]) == 1
+                assert group.received("a")[-1].declared == ((0, None) if itself else (30_000, 7))
+
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("where", ["pool", "lease"])
+@pytest.mark.parametrize("itself", [True, False])
+def test_the_next_read_does_not_miss_what_an_interrupted_batch_saved(
+    where: str, itself: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C while a blocking batch waits for its answers."""
+
+    def interrupted(self: mnemic.Connection, answers: Any) -> Any:
+        assert eventually(lambda: word in _words(group, "a"))
+        raise KeyboardInterrupt
+
+    batch = ["INSERT 1", "COMMIT"] if itself else ["DELETE 1", "INSERT 1"]
+    word = batch[-1].split()[0]
+    with _batches_on("blocking", where, {word: []}, cancel_grace=0.1) as (group, pool, runs):
+        monkeypatch.setattr(mnemic.Connection, "_batch_answers", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            runs.batch(batch)
+        assert _next_read(group, pool) == ((0, None) if itself else (30_000, 7))
 
 
 # What an answer that is lost is reported as

@@ -651,7 +651,7 @@ fn every_trace_is_followed() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
-    assert_eq!(count, 147, "the traces of a client that has watches");
+    assert_eq!(count, 148, "the traces of a client that has watches");
 }
 
 /// What follows by the kit's word for it.

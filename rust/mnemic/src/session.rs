@@ -659,13 +659,13 @@ impl Session {
         let last = last.max_by_key(|(id, _)| **id).and_then(|(_, s)| s.leaves_open);
         let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
         let first = |word: &str| leading_word(&request.mql).is_some_and(|w| w.eq_ignore_ascii_case(word));
-        // What commits beside the transaction of a batch is saved whatever becomes of the batch.
-        let beside = inside && matches!(sender, Sender::Batch(_)) && may_commit_beside_its_transaction(&request.mql);
+        // What commits beside the transaction is saved whatever becomes of that, whoever sent it.
+        let may_stay = inside && may_commit_beside_its_transaction(&request.mql);
+        let beside = may_stay && matches!(sender, Sender::Batch(_));
         let writes = match sender {
-            _ if beside => true,
             Sender::Application { .. } | Sender::Transaction(_) | Sender::Batch(_) => {
                 request.options.read.is_none()
-                    && if inside { first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
+                    && if inside { may_stay || first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
             }
             Sender::Question => false,
             Sender::Commit { .. } => true,

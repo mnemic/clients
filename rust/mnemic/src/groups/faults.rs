@@ -204,8 +204,14 @@ fn a_function_that_committed_itself_never_runs_again<C: Client>() {
 fn a_write_that_may_have_happened_is_never_forgotten<C: Client>() {
     let lost = json!(["(close)"]);
     let first = json!(["position 7, current", "done"]);
-    let ways: [(&str, Json, Vec<Statement>); 6] = [
+    let ways: [(&str, Json, Vec<Statement>); 8] = [
         ("lost", json!({"WORK": [first, lost]}), vec!["WORK".into()]),
+        ("lost beside its transaction", json!({"WORK": first, "GRANT": lost}), vec!["BEGIN".into(), "GRANT".into()]),
+        (
+            "in doubt beside its transaction",
+            json!({"WORK": first, "GRANT": ["Transient/BUSY, in doubt"]}),
+            vec!["BEGIN".into(), "GRANT".into()],
+        ),
         (
             "cancelled",
             json!({"WORK": [first, []]}),

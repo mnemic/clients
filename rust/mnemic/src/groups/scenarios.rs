@@ -1479,11 +1479,11 @@ fn play_all<C: Client>() {
     let kit = Arc::new(mnemic_kit::read("groups.json"));
     let only = std::env::var("SCENARIO").ok();
     let mut scenarios: Vec<Json> = kit["scenarios"].as_array().unwrap().clone();
-    assert_eq!(scenarios.len(), 94, "the scenarios of the kit");
+    assert_eq!(scenarios.len(), 99, "the scenarios of the kit");
     // A function that is given a connection without a transaction: this client offers none.
     scenarios.retain(|scenario| scenario["run"].as_array().unwrap().iter().all(|step| step.get("function").is_none()));
     let count = scenarios.len();
-    assert_eq!(count, 92, "every other scenario is for this client");
+    assert_eq!(count, 97, "every other scenario is for this client");
     let apart = std::env::var_os(APART).is_some();
     // The first scenario of a process that runs in an emulator pays for the translation of the code, which no time of the
     // kit allows for.

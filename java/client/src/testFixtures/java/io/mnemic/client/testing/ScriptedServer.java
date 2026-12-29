@@ -355,6 +355,9 @@ public final class ScriptedServer implements AutoCloseable {
         private volatile boolean ended;
         private boolean inside;
 
+        /** Whether a statement read before ends the connection, so that none behind it is run. Only the reader uses it. */
+        private boolean ending;
+
         Session(Socket socket) {
             this.socket = socket;
         }
@@ -487,6 +490,9 @@ public final class ScriptedServer implements AutoCloseable {
         }
 
         private void execute(byte[] body) {
+            if (ending) {
+                return;
+            }
             int flags = body[4] & 0xFF;
             int at = 5 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
             Map<String, Object> bounds = null;
@@ -514,6 +520,7 @@ public final class ScriptedServer implements AutoCloseable {
             List<?> answer = word.equals("SHOW") && !asksWell(text)
                     ? List.of("User/INVALID_STATEMENT, nothing in doubt")
                     : scripted(word);
+            ending = answer.contains("(close)");
             if (word.equals("COMMIT") || word.equals("SHOW")) {
                 scenario.before = System.nanoTime();
             }

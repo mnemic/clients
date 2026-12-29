@@ -164,9 +164,10 @@ final class PoolCall {
 
     /**
      * Returns when a batch goes on with another attempt, and throws its failure when it does not. A batch is a transaction of
-     * its own, so what ended it before its {@code COMMIT} was written left nothing behind.
+     * its own, so what ended it before its {@code COMMIT} was written left nothing behind. One with a
+     * statement that may commit by itself goes on only when nothing of it was written.
      */
-    void batchFailed(RuntimeException failure, ServerConnections.Member member) {
+    void batchFailed(RuntimeException failure, ServerConnections.Member member, List<Statement> statements) {
         if (!following() || !(failure instanceof BatchException stopped) || stopped.rollbackRefused()) {
             throw failure;
         }
@@ -174,14 +175,14 @@ final class PoolCall {
         MnemicException decisive = stopped.failure();
         SentAgain.Attempt ended;
         if (WireConnection.endsSession(decisive)) {
-            boolean unwrittenYet = stopped.index() < 0
-                    && decisive instanceof ConnectionException lost
-                    && lost.outcome() == RequestOutcome.NOT_SENT;
-            ended = ended(unwrittenYet ? SentAgain.End.NOT_WRITTEN : SentAgain.End.NOT_RUN);
+            ended = ended(stopped.nothingWritten() ? SentAgain.End.NOT_WRITTEN : SentAgain.End.NOT_RUN);
         } else if (decisive instanceof ServerException answered) {
             ended = new SentAgain.Attempt(
                     SentAgain.End.ANSWERED, answered.errorClass(), Boolean.FALSE, false, false, false);
         } else {
+            throw failure;
+        }
+        if (ended.end() != SentAgain.End.NOT_WRITTEN && !Batches.leavesNothingBehind(statements)) {
             throw failure;
         }
         follow(SentAgain.after(work, ended), ended, failure, member);

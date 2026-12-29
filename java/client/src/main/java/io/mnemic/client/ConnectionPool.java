@@ -342,7 +342,10 @@ public final class ConnectionPool implements AutoCloseable {
      * Runs statements as one atomic batch on a connection leased for the call. An empty batch sends nothing, so it
      * leases no connection: it returns the empty list, reported as a batch of size 0, also on a pool the application
      * closed or one whose every connection is leased. Of several servers it goes to the one that takes writes, and is sent
-     * again when it failed before its {@code COMMIT} was written and trying again helps.
+     * again when it failed before its {@code COMMIT} was written and trying again helps. That holds when each
+     * of its statements begins with {@code FROM}, {@code WITH}, {@code INSERT}, {@code UPDATE}, {@code REPLACE},
+     * {@code DELETE}, {@code SEAL} or {@code UNSEAL}. Any other, such as a {@code COMMIT} or a {@code GRANT}, may commit by
+     * itself, and the batch is then sent again only when nothing of it was written.
      */
     public List<Outcome> batch(List<Statement> statements, BatchOptions batchOptions) {
         if (statements.isEmpty()) {
@@ -363,7 +366,7 @@ public final class ConnectionPool implements AutoCloseable {
             } catch (RuntimeException failure) {
                 failed = failure;
             }
-            counted(() -> call.batchFailed(failed, lease.member()));
+            counted(() -> call.batchFailed(failed, lease.member(), statements));
         }
     }
 

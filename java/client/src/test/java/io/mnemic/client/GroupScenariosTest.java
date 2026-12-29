@@ -171,7 +171,11 @@ class GroupScenariosTest {
         long took = step(pool, servers, step, expected, givesUp, asked, got);
         for (Map.Entry<String, Object> each : expected.entrySet()) {
             Object found = got.get(each.getKey());
-            if (!each.getValue().equals(found)) {
+            // Any error is a failure, whichever this client has for it.
+            boolean same = each.getValue().equals("failed")
+                    ? got.containsKey("failure")
+                    : each.getValue().equals(found);
+            if (!same) {
                 differences.add(name + ", " + each.getKey() + ": " + found + " in place of " + each.getValue() + " "
                         + got.getOrDefault("failure", ""));
             }
@@ -383,6 +387,10 @@ class GroupScenariosTest {
                         ? Map.of("Big", new byte[Kit.integer(step, "parameterBytes")])
                         : Map.of();
                 pool.execute(Statement.of(Kit.string(step, "execute"), parameters), options(step, handle));
+            } else if (step.containsKey("batch")) {
+                List<Statement> statements = ((List<?>) step.get("batch"))
+                        .stream().map(text -> Statement.of((String) text)).toList();
+                pool.batch(statements, BatchOptions.none().cancelHandle(handle));
             } else if (step.containsKey("lease")) {
                 try (Connection lease = pool.acquire()) {
                     for (Object statement : (List<?>) step.get("lease")) {

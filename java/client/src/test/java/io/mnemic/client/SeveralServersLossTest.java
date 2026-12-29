@@ -452,19 +452,19 @@ class SeveralServersLossTest {
         Runnable givesUp = byHandle ? handle::cancel : Thread.currentThread()::interrupt;
         String busy =
                 work.equals("statement") ? "Transient/BUSY, nothing in doubt" : "Transient/BUSY, in the transaction";
-        try (ScriptedServer.Scenario servers = two("{'WORK': [['" + busy + "'], ['done']]}", "{}");
+        try (ScriptedServer.Scenario servers = two("{'INSERT': [['" + busy + "'], ['done']]}", "{}");
                 ConnectionPool pool = pool(servers, URL, options(10_000, 3_000).connection(whenItFails(givesUp)))) {
             CancelledException cancelled = assertThrows(CancelledException.class, () -> {
                 switch (work) {
                     case "statement" ->
                         pool.execute(
-                                Statement.of("WORK"),
+                                Statement.of("INSERT"),
                                 RequestOptions.builder().cancelHandle(handle).build());
                     case "batch" ->
                         pool.batch(
-                                List.of(Statement.of("WORK")),
+                                List.of(Statement.of("INSERT")),
                                 BatchOptions.none().cancelHandle(handle));
-                    default -> pool.runTransaction(transaction -> transaction.execute("WORK"));
+                    default -> pool.runTransaction(transaction -> transaction.execute("INSERT"));
                 }
             });
             assertEquals(!byHandle, Thread.interrupted(), "the interrupt flag is kept");
@@ -472,7 +472,7 @@ class SeveralServersLossTest {
             assertEquals(
                     "BUSY",
                     ((ServerException) (before instanceof BatchException stopped ? stopped.failure() : before)).code());
-            assertEquals(1, Collections.frequency(received(servers, "a"), "WORK"));
+            assertEquals(1, Collections.frequency(received(servers, "a"), "INSERT"));
         }
     }
 
@@ -609,25 +609,77 @@ class SeveralServersLossTest {
         }
     }
 
+    @Test
+    void aBatchWhoseOwnCommitIsLostHasAnUnknownOutcome() throws Exception {
+        try (ScriptedServer.Scenario servers = two("{'COMMIT': [['(close)'], ['done, no transaction']]}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
+            List<Statement> batch = List.of(
+                    Statement.of("INSERT"),
+                    Statement.of("COMMIT"),
+                    Statement.of("BEGIN TRANSACTION"),
+                    Statement.of("MORE"));
+            MnemicException lost = assertThrows(MnemicException.class, () -> pool.batch(batch));
+            MnemicException decisive = lost instanceof BatchException stopped ? stopped.failure() : lost;
+            assertInstanceOf(TransactionOutcomeUnknownException.class, decisive);
+            assertEquals(1, Collections.frequency(received(servers, "a"), "INSERT"));
+        }
+    }
+
+    /** Its connection ended before its BEGIN was written, so nothing of it can be saved. */
+    @Test
+    void aBatchThatEndsItsTransactionItselfIsSentAgainWhenNothingOfItWasWritten() throws Exception {
+        AtomicReference<@Nullable Runnable> first = new AtomicReference<>();
+        ConnectionOptions connection = ConnectionOptions.builder()
+                .instrumentation(new SeveralServersTest.Quiet() {
+                    @Override
+                    public Operation startOperation(OperationInfo operation) {
+                        Runnable then = first.getAndSet(null);
+                        if (then != null) {
+                            then.run();
+                        }
+                        return super.startOperation(operation);
+                    }
+                })
+                .build();
+        try (ScriptedServer.Scenario servers = two("{}", "{}");
+                ConnectionPool pool = pool(servers, URL, options(10_000, 3_000).connection(connection))) {
+            ScriptedServer a = servers.servers.get("a");
+            pool.execute("WORK");
+            first.set(() -> {
+                int watches = a.signedIn(false);
+                a.end(false, FakeServer.sessionEnded("RESTART"));
+                try {
+                    // The client saw the end, since it checks the server again.
+                    eventually("the server is checked", () -> a.signedIn(false) > watches);
+                } catch (InterruptedException over) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pool.batch(List.of(Statement.of("WORK"), Statement.of("COMMIT"), Statement.of("BEGIN TRANSACTION")));
+            assertNull(first.get());
+            assertEquals(List.of("WORK", "BEGIN", "WORK", "COMMIT", "BEGIN", "COMMIT"), received(servers, "a"));
+        }
+    }
+
     /** A batch whose ROLLBACK is lost left nothing behind; after one that was refused the session may hold it still. */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aBatchIsSentAgainWhenItsRollbackWasLostAndNotWhenItWasRefused(boolean refused) throws Exception {
         String rollback = refused ? "User/INVALID_STATEMENT, nothing in doubt" : "(close)";
         try (ScriptedServer.Scenario servers = two(
-                        "{'WORK': [['Transient/BUSY, in the transaction'], ['done']], 'ROLLBACK': ['" + rollback
+                        "{'INSERT': [['Transient/BUSY, in the transaction'], ['done']], 'ROLLBACK': ['" + rollback
                                 + "']}",
                         "{}");
                 ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
             if (refused) {
                 BatchException stopped =
-                        assertThrows(BatchException.class, () -> pool.batch(List.of(Statement.of("WORK"))));
+                        assertThrows(BatchException.class, () -> pool.batch(List.of(Statement.of("INSERT"))));
                 assertEquals("BUSY", ((ServerException) stopped.failure()).code());
                 assertEquals("INVALID_STATEMENT", ((ServerException) stopped.getSuppressed()[0]).code());
-                assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
+                assertEquals(List.of("BEGIN", "INSERT"), received(servers, "a"));
             } else {
-                pool.batch(List.of(Statement.of("WORK")));
-                assertEquals(List.of("BEGIN", "WORK", "BEGIN", "WORK", "COMMIT"), received(servers, "a"));
+                pool.batch(List.of(Statement.of("INSERT")));
+                assertEquals(List.of("BEGIN", "INSERT", "BEGIN", "INSERT", "COMMIT"), received(servers, "a"));
             }
         }
     }

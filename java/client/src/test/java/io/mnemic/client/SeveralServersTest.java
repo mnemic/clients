@@ -191,11 +191,11 @@ class SeveralServersTest {
     @Test
     void aBatchThatFailedBeforeItsCommitIsSentAgain() throws Exception {
         String change = "[{'change': {'b': {'epoch': 8, 'flags': ['writes']}}}, '(close)']";
-        try (ScriptedServer.Scenario servers = two("{'WORK': " + change + "}", "{}");
+        try (ScriptedServer.Scenario servers = two("{'INSERT': " + change + "}", "{}");
                 ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
-            assertEquals(1, pool.batch(List.of(Statement.of("WORK"))).size());
-            assertEquals(List.of("BEGIN", "WORK"), received(servers, "a"));
-            assertEquals(List.of("BEGIN", "WORK", "COMMIT"), received(servers, "b"));
+            assertEquals(1, pool.batch(List.of(Statement.of("INSERT"))).size());
+            assertEquals(List.of("BEGIN", "INSERT"), received(servers, "a"));
+            assertEquals(List.of("BEGIN", "INSERT", "COMMIT"), received(servers, "b"));
         }
     }
 

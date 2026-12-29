@@ -1105,8 +1105,8 @@ final class WireConnection implements Connection {
      * Submits a statement of a batch, made through a lease or none, without waiting for its answer, which
      * {@link #outcomeOf} waits for.
      */
-    Object submitUntraced(Statement statement, @Nullable Lease via) {
-        return submit(statement, RequestOptions.none(), true, false, new Delivery(), via);
+    Object submitUntraced(Statement statement, Delivery delivery, @Nullable Lease via) {
+        return submit(statement, RequestOptions.none(), true, false, delivery, via);
     }
 
     /** The outcome of a statement {@link #submitUntraced} submitted, waited for. */

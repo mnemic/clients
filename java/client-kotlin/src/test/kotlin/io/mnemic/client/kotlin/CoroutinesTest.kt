@@ -385,6 +385,29 @@ class CoroutinesTest {
         }
 
     @Test
+    fun `a batch of a coroutine is sent again exactly when the kit says so`(): Unit = runBlocking {
+        val kit = Kit.load("groups.json")
+        val batches = Kit.objects(kit, "scenarios").filter { Kit.objects(it, "run").first().containsKey("batch") }
+        assertTrue(batches.isNotEmpty())
+        for (scenario in batches) {
+            val name = Kit.string(scenario, "name")
+            val step = Kit.objects(scenario, "run").single()
+            val statements = (step.getValue("batch") as List<*>).map { Statement.of(it as String) }
+            ScriptedServer.Scenario(kit, scenario).use { servers ->
+                val done =
+                    Mnemic.pool(servers.url(Kit.string(scenario, "url"))).use { pool ->
+                        runCatching { pool.awaitBatch(statements) }
+                    }
+                val wanted = Kit.string(Kit.`object`(step, "then"), "outcome")
+                assertEquals(wanted, if (done.isSuccess) "success" else "failed", "$name: $done")
+                Kit.`object`(Kit.`object`(scenario, "then"), "received").forEach { (letter, received) ->
+                    assertEquals(received, servers.servers.getValue(letter).received.toList(), name)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `a pool of several servers leases for reads and tells what became of a transaction`(): Unit = runBlocking {
         val committed = """{"SHOW": ["schema of an outcome", "committed", "end of rows"]}"""
         twoServers(committed).use { servers ->

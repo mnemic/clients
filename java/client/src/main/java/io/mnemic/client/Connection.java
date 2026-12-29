@@ -138,7 +138,8 @@ public interface Connection extends AutoCloseable {
      *
      * @return each statement's answer, in order
      * @throws BatchException naming the statement that failed, with the answers before it; nothing committed
-     * @throws CancelledException when the options stopped the batch, its {@code COMMIT} included; nothing committed
+     *     but what a statement of it commits by itself, such as a {@code COMMIT} or a {@code GRANT}
+     * @throws CancelledException when the options stopped the batch, its {@code COMMIT} included; the same is committed
      * @throws ConnectionException when the {@code COMMIT} was written and never answered, so the batch may have committed;
      *     a {@link TransactionOutcomeUnknownException} on a connection that reports unknown commit outcomes
      */

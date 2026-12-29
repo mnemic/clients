@@ -6,9 +6,10 @@ import java.util.List;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A batch that stopped: the statement at {@link #index()} failed, and nothing the batch sent committed, unless a statement
- * of it was a {@code COMMIT} of its own. The index is -1 when {@code BEGIN TRANSACTION} failed and the number of statements
- * when {@code COMMIT} did; {@link #outcomes()} holds the answers of the statements before it. The cause is the failure.
+ * A batch that stopped: the statement at {@link #index()} failed, and nothing the batch sent committed but what a statement
+ * commits by itself, such as a {@code COMMIT} or a {@code GRANT} in the batch. The index is -1 when
+ * {@code BEGIN TRANSACTION} failed and the number of statements when {@code COMMIT} did; {@link #outcomes()} holds the
+ * answers of the statements before it. The cause is the failure.
  *
  * <p>A {@code COMMIT} whose outcome the client cannot know is no such exception: the batch then throws a
  * {@link TransactionOutcomeUnknownException} or, for one written and never answered on a connection that does not report
@@ -22,6 +23,7 @@ public final class BatchException extends MnemicException {
     private final transient List<Outcome> outcomes;
     private final MnemicException failure;
     private boolean rollbackRefused;
+    private boolean nothingWritten;
 
     /**
      * Makes the exception of a batch that stopped.
@@ -59,6 +61,17 @@ public final class BatchException extends MnemicException {
             addSuppressed(refusal);
         }
         return this;
+    }
+
+    /** Notes that the connection ended before anything of the batch was written. */
+    BatchException withNothingWritten() {
+        nothingWritten = true;
+        return this;
+    }
+
+    /** Whether the connection ended before anything of the batch was written. */
+    boolean nothingWritten() {
+        return nothingWritten;
     }
 
     /** Whether the server answered the batch's {@code ROLLBACK} with an error. */

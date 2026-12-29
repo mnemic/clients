@@ -549,6 +549,36 @@ class SessionFeaturesTest {
         }
     }
 
+    /** The statements of a batch may end its transaction and begin another. A COMMIT in doubt names the one it ends. */
+    @ParameterizedTest
+    @CsvSource({"1, false", "1, true", "2, false"})
+    void aCommitInDoubtOfABatchWithACommitOfItsOwnNamesTheTransactionItEnds(int lost, boolean late) throws Exception {
+        FakeEngine engine = new FakeEngine();
+        AtomicInteger commits = new AtomicInteger();
+        AtomicReference<UUID> ends = new AtomicReference<>(TX_ID);
+        engine.script = (session, request, mql) -> {
+            if (!mql.equals("COMMIT") || commits.incrementAndGet() != lost) {
+                return false;
+            }
+            ends.set(engine.begun);
+            return drop(session, request, mql);
+        };
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("kit"), asking())) {
+            List<Statement> batch = List.of(
+                    Statement.of("INSERT 1"),
+                    Statement.of("COMMIT"),
+                    Statement.of("BEGIN TRANSACTION"),
+                    Statement.of("INSERT 2"));
+            // Lost at its own COMMIT, the rest is sent once before the connection ended and once after it did.
+            RuntimeException failure = assertThrows(
+                    RuntimeException.class,
+                    () -> connection.batch(
+                            late ? BatchTest.sentAfterTheEnd(connection, engine, "COMMIT", batch) : batch));
+            unknown(failure, ends.get(), ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN");
+        }
+    }
+
     @Test
     void aBeginNeverAnsweredIsOfNoUnknownOutcomeAndItsTransactionRunsAgainOnANewConnection() throws Exception {
         FakeEngine engine = new FakeEngine();

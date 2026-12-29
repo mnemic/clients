@@ -437,6 +437,16 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 			return does(lease)
 		}
 	}
+	const committed = `, "COMMIT": ["position 7, current", "done, no transaction"]`
+	batch := func(statements ...string) func(*Pool) error {
+		return func(pool *Pool) error {
+			given := make([]BatchStatement, len(statements))
+			for i, mql := range statements {
+				given[i].MQL = mql
+			}
+			return fails(pool.Batch(ctx, given, BatchOptions{}))
+		}
+	}
 	for name, c := range map[string]struct {
 		more string
 		does func(*Pool) error
@@ -461,7 +471,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		"on a lease, a COMMIT as text lost":       {closes, leased(func(lease *Lease) error { return fails(nil, inTransaction(lease, "COMMIT")) }), false},
 		"on a lease, a COMMIT without a position": {plain, leased(func(lease *Lease) error { return inTransaction(lease, "COMMIT") }), false},
 		"on a lease, a transaction rolled back":   {plain, leased(func(lease *Lease) error { return inTransaction(lease, "ROLLBACK") }), true},
-		"on a lease, lost behind its own COMMIT":  {`, "COMMIT": ["position 7, current", "done, no transaction"]`, leased(func(lease *Lease) error { return fails(nil, inTransaction(lease, "COMMIT", "LOST")) }), false},
+		"on a lease, lost behind its own COMMIT":  {committed, leased(func(lease *Lease) error { return fails(nil, inTransaction(lease, "COMMIT", "LOST")) }), false},
 		"on a lease, a transaction begun and lost": {closes, leased(func(lease *Lease) error {
 			tx, err := lease.Begin(ctx, "")
 			return errors.Join(err, fails(nil, tx.Commit(ctx)))
@@ -511,7 +521,7 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 			defer cancel()
 			return fails(nil, pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil }))
 		}, false},
-		"a write behind the function's own COMMIT": {`, "COMMIT": ["position 7, current", "done, no transaction"]`, func(pool *Pool) error {
+		"a write behind the function's own COMMIT": {committed, func(pool *Pool) error {
 			return pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error {
 				_, err := tx.Exec(ctx, "COMMIT")
 				_, last := tx.Exec(ctx, "WORK")
@@ -521,6 +531,11 @@ func TestAWriteOfUnknownPositionMakesTheNextReadCurrent(t *testing.T) {
 		"a batch whose COMMIT was lost": {closes, func(pool *Pool) error {
 			return fails(pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{}))
 		}, false},
+		"a batch lost behind its own COMMIT":                           {committed, batch("WORK", "COMMIT", "BEGIN TRANSACTION", "LOST"), false},
+		"a batch lost behind its own ROLLBACK":                         {plain, batch("ROLLBACK", "LOST"), false},
+		"a batch refused behind a write that its own ROLLBACK let out": {`, "MORE": ["User/INVALID_STATEMENT, nothing in doubt"]`, batch("ROLLBACK", "WORK", "MORE"), false},
+		"a batch lost at its own COMMIT":                               {closes, batch("WORK", "COMMIT", "WORK"), false},
+		"a batch lost inside its transaction":                          {plain, batch("WORK", "LOST"), true},
 		"a transaction function whose COMMIT was lost": {closes + `, "SHOW": ["schema of an outcome", "unknown", "end of rows"]`, func(pool *Pool) error {
 			return fails(nil, pool.RunTx(ctx, TxOptions{}, func(*Tx) error { return nil }))
 		}, false},

@@ -741,6 +741,73 @@ func TestABatchAmongSeveralServers(t *testing.T) {
 	}
 }
 
+// The caller's context stopped the batch, whatever comes of its statement then, so only the caller starts it again.
+func TestABatchItsCallerStoppedIsNotSentAgain(t *testing.T) {
+	stops := map[string]func() (context.Context, context.CancelFunc){
+		"a deadline": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		},
+		"a cancellation": func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return ctx, cancel
+		},
+	}
+	for name, end := range map[string]string{
+		"no answer":                `[]`,
+		"a connection that ends":   `[{"waitMs": 100}, "(close)"]`,
+		"a refusal for the moment": `[{"waitMs": 100}, "Transient/BUSY, nothing in doubt"]`,
+		"a session that ends":      `[{"waitMs": 100}, "SessionTerminated"]`,
+	} {
+		for stop, begin := range stops {
+			t.Run(stop+" and then "+name, func(t *testing.T) {
+				p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"INSERT": [`+end+`, ["done"]]}}`,
+					func(cfg *PoolConfig) { cfg.CancelGrace = 300 * time.Millisecond })
+				ctx, cancel := begin()
+				defer cancel()
+				if _, err := pool.Batch(ctx, []BatchStatement{{MQL: "INSERT"}}, BatchOptions{}); err == nil {
+					t.Error("the batch did not fail")
+				}
+				if got, want := p.servers["a"].words(), []string{"BEGIN", "INSERT"}; !slices.Equal(got, want) {
+					t.Errorf("the server received %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A read whose connection is there already leaves within the same millisecond as the client learned of the loss.
+func TestACurrentAnswerRightAfterALostWriteEndsTheDoubt(t *testing.T) {
+	p, pool := following(t, "{a},{b}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": ["(close)"]}}, "b": {`+onlyReads+`, "answers": {"ROWS": ["schema", "position 9, current", "end of rows"]}}`, nil)
+	read := func() string {
+		rows, err := pool.Query(context.Background(), "ROWS", RequestOptions{Reads: ReadsReadOnly, Staleness: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+		}
+		if rows.Err() != nil {
+			t.Fatal(rows.Err())
+		}
+		b := p.servers["b"]
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return fmt.Sprint(b.declared[len(b.declared)-1])
+	}
+	read()
+	for range 10 {
+		if _, err := pool.Exec(context.Background(), "WORK"); err == nil {
+			t.Fatal("the write did not fail")
+		}
+		if got, want := read(), "map[maxStalenessMs:0 minPosition:<nil>]"; got != want {
+			t.Fatalf("the read after the loss went out with %s, want %s", got, want)
+		}
+		if got, want := read(), "map[maxStalenessMs:60000 minPosition:9]"; got != want {
+			t.Fatalf("the read after a current one went out with %s, want %s", got, want)
+		}
+	}
+}
+
 func TestASubscriptionStaysOnItsServer(t *testing.T) {
 	p, pool := following(t, "{b}/shop", `"a": {`+takesWrites+`, "answers": {"SUBSCRIBE": ["subscribed"]}}, "b": {`+onlyReads+`}`, nil)
 	ctx := context.Background()

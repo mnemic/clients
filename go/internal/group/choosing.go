@@ -454,18 +454,24 @@ func (r *Rules) pick(call *Call) *Server {
 	return nil
 }
 
-// carrier is a server that may carry a call on to the one that takes writes, or nil.
+// carrier is a server that may carry a call on to the one that takes writes, or nil: the ones the call failed on before
+// count only when no other may.
 func (r *Rules) carrier(call *Call) *Server {
-	var carriers []*Server
-	for _, s := range r.servers {
-		if call.mayWrite() && r.carriesOn(s) && !slices.Contains(call.carriers, s) && !call.pauses(s) {
-			carriers = append(carriers, s)
-		}
-	}
-	if carriers == nil {
+	if !call.mayWrite() {
 		return nil
 	}
-	return r.draw(carriers, call.Draw)
+	for _, failed := range []bool{false, true} {
+		var carriers []*Server
+		for _, s := range r.servers {
+			if r.carriesOn(s) && slices.Contains(call.FailedOn, s) == failed && !slices.Contains(call.carriers, s) && !call.pauses(s) {
+				carriers = append(carriers, s)
+			}
+		}
+		if len(carriers) != 0 {
+			return r.draw(carriers, call.Draw)
+		}
+	}
+	return nil
 }
 
 // carriesOn reports whether a server may carry work on: the one that takes writes is named, and cannot be reached.

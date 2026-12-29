@@ -781,8 +781,13 @@ impl<T: Transport> Hub<T> {
         lock(&self.state)
     }
 
+    /// The time since the pool's beginning.
+    fn since(&self, moment: Instant) -> Duration {
+        moment.saturating_duration_since(self.zero)
+    }
+
     fn at(&self, moment: Instant) -> u64 {
-        u64::try_from(moment.saturating_duration_since(self.zero).as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.since(moment).as_millis()).unwrap_or(u64::MAX)
     }
 
     fn now(&self) -> u64 {
@@ -864,9 +869,9 @@ impl<T: Transport> Hub<T> {
                     }
                 },
                 Notice::Position { value, current, sent_at } => {
-                    state.rules.positioned(now, database, value, current, self.at(sent_at));
+                    state.rules.positioned(now, database, value, current, self.since(sent_at));
                 }
-                Notice::WriteLost => state.rules.write_lost(now, database),
+                Notice::WriteLost => state.rules.write_lost(now, database, self.since(Instant::now())),
                 Notice::Ponged(took) => state.rules.ponged(now, link, took.as_secs_f64() * 1000.0),
                 Notice::Ended(ending) => {
                     let failure = match (ending, link.way) {
@@ -1067,8 +1072,8 @@ impl<T: Transport> Hub<T> {
         let mut state = self.lock();
         let database = &self.config.config.database;
         match position {
-            Some(value) => state.rules.positioned(self.now(), database, value, false, self.at(sent_at)),
-            None => state.rules.write_lost(self.now(), database),
+            Some(value) => state.rules.positioned(self.now(), database, value, false, self.since(sent_at)),
+            None => state.rules.write_lost(self.now(), database, self.since(Instant::now())),
         }
         state.carry(&self.tick);
         drop(state);

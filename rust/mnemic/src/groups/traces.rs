@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mnemic_kit::{Json, Map, int_of, json, read, str_of};
 use mnemic_protocol::{ErrorClass, ListedServer, Position, ServerFlags, ServerReport, Uuid};
@@ -312,11 +313,11 @@ impl<'a> Player<'a> {
         } else if let Some(fields) = field("position") {
             let database = str_of(&fields["database"]);
             if fields.get("lost").is_some() {
-                self.rules.write_lost(now, database);
+                self.rules.write_lost(now, database, Duration::from_millis(now));
             } else {
                 let current = fields.get("current").and_then(Json::as_bool).unwrap_or(false);
                 let sent = fields.get("sentAt").map_or(now, ms);
-                self.rules.positioned(now, database, int_of(&fields["value"]), current, sent);
+                self.rules.positioned(now, database, int_of(&fields["value"]), current, Duration::from_millis(sent));
             }
         } else if field("close").is_some() {
             self.rules.close(now);

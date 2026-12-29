@@ -69,6 +69,7 @@ in_both! {
     a_streamed_write_whose_answer_is_lost_has_an_unknown_outcome
     a_batch_is_sent_again_until_its_commit_is_written
     a_batch_that_commits_itself_is_not_sent_again
+    a_current_answer_right_after_a_lost_write_ends_the_doubt
     an_address_that_leads_to_another_server_keeps_no_call_busy
     a_statement_that_takes_long_to_send_is_not_cut_off
     a_connection_given_back_wakes_a_call_that_waits_to_open_one
@@ -427,6 +428,30 @@ fn a_batch_that_commits_itself_is_not_sent_again<C: Client>() {
         let age = if position == 7 { 5000 } else { 0 };
         assert_eq!(play.declared("b"), [Some((age, position))], "{answers}");
     }
+}
+
+/// The read has its connection already, so it is sent within the same millisecond as the client learned of the loss.
+fn a_current_answer_right_after_a_lost_write_ends_the_doubt<C: Client>() {
+    let answers = json!({"ROWS": ["schema", "row", "position 9, current", "end of rows"]});
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "servers": {
+            "a": {"tells": writes(), "answers": {"WORK": ["(close)"]}},
+            "b": {"tells": only_reads(), "answers": answers}
+        }
+    }));
+    let client = C::open(play.config());
+    let read = || assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
+    read();
+    for _ in 0..10 {
+        assert_eq!(outcome(client.execute(Statement::new("WORK"), None).error.as_ref()), "unknown");
+        read();
+        read();
+    }
+    client.close();
+    let mut want = vec![Some((5000, -1))];
+    want.extend([Some((0, -1)), Some((5000, 9))].repeat(10));
+    assert_eq!(play.declared("b"), want);
 }
 
 /// Carries connections to one server after another, and no more bytes a second than it may.

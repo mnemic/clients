@@ -144,7 +144,7 @@ pub(super) struct OwnWrites {
     /// The highest position any answer told.
     pub(super) highest: Option<i64>,
     /// When the client last learned that a write's position is unknown, until an answer covers it.
-    pub(super) lost_at: Option<u64>,
+    pub(super) lost_at: Option<Duration>,
 }
 
 /// A call that has no connection yet.

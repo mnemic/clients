@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mnemic_protocol::{DeclaredRead, ListedServer, Position, ServerReport, Uuid};
 
@@ -426,10 +427,10 @@ impl Rules {
     }
 
     /// An answer to a statement of `database` sent at `sent_at`, an error too, told the position `value`, and whether it
-    /// is `current`.
-    pub(crate) fn positioned(&mut self, now: u64, database: &str, value: i64, current: bool, sent_at: u64) {
+    /// is `current`. The exact moment, since a read may follow a lost write within the same millisecond.
+    pub(crate) fn positioned(&mut self, now: u64, database: &str, value: i64, current: bool, sent_at: Duration) {
         self.act(now);
-        if self.forgot_at.is_some_and(|forgot| sent_at < forgot) {
+        if self.forgot_at.is_some_and(|forgot| sent_at < Duration::from_millis(forgot)) {
             return;
         }
         let own = self.own_writes.entry(database.to_ascii_lowercase()).or_default();
@@ -439,10 +440,10 @@ impl Rules {
         }
     }
 
-    /// The client learned that nobody knows the position of a write to `database`.
-    pub(crate) fn write_lost(&mut self, now: u64, database: &str) {
+    /// The client learned at this moment that nobody knows the position of a write to `database`.
+    pub(crate) fn write_lost(&mut self, now: u64, database: &str, at: Duration) {
         self.act(now);
-        self.own_writes.entry(database.to_ascii_lowercase()).or_default().lost_at = Some(self.now);
+        self.own_writes.entry(database.to_ascii_lowercase()).or_default().lost_at = Some(at);
     }
 
     /// What a declared read is sent with, worked out right before it is sent; `None` when it is sent as any query.

@@ -128,18 +128,18 @@ func TestAFunctionsOwnROLLBACK(t *testing.T) {
 
 // A batch whose ROLLBACK is refused is not sent again, whatever stopped it, and one whose ROLLBACK is lost is.
 func TestABatchSentAgainAfterItsROLLBACK(t *testing.T) {
-	const busy = `"WORK": [["Transient/BUSY, in the transaction"], ["done, in the transaction"]]`
+	const busy = `"INSERT": [["Transient/BUSY, in the transaction"], ["done, in the transaction"]]`
 	for name, c := range map[string]struct {
 		answers  string
 		outcome  string
 		received []string
 	}{
-		"lost":    {busy + `, "ROLLBACK": [["(close)"]]`, "success", []string{"BEGIN", "WORK", "BEGIN", "WORK", "COMMIT"}},
-		"refused": {busy + `, "ROLLBACK": [["User/INVALID_STATEMENT, nothing in doubt"]]`, "Transient/BUSY", []string{"BEGIN", "WORK"}},
+		"lost":    {busy + `, "ROLLBACK": [["(close)"]]`, "success", []string{"BEGIN", "INSERT", "BEGIN", "INSERT", "COMMIT"}},
+		"refused": {busy + `, "ROLLBACK": [["User/INVALID_STATEMENT, nothing in doubt"]]`, "Transient/BUSY", []string{"BEGIN", "INSERT"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, nil)
-			if _, err := pool.Batch(t.Context(), []BatchStatement{{MQL: "WORK"}}, BatchOptions{}); outcomeOf(err) != c.outcome {
+			if _, err := pool.Batch(t.Context(), []BatchStatement{{MQL: "INSERT"}}, BatchOptions{}); outcomeOf(err) != c.outcome {
 				t.Errorf("the batch ended with %v, want %s", err, c.outcome)
 			}
 			if got := p.servers["a"].words(); !slices.Equal(got, c.received) {
@@ -199,10 +199,10 @@ func TestACallerThatGivesUpBetweenTwoAttempts(t *testing.T) {
 			_, err := pool.Query(ctx, "WORK")
 			return err
 		}, "WORK", false},
-		"a batch": {`"WORK": ["Transient/BUSY, nothing in doubt"]`, func(ctx context.Context, pool *Pool) error {
-			_, err := pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{})
+		"a batch": {`"INSERT": ["Transient/BUSY, nothing in doubt"]`, func(ctx context.Context, pool *Pool) error {
+			_, err := pool.Batch(ctx, []BatchStatement{{MQL: "INSERT"}}, BatchOptions{})
 			return err
-		}, "WORK", false},
+		}, "INSERT", false},
 		"a function":                    {`"WORK": ["Transient/BUSY, nothing in doubt"]`, function, "WORK", false},
 		"a function after a conflict":   {`"WORK": ["Conflict/WRITE_CONFLICT, in the transaction"]`, function, "WORK", false},
 		"a function's COMMIT in doubt":  {`"COMMIT": ["Transient/BUSY, in doubt"]`, function, "COMMIT", true},
@@ -240,12 +240,12 @@ func TestACallerThatGivesUpBetweenTwoAttempts(t *testing.T) {
 				}
 				n := 0
 				for _, word := range p.servers["a"].words() {
-					if word == "WORK" {
+					if word == "WORK" || word == "INSERT" {
 						n++
 					}
 				}
 				if n != 1 {
-					t.Errorf("the server received WORK %d times", n)
+					t.Errorf("the server received the work %d times", n)
 				}
 			})
 		}
@@ -271,65 +271,18 @@ func TestACancelledStatementKeepsItsAnswer(t *testing.T) {
 	}
 }
 
-// A batch with a COMMIT or a ROLLBACK of its own may have saved something before what stopped it: up to that COMMIT, or a
-// statement behind that ROLLBACK, which is a transaction of its own. It is sent again only when nothing of it was written.
-func TestABatchThatEndsItsTransactionItselfIsNotDoubled(t *testing.T) {
-	const busy, lost = `"Transient/BUSY, nothing in doubt"`, `"(close)"`
-	committing := []string{"WORK", "COMMIT", "BEGIN TRANSACTION", "MORE"}
-	for name, c := range map[string]struct {
-		batch   []string
-		answers string
-		// received is what the server gets of it once, and at the statement that stopped it, or -2 for an unknown outcome.
-		received []string
-		at       int
-	}{
-		"lost behind its COMMIT":    {committing, `"MORE": [` + lost + `]`, []string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE"}, 3},
-		"refused behind its COMMIT": {committing, `"MORE": [` + busy + `]`, []string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE"}, 3},
-		"lost at its COMMIT":        {committing, `"COMMIT": [` + lost + `]`, nil, 1},
-		"refused at its COMMIT":     {committing, `"COMMIT": [` + busy + `]`, nil, 1},
-		"lost at the last COMMIT": {committing, `"COMMIT": [["done, no transaction"], [` + lost + `]]`,
-			[]string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE", "COMMIT"}, -2},
-		"refused at the last COMMIT": {committing, `"COMMIT": [["done, no transaction"], [` + busy + `]]`,
-			[]string{"BEGIN", "WORK", "COMMIT", "BEGIN", "MORE", "COMMIT"}, 4},
-		"lost at the BEGIN":           {committing, `"BEGIN": [` + lost + `]`, []string{"BEGIN"}, -1},
-		"lost behind its ROLLBACK":    {[]string{"ROLLBACK", "WORK", "MORE"}, `"MORE": [` + lost + `]`, []string{"BEGIN", "WORK", "MORE"}, 2},
-		"refused behind its ROLLBACK": {[]string{"ROLLBACK", "WORK", "MORE"}, `"MORE": [` + busy + `]`, []string{"BEGIN", "WORK", "MORE"}, 2},
+// A batch is sent again after something of it was written only where each of its statements is known to save nothing by
+// itself, whatever the kit's scenarios have not.
+func TestWhichStatementsSaveNothingByThemselves(t *testing.T) {
+	for mql, safe := range map[string]bool{
+		"FROM [T]": true, "WITH x AS (FROM [T]) FROM x": true, "INSERT INTO [T] (a: 1)": true, "update [T] SET a = 1": true,
+		"REPLACE INTO [T] (a: 1)": true, "DELETE FROM [T]": true, "SEAL [T]": true, "Unseal [T]": true,
+		" \n/* a /* nested */ one */ -- here\nInsert INTO [T] (a: 1)": true,
+		"COMMIT": false, "/*INSERT*/commit;": false, "ROLLBACK": false, "BEGIN TRANSACTION": false, "GRANT x TO y": false,
+		"CREATE INDEX i ON [T] (a) ONLINE": false, "INSERT1 INTO [T]": false, "WORK": false, "": false, "-- INSERT": false, "1": false,
 	} {
-		t.Run(name, func(t *testing.T) {
-			if !strings.Contains(c.answers, "MORE") {
-				c.answers += `, "MORE": ["done, in the transaction"]`
-			}
-			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, func(cfg *PoolConfig) {
-				cfg.SelectTimeout = time.Second
-			})
-			batch := make([]BatchStatement, len(c.batch))
-			for i, mql := range c.batch {
-				batch[i].MQL = mql
-			}
-			_, err := pool.Batch(t.Context(), batch, BatchOptions{})
-			stopped, unknown := new(BatchError), new(TxOutcomeUnknownError)
-			switch {
-			case c.at == -2 && !errors.As(err, &unknown), c.at != -2 && (!errors.As(err, &stopped) || stopped.Index != c.at):
-				t.Errorf("the batch ended with %v", err)
-			}
-			got := p.servers["a"].words()
-			begins := 0
-			for i, word := range got {
-				if word == "BEGIN" && (i == 0 || got[i-1] != "COMMIT") {
-					begins++
-				}
-			}
-			// What is behind the statement that stopped it may arrive too, since a batch does not wait for each answer.
-			if begins != 1 || c.received != nil && !slices.Equal(got, c.received) {
-				t.Errorf("the server received %v, want %v", got, c.received)
-			}
-		})
-	}
-	for mql, ends := range map[string]bool{
-		"COMMIT": true, " \n/* saved */ -- here\ncommit": true, "RollBack": true, "/* COMMIT */ WORK": false, "COMMITTED": false, "": false,
-	} {
-		if endsTransaction(mql) != ends {
-			t.Errorf("%q ends a transaction: %v", mql, !ends)
+		if savesNothingItself(mql) != safe {
+			t.Errorf("%q counts as one that saves nothing by itself: %v", mql, !safe)
 		}
 	}
 }
@@ -351,26 +304,14 @@ func TestABatchOfWhichNothingWasWrittenIsSentAgain(t *testing.T) {
 	}
 }
 
-// A BEGIN whose answer is lost began nothing that could last, so a batch and a function go again.
+// A BEGIN whose answer is lost began nothing that could last, so the function runs. The kit has the same of a batch.
 func TestALostBEGINIsSentAgain(t *testing.T) {
-	for name, call := range map[string]func(ctx context.Context, pool *Pool) error{
-		"a batch": func(ctx context.Context, pool *Pool) error {
-			_, err := pool.Batch(ctx, []BatchStatement{{MQL: "WORK"}}, BatchOptions{})
-			return err
-		},
-		"a function": func(ctx context.Context, pool *Pool) error {
-			return pool.RunTx(ctx, TxOptions{}, func(tx *Tx) error { _, err := tx.Exec(ctx, "WORK"); return err })
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"BEGIN": [["(close)"], ["began"]]}}`, nil)
-			if err := call(t.Context(), pool); err != nil {
-				t.Error(err)
-			}
-			if got := p.servers["a"].words(); !slices.Equal(got, []string{"BEGIN", "BEGIN", "WORK", "COMMIT"}) {
-				t.Errorf("the server received %v", got)
-			}
-		})
+	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"BEGIN": [["(close)"], ["began"]]}}`, nil)
+	if err := pool.RunTx(t.Context(), TxOptions{}, func(tx *Tx) error { _, err := tx.Exec(t.Context(), "WORK"); return err }); err != nil {
+		t.Error(err)
+	}
+	if got := p.servers["a"].words(); !slices.Equal(got, []string{"BEGIN", "BEGIN", "WORK", "COMMIT"}) {
+		t.Errorf("the server received %v", got)
 	}
 }
 

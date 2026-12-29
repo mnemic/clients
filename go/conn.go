@@ -106,12 +106,10 @@ func open(ctx context.Context, cfg *Config, connect protocol.ConnectRequest, l *
 	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.connectTimeout())
 	nc, err := cfg.dial(dialCtx)
-	over := endOf(ctx)
-	bounded := over == nil && endOf(dialCtx) != nil
-	cancelDial()
+	defer cancelDial()
 	if err != nil {
-		switch {
-		case bounded:
+		switch over := endOf(ctx); {
+		case over == nil && endOf(dialCtx) != nil:
 			err = fmt.Errorf("%w: opening the TCP connection took longer than %s: %w", ErrTimeout, cfg.connectTimeout(), err)
 		case over != nil && !errors.Is(err, over):
 			err = fmt.Errorf("%w: %w", over, err)
@@ -181,15 +179,21 @@ func open(ctx context.Context, cfg *Config, connect protocol.ConnectRequest, l *
 }
 
 // endOf is why ctx ended, or nil. The dialer looks at a deadline by itself, and may see it pass a moment before the
-// context does, so a deadline that passed has ended it here.
+// context ends by it. A deadline that passed has ended it here, and the moment is waited for, since callers ask ctx too.
 func endOf(ctx context.Context) error {
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	if deadline, there := ctx.Deadline(); there && !time.Now().Before(deadline) {
+	if deadline, there := ctx.Deadline(); !there || time.Now().Before(deadline) {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-time.After(100 * time.Millisecond):
+		// A context of the application's own that goes past its deadline.
 		return context.DeadlineExceeded
 	}
-	return nil
 }
 
 // dial opens the TCP connection: through DialContext when the configuration gives one, otherwise by racing the

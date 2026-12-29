@@ -507,6 +507,18 @@ func endsTransaction(mql string) bool {
 	return strings.EqualFold(word, "COMMIT") || strings.EqualFold(word, "ROLLBACK")
 }
 
+// savesNothingItself reports whether all that a statement of a transaction did goes with the session that ends, by its first
+// word. What commits before the transaction does, such as COMMIT, or beside it, such as GRANT, an online index build or a
+// statement a server plugin adds, has no list that stays complete, so these are the ones known to do neither
+// (server-groups.md#what-is-sent-again).
+func savesNothingItself(mql string) bool {
+	switch strings.ToUpper(leadingWord(mql)) {
+	case "FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL":
+		return true
+	}
+	return false
+}
+
 // triedByWork is how an attempt ended that failed with an error of the work's own; ended says that this reports the end
 // of the connection.
 func triedByWork(err error, ended bool) group.Attempt {
@@ -841,8 +853,8 @@ func (c *Conn) runBatch(ctx context.Context, statements []BatchStatement, opts B
 		compiled[i] = req
 	}
 	results, tried, err := c.batch(ctx, begin, compiled, lease)
-	if tried.End != group.NotWritten && slices.ContainsFunc(statements, func(st BatchStatement) bool { return endsTransaction(st.MQL) }) {
-		// What it saved by a COMMIT of its own, or behind a ROLLBACK, is not undone with the rest, so nothing runs again.
+	if tried.End != group.NotWritten && slices.ContainsFunc(statements, func(st BatchStatement) bool { return !savesNothingItself(st.MQL) }) {
+		// Something of it may be saved for good, so it is never sent again.
 		tried = attemptOf(nil, nil)
 	}
 	return end(results, tried, err)

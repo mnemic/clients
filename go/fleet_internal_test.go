@@ -371,6 +371,15 @@ func TestADeadlineTheDialerSeesFirst(t *testing.T) {
 	}
 }
 
+// Whoever hears that the time is over goes on by what the context itself says, so that has to say it too by then.
+func TestATimeThatIsOverHasEndedItsContext(t *testing.T) {
+	ends, cancel := context.WithCancel(t.Context())
+	defer time.AfterFunc(20*time.Millisecond, cancel).Stop()
+	if ctx := (almostOver{ends}); endOf(ctx) == nil || ctx.Err() == nil {
+		t.Errorf("the time was over before its context ended")
+	}
+}
+
 func TestTheAgeOfATransactionIsNeverTooShort(t *testing.T) {
 	wall := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	begun := moment{steady: 5 * time.Second, wall: wall}
@@ -684,16 +693,16 @@ func TestWhatBecameOfATransaction(t *testing.T) {
 }
 
 func TestABatchAmongSeveralServers(t *testing.T) {
-	batch := []BatchStatement{{MQL: "WORK"}, {MQL: "WORK"}}
+	batch := []BatchStatement{{MQL: "INSERT"}, {MQL: "INSERT"}}
 	for name, c := range map[string]struct {
 		answers  string
 		outcome  string
 		received []string
 	}{
-		"refused for a moment":        {`"WORK": [["Transient/BUSY, nothing in doubt"], ["done"]]`, "success", []string{"BEGIN", "WORK", "WORK", "BEGIN", "WORK", "WORK", "COMMIT"}},
-		"cut before its COMMIT":       {`"WORK": [["(close)"], ["done"]]`, "success", []string{"BEGIN", "WORK", "WORK", "BEGIN", "WORK", "WORK", "COMMIT"}},
-		"a conflict":                  {`"WORK": ["Conflict/WRITE_CONFLICT, nothing in doubt"]`, "Conflict/WRITE_CONFLICT", []string{"BEGIN", "WORK", "WORK"}},
-		"a COMMIT that got no answer": {`"COMMIT": ["(close)"]`, "unknown", []string{"BEGIN", "WORK", "WORK", "COMMIT"}},
+		"refused for a moment":        {`"INSERT": [["Transient/BUSY, nothing in doubt"], ["done"]]`, "success", []string{"BEGIN", "INSERT", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"}},
+		"cut before its COMMIT":       {`"INSERT": [["(close)"], ["done"]]`, "success", []string{"BEGIN", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"}},
+		"a conflict":                  {`"INSERT": ["Conflict/WRITE_CONFLICT, nothing in doubt"]`, "Conflict/WRITE_CONFLICT", []string{"BEGIN", "INSERT", "INSERT"}},
+		"a COMMIT that got no answer": {`"COMMIT": ["(close)"]`, "unknown", []string{"BEGIN", "INSERT", "INSERT", "COMMIT"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, nil)

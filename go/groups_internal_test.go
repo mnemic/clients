@@ -166,6 +166,7 @@ type groupStep struct {
 	Transaction        []string               `json:"transaction"`
 	Function           []any                  `json:"function"`
 	Lease              []string               `json:"lease"`
+	Batch              []string               `json:"batch"`
 	TransactionOutcome *struct{ AgeMs int }   `json:"transactionOutcome"`
 	Change             map[string]*groupTells `json:"change"`
 	Leads              map[string]string      `json:"leads"`
@@ -333,8 +334,29 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 	together.Wait()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var began atomic.Pointer[time.Time]
+	begins := func() { now := time.Now(); began.Store(&now) }
+	begins()
 	if step.CancelAfterMs != 0 {
-		defer time.AfterFunc(p.ms(step.CancelAfterMs), cancel).Stop()
+		// The caller's time begins once the first server told of itself, which the kit takes for the matter of a moment. A
+		// client that is cancelled before it asked any knows of no group, and looks for none until the next call.
+		over := make(chan struct{})
+		defer close(over)
+		go func() {
+			for pool.Servers()[0].State == ServerNew {
+				select {
+				case <-over:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+			begins()
+			select {
+			case <-over:
+			case <-time.After(p.ms(step.CancelAfterMs)):
+				cancel()
+			}
+		}()
 	}
 	if during := step.During; during != nil {
 		happened := make(chan struct{})
@@ -351,7 +373,10 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 			}
 		}()
 	}
-	began, got := time.Now(), map[string]any{}
+	got := map[string]any{}
+	if step.CancelAfterMs == 0 {
+		begins()
+	}
 	switch {
 	case step.Execute != "":
 		var args []any
@@ -362,6 +387,15 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		got["outcome"] = p.outcome(err)
 	case step.Lease != nil:
 		got["outcome"] = p.outcome(onLease(ctx, pool, step.Lease))
+	case step.Batch != nil:
+		batch := make([]BatchStatement, len(step.Batch))
+		for i, mql := range step.Batch {
+			batch[i].MQL = mql
+		}
+		_, err := pool.Batch(ctx, batch, BatchOptions{})
+		if got["outcome"] = p.outcome(err); err != nil && step.Then["outcome"] == "failed" {
+			got["outcome"] = "failed"
+		}
 	case step.TransactionOutcome != nil:
 		p.mu.Lock()
 		id := p.unknown
@@ -402,7 +436,7 @@ func (p *groupPlayer) step(pool *Pool, number int, step *groupStep) {
 		})
 		got["outcome"], got["runs"] = p.outcome(err), numeral(runs)
 	}
-	switch took := time.Since(began); {
+	switch took := time.Since(*began.Load()); {
 	case step.WithinMs != 0 && took > p.ms(step.WithinMs):
 		p.Errorf("step %d took %v, more than %v", number, took, p.ms(step.WithinMs))
 	case took < p.ms(step.AtLeastMs):
@@ -678,11 +712,13 @@ func (s *scriptedServer) openAfter(within time.Duration) int {
 	}
 }
 
-// statementRead is a statement a session reads, or a ResetSession, which runs in its order among them.
+// statementRead is a statement a session reads with the bounds it was sent with, or a ResetSession, which runs in its order
+// among them.
 type statementRead struct {
-	id    uint32
-	mql   string
-	reset bool
+	id     uint32
+	mql    string
+	bounds any
+	reset  bool
 }
 
 type scriptedConn struct {
@@ -838,14 +874,7 @@ func (c *scriptedConn) execute(body []byte) {
 		at += 12
 	}
 	n := int(binary.LittleEndian.Uint32(body[at:]))
-	mql := string(body[at+4 : at+4+n])
-	if word := firstWord(mql); word != "ROLLBACK" {
-		c.s.mu.Lock()
-		c.s.received = append(c.s.received, word)
-		c.s.declared = append(c.s.declared, bounds)
-		c.s.mu.Unlock()
-	}
-	c.statements <- statementRead{id: id, mql: mql}
+	c.statements <- statementRead{id: id, mql: string(body[at+4 : at+4+n]), bounds: bounds}
 }
 
 // numeral is a number as the kit is read.
@@ -903,15 +932,26 @@ func (c *scriptedConn) askedFor(feature protocol.Features) bool {
 	return c.features&feature != 0
 }
 
+// answer plays the answers one after another. Behind a "(close)" it neither answers nor counts what came with the statement
+// before.
 func (c *scriptedConn) answer() {
-	p := c.s.p
+	p, closed := c.s.p, false
 	for statement := range c.statements {
+		if closed {
+			continue
+		}
 		if statement.reset {
 			c.inside, c.works = false, nil
 			c.write(p.frame("reset", statement.id))
 			continue
 		}
 		word := firstWord(statement.mql)
+		if word != "ROLLBACK" {
+			c.s.mu.Lock()
+			c.s.received = append(c.s.received, word)
+			c.s.declared = append(c.s.declared, statement.bounds)
+			c.s.mu.Unlock()
+		}
 		switch word {
 		case "BEGIN":
 			c.inside = true
@@ -933,6 +973,7 @@ func (c *scriptedConn) answer() {
 				}
 				switch name {
 				case "(close)":
+					closed = true
 					_ = c.nc.Close()
 				case "(silent)":
 					c.s.silent.Store(true)

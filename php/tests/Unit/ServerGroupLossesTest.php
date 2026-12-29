@@ -128,6 +128,7 @@ final class ServerGroupLossesTest extends TestCase
         $answers = ['OTHER' => ['position 7, current', 'done'], 'WORK' => match ($way) {
             'a lease, in doubt' => ['Transient/BUSY, in doubt'],
             'a lease, in doubt after its position', 'the pool, in doubt after its position' => ['position 9, current', 'Transient/BUSY, in doubt'],
+            'a function, a GRANT lost', 'a function, a GRANT in doubt' => ['done, in the transaction'],
             'a lease, broken off after its position', 'the pool, broken off after its position' => ['position 9, current', '(close)'],
             'a lease, no answer in time', 'the pool, no answer in time' => ['(deaf)', ['waitMs' => 60_000]],
             'the pool, answered without a position' => ['done'],
@@ -140,7 +141,7 @@ final class ServerGroupLossesTest extends TestCase
             'a lease, a COMMIT without a position' => ['done'],
             'a lease, a write after its own COMMIT', 'a function, a write after its own COMMIT', 'a batch, a write after its own COMMIT' => ['position 7, current', 'done'],
             default => ['(close)'],
-        }, 'ROLLBACK' => ['done, no transaction'], 'INSERT' => ['(close)'], 'GRANT' => ['(close)'], 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
+        }, 'ROLLBACK' => ['done, no transaction'], 'INSERT' => ['(close)'], 'GRANT' => str_ends_with($way, 'in doubt') ? ['Transient/BUSY, in doubt'] : ['(close)'], 'LATE' => ['schema', 'row', ['waitMs' => 200], 'end of rows'], 'SHOW' => ['(close)'], 'ROWS' => ['schema', 'row', 'end of rows'], 'GONE' => ['schema', 'row', '(close)']];
         $servers = ['a' => ['tells' => self::WRITES, 'answers' => $answers], 'b' => ['tells' => self::READS]];
         self::play($servers, $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($direct, $way): void {
             $pool = new Pool(self::url($group, 'a') . ($direct ? '?direct=true' : ''), self::poolOptions($waiter, cancelGrace: 0.1));
@@ -178,7 +179,11 @@ final class ServerGroupLossesTest extends TestCase
                     'a lease, a COMMIT without a position' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('COMMIT')],
                     'a lease, rolled back' => [$lease?->execute('BEGIN'), $lease?->execute('WORK'), $lease?->execute('ROLLBACK')],
                     'a lease, lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('INSERT')],
-                    'a lease, a GRANT lost in a transaction' => [$lease?->execute('BEGIN'), $lease?->execute('GRANT')],
+                    'a lease, a GRANT lost in a transaction', 'a lease, in a transaction, a GRANT in doubt' => [$lease?->execute('BEGIN'), $lease?->execute('GRANT')],
+                    'a function, a GRANT lost', 'a function, a GRANT in doubt' => $pool->runTransaction(static function (Transaction $transaction): void {
+                        $transaction->execute('WORK');
+                        $transaction->execute('GRANT');
+                    }, new TransactionOptions(retry: new RetryPolicy(maxAttempts: 1))),
                     'a lease, a write after its own COMMIT' => [$lease?->execute('BEGIN'), $lease?->execute('COMMIT'), $lease?->execute('WORK')],
                     'a function, a write after its own COMMIT' => $pool->runTransaction(static function (Transaction $transaction): void {
                         $transaction->execute('COMMIT');
@@ -305,6 +310,48 @@ final class ServerGroupLossesTest extends TestCase
         return $bounds;
     }
 
+    /** A read whose connection is there already leaves within the same millisecond as the client learned of the loss. */
+    #[DataProvider('waiters')]
+    public function testACurrentAnswerRightAfterALostWriteEndsTheDoubt(bool $loop): void
+    {
+        $reader = ['tells' => self::READS, 'answers' => ['ROWS' => ['schema', 'position 9, current', 'end of rows']]];
+        self::play(['a' => ['tells' => self::WRITES, 'answers' => ['WORK' => ['(close)']]], 'b' => $reader], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $read = static function () use ($pool, $group): mixed {
+                self::assertSame([], $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 60.0))->toList());
+                return self::lastOrder($group)[2];
+            };
+            $read();
+            for ($round = 0; $round < 10; $round++) {
+                self::failure(static fn() => $pool->execute('WORK'));
+                self::assertSame(['maxStalenessMs' => 0, 'minPosition' => null], $read(), 'round ' . $round);
+                self::assertSame(['maxStalenessMs' => 60_000, 'minPosition' => 9], $read(), 'round ' . $round);
+            }
+            $pool->close();
+        });
+    }
+
+    /** The caller stopped the batch, whatever comes of its statement then, so only the caller starts it again. */
+    #[DataProvider('waiters')]
+    public function testABatchItsCallerStoppedIsNotSentAgain(bool $loop): void
+    {
+        foreach (['(silent)', '(close)', 'Transient/BUSY, nothing in doubt', 'SessionTerminated'] as $end) {
+            foreach (['timeout', 'cancel'] as $stop) {
+                $first = [['waitMs' => $end === '(silent)' ? 5_000 : 200], $end === '(silent)' ? 'done' : $end];
+                self::play(['a' => ['tells' => self::WRITES, 'answers' => ['INSERT' => [$first, ['done']]]]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($stop, $end): void {
+                    $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter, cancelGrace: 0.5));
+                    $cancel = new CancelHandle();
+                    if ($stop === 'cancel') {
+                        self::later($waiter, 0.1, $cancel->cancel(...));
+                    }
+                    self::failure(static fn() => $pool->batch(['INSERT'], timeout: $stop === 'timeout' ? 0.1 : null, cancel: $cancel));
+                    self::assertSame(['BEGIN', 'INSERT'], $group->servers['a']->received, $stop . ', ' . $end);
+                    $pool->close();
+                });
+            }
+        }
+    }
+
     /** The position of its COMMIT was told, so its failure afterwards hides nothing. */
     #[DataProvider('waiters')]
     public function testAFunctionThatFailsAfterItsOwnCommitLosesNoWrite(bool $loop): void
@@ -336,6 +383,7 @@ final class ServerGroupLossesTest extends TestCase
             'a batch, a write after its own ROLLBACK', 'a lease, a batch with a write after its own ROLLBACK',
             'a lease, in doubt after its position', 'the pool, in doubt after its position',
             'a lease, broken off after its position', 'the pool, broken off after its position',
+            'a lease, in a transaction, a GRANT in doubt', 'a function, a GRANT lost', 'a function, a GRANT in doubt',
         ];
         foreach ($ways as $way) {
             foreach (['on an event loop' => true, 'blocking' => false] as $name => $loop) {

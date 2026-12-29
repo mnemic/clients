@@ -436,10 +436,11 @@ func TestAServerThatFallsSilentUnderAStatementIsFoundOut(t *testing.T) {
 // A process that stood still finds its timers due and its socket unread, and says nothing of the server before its reader
 // had time to run.
 func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
+	is := func(moment int64) func() int64 { return func() int64 { return moment } }
 	left := int64(0)
 	ticks := func(s *silence, from, reading int64, n int) (over int) {
 		for i := 1; i <= n; i++ {
-			if s.over(from+int64(i)*s.step, reading, left) {
+			if s.over(is(from+int64(i)*s.step), is(lastMove(reading, left))) {
 				return i
 			}
 		}
@@ -450,7 +451,7 @@ func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
 		t.Errorf("a server that sends nothing is silent after %d steps", n)
 	}
 	s = &silence{step: 100, last: 1000}
-	if s.over(1100, 900, 0) || s.over(60_000, 900, 0) {
+	if s.over(is(1100), is(900)) || s.over(is(60_000), is(900)) {
 		t.Error("a pause of a minute made the server silent")
 	}
 	if n := ticks(s, 60_000, 900, 20); n != silenceSteps-2 {
@@ -461,7 +462,7 @@ func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
 		t.Error("what arrived did not begin the silence anew")
 	}
 	s = &silence{step: 100, last: 1000}
-	if ticks(s, 1000, 900, 8) != 0 || s.over(1900, notReading, 0) || ticks(s, 1900, 1950, 9) != 0 {
+	if ticks(s, 1000, 900, 8) != 0 || s.over(is(1900), is(lastMove(notReading, 1850))) || ticks(s, 1900, 1950, 9) != 0 {
 		t.Error("an application that took no rows made the server silent")
 	}
 	s = &silence{step: 100, last: 1000}
@@ -471,6 +472,29 @@ func TestAPauseOfTheProcessIsNoSilenceOfTheServer(t *testing.T) {
 	left = 1850
 	if ticks(s, 1800, 900, 9) != 0 {
 		t.Error("bytes that left did not begin the silence anew")
+	}
+}
+
+// A step looks at the time and at what moved, one after the other. What moves between the two looks counts at the next step.
+func TestAByteThatMovesWithinAStepIsCounted(t *testing.T) {
+	s := &silence{step: 100, last: 1000}
+	now, moved := int64(1000), int64(900)
+	for i := range 3 * silenceSteps {
+		now += s.step
+		looks := 0
+		look := func(at *int64) func() int64 {
+			return func() int64 {
+				seen := *at
+				if looks++; looks == 1 {
+					moved = now + 1
+					now += 2
+				}
+				return seen
+			}
+		}
+		if s.over(look(&now), look(&moved)) {
+			t.Fatalf("the server is silent at step %d, and a byte moved in each", i+1)
+		}
 	}
 }
 
@@ -1145,6 +1169,14 @@ func (s *spans) StartOperation(_ context.Context, operation Operation) func(erro
 
 func (s *spans) Pool(PoolInfo, func() PoolStats) PoolTelemetry { return nil }
 
+// taken are the operations told of since the last call, and the port of the last one.
+func (s *spans) taken() (all []string, port int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, s.all = s.all, nil
+	return all, s.port
+}
+
 func TestEachSendingIsAnOperation(t *testing.T) {
 	seen := &spans{}
 	p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {"WORK": [["Transient/BUSY, nothing in doubt"], ["done"]]}}, "b": {`+onlyReads+`}`,
@@ -1152,24 +1184,30 @@ func TestEachSendingIsAnOperation(t *testing.T) {
 	if _, err := pool.Exec(context.Background(), "WORK"); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"WORK Transient/BUSY", "WORK"}; !slices.Equal(seen.all, want) {
-		t.Errorf("the operations are %q, want %q", seen.all, want)
+	if got, _ := seen.taken(); !slices.Equal(got, []string{"WORK Transient/BUSY", "WORK"}) {
+		t.Errorf("the operations are %q", got)
 	}
 	rows, err := pool.Query(context.Background(), "ROWS", RequestOptions{Reads: ReadsReadOnly})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = rows.Close()
-	if seen.port != p.servers["b"].address.Port {
-		t.Errorf("the read on b names the port %d", seen.port)
+	// Close waits for no answer, so the operation may end after it.
+	port := 0
+	soon(t, "the end of the read", func() bool {
+		var got []string
+		got, port = seen.taken()
+		return len(got) != 0
+	})
+	if port != p.servers["b"].address.Port {
+		t.Errorf("the read on b names the port %d", port)
 	}
-	seen.all = nil
 	_, none := following(t, "{a}/shop", `"a": {"tells": {"epoch": 7, "flags": ["reads"]}}`, func(cfg *PoolConfig) { cfg.Telemetry, cfg.SelectTimeout = seen, 50*time.Millisecond })
 	if _, err := none.Exec(context.Background(), "WORK"); err == nil {
 		t.Fatal("a server that only reads took a write")
 	}
-	if want := []string{"WORK NoServer"}; !slices.Equal(seen.all, want) {
-		t.Errorf("the operations are %q, want %q", seen.all, want)
+	if got, _ := seen.taken(); !slices.Equal(got, []string{"WORK NoServer"}) {
+		t.Errorf("the operations are %q", got)
 	}
 }
 

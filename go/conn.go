@@ -715,6 +715,13 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 	silent := newSilence(within, sent)
 	// left is when the last byte left, up to those of the Ping.
 	left, gone := sent, false
+	moved := func() int64 {
+		if !gone {
+			gone = c.left.Load() >= end
+			left = c.lastSend.Load()
+		}
+		return lastMove(c.reading.Load(), left)
+	}
 	ticker := time.NewTicker(time.Duration(silent.step))
 	defer ticker.Stop()
 	for {
@@ -727,11 +734,7 @@ func (c *Conn) proveAlive(within time.Duration) (time.Duration, error) {
 			continue
 		case <-ticker.C:
 		}
-		if !gone {
-			gone = c.left.Load() >= end
-			left = c.lastSend.Load()
-		}
-		if silent.over(c.now(), c.reading.Load(), left) {
+		if silent.over(c.now, moved) {
 			return 0, &ConnectionError{Message: fmt.Sprintf("the server answered no Ping within %s", within), Err: ErrTimeout}
 		}
 	}
@@ -769,12 +772,23 @@ func (c *Conn) hurried() (time.Duration, bool) {
 	}
 }
 
-// over counts the time up to now, given since when the reader waits for the server and when the last byte left, and reports
-// whether the silence has lasted all its steps. Half a step less is enough, since a tick may come a little early after a
-// late one.
-func (s *silence) over(now, reading, left int64) bool {
-	switch since := max(reading, left); {
-	case reading == notReading:
+// lastMove is when a byte moved last, given since when the reader waits for the server and when the last byte left, or
+// notReading.
+func lastMove(reading, left int64) int64 {
+	if reading == notReading {
+		return notReading
+	}
+	return max(reading, left)
+}
+
+// over counts the time up to now, given when a byte moved last, and reports whether the silence has lasted all its steps.
+// Half a step less is enough, since a tick may come a little early after a late one.
+func (s *silence) over(clock, moved func() int64) bool {
+	// The time first: what moves between the two looks is then newer than this step, and the next one counts it.
+	now := clock()
+	since := moved()
+	switch {
+	case since == notReading:
 		s.counted = 0
 	case since > s.last:
 		s.counted = min(now-since, s.step)

@@ -153,7 +153,7 @@ impl Connection {
         let mut ids = Vec::with_capacity(requests.len());
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Transaction(None))) {
+            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch)) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));

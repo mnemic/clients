@@ -70,6 +70,7 @@ in_both! {
     a_batch_is_sent_again_until_its_commit_is_written
     a_batch_that_commits_itself_is_not_sent_again
     what_a_failed_batch_saved_is_never_forgotten
+    what_a_batch_given_up_may_save_is_never_forgotten
     a_current_answer_right_after_a_lost_write_ends_the_doubt
     an_address_that_leads_to_another_server_keeps_no_call_busy
     a_statement_that_takes_long_to_send_is_not_cut_off
@@ -418,61 +419,109 @@ fn a_batch_that_commits_itself_is_not_sent_again<C: Client>() {
         written.iter().flat_map(|commit| cases.iter().map(move |case| (*commit, case)))
     {
         let position = *position;
-        let answers = json!({commit: first, "MORE": then});
+        let answers = json!({commit: first, "UPDATE": then});
         let play = started(&json!({
             "url": "tcp://app:secret@{a}/shop",
             "servers": {"a": {"tells": writes(), "answers": answers}, "b": {"tells": only_reads()}}
         }));
         let client = C::open(play.config());
-        assert!(client.batch(&["WORK", commit, "BEGIN", "MORE"]).is_err());
+        assert!(client.batch(&["INSERT", commit, "BEGIN", "UPDATE"]).is_err());
         assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
         client.close();
-        assert_eq!(play.received("a").iter().filter(|word| *word == "WORK").count(), 1, "{answers}");
+        assert_eq!(play.received("a").iter().filter(|word| *word == "INSERT").count(), 1, "{answers}");
         let age = if position == 7 { 5000 } else { 0 };
         assert_eq!(play.declared("b"), [Some((age, position))], "{answers}");
     }
 }
 
-/// A batch fails behind a `COMMIT` or a `ROLLBACK` of its own, so a part of it may be saved: the next declared read names the
-/// position an answer told, and asks for current data when nobody knows one.
-fn what_a_failed_batch_saved_is_never_forgotten<C: Client>() {
-    let (told, untold) = (json!(["position 7, current", "done, no transaction"]), json!(["done, no transaction"]));
-    let (lost, refused) = (json!(["(close)"]), json!(["Transient/BUSY, nothing in doubt"]));
-    let (behind_commit, next) = (["INSERT", "COMMIT", "UPDATE"], ["INSERT", "COMMIT", "BEGIN", "UPDATE"]);
-    let behind_rollback = ["ROLLBACK", "INSERT", "UPDATE"];
-    let (known, unknown) = ((5000, 7), (0, -1));
-    let cases: [(&[&str], Json, (u32, i64)); 14] = [
-        // The UPDATE commits by itself.
-        (&behind_commit, json!({"COMMIT": told, "UPDATE": refused}), known),
-        (&behind_commit, json!({"COMMIT": told, "UPDATE": lost}), unknown),
-        (&behind_commit, json!({"COMMIT": untold, "UPDATE": refused}), unknown),
-        (&behind_commit, json!({"COMMIT": lost, "UPDATE": untold}), unknown),
-        (&behind_commit, json!({"COMMIT": ["Transient/BUSY, in doubt"], "UPDATE": untold}), unknown),
-        // What stands before the COMMIT is refused, and what stands behind it is on its way already.
-        (&behind_commit, json!({"INSERT": refused, "COMMIT": untold, "UPDATE": untold}), unknown),
-        // The UPDATE runs in a transaction of its own, which the end of the session takes back.
-        (&next, json!({"COMMIT": told, "UPDATE": refused}), known),
-        (&next, json!({"COMMIT": told, "UPDATE": lost}), known),
-        // The last COMMIT is the client's.
-        (&next, json!({"COMMIT": [told, refused], "UPDATE": ["done"]}), known),
-        (&next, json!({"COMMIT": [told, lost], "UPDATE": ["done"]}), unknown),
-        (&behind_rollback, json!({"INSERT": told, "UPDATE": refused}), known),
-        (&behind_rollback, json!({"INSERT": told, "UPDATE": lost}), unknown),
-        (&behind_rollback, json!({"INSERT": untold, "UPDATE": refused}), unknown),
-        (&behind_rollback, json!({"INSERT": lost, "UPDATE": untold}), unknown),
-    ];
-    for (batch, answers, want) in cases {
+/// A batch, the server's answers to its statements, and what the next read may be sent with.
+type FailedBatch<'a> = (&'a [&'a str], Json, &'a [(u32, i64)]);
+
+/// Runs each batch on the pool and on a lease and reads from another server after it.
+fn read_after_each<C: Client>(batches: &[FailedBatch<'_>], on: &[bool], cancel: Option<Duration>) {
+    for ((batch, answers, want), lease) in batches.iter().flat_map(|batch| on.iter().map(move |on| (batch, *on))) {
         let play = started(&json!({
             "url": "tcp://app:secret@{a}/shop",
+            "times": if cancel.is_some() { json!({"graceMs": 300}) } else { json!({}) },
             "servers": {"a": {"tells": writes(), "answers": answers}, "b": {"tells": only_reads()}}
         }));
         let client = C::open(play.config());
-        assert!(client.batch(batch).is_err(), "{batch:?} {answers}");
+        let what = format!("{batch:?} {answers}, on a lease: {lease}");
+        assert!(client.batch_on(lease, batch, cancel).is_err(), "{what}");
         assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
         client.close();
-        assert_eq!(play.declared("b"), [Some(want)], "{batch:?} {answers}: {}", play.seen());
-        assert_eq!(play.received("a").iter().filter(|word| *word == "INSERT").count(), 1, "{batch:?} {answers}");
+        let read = play.declared("b");
+        assert!(matches!(read[..], [Some(read)] if want.contains(&read)), "{what}: {read:?} {}", play.seen());
+        assert!(play.received("a").iter().filter(|word| *word == batch[0]).count() < 2, "{what}");
     }
+}
+
+/// The next read names the position an answer told, asks for current data, or is as old as it asks to be.
+const KNOWN: &[(u32, i64)] = &[(5000, 7)];
+const UNKNOWN: &[(u32, i64)] = &[(0, -1)];
+const NOTHING: &[(u32, i64)] = &[(5000, -1)];
+
+/// A batch fails behind a `COMMIT` or a `ROLLBACK` of its own, or behind a statement that commits beside its transaction, so a
+/// part of it may be saved, whoever ran it.
+fn what_a_failed_batch_saved_is_never_forgotten<C: Client>() {
+    let (told, untold) = (json!(["position 7, current", "done, no transaction"]), json!(["done, no transaction"]));
+    let (told_inside, inside) = (json!(["position 7, current", "done, in the transaction"]), json!(["done"]));
+    let (lost, refused) = (json!(["(close)"]), json!(["User/INVALID_STATEMENT, nothing in doubt"]));
+    let (busy, in_doubt) = (json!(["Transient/BUSY, nothing in doubt"]), json!(["Transient/BUSY, in doubt"]));
+    let (behind_commit, next) = (["INSERT", "COMMIT", "UPDATE"], ["INSERT", "COMMIT", "BEGIN", "UPDATE"]);
+    let (behind_rollback, behind_grant) = (["ROLLBACK", "INSERT", "UPDATE"], ["INSERT", "GRANT", "UPDATE"]);
+    let told_later = json!(["position 9, current", "done, no transaction"]);
+    let batches: &[FailedBatch<'_>] = &[
+        // The UPDATE commits by itself.
+        (&behind_commit, json!({"COMMIT": told, "UPDATE": refused}), KNOWN),
+        (&behind_commit, json!({"COMMIT": told, "UPDATE": busy}), KNOWN),
+        (&behind_commit, json!({"COMMIT": told, "UPDATE": lost}), UNKNOWN),
+        (&behind_commit, json!({"COMMIT": told, "UPDATE": in_doubt}), UNKNOWN),
+        (&behind_commit, json!({"COMMIT": untold, "UPDATE": refused}), UNKNOWN),
+        (&behind_commit, json!({"COMMIT": lost, "UPDATE": untold}), UNKNOWN),
+        (&behind_commit, json!({"COMMIT": in_doubt, "UPDATE": untold}), UNKNOWN),
+        // What stands before the COMMIT is refused, and what stands behind it is on its way already.
+        (&behind_commit, json!({"INSERT": refused, "COMMIT": untold, "UPDATE": untold}), UNKNOWN),
+        // The UPDATE runs in a transaction of its own, which the end of the session takes back.
+        (&next, json!({"COMMIT": told, "UPDATE": refused}), KNOWN),
+        (&next, json!({"COMMIT": told, "UPDATE": lost}), KNOWN),
+        // The last COMMIT is the client's.
+        (&next, json!({"COMMIT": [told, refused], "UPDATE": inside}), KNOWN),
+        (&next, json!({"COMMIT": [told, lost], "UPDATE": inside}), UNKNOWN),
+        (&behind_rollback, json!({"INSERT": told, "UPDATE": refused}), KNOWN),
+        (&behind_rollback, json!({"INSERT": told, "UPDATE": lost}), UNKNOWN),
+        (&behind_rollback, json!({"INSERT": told, "UPDATE": in_doubt}), UNKNOWN),
+        (&behind_rollback, json!({"INSERT": untold, "UPDATE": refused}), UNKNOWN),
+        (&behind_rollback, json!({"INSERT": lost, "UPDATE": untold}), UNKNOWN),
+        (&behind_rollback, json!({"INSERT": in_doubt, "UPDATE": untold}), UNKNOWN),
+        // The UPDATE is saved behind the refusal. The client stops waiting for it, or its answer was there already.
+        (&behind_rollback, json!({"INSERT": refused, "UPDATE": told_later}), &[(0, -1), (5000, 9)]),
+        (&behind_grant, json!({"GRANT": told_inside, "UPDATE": refused}), KNOWN),
+        (&behind_grant, json!({"GRANT": told_inside, "UPDATE": lost}), KNOWN),
+        (&behind_grant, json!({"GRANT": inside, "UPDATE": refused}), UNKNOWN),
+        (&behind_grant, json!({"GRANT": inside, "UPDATE": lost}), UNKNOWN),
+        (&behind_grant, json!({"GRANT": lost, "UPDATE": inside}), UNKNOWN),
+        (&behind_grant, json!({"GRANT": in_doubt, "UPDATE": inside}), UNKNOWN),
+        (&["INSERT", "UPDATE"], json!({"UPDATE": refused}), NOTHING),
+    ];
+    read_after_each::<C>(batches, &[false, true], None);
+    // The pool would send this one again.
+    read_after_each::<C>(&[(&["INSERT", "UPDATE"], json!({"UPDATE": lost}), NOTHING)], &[true], None);
+}
+
+/// The caller gives up on a batch while a statement of it is not answered.
+fn what_a_batch_given_up_may_save_is_never_forgotten<C: Client>() {
+    let told = json!(["position 7, current", "done, no transaction"]);
+    let batches: &[FailedBatch<'_>] = &[
+        (&["INSERT", "COMMIT", "UPDATE"], json!({"COMMIT": [], "UPDATE": []}), UNKNOWN),
+        (&["INSERT", "COMMIT", "UPDATE"], json!({"COMMIT": told, "UPDATE": []}), UNKNOWN),
+        (&["INSERT", "COMMIT", "BEGIN", "UPDATE"], json!({"COMMIT": told, "UPDATE": []}), KNOWN),
+        (&["ROLLBACK", "INSERT"], json!({"INSERT": []}), UNKNOWN),
+        (&["INSERT", "GRANT"], json!({"GRANT": []}), UNKNOWN),
+    ];
+    let after = Some(Duration::from_millis(300));
+    read_after_each::<C>(batches, &[false, true], after);
+    read_after_each::<C>(&[(&["INSERT", "UPDATE"], json!({"UPDATE": []}), NOTHING)], &[true], after);
 }
 
 /// The read has its connection already, so it is sent within the same millisecond as the client learned of the loss.

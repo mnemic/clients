@@ -524,6 +524,27 @@ impl Reading {
     }
 }
 
+/// The first words of the statements that take effect only with the transaction they run in
+/// (`server-groups.md#what-is-sent-again`). A `COMMIT` saves what stands before it, what follows a `ROLLBACK` commits by
+/// itself, and others commit beside the transaction, such as `GRANT` or a statement a plugin adds. No list of those stays
+/// complete, so this one names the safe ones.
+const COMMIT_WITH_THEIR_TRANSACTION: [&str; 8] =
+    ["FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"];
+
+fn begins_with(mql: &str, words: &[&str]) -> bool {
+    leading_word(mql).is_some_and(|first| words.iter().any(|word| first.eq_ignore_ascii_case(word)))
+}
+
+/// Whether a statement is known to take effect only with the transaction it runs in.
+pub(crate) fn commits_with_its_transaction(mql: &str) -> bool {
+    begins_with(mql, &COMMIT_WITH_THEIR_TRANSACTION)
+}
+
+/// Whether a statement may commit beside the transaction it runs in, which it neither begins nor ends.
+pub(crate) fn may_commit_beside_its_transaction(mql: &str) -> bool {
+    !commits_with_its_transaction(mql) && !begins_with(mql, &["BEGIN", "COMMIT", "ROLLBACK"])
+}
+
 /// Who sends a statement, which decides whether it names a transaction of its own to commit in, on a connection that
 /// reports unknown commit outcomes (`conventions.md#unknown-commit-outcomes`).
 #[derive(Clone, Debug)]
@@ -533,6 +554,8 @@ pub(crate) enum Sender {
     /// A transaction or a batch, its `BEGIN TRANSACTION` and `ROLLBACK` included, which names none. The statement of a
     /// transaction settles its failure into the transaction's record.
     Transaction(Option<Shared>),
+    /// A batch, a statement the application gave it.
+    Batch,
     /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named; `settles` when the client
     /// asks what became of it where the answer is lost.
     Commit { begun: Option<Uuid>, settles: bool },

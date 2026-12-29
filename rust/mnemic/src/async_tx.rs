@@ -184,8 +184,7 @@ impl Connection {
         let mut guard = BatchGuard { conn: self.clone(), ids: Vec::new(), next: 0, open: true };
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.shared().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Transaction(None)))
-            {
+            match self.shared().with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch)) {
                 Ok(id) => guard.ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));

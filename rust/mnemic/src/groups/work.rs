@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use mnemic_protocol::{DeclaredRead, Position, ServerFlags, Uuid, leading_word};
+use mnemic_protocol::{DeclaredRead, Position, ServerFlags, Uuid};
 
 use super::ServerKey;
 use super::hub::{Hub, Leased, Transport, Want, Wire};
@@ -20,7 +20,7 @@ use crate::known::TransactionOutcome;
 use crate::outcome::Outcome;
 use crate::statement::Statement;
 use crate::telemetry::{Operation, Recording, batch_name, batch_text, leading_keyword};
-use crate::transaction::{Backoff, FailedRun, Isolation, RetryPolicy};
+use crate::transaction::{Backoff, FailedRun, Isolation, RetryPolicy, commits_with_its_transaction};
 
 /// The oldest transaction a server is asked about.
 const OLDEST: Duration = Duration::from_secs(24 * 60 * 60);
@@ -76,10 +76,7 @@ impl<'a> Job<'a> {
     /// Whether it is a batch of which a part may be saved although its transaction is not: a statement of it is none that
     /// is known to be safe.
     fn may_commit_by_itself(&self) -> bool {
-        let safe = |statement: &Statement| {
-            leading_word(statement.text())
-                .is_some_and(|word| COMMIT_WITH_THEIR_TRANSACTION.iter().any(|safe| word.eq_ignore_ascii_case(safe)))
-        };
+        let safe = |statement: &Statement| commits_with_its_transaction(statement.text());
         matches!(self, Self::Batch(statements, _) if !statements.iter().all(safe))
     }
 
@@ -103,13 +100,6 @@ impl<'a> Job<'a> {
         }
     }
 }
-
-/// The first words of the statements that take effect only with the transaction they run in
-/// (`server-groups.md#what-is-sent-again`). A `COMMIT` saves what stands before it, what follows a `ROLLBACK` commits by
-/// itself, and others commit beside the transaction, such as `GRANT` or a statement a plugin adds. No list of those stays
-/// complete, so this one names the safe ones.
-const COMMIT_WITH_THEIR_TRANSACTION: [&str; 8] =
-    ["FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"];
 
 /// How the attempt that failed with `error` ended, and `None` for a failure of the client's own, which nothing follows.
 /// `only_reads` says that its server did not take writes.

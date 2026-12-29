@@ -21,7 +21,9 @@ use crate::config::Config;
 use crate::error::{CancelReason, Cancelled, ConnectionError, Error, ProtocolFault, RequestOutcome, Result};
 use crate::notification::Notification;
 use crate::outcome::{AnswerHandler, StatementAnswer};
-use crate::transaction::{Sender, Shared as Watch, fresh_transaction, holds_transaction};
+use crate::transaction::{
+    Sender, Shared as Watch, fresh_transaction, holds_transaction, may_commit_beside_its_transaction,
+};
 
 /// The terminal answer of a request, with the position its server told.
 #[derive(Clone, Debug)]
@@ -118,6 +120,8 @@ struct Slot {
     sent_at: Option<Instant>,
     /// Whether it may have written to the database on its own, so that the position of what it wrote counts.
     writes: bool,
+    /// Whether it may have done so beside the transaction it ran in.
+    beside: bool,
     /// Whether the client asks what became of it where its answer is lost.
     settles: bool,
     /// Whether a transaction is open behind it, for a statement that begins or ends one.
@@ -651,8 +655,11 @@ impl Session {
         let last = last.max_by_key(|(id, _)| **id).and_then(|(_, s)| s.leaves_open);
         let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
         let first = |word: &str| leading_word(&request.mql).is_some_and(|w| w.eq_ignore_ascii_case(word));
+        // What commits beside the transaction of a batch is saved whatever becomes of the batch.
+        let beside = inside && matches!(sender, Sender::Batch) && may_commit_beside_its_transaction(&request.mql);
         let writes = match sender {
-            Sender::Application { .. } | Sender::Transaction(_) => {
+            _ if beside => true,
+            Sender::Application { .. } | Sender::Transaction(_) | Sender::Batch => {
                 request.options.read.is_none()
                     && if inside { first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
             }
@@ -687,7 +694,10 @@ impl Session {
         self.timers_changed |= timeout.is_some();
         let paused = self.is_paused();
         let mql = self.handler.is_some().then(|| request.mql.clone());
-        self.slots.insert(id, Slot { timeout, mql, commits, sent_at: Some(now), writes, settles, leaves_open, ..slot });
+        self.slots.insert(
+            id,
+            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, ..slot },
+        );
         self.await_a_probe(now);
         // A request awaiting its answer makes the connection read past a full subscription.
         if paused && !self.is_paused() {
@@ -957,7 +967,7 @@ impl Session {
             self.notice(Notice::Position { value, current, sent_at });
             return Some(Position { group, value, database: self.database.clone() });
         }
-        if succeeded && slot.writes && !holds {
+        if succeeded && slot.writes && (!holds || slot.beside) {
             self.write_lost();
         }
         None

@@ -754,7 +754,12 @@ pub(super) trait Client: Sized + Sync {
     fn transaction_failing(&self, statements: &[&str], error: &(dyn Fn() -> Error + Sync)) -> Given;
     /// A transaction function of one statement, whose failure it tells as one from `place`.
     fn transaction_telling(&self, statement: &str, place: &'static str) -> std::result::Result<(), Placed>;
-    fn batch(&self, statements: &[&str]) -> Result<()>;
+    fn batch(&self, statements: &[&str]) -> Result<()> {
+        self.batch_on(false, statements, None)
+    }
+    /// Runs a batch on the pool or on a lease of the caller's, who gives up on it after a while: by dropping its future, or by
+    /// a timeout of its statements in the blocking API.
+    fn batch_on(&self, lease: bool, statements: &[&str], cancel: Option<Duration>) -> Result<()>;
     fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome>;
     /// Runs statements on one lease and gives it back.
     fn on_a_lease(&self, statements: Vec<Statement>);
@@ -902,8 +907,22 @@ impl Client for Async {
         }))
     }
 
-    fn batch(&self, statements: &[&str]) -> Result<()> {
-        self.0.block_on(self.1.batch(statements.iter().copied())).map(drop)
+    fn batch_on(&self, lease: bool, statements: &[&str], cancel: Option<Duration>) -> Result<()> {
+        let run = async {
+            if !lease {
+                return self.1.batch(statements.iter().copied()).await.map(drop);
+            }
+            let lease = self.1.acquire().await?;
+            let ran = lease.batch(statements.iter().copied()).await.map(drop);
+            lease.release().await;
+            ran
+        };
+        self.0.block_on(async {
+            match cancel {
+                Some(after) => tokio::time::timeout(after, run).await.unwrap_or_else(|_| Err(cancelled())),
+                None => run.await,
+            }
+        })
     }
 
     fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome> {
@@ -1078,8 +1097,18 @@ impl Client for Blocking {
         })
     }
 
-    fn batch(&self, statements: &[&str]) -> Result<()> {
-        self.0.batch(statements.iter().copied()).map(drop)
+    fn batch_on(&self, lease: bool, statements: &[&str], cancel: Option<Duration>) -> Result<()> {
+        let statements = statements.iter().map(|text| match cancel {
+            Some(after) => Statement::new(*text).with_timeout(after),
+            None => Statement::new(*text),
+        });
+        if !lease {
+            return self.0.batch(statements).map(drop);
+        }
+        let lease = self.0.acquire()?;
+        let ran = lease.batch(statements).map(drop);
+        lease.release();
+        ran
     }
 
     fn outcome_of(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome> {

@@ -256,6 +256,10 @@ final class PoolCall {
         if (Thread.currentThread().isInterrupted()) {
             throw interrupted(null, failure);
         }
+        CancelHandle cancel = limits.cancel();
+        if (cancel != null && cancel.isCancelled()) {
+            throw gaveUp("The call was cancelled before the work was sent again.", null, failure);
+        }
         call.ended = failure;
         sent |= next != SentAgain.Next.UNCOUNTED;
         if (next == SentAgain.Next.AGAIN) {
@@ -288,8 +292,12 @@ final class PoolCall {
     }
 
     private static CancelledException interrupted(@Nullable InterruptedException interruption, RuntimeException last) {
-        CancelledException stopped = new CancelledException(
-                "The thread was interrupted before the work was sent again.", null, interruption);
+        return gaveUp("The thread was interrupted before the work was sent again.", interruption, last);
+    }
+
+    private static CancelledException gaveUp(
+            String how, @Nullable InterruptedException interruption, RuntimeException last) {
+        CancelledException stopped = new CancelledException(how, null, interruption);
         stopped.addSuppressed(last);
         return stopped;
     }

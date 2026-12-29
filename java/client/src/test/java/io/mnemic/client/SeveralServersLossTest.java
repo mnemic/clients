@@ -366,6 +366,103 @@ class SeveralServersLossTest {
         }
     }
 
+    /**
+     * A batch on the pool or on a lease, what the server answers, and the oldest data and the least position the next read may
+     * then have, whose own bounds are 30 s and position 7.
+     */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            quoteCharacter = '"',
+            value = {
+                "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [WRONG]] | 30000 | 9",
+                "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [BUSY]] | 30000 | 9",
+                "ROLLBACK INSERT INSERT | 'INSERT': [AT_9, [WRONG]] | 30000 | 9",
+                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], AT_9] | 30000 | 9",
+                "INSERT COMMIT INSERT | 'INSERT': [['done'], [WRONG]] | 0 | null",
+                "INSERT COMMIT | 'COMMIT': [[DOUBT]] | 0 | null",
+                "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [DOUBT]] | 0 | null",
+                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], [DOUBT]] | 0 | null",
+                "INSERT COMMIT | 'COMMIT': [['(close)']] | 0 | null",
+                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], ['(close)']] | 0 | null",
+                "INSERT INSERT | 'INSERT': [['done'], [WRONG]] | 30000 | 7"
+            })
+    void whatAFailedBatchSavedByItselfIsNotMissedByTheNextRead(
+            String batch, String answers, String staleness, String position) throws Exception {
+        String script = answers.replace("AT_9", "['position 9, current', 'done, no transaction']")
+                .replace("WRONG", "'User/INVALID_STATEMENT, nothing in doubt'")
+                .replace("BUSY", "'Transient/BUSY, nothing in doubt'")
+                .replace("DOUBT", "'Transient/BUSY, in doubt'");
+        List<Statement> statements =
+                Stream.of(batch.split(" ", -1)).map(Statement::of).toList();
+        for (boolean leased : new boolean[] {false, true}) {
+            try (ScriptedServer.Scenario servers = alone("{'KNOWN': ['position 7, current', 'done'], " + script + "}");
+                    ConnectionPool pool = pool(
+                            servers,
+                            URL,
+                            options(10_000, 3_000)
+                                    .staleness(Duration.ofSeconds(30))
+                                    .reads(Reads.NEAREST))) {
+                pool.execute("KNOWN");
+                if (leased) {
+                    try (Connection lease = pool.acquire()) {
+                        assertThrows(MnemicException.class, () -> lease.batch(statements));
+                    }
+                } else {
+                    assertThrows(MnemicException.class, () -> pool.batch(statements));
+                }
+                pool.query("ROWS").toList();
+                Map<?, ?> read = lastRead(servers);
+                assertEquals(staleness, String.valueOf(read.get("maxStalenessMs")), "leased: " + leased);
+                assertEquals(position, String.valueOf(read.get("minPosition")), "leased: " + leased);
+            }
+        }
+    }
+
+    /** The answer to its own COMMIT is on its way as the caller gives up, and is lost then. */
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void aBatchGivenUpAsItsOwnCommitIsLostIsNotMissedByTheNextRead(boolean leased, boolean byInterrupt)
+            throws Exception {
+        try (ScriptedServer.Scenario servers = alone("{'COMMIT': [[{'waitMs': 300}, '(close)']]}");
+                ConnectionPool pool = pool(
+                        servers,
+                        URL,
+                        options(10_000, 3_000).staleness(Duration.ofSeconds(30)).reads(Reads.NEAREST))) {
+            CancelHandle handle = new CancelHandle();
+            Thread caller = Thread.currentThread();
+            Thread giver = Thread.startVirtualThread(() -> {
+                try {
+                    eventually(
+                            "its COMMIT is on its way",
+                            () -> received(servers, "a").contains("COMMIT"));
+                } catch (InterruptedException over) {
+                    throw new IllegalStateException(over);
+                }
+                if (byInterrupt) {
+                    caller.interrupt();
+                } else {
+                    handle.cancel();
+                }
+            });
+            List<Statement> statements = List.of(Statement.of("INSERT"), Statement.of("COMMIT"));
+            BatchOptions options = BatchOptions.none().cancelHandle(handle);
+            assertThrows(MnemicException.class, () -> {
+                if (leased) {
+                    try (Connection lease = pool.acquire()) {
+                        lease.batch(statements, options);
+                    }
+                } else {
+                    pool.batch(statements, options);
+                }
+            });
+            giver.join();
+            assertEquals(byInterrupt, Thread.interrupted(), "the interrupt flag is kept");
+            pool.query("ROWS").toList();
+            assertEquals("0", String.valueOf(lastRead(servers).get("maxStalenessMs")));
+        }
+    }
+
     private static void stops(ConnectionPool pool, String... batch) {
         assertThrows(
                 BatchException.class,
@@ -498,6 +595,29 @@ class SeveralServersLossTest {
                     "BUSY",
                     ((ServerException) (before instanceof BatchException stopped ? stopped.failure() : before)).code());
             assertEquals(1, Collections.frequency(received(servers, "a"), "INSERT"));
+        }
+    }
+
+    /** The pause before another attempt is drawn, from nothing on: one call in twenty has none. */
+    @Test
+    void aCallCancelledAsItsAttemptFailsNamesThatFailureHoweverShortThePauseIs() throws Exception {
+        AtomicReference<CancelHandle> handle = new AtomicReference<>(new CancelHandle());
+        try (ScriptedServer.Scenario servers = two("{'WORK': ['Transient/BUSY, nothing in doubt']}", "{}");
+                ConnectionPool pool = pool(
+                        servers,
+                        URL,
+                        options(10_000, 3_000)
+                                .connection(whenItFails(() -> handle.get().cancel())))) {
+            for (int call = 1; call <= 100; call++) {
+                handle.set(new CancelHandle());
+                RequestOptions options =
+                        RequestOptions.builder().cancelHandle(handle.get()).build();
+                CancelledException cancelled =
+                        assertThrows(CancelledException.class, () -> pool.execute(Statement.of("WORK"), options));
+                assertEquals(1, cancelled.getSuppressed().length, "call " + call + ": " + cancelled);
+                assertEquals("BUSY", ((ServerException) cancelled.getSuppressed()[0]).code());
+                assertEquals(call, received(servers, "a").size());
+            }
         }
     }
 

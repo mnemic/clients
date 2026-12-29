@@ -4,6 +4,20 @@ import { lowerAscii } from '../protocol/address.ts';
 
 const MAX_POSITION = 9_223_372_036_854_775_807n;
 
+/** What a moment is later than the one before it where the clock gives both the same time, in milliseconds. */
+const NEXT_MOMENT_MS = 2 ** -10;
+
+let lastMoment = 0;
+
+/**
+ * The time now, later than every moment given before. The clock of a Worker stands still while it computes, and a read sent right after the
+ * loss of a write was known has to be told from one sent before it.
+ */
+export function moment(): number {
+  lastMoment = Math.max(performance.now(), lastMoment + NEXT_MOMENT_MS);
+  return lastMoment;
+}
+
 /** A position of one database of one group. */
 export interface Position {
   /** The group's identity, a GUID in lower case. */

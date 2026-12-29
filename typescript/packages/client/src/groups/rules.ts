@@ -494,10 +494,10 @@ export class GroupRules {
     this.#ownWrites.answered(database, value, current, sentAt);
   }
 
-  /** The client learned that it does not know the position of a write. */
-  positionLost(now: number, database: string): void {
+  /** The client learned, at the moment `at`, that it does not know the position of a write. */
+  positionLost(now: number, database: string, at: number = now): void {
     this.advance(now);
-    this.#ownWrites.lost(database, now);
+    this.#ownWrites.lost(database, at);
   }
 
   /**

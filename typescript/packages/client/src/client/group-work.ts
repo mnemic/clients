@@ -3,6 +3,7 @@
 // transaction function does when the answer to its COMMIT is lost or in doubt.
 import { COMMIT_OUTCOME_UNKNOWN, MnemicError, MnemicTransactionOutcomeUnknownError, unansweredCommit } from '../errors.ts';
 import type { CallAsk, GroupCall, GroupServer } from '../groups/group-server.ts';
+import { moment } from '../groups/position.ts';
 import type { GroupRules } from '../groups/rules.ts';
 import {
   afterAsking,
@@ -255,11 +256,11 @@ async function settle(host: GroupHost, txId: string, began: Since, signal: Abort
       if (lease.server.report?.answersOutcomes !== true || ageMs > DAY_MS || waitMs < 1) {
         return 'notAnswered';
       }
-      const sentAt = performance.now();
+      const sentAt = moment();
       const { state, position } = await askOutcome(lease.connection, txId, ageMs, waitMs, until, sent);
       if (state === 'committed') {
         if (position === null) {
-          host.rules.positionLost(performance.now(), host.database);
+          host.rules.positionLost(performance.now(), host.database, moment());
         } else {
           host.rules.positioned(performance.now(), host.database, position, false, sentAt);
         }
@@ -309,7 +310,7 @@ export async function followTransaction<T>(
       const { ending, commit } = failure;
       if (ending === null) {
         if (commit?.inDoubt === true) {
-          host.rules.positionLost(performance.now(), host.database);
+          host.rules.positionLost(performance.now(), host.database, moment());
         }
         throw error;
       }
@@ -323,14 +324,14 @@ export async function followTransaction<T>(
       if (next === 'settle') {
         const txId = commit?.txId ?? null;
         if (commit === null || txId === null) {
-          host.rules.positionLost(performance.now(), host.database);
+          host.rules.positionLost(performance.now(), host.database, moment());
           throw error;
         }
         switch (signal?.aborted === true ? 'unknown' : await settle(host, txId, began, signal)) {
           case 'return':
             return commit.value as T;
           case 'unknown':
-            host.rules.positionLost(performance.now(), host.database);
+            host.rules.positionLost(performance.now(), host.database, moment());
             throw host.closed.aborted ? closedInDoubt(txId, host.closed) : inDoubt(error, txId);
           case 'changed':
             // It did not commit, so what ended the attempt is all there is to tell.

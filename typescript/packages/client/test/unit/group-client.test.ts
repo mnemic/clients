@@ -586,6 +586,28 @@ describe('a batch of a client that follows a group', () => {
     expect(await lease.batch(['INSERT 1', 'DELETE 2'].values() as unknown as readonly string[])).toHaveLength(2);
   });
 
+  it.each<[string, Answer | null]>([
+    ['no answer', null],
+    ['the end of the connection', { kind: 'close' }],
+    ['an error after which work is sent again', transient],
+    ['the end of the session', { kind: 'terminate' }],
+  ])('is not sent again once its caller stopped it, also with %s after that', async (_, end) => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network, undefined, { cancellationGrace: 100 });
+    script(network, { INSERT: [{ kind: 'hold' }, { kind: 'ok' }] });
+    const caller = new AbortController();
+    const running = failed(client.batch(['INSERT 1'], { signal: caller.signal }));
+    await until(() => sent(network, 'INSERT').length === 1, 'the first attempt');
+    caller.abort(new Error('enough'));
+    const [engine] = network.machine('a').engines.filter(({ held }) => held.size > 0);
+    if (end !== null) {
+      const [held] = engine?.held.keys() ?? [];
+      engine?.release(held ?? -1, end);
+    }
+    expect(await running).toBeInstanceOf(Error);
+    expect(sent(network, 'BEGIN')).toHaveLength(1);
+  });
+
   it('is sent again or not by the statement that failed first, whatever became of those behind it', async () => {
     const own: Answer = { kind: 'error', errorClass: 'User', code: 'UNIQUE_VIOLATION' };
     for (const [insert, remove, begun] of [
@@ -1643,6 +1665,25 @@ describe('positions', () => {
         // The client sends one whose connection was lost again, which then succeeds.
         expect(read).toMatchObject({ maxStalenessMs: 100, minPosition: on === 'client' && answer.kind === 'close' ? POSITION : -1n });
       }
+    }
+  });
+
+  it.each([
+    ['a clock that goes on', false],
+    ['a clock that stands still between two answers, as in a Worker', true],
+  ])('are no longer in doubt once a read sent right after the loss was current, by %s', async (_, still) => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { UPDATE: { kind: 'close' }, 'FROM [After]': { kind: 'rows', ids: [1], position: POSITION } });
+    await nextRead(network, client);
+    for (let round = 0; round < 10; round++) {
+      // The server's connection is there again before the clock stops.
+      await client.execute('INSERT');
+      const clock = still ? vi.spyOn(performance, 'now').mockReturnValue(performance.now()) : null;
+      await expect(client.execute('UPDATE')).rejects.toThrow();
+      expect(await nextRead(network, client)).toMatchObject({ maxStalenessMs: 0 });
+      expect(await nextRead(network, client), `round ${round}`).toMatchObject({ maxStalenessMs: 100, minPosition: POSITION });
+      clock?.mockRestore();
     }
   });
 

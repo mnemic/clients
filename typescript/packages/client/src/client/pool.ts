@@ -7,7 +7,7 @@ import { MnemicConnectionError, MnemicTransactionOutcomeUnknownError } from '../
 import type { CallAsk, GroupServer } from '../groups/group-server.ts';
 import { whatFollows, type Ending, type Work } from '../groups/sent-again.ts';
 import type { GroupTimers } from '../groups/timers.ts';
-import { positionText } from '../groups/position.ts';
+import { moment, positionText } from '../groups/position.ts';
 import type { ResultSchema } from '../protocol/schema.ts';
 import type { Parameters, Row } from '../values/value.ts';
 import { isAbortOf } from './abort.ts';
@@ -342,7 +342,7 @@ export class Client implements AsyncDisposable {
       positionLost: () => {
         // A server of no group never tells a position, so none is missing there.
         if (rules.group !== null) {
-          rules.positionLost(performance.now(), database);
+          rules.positionLost(performance.now(), database, moment());
         }
       },
       ended: (error) => {

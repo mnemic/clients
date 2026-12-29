@@ -14,7 +14,7 @@ import type { DeclaredRead } from '../protocol/client-frames.ts';
 import { FEATURES_READ, orderSessionParameters, type SessionParameter } from '../protocol/connect.ts';
 import { checkConnect, ProtocolConnection, type ConnectRequest, type ProtocolEvent } from '../protocol/connection.ts';
 import { foldCase } from '../protocol/fold.ts';
-import { positionText } from '../groups/position.ts';
+import { moment, positionText } from '../groups/position.ts';
 import { isRollback, maySave } from '../groups/sent-again.ts';
 import type { GroupTimers } from '../groups/timers.ts';
 import { trustedFingerprints } from '../transport/fingerprint.ts';
@@ -1007,7 +1007,7 @@ export class Connection implements AsyncDisposable {
       operation,
       ...(delivery === undefined ? {} : { delivery }),
       byItself: this.#mayHaveEnded || (byItself && !isRollback(mql)),
-      sentAt: performance.now(),
+      sentAt: moment(),
     };
     this.#mayHaveEnded ||= byItself;
     if (signal !== undefined) {

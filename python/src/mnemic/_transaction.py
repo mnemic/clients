@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
-from mnemic._client import PendingAnswer, sent_failure
+from mnemic._client import COMMITS_NOTHING_ITSELF, PendingAnswer, sent_failure
 from mnemic._lexer import leading_word
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
@@ -403,15 +403,12 @@ def compile_batch(statements: Sequence[BatchStatement]) -> list[tuple[str, Mappi
     return compiled
 
 
-_COMMITS_NOTHING_ITSELF: Final = frozenset({"FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"})
-
-
 def may_commit_itself(texts: Iterable[str]) -> bool:
     """Whether a statement of a batch may commit something by itself: a `COMMIT` or a `ROLLBACK` of the batch's own, or
     one that commits beside the open transaction, such as `GRANT`. No list of those stays complete, so every statement
     counts whose first word is none of the few known to be safe. What it committed outlives the session, so such a
     batch is never sent a second time."""
-    return any((leading_word(text) or "").upper() not in _COMMITS_NOTHING_ITSELF for text in texts)
+    return any((leading_word(text) or "").upper() not in COMMITS_NOTHING_ITSELF for text in texts)
 
 
 def batch_texts(statements: Sequence[BatchStatement]) -> list[str]:

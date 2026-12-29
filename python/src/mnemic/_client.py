@@ -19,6 +19,7 @@ from typing import Any, Final, NoReturn, Protocol, TypeVar
 
 from mnemic._fork import INHERITED
 from mnemic._groups.position import Position
+from mnemic._lexer import leading_word
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
 from mnemic._secret import Secret
 from mnemic.errors import (
@@ -206,6 +207,7 @@ class PendingAnswer:
         "mql",
         "only_reads",
         "operation",
+        "outlasts",
         "own",
         "reason",
         "request_id",
@@ -257,6 +259,8 @@ class PendingAnswer:
         self.own = False
         """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them:
         one the client sent for it, or one that found the session inside a transaction."""
+        self.outlasts = False
+        """Whether it was sent inside a transaction and may save something although that is never committed."""
         self.only_reads = False
         """Whether it was sent as a declared read."""
         self.settled_later = False
@@ -487,6 +491,7 @@ class Session:
         answer.mql = mql
         answer.commits = commits
         answer.own = own or (held and not awaits)
+        answer.outlasts = held and _may_outlast_its_transaction(mql)
         answer.only_reads = options is not None and options.read is not None
         return answer
 
@@ -785,10 +790,23 @@ def collected(abandoned: deque[int], request_id: int, dropped: deque[str] | None
         dropped.append(database)
 
 
+COMMITS_NOTHING_ITSELF: Final = frozenset({"FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"})
+"""The first words of the statements known to do all they do in their transaction. No list of the others is complete."""
+
+
+def _may_outlast_its_transaction(mql: str) -> bool:
+    """Whether a statement inside a transaction may save something although that is never committed: its `COMMIT`, or
+    one that commits beside it, such as `GRANT`. A `ROLLBACK` saves nothing."""
+    word = (leading_word(mql) or "").upper()
+    return word != "ROLLBACK" and word not in COMMITS_NOTHING_ITSELF
+
+
 def dropped_of(answer: PendingAnswer, observer: Observer[Any] | None) -> deque[str] | None:
     """Where a statement's database is noted when its rows are collected unread, if anywhere: a declared read writes
-    nothing, and in a transaction only the answer to its `COMMIT` tells of a write."""
-    return None if observer is None or answer.only_reads or answer.own else observer.dropped
+    nothing, and what goes with its transaction is told of by the answer to its `COMMIT`."""
+    if observer is None or answer.only_reads or (answer.own and not answer.outlasts):
+        return None
+    return observer.dropped
 
 
 def declared(options: RequestOptions | None, read: DeclaredRead | None, state: SessionState) -> RequestOptions | None:

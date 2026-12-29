@@ -511,6 +511,11 @@ WAYS = [
     "a lease, begun, COMMIT lost",
     "a lease, begun, behind COMMIT without a position",
     "a lease, begun, lost behind COMMIT",
+    "a lease, begun, lost beside it",
+    "a lease, begun, in doubt beside it",
+    "a lease, begun, cancelled beside it",
+    "a lease, begun, rows dropped beside it",
+    "a function, lost beside it",
     "a function's own COMMIT, a write behind it",
     "a function's own COMMIT, a write lost behind it",
     "a function's own COMMIT, rows dropped behind it",
@@ -524,7 +529,8 @@ KEEPS = [
     "a function, BEGIN lost",
     "a function, rolled back",
 ]
-"""What loses no position: a transaction that did not commit wrote nothing anyone can read."""
+"""What loses no position: a transaction that did not commit wrote nothing anyone can read, but for a statement that
+commits beside it, such as `GRANT`."""
 
 
 def _function(pool: Any, how: str) -> None:
@@ -536,9 +542,9 @@ def _function(pool: Any, how: str) -> None:
         match how.partition(", ")[2]:
             case "a write behind it":
                 transaction.execute("WORK")
-            case "a write lost behind it" | "lost inside":
+            case "a write lost behind it" | "lost inside" | "lost beside it":
                 with contextlib.suppress(mnemic.MnemicError):
-                    transaction.execute("LOST")
+                    transaction.execute("DELETE" if "inside" in how else "LOST")
             case "rows dropped behind it":
                 transaction.query("RETURNING")
                 gc.collect()
@@ -555,17 +561,17 @@ def _on_a_lease(lease: Any, how: str) -> None:
         lease.execute("BEGIN")
         lease.execute("WORK")
     match how.removeprefix("begun, "):
-        case "lost" | "lost inside":
+        case "lost" | "lost inside" | "lost beside it":
             with pytest.raises(mnemic.MnemicError):
-                lease.execute("LOST")
-        case "in doubt":
+                lease.execute("DELETE" if "inside" in how else "LOST")
+        case "in doubt" | "in doubt beside it":
             with pytest.raises(mnemic.MnemicError):
                 lease.execute("DOUBT")
-        case "cancelled":
+        case "cancelled" | "cancelled beside it":
             with pytest.raises((mnemic.MnemicError, TimeoutError)):
                 lease.execute("SILENT", timeout=0.1)
-        case "rows dropped unread" | "rows dropped inside":
-            lease.query("RETURNING")
+        case "rows dropped unread" | "rows dropped inside" | "rows dropped beside it":
+            lease.query("UPDATE" if "inside" in how else "RETURNING")
             gc.collect()
         case "rolled back":
             lease.execute("ROLLBACK")
@@ -645,6 +651,8 @@ def test_a_write_of_unknown_position_makes_the_next_read_current(kind: str, how:
     answers = {
         "KNOWN": ["position 7, current", "done"],
         "LOST": ["(close)"],
+        "DELETE": ["(close)"],
+        "UPDATE": ["schema", "row", "end of rows"],
         "SILENT": [],
         "DOUBT": ["Transient/BUSY, in doubt"],
         "RETURNING": ["schema", "row", "end of rows"],
@@ -769,6 +777,44 @@ def test_the_next_read_does_not_miss_what_a_batch_its_caller_stopped_saved(
                 with stopped:
                     call.result(10)
         assert _next_read(group, pool) == ((0, None) if itself else (30_000, 7))
+
+
+@both
+@pytest.mark.parametrize("stop", ["a cancellation", "a timeout"])
+@pytest.mark.parametrize("end", [None, "(close)", *BUSY, "SessionTerminated"])
+def test_a_batch_its_caller_stopped_is_not_sent_again(kind: str, stop: str, end: str | None) -> None:
+    first: list[Any] = [] if end is None else [{"waitMs": 300}, end]
+    with (
+        _servers({"INSERT": [first, ["done"]]}, {"dead": True}) as group,
+        pool_of(kind, url=_url(group.servers["a"].port), cancel_grace=1) as pool,
+        ThreadPoolExecutor(1) as threads,
+    ):
+        cancel = mnemic.CancelHandle()
+        options: dict[str, Any] = {"timeout": 0.2} if stop == "a timeout" else {"cancel": cancel}
+        call = threads.submit(lambda: pool.batch(["INSERT"], **options))
+        assert eventually(lambda: "INSERT" in _words(group, "a"))
+        if stop == "a cancellation":
+            cancel.cancel()
+        with pytest.raises((mnemic.MnemicError, TimeoutError)):
+            call.result(10)
+        assert _words(group, "a") == ["BEGIN", "INSERT"]
+
+
+@both
+def test_a_current_answer_right_after_a_lost_write_ends_the_doubt(kind: str) -> None:
+    """A read whose connection is there already leaves within the same millisecond as the client learned of the loss."""
+    reader = {"answers": {"ROWS": ["schema", "position 9, current", "end of rows"]}}
+    with (
+        _servers({"WORK": ["(close)"]}, reader) as group,
+        pool_of(kind, url=_url(group.servers["a"].port, "?reads=read-only&staleness=30s")) as pool,
+    ):
+        list(pool.query("ROWS"))
+        for _ in range(10):
+            with pytest.raises(mnemic.MnemicError):
+                pool.execute("WORK")
+            for read in ((0, None), (30_000, 9)):
+                list(pool.query("ROWS"))
+                assert group.received("b")[-1].declared == read
 
 
 @pytest.mark.parametrize("where", ["pool", "lease"])

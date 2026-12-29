@@ -35,7 +35,7 @@ from mnemic._groups.rules import (
 from mnemic._groups.servers import Ask, Failed, FailureCode, Given, GroupCall, GroupServer, ServerState
 from mnemic._groups.settings import GroupSettings
 from mnemic._groups.view import ServerInfo, no_server, view
-from mnemic._transaction import RetryPolicy, is_commit
+from mnemic._transaction import RetryPolicy
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     ConnectionFailedError,
@@ -987,10 +987,10 @@ class Fleet(Generic[C]):
 
 
 def _may_have_written(answer: PendingAnswer) -> bool:
-    """Whether a statement may have made a write visible of which nobody told the position, a `COMMIT` the application
-    wrote itself among them."""
-    if answer.only_reads or answer.settled_later or (answer.own and answer.commits is None and not is_commit(answer)):
-        # What the client sends between a `BEGIN` and a `COMMIT` of its own commits nothing, and neither does its
+    """Whether a statement may have made a write visible of which nobody told the position: a `COMMIT` the application
+    wrote itself, or one inside a transaction that commits beside it, among them."""
+    if answer.only_reads or answer.settled_later or (answer.own and answer.commits is None and not answer.outlasts):
+        # What goes with its transaction saves nothing before the `COMMIT`, and neither do the client's `BEGIN` and its
         # question what became of a transaction.
         return False
     terminal = answer.terminal

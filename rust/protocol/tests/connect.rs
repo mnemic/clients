@@ -160,6 +160,17 @@ fn session_parameters_no_server_takes_are_refused_before_a_frame_exists_and_quot
 }
 
 #[test]
+fn a_statement_is_checked_as_it_would_be_sent() {
+    // The opcode, the identifier, the flags, the text's length and the number of parameters.
+    const REST: usize = 1 + 4 + 1 + 4 + 2;
+    let insert = |length: usize| ExecuteMql { mql: "x".repeat(length), ..ExecuteMql::default() };
+    let longest = insert(16_777_216 - REST);
+    assert_eq!(Connection::check_execute(&longest), Ok(()));
+    let refusal = CommandError::TooLong { length: 16_777_217, limit: 16_777_216 };
+    assert_eq!(Connection::check_execute(&insert(16_777_217 - REST)), Err(refusal));
+}
+
+#[test]
 fn an_answer_the_session_did_not_ask_for_faults_it() {
     for (feature, frame) in
         [(Features::SESSION_ENDED, session_ended()), (Features::STATEMENT_ANNOTATIONS, annotated(99))]

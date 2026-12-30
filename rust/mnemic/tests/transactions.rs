@@ -15,6 +15,7 @@
 mod support;
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
@@ -445,6 +446,148 @@ async fn a_handle_commits_only_after_every_statement_succeeded_and_rolls_back_wh
     server.join().unwrap();
 }
 
+const NEXT: &str = "INSERT INTO [Shop].[Orders] ([Id]: 9)";
+
+/// Answers every statement before `last`, which it runs and does not answer until the client gave up on it. Behind the
+/// `CancelRequest` it wants a `ROLLBACK`, before the next statement of the connection, which would run in the transaction otherwise.
+fn given_up_at(last: &'static str, reached: tokio::sync::oneshot::Sender<()>) -> impl FnOnce(&mut Peer) + Send {
+    move |peer| {
+        peer.accept_connect();
+        let held = loop {
+            match peer.statement() {
+                (id, text) if text == last => break id,
+                (id, text) if text == "BEGIN TRANSACTION" => peer.begun(id),
+                (id, text) if text == "BAD" => peer.error_state(id, IN_TRANSACTION, USER, "UNIQUE_VIOLATION"),
+                (id, _) => peer.mql_ok_state(id, IN_TRANSACTION, Some(1)),
+            }
+        };
+        reached.send(()).unwrap();
+        assert_eq!(peer.expect(CANCEL), held.to_le_bytes());
+        let rollback = expect(peer, "ROLLBACK");
+        let next = expect(peer, NEXT);
+        if last == "BEGIN TRANSACTION" {
+            peer.begun(held);
+            peer.mql_ok(rollback, None);
+        } else {
+            peer.mql_ok(held, None);
+            peer.error(rollback, USER, "INVALID_TRANSACTION_STATE");
+        }
+        peer.mql_ok(next, Some(1));
+        peer.drain();
+    }
+}
+
+type Call = for<'a> fn(&'a mnemic::Connection) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Every call of the client's own that waits for a `BEGIN`, a `COMMIT` or a `ROLLBACK`, and which of them.
+const WAITS: [(&str, &str, Call); 9] = [
+    ("begin", "BEGIN TRANSACTION", |conn| Box::pin(async { drop(conn.begin().await) })),
+    ("transaction", "BEGIN TRANSACTION", |conn| {
+        Box::pin(async { drop(conn.transaction(fast(), async |tx| tx.execute("INSERT").await.map(drop)).await) })
+    }),
+    ("batch", "BEGIN TRANSACTION", |conn| Box::pin(async { drop(conn.batch(["INSERT"]).await) })),
+    ("begin", "COMMIT", |conn| Box::pin(async { drop(conn.begin().await.unwrap().commit().await) })),
+    ("transaction", "COMMIT", |conn| {
+        Box::pin(async { drop(conn.transaction(fast(), async |tx| tx.execute("INSERT").await.map(drop)).await) })
+    }),
+    ("batch", "COMMIT", |conn| Box::pin(async { drop(conn.batch(["INSERT"]).await) })),
+    ("begin", "ROLLBACK", |conn| Box::pin(async { drop(conn.begin().await.unwrap().rollback().await) })),
+    ("transaction", "ROLLBACK", |conn| {
+        Box::pin(async { drop(conn.transaction(fast(), async |tx| tx.execute("BAD").await.map(drop)).await) })
+    }),
+    ("batch", "ROLLBACK", |conn| Box::pin(async { drop(conn.batch(["BAD"]).await) })),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_at_a_statement_of_the_clients_own_leaves_no_transaction_open() {
+    let mut wrong = Vec::new();
+    for (call, last, run) in WAITS {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (url, server) = serve(given_up_at(last, reached));
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        tokio::select! {
+            biased;
+            () = run(&conn) => panic!("{call} ended before it was dropped at its {last}"),
+            reached = wait => reached.unwrap(),
+        }
+        let next = conn.execute(NEXT).await.map(|outcome| outcome.session_state());
+        drop(conn.close().await);
+        if server.join().is_err() || !matches!(next, Ok(state) if !state.contains(mnemic::SessionState::TRANSACTION)) {
+            wrong.push((call, last));
+        }
+    }
+    assert!(wrong.is_empty(), "the next statement ran in the transaction that was left open by {wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_dropped_at_a_begin_that_begins_nothing_rolls_nothing_back() {
+    // The application's own transaction is open, so the server refuses the batch's BEGIN: a ROLLBACK would end the other one.
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let first = expect(peer, "INSERT 1");
+        let refused = expect(peer, "BEGIN TRANSACTION");
+        reached.send(()).unwrap();
+        assert_eq!(peer.expect(CANCEL), refused.to_le_bytes());
+        let second = expect(peer, "INSERT 2");
+        peer.mql_ok_state(first, IN_TRANSACTION, Some(1));
+        peer.error_state(refused, IN_TRANSACTION, USER, "INVALID_TRANSACTION_STATE");
+        peer.mql_ok_state(second, IN_TRANSACTION, Some(1));
+        let id = expect(peer, "COMMIT");
+        peer.mql_ok(id, None);
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let tx = conn.begin().await.unwrap();
+    let mut first = Box::pin(tx.execute("INSERT 1"));
+    assert!(first.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    tokio::select! {
+        biased;
+        result = conn.batch(["INSERT 3"]) => panic!("{result:?}"),
+        reached = wait => reached.unwrap(),
+    }
+    tx.execute("INSERT 2").await.unwrap();
+    first.await.unwrap();
+    tx.commit().await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_dropped_before_its_begin_was_written_sends_nothing() {
+    const WINDOW: usize = 64;
+    let (dropped, wait_for_drop) = std::sync::mpsc::channel::<()>();
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let ids: Vec<u32> = (0..WINDOW).map(|_| expect(peer, "INSERT 1")).collect();
+        wait_for_drop.recv().unwrap();
+        for id in ids {
+            peer.mql_ok(id, Some(1));
+        }
+        let id = expect(peer, NEXT);
+        peer.mql_ok(id, Some(1));
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut written: Vec<_> = (0..WINDOW).map(|_| Box::pin(conn.execute("INSERT 1"))).collect();
+    for statement in &mut written {
+        assert!(statement.as_mut().poll(&mut cx).is_pending());
+    }
+    let mut waiting = Box::pin(conn.batch(["INSERT 2"]));
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(waiting);
+    dropped.send(()).unwrap();
+    for statement in written {
+        statement.await.unwrap();
+    }
+    conn.execute(NEXT).await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
 /// A batch of two statements: both are written before either is answered, and `COMMIT` follows their answers.
 fn recipe(peer: &mut Peer) {
     peer.accept_connect();
@@ -554,6 +697,55 @@ async fn a_batch_refuses_a_statement_before_sending_anything() {
     conn.close().await.unwrap();
     server.join().unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 0, "nothing of a refused batch is sent");
+}
+
+/// Counts the statements that arrive, answering each, so that one the client should not have sent holds nothing up.
+fn counting(seen: &Arc<AtomicUsize>) -> impl FnOnce(&mut Peer) + Send + 'static {
+    let counted = Arc::clone(seen);
+    move |peer| {
+        peer.accept_connect();
+        while let Some((opcode, body)) = peer.read() {
+            if opcode == EXECUTE {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+                peer.mql_ok_state(id, IN_TRANSACTION, None);
+            }
+        }
+    }
+}
+
+/// A batch whose third statement no frame can hold, and that it was refused there with nothing sent.
+fn too_long() -> [String; 3] {
+    ["INSERT 1".to_owned(), "INSERT 2".to_owned(), format!("INSERT '{}'", "x".repeat(16 << 20))]
+}
+
+fn assert_too_long(failure: &Error, seen: &AtomicUsize) {
+    let Error::Batch(failed) = failure else { panic!("{failure:?}") };
+    assert!(matches!(failed.error(), Error::Refused(_)), "{:?}", failed.error());
+    assert_eq!((failed.step(), failed.outcomes().len()), (BatchStep::Statement(2), 0));
+    assert_eq!(seen.load(Ordering::Relaxed), 0, "nothing of a refused batch is sent, so nothing is waited for");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_batch_with_a_statement_too_long_for_a_frame_sends_nothing() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (url, server) = serve(counting(&seen));
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let failure = conn.batch(too_long()).await.unwrap_err();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+    assert_too_long(&failure, &seen);
+}
+
+#[test]
+fn blocking_a_batch_with_a_statement_too_long_for_a_frame_sends_nothing() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (url, server) = serve(counting(&seen));
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let failure = conn.batch(too_long()).unwrap_err();
+    conn.close().unwrap();
+    server.join().unwrap();
+    assert_too_long(&failure, &seen);
 }
 
 #[tokio::test(flavor = "multi_thread")]

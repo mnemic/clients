@@ -576,6 +576,15 @@ impl Connection {
         )
     }
 
+    /// Refuses a statement [`execute`](Self::execute) would refuse for what it holds, and sends nothing: a value no request
+    /// carries, or a frame longer than the server reads.
+    pub fn check_execute(request: &ExecuteMql) -> Result<(), CommandError> {
+        let mut frame = Vec::new();
+        encode_execute(&mut frame, 0, request).map_err(CommandError::Invalid)?;
+        let length = frame.len() - 4;
+        if length > MAX_FRAME_LENGTH { Err(written_frame_too_long(length, MAX_FRAME_LENGTH)) } else { Ok(()) }
+    }
+
     /// Cancels a statement. One not written yet is withdrawn and never sent, failing with [`Failure::Withdrawn`]; one
     /// written gets one `CancelRequest`, and its own terminal answer settles it. A `Connect` or a `ResetSession`
     /// cannot be cancelled.

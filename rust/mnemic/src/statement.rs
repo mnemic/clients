@@ -533,13 +533,19 @@ fn refused_at(at: usize, error: Error) -> Error {
     }))
 }
 
-/// The requests of a batch's statements, the batch refused at the first that carries a refusal.
+/// The requests of a batch's statements, the batch refused at the first that carries a refusal or that no frame can hold. Found
+/// only as it is sent, that one would leave the batch waiting for the statements sent before it.
 pub(crate) fn batch_requests(statements: &[Statement]) -> Result<Vec<ExecuteMql>> {
     statements
         .iter()
         .enumerate()
         .map(|(at, statement)| {
-            statement.check_inside().and_then(|()| statement.request()).map_err(|e| refused_at(at, e))
+            let request = statement.check_inside().and_then(|()| statement.request());
+            let fits = |request| match mnemic_protocol::Connection::check_execute(&request) {
+                Ok(()) => Ok(request),
+                Err(too_long) => Err(Error::refused(too_long.to_string())),
+            };
+            request.and_then(fits).map_err(|e| refused_at(at, e))
         })
         .collect()
 }

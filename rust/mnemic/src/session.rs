@@ -22,7 +22,7 @@ use crate::error::{CancelReason, Cancelled, ConnectionError, Error, ProtocolFaul
 use crate::notification::Notification;
 use crate::outcome::{AnswerHandler, StatementAnswer};
 use crate::transaction::{
-    Sender, Shared as Watch, fresh_transaction, holds_transaction, may_commit_beside_its_transaction,
+    ROLLBACK, Sender, Shared as Watch, fresh_transaction, holds_transaction, may_commit_beside_its_transaction, plain,
 };
 
 /// The terminal answer of a request, with the position its server told.
@@ -126,6 +126,9 @@ struct Slot {
     settles: bool,
     /// Whether a transaction is open behind it, for a statement that begins or ends one.
     leaves_open: Option<bool>,
+    /// Whether the session holds a transaction, a joined one or a migration as it runs.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    inside: bool,
 }
 
 /// How a subscription ended: by the application, quietly, or by the server or the connection, with an error read
@@ -700,7 +703,7 @@ impl Session {
         let mql = self.handler.is_some().then(|| request.mql.clone());
         self.slots.insert(
             id,
-            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, ..slot },
+            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, inside, ..slot },
         );
         self.await_a_probe(now);
         // A request awaiting its answer makes the connection read past a full subscription.
@@ -916,6 +919,20 @@ impl Session {
             return;
         }
         self.cancel(id, CancelReason::Abandoned, now);
+    }
+
+    /// Gives up on a `BEGIN TRANSACTION` of the client's own. Nobody learns whether it began, so behind one written goes a
+    /// `ROLLBACK` nobody awaits, before the connection's next statement, which the server refuses when nothing had begun. Not
+    /// where the session held something already: the server refuses the `BEGIN` there, and the `ROLLBACK` would end that.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    pub(crate) fn abandon_begin(&mut self, id: u32, now: Instant) {
+        let slot = self.slots.get(&id);
+        let refused = slot.is_none_or(|slot| slot.inside || matches!(slot.terminal, Some(Err(_))));
+        let may_have_begun = !refused && !self.is_queued(id);
+        self.abandon(id, now);
+        if may_have_begun {
+            let _ = self.execute_detached(&plain(ROLLBACK), now);
+        }
     }
 
     /// Cancels a statement: one not written is withdrawn, one written gets one `CancelRequest`, and its own answer

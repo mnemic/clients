@@ -365,7 +365,9 @@ final class TransactionHandle implements Transaction {
                 markRecoveryRequired();
             }
             // A COMMIT that never ran (cancelled before it ran, refused over the budget) leaves the transaction held.
-            if (!givenBack() && connection.isOpen() && connection.sessionState().holdsTransaction()) {
+            // Behind one that ended it, another caller of the connection may have begun a transaction, which stays.
+            UUID held = connection.heldTransaction();
+            if (!givenBack() && connection.isOpen() && held != null && held.equals(sent.commits)) {
                 MnemicException failed = rollbackStatement();
                 if (failed != null) {
                     refused.addSuppressed(failed);

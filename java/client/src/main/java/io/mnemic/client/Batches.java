@@ -91,6 +91,12 @@ final class Batches {
         /** Whether a {@code COMMIT} of the list, or a statement that commits by itself, succeeded, which stays saved. */
         boolean saved;
 
+        /** Whether the batch began a transaction or a migration that no statement of it ended. */
+        private boolean open;
+
+        /** The transaction the batch began last. */
+        private @Nullable UUID own;
+
         Progress(List<Statement> statements) {
             kinds = statements.stream().map(Kind::of).toList();
             whole = kinds.stream().allMatch(Kind.WORK::equals);
@@ -98,6 +104,8 @@ final class Batches {
 
         void begun(Outcome begin) {
             holds = begin.sessionState();
+            open = true;
+            own = begin.transactionId().orElse(null);
         }
 
         void answered(Outcome outcome) {
@@ -105,7 +113,22 @@ final class Batches {
             // One inside the batch's transaction that commits beside it, as a GRANT does, is not known by its answer.
             saved |= kind == Kind.COMMITS || (!whole && kind == Kind.WORK && holdsNothing());
             outcomes.add(outcome);
+            if (kind == Kind.BEGINS) {
+                begun(outcome);
+            } else if (kind != Kind.WORK) {
+                open = false;
+            }
             holds = outcome.sessionState();
+        }
+
+        /**
+         * Whether what the session holds is the batch's own to roll back. Behind a {@code COMMIT} of the batch another caller
+         * of the connection may have begun a transaction.
+         *
+         * @param held the transaction the session holds by the last answer; {@code null} for none and for a migration
+         */
+        boolean holdsOwn(@Nullable UUID held) {
+            return open && (held == null || held.equals(own));
         }
 
         private boolean holdsNothing() {
@@ -349,7 +372,7 @@ final class Batches {
                 // A statement was refused, as an interrupt refuses one, while those in front of it still ran.
                 failedAt = answeredMeanwhile(connection, progress, unanswered);
             }
-            MnemicException refusal = rollback(connection, lease);
+            MnemicException refusal = rollback(connection, lease, progress);
             ConnectionException lost = null;
             if (failure == null) {
                 failedAt = outcomes.size();
@@ -386,14 +409,15 @@ final class Batches {
         } catch (MnemicException answered) {
             MnemicException refused =
                     last == null ? answered : TransactionOutcomeUnknownException.ofCommit(answered, last);
-            MnemicException refusal = rollback(connection, lease);
+            MnemicException refusal = rollback(connection, lease, progress);
             MnemicException unknown = unknown(refused);
             if (unknown != null) {
                 throw unknown;
             }
-            Stop late = stopped.get();
-            if (late != null && refused instanceof CancelledException) {
-                refused = stoppedFailure(late, refused, statements, progress.saved);
+            if (refused instanceof CancelledException) {
+                // Without a stop of the options it is an interrupt, before the COMMIT was written or under it.
+                Stop late = stopped.get();
+                refused = stoppedFailure(late == null ? Stop.CANCELLED : late, refused, statements, progress.saved);
                 if (!progress.saved) {
                     throw refused;
                 }
@@ -480,14 +504,17 @@ final class Batches {
     }
 
     /**
-     * Rolls back what the session holds, a transaction or a migration; a rollback that fails closes the connection, whose end rolls it back. On a
-     * lease given back nothing is sent: the pool's reset rolled the transaction back.
+     * Rolls back what the session holds of the batch, a transaction or a migration; a rollback that fails closes the
+     * connection, whose end rolls it back. On a lease given back nothing is sent: the pool's reset rolled the transaction
+     * back. Nor is anything while the session holds what another caller of the connection began.
      *
      * @return the error the {@code ROLLBACK} was answered with, or {@code null}, also when it was lost with its connection
      */
-    private static @Nullable MnemicException rollback(WireConnection connection, @Nullable Lease lease) {
+    private static @Nullable MnemicException rollback(
+            WireConnection connection, @Nullable Lease lease, Progress progress) {
         if ((lease != null && lease.released())
                 || !connection.isOpen()
+                || !progress.holdsOwn(connection.heldTransaction())
                 || !(connection.sessionState().holdsTransaction()
                         || connection.sessionState().holdsMigration())) {
             return null;

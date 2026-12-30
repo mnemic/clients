@@ -14,14 +14,17 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.stream.Stream;
@@ -67,6 +70,9 @@ class BatchBoundariesTest {
 
         /** The {@code COMMIT}, counted from 1, under which the stream ends once it saved its rows; none when 0. */
         volatile int lostCommit;
+
+        /** Whether a {@code COMMIT} loses a conflict, its answer written with the one of the statement behind it. */
+        volatile boolean conflict;
 
         @Override
         public void handle(FakeServer.Session session, int opcode, byte[] body) {
@@ -133,6 +139,20 @@ class BatchBoundariesTest {
                     }
                     case "COMMIT" -> {
                         commits++;
+                        if (conflict) {
+                            conflict = false;
+                            rows.clear();
+                            state = TRANSACTION;
+                            UUID behind = UUID.randomUUID();
+                            begun.add(behind);
+                            long next = line.take().requestId();
+                            byte[] refused = FakeServer.error(id, ErrorClass.CONFLICT, "TX_CONFLICT_FWW", 0);
+                            byte[] began = FakeServer.mqlOk(next, state, 2, 0, behind, null, 0);
+                            byte[] both = Arrays.copyOf(refused, refused.length + began.length);
+                            System.arraycopy(began, 0, both, refused.length, began.length);
+                            session.send(both);
+                            continue;
+                        }
                         if ((state & (TRANSACTION | MIGRATION)) == 0) {
                             answer = FakeServer.error(id, ErrorClass.USER, "INVALID_TRANSACTION_STATE", state);
                         } else if (aborted) {
@@ -471,6 +491,93 @@ class BatchBoundariesTest {
             assertEquals(3, stopped.index());
             assertInstanceOf(CancelledException.class, stopped.failure());
             assertEquals(List.of("1"), ledger.saved);
+        }
+    }
+
+    /**
+     * An interrupt under the last statement, whose answer still comes, keeps the batch's COMMIT from being written. Nothing
+     * is saved, so the batch is the cancellation.
+     */
+    @Test
+    void aBatchInterruptedBeforeItsCommitIsWrittenIsTheCancellation() throws Exception {
+        Ledger ledger = new Ledger();
+        Thread caller = Thread.currentThread();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            ledger.onRead = mql -> {
+                if (mql.equals("INSERT 2")) {
+                    caller.interrupt();
+                }
+            };
+            CancelledException stopped =
+                    assertThrows(CancelledException.class, () -> connection.batch(statements("INSERT 1, INSERT 2")));
+            assertTrue(Thread.interrupted(), "an interrupt stays set");
+            assertTrue(stopped.getMessage().contains("nothing it sent committed"), stopped.getMessage());
+            assertTrue(ledger.log.contains("ROLLBACK"), ledger.log.toString());
+            assertFalse(ledger.log.contains("COMMIT"), ledger.log.toString());
+            assertEquals(List.of(), ledger.saved);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /** Behind a COMMIT of the list another thread may begin, and the batch that stops later rolls back only its own. */
+    @ParameterizedTest
+    @CsvSource({"FAILS", "WAIT"})
+    void aBatchThatStopsLeavesTheTransactionAnotherThreadBeganBehindItsCommit(String last) throws Exception {
+        Ledger ledger = new Ledger();
+        CancelHandle handle = new CancelHandle();
+        CompletableFuture<Transaction> other = new CompletableFuture<>();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            ledger.onRead = mql -> {
+                if (mql.equals("COMMIT") && !other.isDone()) {
+                    Thread.ofVirtual().start(() -> other.complete(connection.begin()));
+                } else if (mql.equals("WAIT")) {
+                    handle.cancel();
+                }
+            };
+            assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(
+                            statements("INSERT 1, COMMIT, " + last),
+                            BatchOptions.none().cancelHandle(handle)));
+            Transaction transaction = other.get(10, TimeUnit.SECONDS);
+            assertFalse(ledger.log.contains("ROLLBACK"), ledger.log.toString());
+            if (last.equals("FAILS")) {
+                transaction.execute("INSERT 2");
+                transaction.commit();
+                assertEquals(List.of("1", "2"), ledger.saved);
+            }
+        }
+    }
+
+    /** A COMMIT that lost a conflict ended its transaction, so the one the session holds then is another thread's. */
+    @ParameterizedTest
+    @CsvSource({"transaction", "batch"})
+    void aRefusedCommitLeavesTheTransactionAnotherThreadBeganBehindIt(String what) throws Exception {
+        Ledger ledger = new Ledger();
+        ledger.conflict = true;
+        CompletableFuture<Transaction> other = new CompletableFuture<>();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            ledger.onRead = mql -> {
+                if (mql.equals("COMMIT") && !other.isDone()) {
+                    Thread.ofVirtual().start(() -> other.complete(connection.begin()));
+                }
+            };
+            if (what.equals("batch")) {
+                assertThrows(BatchException.class, () -> connection.batch(statements("INSERT 1")));
+            } else {
+                Transaction refused = connection.begin();
+                refused.execute("INSERT 1");
+                assertThrows(ServerException.class, refused::commit);
+            }
+            Transaction transaction = other.get(10, TimeUnit.SECONDS);
+            transaction.execute("INSERT 2");
+            transaction.commit();
+            assertFalse(ledger.log.contains("ROLLBACK"), ledger.log.toString());
+            assertEquals(List.of("2"), ledger.saved);
         }
     }
 

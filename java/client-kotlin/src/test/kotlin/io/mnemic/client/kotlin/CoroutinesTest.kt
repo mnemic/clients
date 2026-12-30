@@ -249,6 +249,23 @@ class CoroutinesTest {
     }
 
     @Test
+    fun `cancelling a batch whose last statement still succeeds is the coroutine's cancellation`(): Unit = runBlocking {
+        val engine = FakeEngine()
+        FakeServer(engine).use { server ->
+            connect(server.url("shop")).use { connection ->
+                var thrown: Throwable? = null
+                val job = launch {
+                    thrown = runCatching { connection.awaitBatch(listOf(Statement.of("LATE 300"))) }.exceptionOrNull()
+                }
+                waitFor { engine.statements.contains("LATE 300") }
+                job.cancelAndJoin()
+                assertIs<CancellationException>(thrown)
+                assertFalse(engine.statements.contains("COMMIT"))
+            }
+        }
+    }
+
+    @Test
     fun `cancelling a batch before anything of it was sent is the coroutine's cancellation`(): Unit = runBlocking {
         val engine = FakeEngine()
         FakeServer(engine).use { server ->

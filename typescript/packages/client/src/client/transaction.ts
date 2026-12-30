@@ -51,7 +51,8 @@ export interface BatchOptions {
   readonly isolation?: Isolation;
   /**
    * Cancels the batch, which then commits nothing and throws the signal's reason, unless its last `COMMIT` succeeds all the same. Once a
-   * `COMMIT` among its statements succeeded, or a statement that committed by itself, a `MnemicBatchError` holds that reason.
+   * `COMMIT` among its statements succeeded, or a statement that committed by itself, a `MnemicBatchError` holds that reason. One
+   * that stopped at a statement outside a transaction, whose answer never came, holds the connection's failure: it may be saved.
    */
   readonly signal?: AbortSignal;
 }
@@ -67,8 +68,9 @@ export type BatchStatement = Statement | string | readonly [text: string, parame
  * transaction and its answer was lost.
  *
  * Once a `COMMIT` among the statements succeeded, or a statement that committed by itself, every later stop is this error, also the
- * abort of the batch's signal, whose reason is then the `cause`. Running such a batch again would save that part twice, so
- * `isRetryableError` says no to every error of this class, whatever its cause is.
+ * abort of the batch's signal, whose reason is then the `cause`. So is the abort at a statement that may be saved, one outside a
+ * transaction whose answer never came: the `cause` is then the connection's failure, which says so. Running such a batch again would
+ * save that part twice, so `isRetryableError` says no to every error of this class, whatever its cause is.
  *
  * A last `COMMIT` whose outcome the client cannot know is no such error: the batch then throws a `MnemicTransactionOutcomeUnknownError`,
  * naming the transaction that `COMMIT` was sent into, or, for one written and never answered without `reportUnknownCommitOutcomes`, the
@@ -255,8 +257,8 @@ function control(
 }
 
 /** Whether the session holds what a `ROLLBACK` of its own ends: a transaction it began, or a migration. */
-function holdsOwn(connection: Connection): boolean {
-  return (connection.sessionState & (SessionState.Transaction | SessionState.Migration)) !== 0;
+function holdsOwn(state: number): boolean {
+  return (state & (SessionState.Transaction | SessionState.Migration)) !== 0;
 }
 
 /**
@@ -268,7 +270,7 @@ function holdsOwn(connection: Connection): boolean {
  * leave the session its transaction, so it closes the connection, whose end rolls the session back, and is returned.
  */
 async function rollback(connection: Connection, traced = true, lease: LeaseGuard | null = null): Promise<Error | null> {
-  if (lease?.released === true || connection.closed || !holdsOwn(connection)) {
+  if (lease?.released === true || connection.closed || !holdsOwn(connection.sessionState)) {
     return null;
   }
   const sent = delivery();
@@ -838,6 +840,19 @@ function holdsAny(state: number): boolean {
 }
 
 /**
+ * Whether the statement a batch stopped at may be saved though the batch cannot tell, which its `error` says and an abort alone would
+ * hide: the server answered that it does not know, or the statement, no `boundary`, was written and never answered while the session
+ * held neither a transaction it began nor a migration, the only work the end of the connection takes back.
+ */
+function mayBeSaved(error: unknown, boundary: Boundary, state: number): boolean {
+  if (error instanceof MnemicError) {
+    return error instanceof MnemicTransactionOutcomeUnknownError || error.code === COMMIT_OUTCOME_UNKNOWN;
+  }
+  const failed = error instanceof MnemicConnectionError || error instanceof MnemicProtocolError;
+  return failed && error.outcome === 'unknown' && boundary === null && !holdsOwn(state);
+}
+
+/**
  * Where the statements end that a batch may write together with the one at `start`, once everything before it is answered. A boundary
  * goes alone: a failed read leaves a transaction committable, so a `COMMIT` behind an unanswered statement could save what the batch
  * then reports as failed. So does every statement while the session holds no transaction it began, since each commits by itself there, or
@@ -889,7 +904,8 @@ async function batchOn(
   const boundaries = statements.map(({ mql }) => boundaryOf(mql));
   const results: ExecuteResult[] = [];
   let held: Held = { state: begin.sessionState, txId: begin.txId, saved: false, boundary: null };
-  // An abort stands alone only while nothing of the batch is saved, since alone it says so.
+  // An abort stands alone only while nothing of the batch is saved, since alone it says so. Where the statement it stopped may be saved,
+  // that statement's own failure is told in its place.
   const stopped = (index: number, error: unknown): unknown => (held.saved ? new MnemicBatchError(index, results, error) : error);
   while (results.length < statements.length) {
     // Everything written so far succeeded. The statements of a piece are sent as the pending window has room, and answered in order.
@@ -948,7 +964,7 @@ async function batchOn(
     if (boundaries[index] === 'commits' && !unknown && commitMayHaveCommitted(error, sent, connection, signal)) {
       throw batchInDoubt(error, "a COMMIT among the batch's statements");
     }
-    if (signal?.aborted === true && !unknown) {
+    if (signal?.aborted === true && !mayBeSaved(error, boundaries[index] ?? null, held.state)) {
       throw stopped(index, abortReason(signal));
     }
     throw new MnemicBatchError(index, results, error);

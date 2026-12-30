@@ -1248,6 +1248,72 @@ describe('batch', () => {
     await db.close();
   });
 
+  /** Runs a batch whose `LAST` is never answered, with a short grace, and aborts it there: what it rejects with. */
+  async function givenUpAtLast(statements: string[], reason: Error, joined = false): Promise<unknown> {
+    const engine = new FakeEngine();
+    engine.script = (text) => {
+      engine.extraState = joined && !text.startsWith('BEGIN') && text !== 'ROLLBACK' ? 0x02 : 0;
+      return text.startsWith('LAST') ? { kind: 'hold' } : undefined;
+    };
+    const transport = () => Promise.resolve(engine.server);
+    const db = await connect('tcp://sa:secret@fake:5150/kit', { transport, heartbeatInterval: 0, cancellationGrace: 5 });
+    const controller = new AbortController();
+    const running = db.batch(statements, { signal: controller.signal }).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(engine.texts.at(-1)).toMatch(/^LAST/);
+    });
+    controller.abort(reason);
+    const failure = await running;
+    expect(engine.cancelled).toHaveLength(1);
+    await db.close();
+    return failure;
+  }
+
+  it.each([
+    { what: 'behind a ROLLBACK, with nothing saved before', statements: ['INSERT 1', 'ROLLBACK', 'LAST 2'], joined: false },
+    { what: 'behind a COMMIT', statements: ['INSERT 1', 'COMMIT', 'LAST 2'], joined: false },
+    { what: 'in a transaction of another session', statements: ['ROLLBACK', "JOIN TRANSACTION 'x'", 'LAST 2'], joined: true },
+  ])('says that a cancelled statement without an answer may be saved $what', async ({ statements, joined }) => {
+    const failure = await givenUpAtLast(statements, new Error('stop the batch'), joined);
+    // The end of the connection takes back nothing of a statement outside the session's own transaction.
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({
+      index: 2,
+      cause: { name: 'MnemicConnectionError', reason: 'cancellation-timeout', outcome: 'unknown' },
+    });
+    expect((failure as MnemicBatchError).results).toHaveLength(2);
+    expect(isRetryableError(failure)).toBe(false);
+  });
+
+  it('throws the reason alone when a cancelled statement of its own transaction got no answer, since the end of the session takes it back', async () => {
+    const reason = new Error('stop the batch');
+    expect(await givenUpAtLast(['INSERT 1', 'LAST 2'], reason)).toBe(reason);
+    expect(await givenUpAtLast(['INSERT 1', 'ROLLBACK', 'BEGIN TRANSACTION', 'LAST 2'], reason)).toBe(reason);
+    const saved = await givenUpAtLast(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'LAST 2'], reason);
+    expect(saved).toBeInstanceOf(MnemicBatchError);
+    expect(saved).toMatchObject({ index: 3 });
+    expect((saved as MnemicBatchError).cause).toBe(reason);
+  });
+
+  it.each([
+    { what: 'outside a transaction', statements: ['INSERT 1', 'ROLLBACK', 'INSERT 2'], index: 2 },
+    { what: 'that is a COMMIT', statements: ['INSERT 1', 'COMMIT'], index: 1 },
+  ])('says so of a cancelled statement $what whose outcome the server answered as unknown', async ({ statements, index }) => {
+    const { db, engine } = await open();
+    engine.script = (_, at) => (at === index + 1 ? { kind: 'hold' } : undefined);
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'COMMIT_OUTCOME_UNKNOWN' });
+    };
+    const controller = new AbortController();
+    const running = db.batch(statements, { signal: controller.signal }).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(engine.statements).toHaveLength(index + 2);
+    });
+    controller.abort(new Error('stop the batch'));
+    expect(await running).toMatchObject({ name: 'MnemicBatchError', index, cause: { code: 'COMMIT_OUTCOME_UNKNOWN' } });
+    await db.close();
+  });
+
   it('is never run again by a function whose work ran it on another connection, once a COMMIT of its own succeeded', async () => {
     const { db, engine } = await open();
     const other = await open();

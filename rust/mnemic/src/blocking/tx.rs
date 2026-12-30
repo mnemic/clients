@@ -183,10 +183,15 @@ impl Connection {
             }
         }
         if let Some(error) = failure {
-            let rolled_back = rollback(self, &record, holds_of_batch, None).err().filter(|rollback| !is_lost(rollback));
+            // Behind a COMMIT of its own the batch holds nothing, and what the session holds is another call's.
+            let rolled_back = if progress.is_open() {
+                rollback(self, &record, holds_of_batch, Some(&error)).err().filter(|rollback| !is_lost(rollback))
+            } else {
+                None
+            };
             return Err(progress.stopped(error, rolled_back, record.stops()));
         }
-        if !progress.commits() {
+        if !progress.is_open() {
             return Ok(progress.into_outcomes());
         }
         let commit = Sender::Commit { begun: progress.held(), settles: false };

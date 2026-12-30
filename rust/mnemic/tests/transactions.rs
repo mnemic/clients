@@ -830,6 +830,258 @@ async fn a_refused_commit_leaves_the_transaction_begun_behind_it_alone() {
     }
 }
 
+/// The next statement `text`, past what cancels others.
+fn next(peer: &mut Peer, text: &str) -> u32 {
+    loop {
+        let (opcode, body) = peer.read().expect("the client closed the connection");
+        if opcode == EXECUTE {
+            let (id, got) = statement_of(&body);
+            assert_eq!(got, text);
+            return id;
+        }
+        assert_eq!(opcode, CANCEL);
+    }
+}
+
+/// How a batch whose own `COMMIT` stands in front of another call's `BEGIN` goes on.
+struct Behind {
+    list: &'static [&'static str],
+    /// Whether the server refuses that `COMMIT`.
+    refused: bool,
+    /// Whether the batch's next statement is sent before the other call's `BEGIN` is answered.
+    early: bool,
+    succeeds: bool,
+}
+
+const BEGINS_AGAIN: [&str; 4] = ["INSERT 1", "COMMIT", "BEGIN TRANSACTION", "INSERT 3"];
+
+static ENDS_ITSELF: [Behind; 4] = [
+    Behind { list: &["INSERT 1", "COMMIT"], refused: false, early: false, succeeds: true },
+    Behind { list: &["INSERT 1", "COMMIT", "INSERT 3"], refused: false, early: false, succeeds: true },
+    Behind { list: &["INSERT 1", "COMMIT", "BAD"], refused: false, early: false, succeeds: false },
+    Behind { list: &["INSERT 1", "COMMIT", "INSERT 3"], refused: true, early: false, succeeds: false },
+];
+
+static BEGIN_IS_REFUSED: [Behind; 2] = [
+    Behind { list: &BEGINS_AGAIN, refused: false, early: false, succeeds: false },
+    Behind { list: &BEGINS_AGAIN, refused: false, early: true, succeeds: false },
+];
+
+impl Behind {
+    /// A server that takes nothing between the batch and the other call's `INSERT 2` and `COMMIT`, no `COMMIT` or `ROLLBACK`
+    /// of the batch's clean-up above all.
+    fn serve(&'static self, reached: impl FnOnce() + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+        serve(move |peer| {
+            peer.accept_connect();
+            let id = next(peer, "BEGIN TRANSACTION");
+            peer.begun(id);
+            let id = next(peer, "INSERT 1");
+            peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+            let commit = next(peer, "COMMIT");
+            reached();
+            let begin = next(peer, "BEGIN TRANSACTION");
+            if self.refused {
+                peer.error_state(commit, 0, CONFLICT, "TX_CONFLICT_FWW");
+            } else {
+                peer.mql_ok(commit, None);
+            }
+            let early = self.early.then(|| next(peer, self.list[2]));
+            peer.begun(begin);
+            if let Some(&text) = self.list.get(2).filter(|_| !self.refused) {
+                let id = early.unwrap_or_else(|| next(peer, text));
+                match text {
+                    "BAD" => peer.error_state(id, IN_TRANSACTION, USER, "UNKNOWN_OBJECT"),
+                    "BEGIN TRANSACTION" => peer.error_state(id, IN_TRANSACTION, USER, "INVALID_TRANSACTION_STATE"),
+                    _ => peer.mql_ok_state(id, IN_TRANSACTION, Some(1)),
+                }
+            }
+            let id = next(peer, "INSERT 2");
+            peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+            let id = next(peer, "COMMIT");
+            peer.mql_ok(id, None);
+            peer.drain();
+        })
+    }
+}
+
+async fn leaves_what_is_behind_alone(cases: &'static [Behind]) {
+    for case in cases {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (url, server) = case.serve(move || reached.send(()).unwrap());
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let mut batch = Box::pin(conn.batch(case.list.iter().copied()));
+        tokio::select! {
+            biased;
+            _ = batch.as_mut() => panic!("the COMMIT was answered too early"),
+            wait = wait => wait.unwrap(),
+        }
+        let (batch, tx) = tokio::join!(batch, conn.begin());
+        assert_eq!(batch.is_ok(), case.succeeds, "{:?}", case.list);
+        let tx = tx.unwrap();
+        tx.execute("INSERT 2").await.unwrap();
+        tx.commit().await.unwrap();
+        conn.close().await.unwrap();
+        server.join().unwrap();
+    }
+}
+
+fn blocking_leaves_what_is_behind_alone(cases: &'static [Behind]) {
+    for case in cases {
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (url, server) = case.serve(move || reached.send(()).unwrap());
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        std::thread::scope(|scope| {
+            let batch = scope.spawn(|| conn.batch(case.list.iter().copied()));
+            wait.recv().unwrap();
+            let tx = conn.begin().unwrap();
+            assert_eq!(batch.join().unwrap().is_ok(), case.succeeds, "{:?}", case.list);
+            tx.execute("INSERT 2").unwrap();
+            tx.commit().unwrap();
+        });
+        conn.close().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_ended_itself_leaves_the_transaction_begun_behind_it_alone() {
+    leaves_what_is_behind_alone(&ENDS_ITSELF).await;
+}
+
+#[test]
+fn blocking_a_batch_that_ended_itself_leaves_the_transaction_begun_behind_it_alone() {
+    blocking_leaves_what_is_behind_alone(&ENDS_ITSELF);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_whose_begin_is_refused_leaves_the_transaction_in_its_way_alone() {
+    leaves_what_is_behind_alone(&BEGIN_IS_REFUSED).await;
+}
+
+#[test]
+fn blocking_a_batch_whose_begin_is_refused_leaves_the_transaction_in_its_way_alone() {
+    blocking_leaves_what_is_behind_alone(&BEGIN_IS_REFUSED);
+}
+
+/// The session surely holds the other task's transaction, so nothing of the batch is open.
+#[tokio::test]
+async fn a_batch_dropped_at_a_begin_that_is_refused_leaves_the_transaction_in_its_way_alone() {
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (url, server) = BEGIN_IS_REFUSED[0].serve(move || reached.send(()).unwrap());
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let mut batch = Box::pin(conn.batch(BEGINS_AGAIN));
+    tokio::select! {
+        biased;
+        _ = batch.as_mut() => panic!("the COMMIT was answered too early"),
+        wait = wait => wait.unwrap(),
+    }
+    // Both answers are read before the batch goes on.
+    let tx = conn.begin().await.unwrap();
+    sent(&mut batch);
+    drop(batch);
+    tx.execute("INSERT 2").await.unwrap();
+    tx.commit().await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// Nobody reads that the batch's second `BEGIN` succeeded, and its transaction ends all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_dropped_at_a_begin_that_succeeded_leaves_nothing_open() {
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (go_on, asked) = std::sync::mpsc::channel::<()>();
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let id = next(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = next(peer, "INSERT 1");
+        peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+        let id = next(peer, "COMMIT");
+        peer.mql_ok(id, None);
+        let id = next(peer, "BEGIN TRANSACTION");
+        reached.send(()).unwrap();
+        asked.recv().unwrap();
+        peer.begun(id);
+        for text in ["ROLLBACK", NEXT] {
+            let id = next(peer, text);
+            peer.mql_ok(id, None);
+        }
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let mut batch = Box::pin(conn.batch(BEGINS_AGAIN));
+    tokio::select! {
+        biased;
+        _ = batch.as_mut() => panic!("the BEGIN was answered too early"),
+        wait = wait => wait.unwrap(),
+    }
+    go_on.send(()).unwrap();
+    while !conn.session_state().contains(mnemic::SessionState::TRANSACTION) {
+        tokio::task::yield_now().await;
+    }
+    drop(batch);
+    conn.execute(NEXT).await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// Behind the `ROLLBACK` of a call given up on the session holds nothing, and nobody waits for the answers in front of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_gives_up_again_and_again_keeps_its_connection() {
+    let (reached, wait) = tokio::sync::oneshot::channel();
+    let (url, server) = serve(move |peer| {
+        peer.accept_connect();
+        let id = next(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let insert = next(peer, "INSERT 1");
+        reached.send(()).unwrap();
+        let sent = ["ROLLBACK", "BEGIN TRANSACTION", "ROLLBACK", "BEGIN TRANSACTION", "ROLLBACK", NEXT];
+        let sent = sent.map(|text| (text, next(peer, text)));
+        peer.error_state(insert, IN_TRANSACTION, ErrorClass::Cancellation.as_byte(), "CANCELLED");
+        for (text, id) in sent {
+            if text == "BEGIN TRANSACTION" { peer.begun(id) } else { peer.mql_ok(id, None) }
+        }
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    tokio::select! {
+        biased;
+        _ = conn.batch(["INSERT 1"]) => panic!("the statement was answered too early"),
+        wait = wait => wait.unwrap(),
+    }
+    let mut again = Box::pin(conn.batch(["INSERT 2"]));
+    sent(&mut again);
+    drop(again);
+    let mut again = Box::pin(conn.begin());
+    sent(&mut again);
+    drop(again);
+    conn.execute(NEXT).await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// The cancel may keep that `COMMIT` from running, and then the transaction it was to end is in the way of the `BEGIN`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_dropped_behind_a_commit_nobody_waits_for_closes_the_connection() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = next(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    conn.execute("BEGIN TRANSACTION").await.unwrap();
+    let mut commit = Box::pin(conn.execute("COMMIT"));
+    sent(&mut commit);
+    drop(commit);
+    let mut begin = Box::pin(conn.begin());
+    sent(&mut begin);
+    drop(begin);
+    assert!(conn.execute(NEXT).await.is_err());
+    drop(conn);
+    server.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_goes_out_behind_another_tasks_begin_the_server_refused() {
     let (url, server) = serve(|peer| {

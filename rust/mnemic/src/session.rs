@@ -127,6 +127,8 @@ struct Slot {
     settles: bool,
     /// Whether a transaction is open behind it, for a statement that begins or ends one.
     leaves_open: Option<bool>,
+    /// Whether it is a `ROLLBACK`.
+    rolls_back: bool,
     /// What is known of the session as it runs, for a `BEGIN`.
     #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
     meets: Meets,
@@ -137,7 +139,7 @@ struct Slot {
 enum Meets {
     /// A transaction, a joined one or a migration that nothing sent before it can end, so the server refuses it.
     Something,
-    /// Nothing: no other answer was awaited.
+    /// Nothing: no other call awaited an answer, and what calls given up on had open was taken back.
     Nothing,
     /// What the requests before it leave there, whose answers were awaited.
     #[default]
@@ -695,7 +697,9 @@ impl Session {
         let held = [SessionState::TRANSACTION, SessionState::JOINED_TRANSACTION, SessionState::MIGRATION];
         // Of the statements sent before it and not answered yet, the last that begins or ends a transaction decides.
         let last = self.slots.iter().filter(|(_, s)| s.terminal.is_none() && s.leaves_open.is_some());
-        let last = last.max_by_key(|(id, _)| **id).and_then(|(_, s)| s.leaves_open);
+        let last = last.max_by_key(|(id, _)| **id).map(|(_, s)| s);
+        let taken_back = last.map(|s| s.rolls_back);
+        let last = last.and_then(|s| s.leaves_open);
         let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
         // The server may still refuse a BEGIN it has not answered, and what stands behind it then commits by itself.
         let surely_inside = inside && last.is_none();
@@ -722,7 +726,9 @@ impl Session {
         let alone = self.slots.values().all(|s| s.terminal.is_some());
         // Only a COMMIT or a ROLLBACK ends a transaction, but any failed statement a migration.
         let stays = alone || !self.core.session_state().contains(SessionState::MIGRATION);
-        let meets = match (surely_inside && stays, alone) {
+        // Behind the answers of calls given up on, which nobody awaits, nothing is open once a ROLLBACK stands last among them.
+        let awaited = self.slots.values().any(|s| s.terminal.is_none() && !s.abandoned);
+        let meets = match (surely_inside && stays, alone || !awaited && taken_back.unwrap_or(!inside)) {
             (true, _) => Meets::Something,
             (false, true) => Meets::Nothing,
             (false, false) => Meets::Unknown,
@@ -759,7 +765,19 @@ impl Session {
         let mql = self.handler.is_some().then(|| request.mql.clone());
         self.slots.insert(
             id,
-            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, meets, ..slot },
+            Slot {
+                timeout,
+                mql,
+                commits,
+                sent_at: Some(now),
+                writes,
+                beside,
+                settles,
+                leaves_open,
+                rolls_back: first(ROLLBACK),
+                meets,
+                ..slot
+            },
         );
         self.await_a_probe(now);
         // A request awaiting its answer makes the connection read past a full subscription.

@@ -233,12 +233,18 @@ impl Connection {
             while guard.next < guard.ids.len() {
                 let id = guard.ids[guard.next];
                 guard.next += 1;
-                let answered = match self.rows_of(id, Recording::none(), None).await {
-                    Ok(rows) => rows.into_outcome().await,
-                    Err(e) => Err(e),
+                let answer = async { self.rows_of(id, Recording::none(), None).await?.into_outcome().await };
+                let answered = if progress.begins_anew() {
+                    // Dropped on the way, only what this one may have begun is the batch's to take back.
+                    Begin { conn: self, id, answer: Box::pin(answer), done: false }.await
+                } else {
+                    answer.await
                 };
                 match answered {
-                    Ok(outcome) => progress.answered(outcome),
+                    Ok(outcome) => {
+                        progress.answered(outcome);
+                        guard.open = progress.is_open();
+                    }
                     Err(e) => {
                         failure = Some(e);
                         break;
@@ -247,11 +253,10 @@ impl Connection {
             }
         }
         if let Some(error) = failure {
-            let rolled_back = guard.stop(None).await;
+            let rolled_back = guard.stop(&error).await;
             return Err(progress.stopped(error, rolled_back, record.stops()));
         }
-        if !progress.commits() {
-            guard.open = false;
+        if !progress.is_open() {
             return Ok(progress.into_outcomes());
         }
         let commit = Sender::Commit { begun: progress.held(), settles: false };
@@ -261,7 +266,7 @@ impl Connection {
                 Ok(progress.into_outcomes())
             }
             Err(error) => {
-                let rolled_back = guard.stop(Some(&error)).await;
+                let rolled_back = guard.stop(&error).await;
                 Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
@@ -324,9 +329,10 @@ where
 /// state reports, and the connection is open: a refused `COMMIT` already ended it, and a session that ended rolled
 /// it back. A `ROLLBACK` the session ended before it was written is no failure; one written that then failed, by an
 /// error, the end of the connection or a `SessionTerminated`, closes the connection, whose end rolls the transaction
-/// back, and is returned (`conventions.md#retrying-transactions`). `answered` is the failure of the transaction's own `COMMIT`,
-/// whose answer tells what it left, whatever another call began since. Where the session may hold another call's transaction, the
-/// connection closes, and no `ROLLBACK` goes out ([`Session::take_back`](crate::session::Session::take_back)).
+/// back, and is returned (`conventions.md#retrying-transactions`). `answered` is the failure of the transaction's own `COMMIT`
+/// or of a batch's statement, whose answer tells what it left, whatever another call began since. Where the session may hold
+/// another call's transaction, the connection closes, and no `ROLLBACK` goes out
+/// ([`Session::take_back`](crate::session::Session::take_back)).
 async fn rollback(
     conn: &Connection,
     record: &Record,
@@ -594,22 +600,26 @@ impl Drop for TransactionRows<'_> {
     }
 }
 
-/// The statements of a batch still in flight; dropping the batch's future cancels them and rolls back.
+/// The statements of a batch still in flight; dropping the batch's future cancels them and rolls back what it has open.
 struct BatchGuard {
     conn: Connection,
     record: Record,
     ids: Vec<u32>,
     next: usize,
+    /// Whether something of the batch may be open; behind a `COMMIT` of its own what the session holds is another call's.
     open: bool,
 }
 
 impl BatchGuard {
     /// Stops the batch at its first failure: the statements not answered yet are cancelled, those not written
     /// withdrawn, and the transaction rolled back behind them, whose answer arrives once theirs did.
-    /// Returns the error the `ROLLBACK` was answered with. `answered` is the failure of the batch's own `COMMIT`.
-    async fn stop(&mut self, answered: Option<&Error>) -> Option<Error> {
+    /// Returns the error the `ROLLBACK` was answered with. `answered` is the failure it stopped with.
+    async fn stop(&mut self, answered: &Error) -> Option<Error> {
         self.abandon();
-        let rolled_back = rollback(&self.conn, &self.record, holds_of_batch, answered)
+        if !self.open {
+            return None;
+        }
+        let rolled_back = rollback(&self.conn, &self.record, holds_of_batch, Some(answered))
             .await
             .err()
             .filter(|rollback| !is_lost(rollback));

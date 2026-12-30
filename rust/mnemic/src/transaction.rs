@@ -636,7 +636,7 @@ pub(crate) struct Progress<'a> {
     held: Option<Uuid>,
     /// Whether something is saved for good, by a `COMMIT` among the statements or by one that ran outside a transaction.
     saved: bool,
-    /// Whether the last statement that changed what the session holds ended that.
+    /// Whether the last statement that changed what the session holds ended that, and by its answer left nothing.
     over: bool,
     outcomes: Vec<Outcome>,
 }
@@ -679,7 +679,9 @@ impl<'a> Progress<'a> {
         let state = outcome.session_state();
         if begins_with(statement, &BOUNDARIES) {
             self.saved |= begins_with(statement, &["COMMIT"]);
-            self.over = !begins_with(statement, &["BEGIN", "JOIN"]);
+            self.over = !begins_with(statement, &["BEGIN", "JOIN"])
+                && !holds_of_batch(state)
+                && !state.contains(SessionState::JOINED_TRANSACTION);
         } else if !self.whole {
             self.saved |= !holds_of_batch(self.state) && !self.state.contains(SessionState::JOINED_TRANSACTION);
         }
@@ -688,10 +690,17 @@ impl<'a> Progress<'a> {
         self.outcomes.push(outcome);
     }
 
-    /// Whether the client's own `COMMIT` follows the statements: not where they ended their last transaction or migration
-    /// themselves, which leaves nothing to commit.
-    pub(crate) fn commits(&self) -> bool {
-        !self.over || holds_of_batch(self.state) || self.state.contains(SessionState::JOINED_TRANSACTION)
+    /// Whether something of the batch is open, which its own `COMMIT` or `ROLLBACK` ends: not where its statements ended their
+    /// last transaction or migration themselves. What the session holds behind that is another call's, also when a statement
+    /// of the batch ran in it.
+    pub(crate) fn is_open(&self) -> bool {
+        !self.over
+    }
+
+    /// Whether the next statement begins or joins something while nothing of the batch is open.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    pub(crate) fn begins_anew(&self) -> bool {
+        self.over && begins_with(self.statements[self.outcomes.len()].text(), &["BEGIN", "JOIN"])
     }
 
     /// The transaction the session holds, which the client's own `COMMIT` ends: the batch's own, unless its statements ended

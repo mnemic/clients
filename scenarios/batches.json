@@ -11,7 +11,7 @@
       "options": {"reportUnknownCommitOutcomes": true},
       "connections": [{"COMMIT": ["(close)"]}],
       "run": {"batch": ["WORK", "WORK"]},
-      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
     },
     {
       "name": "a batch's COMMIT answered by a frame no server sends",
@@ -62,6 +62,89 @@
       "connections": [{"BAD": ["User/SYNTAX_ERROR"]}],
       "run": {"batch": ["BAD"]},
       "then": {"outcome": "User/SYNTAX_ERROR", "received": [["BEGIN", "BAD", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch with a COMMIT and a BEGIN of its own, whose last COMMIT is never answered: it is the second transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch with a ROLLBACK and a BEGIN of its own, whose last COMMIT is never answered: it is the second transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "ROLLBACK", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "ROLLBACK", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch with a COMMIT and a BEGIN of its own, whose last COMMIT is answered COMMIT_OUTCOME_UNKNOWN: it is the second transaction's",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], ["Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch with a COMMIT and no BEGIN of its own, whose last COMMIT is never answered: it is no transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": [["done, no transaction"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "AFTER"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT", "AFTER", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is never answered: what stands behind it is not saved, so no transaction is named",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is never answered, and neither is the statement in front of it",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"SLOW": [], "COMMIT": ["(close)"]}],
+      "run": {"batch": ["SLOW", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "SLOW", "COMMIT"]]}
+    },
+    {
+      "name": "a batch past its timeout at a query whose rows end early for it, the batch's own COMMIT behind it never answered",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"(cancel) SLOW": ["schema", "the rows end early"], "COMMIT": []}],
+      "run": {"batch": ["WORK", "SLOW", "COMMIT"], "timeout": true},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "SLOW", "COMMIT", "(cancel)", "(cancel)"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT runs past the batch's timeout, never answered",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "COMMIT"], "timeout": true},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is answered and the BEGIN behind it is not: nothing is in doubt",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION"]},
+      "then": {"outcome": "stopped at 2, connection", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT and BEGIN are answered and the statement behind them is not: nothing is in doubt",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "AFTER": ["(close)"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "AFTER"]},
+      "then": {"outcome": "stopped at 3, connection", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "AFTER"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is answered with an error marked unknown: it is that statement's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["Transient/BUSY marked unknown, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT"]},
+      "then": {"outcome": "stopped at 1, unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT, past the batch's timeout, is answered with an error marked unknown: it is no cancellation",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": [], "(cancel) COMMIT": ["Transient/BUSY marked unknown, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT"], "timeout": true},
+      "then": {"outcome": "stopped at 1, unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
     }
   ]
 }

@@ -307,16 +307,18 @@ final class TransactionHandle implements Transaction {
         if (managed) {
             throw new IllegalStateException("A transaction function commits its transaction once its work returned.");
         }
-        commitNow(new WireConnection.Delivery(id));
+        commitNow(null);
     }
 
     /**
      * Commits when every statement succeeded; otherwise rolls back and throws the first failure, sending no
      * {@code COMMIT}.
      *
-     * @param delivery records what became of the {@code COMMIT}
+     * @param delivery records what became of the {@code COMMIT} of a transaction function, which commits only the transaction
+     *     it began; {@code null} for a transaction begun by hand, whose statements may have ended it and begun another, so
+     *     that its {@code COMMIT} is named by the one the session holds then
      */
-    void commitNow(WireConnection.Delivery delivery) {
+    void commitNow(WireConnection.@Nullable Delivery delivery) {
         boolean ended;
         lock.lock();
         try {
@@ -351,10 +353,14 @@ final class TransactionHandle implements Transaction {
         } finally {
             lock.unlock();
         }
+        WireConnection.Delivery sent =
+                delivery != null ? delivery : new WireConnection.Delivery(connection.heldTransaction());
         try {
-            connection.execute(COMMIT, RequestOptions.none(), delivery, lease);
+            connection.execute(COMMIT, RequestOptions.none(), sent, lease);
         } catch (MnemicException answered) {
-            MnemicException refused = TransactionOutcomeUnknownException.ofCommit(answered, id);
+            MnemicException refused = sent.commits == null
+                    ? answered
+                    : TransactionOutcomeUnknownException.ofCommit(answered, sent.commits);
             if (requiresRecovery(refused)) {
                 markRecoveryRequired();
             }

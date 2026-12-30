@@ -136,7 +136,10 @@ public final class TransactionOutcomeUnknownException extends ServerException {
                 unknown);
     }
 
-    /** The transaction that may have committed. */
+    /**
+     * The transaction that may have committed. What the server says of it speaks of that transaction alone: a batch whose
+     * statements ended one before it with a {@code COMMIT} saved that one's work also when this one did not commit.
+     */
     public UUID transactionId() {
         return transactionId;
     }

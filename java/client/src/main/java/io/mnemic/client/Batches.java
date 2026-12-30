@@ -18,6 +18,11 @@ import org.jspecify.annotations.Nullable;
  * the pending-request window has room, the answers read in order, and {@code COMMIT} once all succeeded. At the first
  * failure, or when the batch is stopped, the statements not written yet are withdrawn, those written and unanswered
  * cancelled and their answers read, and the transaction rolled back. A batch is one operation for telemetry.
+ *
+ * <p>A failed read leaves a transaction to commit, so a statement of the list that ends what the session holds or begins
+ * another, a boundary, is written only once every statement in front of it succeeded, and nothing behind it before it did.
+ * While the session holds no transaction it began, a statement commits by itself and none is written before the one in
+ * front of it succeeded. So nothing of a batch ever runs behind a statement of it that failed.
  */
 final class Batches {
     private static final Statement COMMIT = Statement.of("COMMIT");
@@ -46,8 +51,88 @@ final class Batches {
                 .allMatch(word -> word != null && TAKEN_BACK.contains(word));
     }
 
-    private static boolean commits(Statement statement) {
-        return "COMMIT".equals(MqlLexer.leadingKeyword(statement.text()));
+    /** What a statement of a batch does to what the session holds, by its first word. */
+    private enum Kind {
+        /** It works in the transaction, or by itself when there is none. */
+        WORK,
+        /** {@code BEGIN} and {@code JOIN}: it opens a transaction or a migration. */
+        BEGINS,
+        /** {@code ROLLBACK} and {@code ABORT}: it ends one, of which nothing stays. */
+        ENDS,
+        /** {@code COMMIT}: it ends one and saves it. */
+        COMMITS;
+
+        static Kind of(Statement statement) {
+            return switch (MqlLexer.leadingKeyword(statement.text())) {
+                case "BEGIN", "JOIN" -> BEGINS;
+                case "ROLLBACK", "ABORT" -> ENDS;
+                case "COMMIT" -> COMMITS;
+                case null, default -> WORK;
+            };
+        }
+    }
+
+    /** How far the statements of a batch came. */
+    private static final class Progress {
+        private final List<Kind> kinds;
+
+        /** Whether no statement is a boundary, so that all of them go out behind the {@code BEGIN} at once. */
+        final boolean whole;
+
+        /** The statements handed to the connection, which another thread cancels when it stops the batch. */
+        final List<Object> submitted = new CopyOnWriteArrayList<>();
+
+        /** The answers of the statements that succeeded, up to the first that did not. */
+        final List<Outcome> outcomes = new ArrayList<>();
+
+        /** What the session held by the last of the answers. */
+        private SessionState holds = SessionState.of(0);
+
+        /** Whether a {@code COMMIT} of the list, or a statement that commits by itself, succeeded, which stays saved. */
+        boolean saved;
+
+        Progress(List<Statement> statements) {
+            kinds = statements.stream().map(Kind::of).toList();
+            whole = kinds.stream().allMatch(Kind.WORK::equals);
+        }
+
+        void begun(Outcome begin) {
+            holds = begin.sessionState();
+        }
+
+        void answered(Outcome outcome) {
+            Kind kind = kinds.get(outcomes.size());
+            // One inside the batch's transaction that commits beside it, as a GRANT does, is not known by its answer.
+            saved |= kind == Kind.COMMITS || (!whole && kind == Kind.WORK && holdsNothing());
+            outcomes.add(outcome);
+            holds = outcome.sessionState();
+        }
+
+        private boolean holdsNothing() {
+            return !holds.holdsTransaction() && !holds.holdsJoinedTransaction() && !holds.holdsMigration();
+        }
+
+        /** Whether the next statement may be written now, with those in front of it answered or not. */
+        boolean mayGo() {
+            int next = submitted.size();
+            return whole
+                    || next == outcomes.size()
+                    || (holds.holdsTransaction() && kinds.get(next) == Kind.WORK && kinds.get(next - 1) == Kind.WORK);
+        }
+
+        /** Whether the list itself ended the last that it opened, so that the client has nothing left to commit. */
+        boolean endedItself() {
+            Kind last = Kind.WORK;
+            for (Kind kind : kinds) {
+                last = kind == Kind.WORK ? last : kind;
+            }
+            return (last == Kind.COMMITS || last == Kind.ENDS) && holdsNothing();
+        }
+
+        /** Whether the statement at an index is a {@code COMMIT}. */
+        boolean commits(int index) {
+            return kinds.get(index) == Kind.COMMITS;
+        }
     }
 
     static List<Outcome> run(WireConnection connection, List<Statement> statements, BatchOptions options) {
@@ -116,11 +201,11 @@ final class Batches {
             @Nullable CancelHandle handle,
             @Nullable Lease lease) {
         AtomicReference<@Nullable Stop> stopped = new AtomicReference<>();
-        List<Object> submitted = new CopyOnWriteArrayList<>();
+        Progress progress = new Progress(statements);
         CancelHandle begin = new CancelHandle();
         Runnable stop = () -> {
             begin.cancel();
-            connection.cancelSubmitted(List.copyOf(submitted));
+            connection.cancelSubmitted(List.copyOf(progress.submitted));
         };
         Runnable detach = handle == null
                 ? () -> {}
@@ -142,7 +227,19 @@ final class Batches {
             });
         }
         try {
-            return stages(connection, statements, options, stopped, submitted, begin, lease);
+            return stages(connection, statements, options, stopped, progress, begin, lease);
+        } catch (Lease.GivenBack ended) {
+            if (!progress.saved) {
+                throw ended;
+            }
+            int index = progress.outcomes.size();
+            throw new BatchException(
+                    index,
+                    progress.outcomes,
+                    new ConnectionException(
+                            "The lease was given back while its batch ran.",
+                            index < progress.submitted.size() ? RequestOutcome.UNKNOWN : RequestOutcome.NOT_SENT,
+                            ended));
         } finally {
             detach.run();
             if (timer != null) {
@@ -156,7 +253,7 @@ final class Batches {
             List<Statement> statements,
             BatchOptions options,
             AtomicReference<@Nullable Stop> stopped,
-            List<Object> submitted,
+            Progress progress,
             CancelHandle begin,
             @Nullable Lease lease) {
         refuseGivenBack(lease);
@@ -171,7 +268,7 @@ final class Batches {
         } catch (MnemicException refused) {
             Stop why = stopped.get();
             if (why != null) {
-                throw stoppedFailure(why, refused, true);
+                throw stoppedFailure(why, refused, List.of(), false);
             }
             BatchException failed = new BatchException(-1, List.of(), refused);
             boolean unwritten = beginning.refusedOnEnd()
@@ -179,65 +276,88 @@ final class Batches {
             throw unwritten ? failed.withNothingWritten() : failed;
         }
         refuseGivenBack(lease);
+        progress.begun(begun);
+        List<Object> submitted = progress.submitted;
+        List<Outcome> outcomes = progress.outcomes;
         List<WireConnection.Delivery> deliveries = new ArrayList<>();
         int failedAt = -1;
         MnemicException failure = null;
-        // Every statement is sent behind the successful BEGIN; the core writes each as the pending window has room.
-        for (int index = 0; index < statements.size() && stopped.get() == null; index++) {
-            Statement statement = statements.get(index);
-            WireConnection.Delivery delivery = new WireConnection.Delivery();
-            try {
-                submitted.add(connection.submitUntraced(statement, delivery, lease));
-                deliveries.add(delivery);
-            } catch (MnemicException refused) {
-                failedAt = index;
-                failure = refused;
+        while (failure == null && outcomes.size() < statements.size()) {
+            // The core writes what is sent here as the pending window has room.
+            while (submitted.size() < statements.size() && stopped.get() == null && progress.mayGo()) {
+                Statement statement = statements.get(submitted.size());
+                WireConnection.Delivery delivery = new WireConnection.Delivery();
+                try {
+                    submitted.add(connection.submitUntraced(statement, delivery, lease));
+                    deliveries.add(delivery);
+                } catch (MnemicException refused) {
+                    failedAt = submitted.size();
+                    failure = refused;
+                    break;
+                }
+                if (stopped.get() != null) {
+                    // The stop may have looked at the statements sent before this one was among them.
+                    connection.cancelSubmitted(List.copyOf(submitted));
+                }
+            }
+            if (outcomes.size() == submitted.size()) {
                 break;
             }
-        }
-        List<Outcome> outcomes = new ArrayList<>();
-        // A session that ends while the batch is sent refuses a statement behind the one it failed first.
-        if (failure == null || WireConnection.endsSession(failure)) {
-            for (int index = 0; index < submitted.size(); index++) {
+            if (failure != null && !WireConnection.endsSession(failure)) {
+                break;
+            }
+            // A session that ends while the batch is sent refuses a statement behind the one it failed first.
+            int until = failure == null ? outcomes.size() + 1 : submitted.size();
+            while (outcomes.size() < until) {
                 try {
-                    outcomes.add(connection.outcomeOf(submitted.get(index)));
-                } catch (MnemicException refused) {
-                    failedAt = index;
-                    failure = refused;
+                    progress.answered(connection.outcomeOf(submitted.get(outcomes.size())));
+                } catch (MnemicException failed) {
+                    failedAt = outcomes.size();
+                    failure = failed;
                     break;
                 }
             }
         }
         Stop why = stopped.get();
-        if (failure != null || why != null || outcomes.size() < statements.size()) {
+        boolean done = failure == null && outcomes.size() == statements.size();
+        if (done && progress.endedItself()) {
+            return outcomes;
+        }
+        if (!done || why != null) {
             // A CancelRequest for every statement written and unanswered, the unwritten withdrawn, their answers read.
-            List<Object> unanswered =
-                    List.copyOf(submitted.subList(Math.min(outcomes.size(), submitted.size()), submitted.size()));
+            List<Object> unanswered = List.copyOf(submitted.subList(outcomes.size(), submitted.size()));
             connection.cancelSubmitted(unanswered);
             for (Object request : unanswered) {
                 connection.awaitSettled(request);
             }
+            if (failedAt > outcomes.size()) {
+                // A statement was refused, as an interrupt refuses one, while those in front of it still ran.
+                failedAt = answeredMeanwhile(connection, progress, unanswered);
+            }
             MnemicException refusal = rollback(connection, lease);
-            ConnectionException lost = lostCommit(statements, deliveries, failedAt);
-            if (failure != null && lost != null) {
-                throw inDoubt(lost, "a COMMIT among the batch's statements");
+            if (failure == null) {
+                failedAt = outcomes.size();
+            } else if (failedAt < deliveries.size() && progress.commits(failedAt)) {
+                ConnectionException lost = neverAnswered(deliveries.get(failedAt));
+                if (lost != null) {
+                    throw inDoubt(lost, "a COMMIT among the batch's statements");
+                }
             }
             // An answer in doubt is told as itself, since a cancellation says that nothing took effect.
             if (why != null && !(failure instanceof TransactionOutcomeUnknownException)) {
-                throw stoppedFailure(why, failure, leavesNothingBehind(statements));
-            }
-            if (failure instanceof CancelledException cancelled) {
-                throw cancelled;
+                failure = stoppedFailure(why, failure, statements, progress.saved);
             }
             if (failure == null) {
                 failure = new ConnectionException(
                         "The batch stopped before every statement was sent.", RequestOutcome.NOT_SENT, null);
-                failedAt = outcomes.size();
+            }
+            if (failure instanceof CancelledException cancelled && !progress.saved) {
+                throw cancelled;
             }
             throw new BatchException(failedAt, outcomes, failure).withRollbackRefused(refusal);
         }
         refuseGivenBack(lease);
-        UUID last = heldAfter(begun, outcomes);
+        UUID last = connection.heldTransaction();
         try {
             connection.executeUntraced(
                     COMMIT,
@@ -254,7 +374,10 @@ final class Batches {
             }
             Stop late = stopped.get();
             if (late != null && refused instanceof CancelledException) {
-                throw stoppedFailure(late, refused, leavesNothingBehind(statements));
+                refused = stoppedFailure(late, refused, statements, progress.saved);
+                if (!progress.saved) {
+                    throw refused;
+                }
             }
             throw new BatchException(statements.size(), outcomes, refused).withRollbackRefused(refusal);
         }
@@ -262,40 +385,27 @@ final class Batches {
     }
 
     /**
-     * The transaction the session holds once it answered the batch's {@code BEGIN TRANSACTION} and its statements, which the
-     * last {@code COMMIT} ends, as the answers report it; {@code null} when it holds none it began, or none they name.
+     * Notes the answers of statements that were still unanswered when the one behind them was refused, up to the first that
+     * did not succeed, whose index it returns.
      */
-    private static @Nullable UUID heldAfter(Outcome begun, List<Outcome> outcomes) {
-        UUID held = begun.transactionId().orElse(null);
-        for (Outcome outcome : outcomes) {
-            held = outcome.sessionState().holdsTransaction()
-                    ? outcome.transactionId().orElse(held)
-                    : null;
+    private static int answeredMeanwhile(WireConnection connection, Progress progress, List<Object> settled) {
+        try {
+            for (Object request : settled) {
+                progress.answered(connection.outcomeOf(request));
+            }
+        } catch (MnemicException failed) {
+            // The refusal that stopped the batch is reported; this is where the answers end.
         }
-        return held;
+        return progress.outcomes.size();
     }
 
-    /**
-     * The failure of the first {@code COMMIT} from the statement the batch stopped at on that was written and never answered,
-     * or {@code null}. It is {@code null} too when an error the server answered stopped the batch, which aborted its
-     * transaction. The server may have run that {@code COMMIT} also when the batch stopped at a statement in front of it,
-     * whose answer was lost first or whose rows ended early for its caller's cancellation.
-     */
-    private static @Nullable ConnectionException lostCommit(
-            List<Statement> statements, List<WireConnection.Delivery> deliveries, int failedAt) {
-        for (int index = Math.max(failedAt, 0); index < deliveries.size(); index++) {
-            Event.Terminal terminal = deliveries.get(index).terminal();
-            if (index == failedAt && terminal instanceof Event.ErrorFrame) {
-                return null;
-            }
-            if (commits(statements.get(index))
-                    && terminal instanceof Event.RequestFailed failed
-                    && failed.written()
-                    && failed.error() instanceof ConnectionException lost) {
-                return lost;
-            }
-        }
-        return null;
+    /** The connection's failure under a statement that was written and never answered; {@code null} for any other. */
+    private static @Nullable ConnectionException neverAnswered(WireConnection.Delivery delivery) {
+        return delivery.terminal() instanceof Event.RequestFailed failed
+                        && failed.written()
+                        && failed.error() instanceof ConnectionException lost
+                ? lost
+                : null;
     }
 
     /**
@@ -332,17 +442,26 @@ final class Batches {
                 : new ConnectionException(message, RequestOutcome.UNKNOWN, failure);
     }
 
-    private static MnemicException stoppedFailure(Stop why, @Nullable MnemicException cause, boolean leftNothing) {
-        String left = leftNothing
+    /**
+     * The cancellation or the timeout of a batch its caller stopped.
+     *
+     * @param sent the statements of which some may have been sent
+     * @param saved whether one of them is known to have saved something, which the batch's exception then holds
+     */
+    private static MnemicException stoppedFailure(
+            Stop why, @Nullable MnemicException cause, List<Statement> sent, boolean saved) {
+        String left = leavesNothingBehind(sent)
                 ? "nothing it sent committed"
-                : "nothing it sent committed but what a statement commits by itself";
+                : saved
+                        ? "what its statements committed before that stays"
+                        : "nothing it sent committed but what a statement commits by itself";
         return why == Stop.TIMED_OUT
                 ? new RequestTimeoutException("The batch timed out and was stopped; " + left + ".", null, cause)
                 : new CancelledException("The batch was cancelled; " + left + ".", null, cause);
     }
 
     /**
-     * Rolls back what the session holds; a rollback that fails closes the connection, whose end rolls it back. On a
+     * Rolls back what the session holds, a transaction or a migration; a rollback that fails closes the connection, whose end rolls it back. On a
      * lease given back nothing is sent: the pool's reset rolled the transaction back.
      *
      * @return the error the {@code ROLLBACK} was answered with, or {@code null}, also when it was lost with its connection
@@ -350,7 +469,8 @@ final class Batches {
     private static @Nullable MnemicException rollback(WireConnection connection, @Nullable Lease lease) {
         if ((lease != null && lease.released())
                 || !connection.isOpen()
-                || !connection.sessionState().holdsTransaction()) {
+                || !(connection.sessionState().holdsTransaction()
+                        || connection.sessionState().holdsMigration())) {
             return null;
         }
         try {

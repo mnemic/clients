@@ -11,6 +11,11 @@ import org.jspecify.annotations.Nullable;
  * {@code BEGIN TRANSACTION} failed and the number of statements when {@code COMMIT} did; {@link #outcomes()} holds the
  * answers of the statements before it. The cause is the failure.
  *
+ * <p>When a {@code COMMIT} among those answers succeeded, or a statement that ran outside a transaction, what it saved stays,
+ * and running the batch again would save it twice, whatever {@link #failure()} is: a batch that is cancelled or times out
+ * after that is this exception too, with the cancellation as its failure. A statement outside a transaction whose own answer
+ * was lost may have been saved as well.
+ *
  * <p>A {@code COMMIT} of the client's whose outcome it cannot know is no such exception: the batch then throws a
  * {@link TransactionOutcomeUnknownException}, which names the transaction that {@code COMMIT} was sent into, or, for one
  * written and never answered on a connection that does not report unknown commit outcomes, the connection's failure, whose

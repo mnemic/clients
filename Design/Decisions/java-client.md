@@ -79,7 +79,7 @@ An interrupt is Java's own cancellation, the one `StructuredTaskScope` sends and
 
 ### Batches follow the BEGIN-then-pipeline recipe
 
-`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancel by its handle or its timeout is a `CancelledException` or a `RequestTimeoutException`, and nothing of either committed. A `COMMIT` never answered is the `ConnectionException`.
+`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancelled or timed out one is a `CancelledException` or `RequestTimeoutException` until something of it is saved, then a `BatchException`. A `COMMIT` never answered is the `ConnectionException`.
 
 ### Subscriptions end by the conventions' rules
 

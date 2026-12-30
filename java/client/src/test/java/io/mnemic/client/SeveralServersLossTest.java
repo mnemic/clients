@@ -246,7 +246,6 @@ class SeveralServersLossTest {
         "a batch: refused behind its own COMMIT without a position, false",
         "a batch: lost behind its own ROLLBACK, false",
         "a batch: refused behind a write behind its own ROLLBACK, false",
-        "a batch: refused ahead of a write behind its own ROLLBACK, false",
         "the pool: lost, false",
         "the pool: lost, true",
         "the pool: without a position, false",
@@ -261,12 +260,13 @@ class SeveralServersLossTest {
         noted(how, direct, "0");
     }
 
-    /** What rolled back wrote nothing, so the bounds stay. */
+    /** What rolled back wrote nothing, nor does what a batch never sends behind a refused statement, so the bounds stay. */
     @ParameterizedTest
     @CsvSource({
         "lease: rolled back, false",
         "lease: lost inside a transaction, false",
-        "a batch: lost inside its transaction, false"
+        "a batch: lost inside its transaction, false",
+        "a batch: refused ahead of a write behind its own ROLLBACK, false"
     })
     void aWriteThatIsKnownNotToHaveHappenedChangesNoRead(String how, boolean direct) throws Exception {
         noted(how, direct, "30000");
@@ -379,13 +379,13 @@ class SeveralServersLossTest {
                 "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [WRONG]] | 30000 | 9",
                 "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [BUSY]] | 30000 | 9",
                 "ROLLBACK INSERT INSERT | 'INSERT': [AT_9, [WRONG]] | 30000 | 9",
-                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], AT_9] | 30000 | 9",
+                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], AT_9] | 30000 | 7",
                 "INSERT COMMIT INSERT | 'INSERT': [['done'], [WRONG]] | 0 | null",
                 "INSERT COMMIT | 'COMMIT': [[DOUBT]] | 0 | null",
                 "INSERT COMMIT INSERT | 'COMMIT': [AT_9], 'INSERT': [['done'], [DOUBT]] | 0 | null",
-                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], [DOUBT]] | 0 | null",
+                "ROLLBACK INSERT INSERT | 'INSERT': [AT_9, [DOUBT]] | 0 | null",
                 "INSERT COMMIT | 'COMMIT': [['(close)']] | 0 | null",
-                "ROLLBACK INSERT INSERT | 'INSERT': [[WRONG], ['(close)']] | 0 | null",
+                "ROLLBACK INSERT INSERT | 'INSERT': [AT_9, ['(close)']] | 0 | null",
                 "INSERT INSERT | 'INSERT': [['done'], [WRONG]] | 30000 | 7",
                 "INSERT GRANT | 'GRANT': [[DOUBT]] | 0 | null",
                 "INSERT GRANT | 'GRANT': [['(close)']] | 0 | null",

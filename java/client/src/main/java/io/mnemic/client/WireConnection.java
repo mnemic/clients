@@ -127,6 +127,9 @@ final class WireConnection implements Connection {
      */
     private @Nullable Lease holder;
 
+    /** The transaction of the session's own that the answers read so far named last. */
+    private @Nullable UUID ownTransaction;
+
     private WireConnection(ConnectionUrl url, ConnectionOptions options, Socket socket) throws IOException {
         this.url = url;
         this.options = options;
@@ -1437,6 +1440,20 @@ final class WireConnection implements Connection {
         return url.boundDatabase();
     }
 
+    /**
+     * The transaction the session holds, one it began, as the answers read so far name it; {@code null} when it holds none,
+     * also when it only joined one. A {@code COMMIT} sent now, with no request unanswered, ends that one.
+     */
+    @Nullable
+    UUID heldTransaction() {
+        lock.lock();
+        try {
+            return core.sessionState().holdsTransaction() ? ownTransaction : null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public SessionState sessionState() {
         lock.lock();
@@ -1914,6 +1931,7 @@ final class WireConnection implements Connection {
 
     private void settle(Pending request, Event.Terminal terminal) {
         request.terminal = terminal;
+        noteTransaction(terminal);
         notePosition(request, terminal);
         Delivery delivery = request.delivery;
         if (delivery != null) {
@@ -1943,6 +1961,20 @@ final class WireConnection implements Connection {
         }
         request.changed.signalAll();
         readable.signalAll();
+    }
+
+    /** Notes which transaction an answer leaves the session with. Called under {@link #lock}. */
+    private void noteTransaction(Event.Terminal terminal) {
+        SessionState left = switch (terminal) {
+            case Event.MqlOk ok -> ok.sessionState();
+            case Event.ResultEnd end -> end.sessionState();
+            default -> null;
+        };
+        if (left != null && !left.holdsTransaction()) {
+            ownTransaction = null;
+        } else if (terminal instanceof Event.MqlOk ok && ok.txId() != null) {
+            ownTransaction = ok.txId();
+        }
     }
 
     /** Ends the connection on a failure of its own: the socket, the grace or a deadline. */

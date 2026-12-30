@@ -10,16 +10,20 @@ import io.mnemic.client.testing.Json;
 import io.mnemic.client.testing.Kit;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -269,43 +273,27 @@ class ScenariosTest {
                 answers.putAll(differences.get(index));
             }
             Map<Integer, String> unanswered = new HashMap<>();
+            Deque<Request> line = new ArrayDeque<>();
             try (socket) {
                 DataInputStream in = new DataInputStream(socket.getInputStream());
+                OutputStream out = socket.getOutputStream();
                 while (true) {
-                    byte[] data = in.readNBytes(Integer.reverseBytes(in.readInt()));
-                    ByteBuffer frame = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
-                    int opcode = frame.get(0) & 0xFF;
-                    if (opcode == 0x70) {
-                        ByteBuffer pong = ByteBuffer.allocate(4 + data.length).order(ByteOrder.LITTLE_ENDIAN);
-                        socket.getOutputStream()
-                                .write(pong.putInt(data.length)
-                                        .put((byte) 0x71)
-                                        .put(data, 1, data.length - 1)
-                                        .array());
-                        continue;
-                    }
-                    int id = frame.getInt(1);
-                    String key;
-                    if (opcode == 0x60 || opcode == 0x63) {
-                        key = opcode == 0x60 ? "Connect" : "ConnectWithSessionParameters";
-                        if (connects) {
-                            log.add(key);
+                    Request request = line.isEmpty() ? next(in, out, answers, unanswered, log) : line.remove();
+                    List<String> actions = actions(request.key(), list(answers.get(request.key())));
+                    if (!actions.isEmpty() && actions.get(0).equals("(wait)")) {
+                        socket.setSoTimeout(100);
+                        try {
+                            while (true) {
+                                line.add(next(in, out, answers, unanswered, log));
+                            }
+                        } catch (SocketTimeoutException quiet) {
+                            log.add("(answer)");
                         }
-                    } else if (opcode == 0x61) {
-                        key = "ResetSession";
-                    } else if (opcode == 0x62) {
-                        log.add("(cancel)");
-                        key = "(cancel) " + unanswered.remove(id);
-                    } else {
-                        int flags = frame.get(5);
-                        int at = 6 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
-                        String text = new String(data, at + 4, frame.getInt(at), StandardCharsets.UTF_8);
-                        key = answers.containsKey(text) ? text : text.split(" ", 2)[0];
-                        log.add(key);
+                        socket.setSoTimeout(0);
+                        actions = actions.subList(1, actions.size());
                     }
-                    List<String> actions = actions(key, list(answers.get(key)));
                     if (actions.isEmpty() || actions.get(actions.size() - 1).equals("row")) {
-                        unanswered.put(id, key);
+                        unanswered.put(request.id(), request.key());
                     }
                     for (String action : actions) {
                         if (action.equals("(close)")) {
@@ -317,13 +305,58 @@ class ScenariosTest {
                         if ((answer[4] & 0x80) != 0) {
                             ByteBuffer.wrap(answer)
                                     .order(ByteOrder.LITTLE_ENDIAN)
-                                    .putInt(5, id);
+                                    .putInt(5, request.id());
                         }
-                        socket.getOutputStream().write(answer);
+                        out.write(answer);
                     }
                 }
             } catch (IOException closed) {
                 // The client ended the connection.
+            }
+        }
+
+        private record Request(int id, String key) {}
+
+        /** Reads and notes the next request, answering a Ping in front of it. */
+        private Request next(
+                DataInputStream in,
+                OutputStream out,
+                Map<String, Object> answers,
+                Map<Integer, String> unanswered,
+                List<String> log)
+                throws IOException {
+            while (true) {
+                byte[] data = in.readNBytes(Integer.reverseBytes(in.readInt()));
+                ByteBuffer frame = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                int opcode = frame.get(0) & 0xFF;
+                if (opcode == 0x70) {
+                    ByteBuffer pong = ByteBuffer.allocate(4 + data.length).order(ByteOrder.LITTLE_ENDIAN);
+                    out.write(pong.putInt(data.length)
+                            .put((byte) 0x71)
+                            .put(data, 1, data.length - 1)
+                            .array());
+                    continue;
+                }
+                int id = frame.getInt(1);
+                String key;
+                if (opcode == 0x60 || opcode == 0x63) {
+                    key = opcode == 0x60 ? "Connect" : "ConnectWithSessionParameters";
+                    if (connects) {
+                        log.add(key);
+                    }
+                } else if (opcode == 0x61) {
+                    key = "ResetSession";
+                } else if (opcode == 0x62) {
+                    log.add("(cancel)");
+                    key = "(cancel) " + unanswered.remove(id);
+                } else {
+                    int flags = frame.get(5);
+                    int at = 6 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
+                    String text = new String(data, at + 4, frame.getInt(at), StandardCharsets.UTF_8);
+                    key = answers.containsKey(text) ? text : text.split(" ", 2)[0];
+                    log.add(key);
+                }
+                return new Request(id, key);
             }
         }
 

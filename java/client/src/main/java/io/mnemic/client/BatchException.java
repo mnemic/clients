@@ -14,7 +14,7 @@ import org.jspecify.annotations.Nullable;
  * <p>When a {@code COMMIT} among those answers succeeded, or a statement that ran outside a transaction, what it saved stays,
  * and running the batch again would save it twice, whatever {@link #failure()} is: a batch that is cancelled or times out
  * after that is this exception too, with the cancellation as its failure. A statement outside a transaction whose own answer
- * was lost may have been saved as well.
+ * was lost may have been saved as well, so the failure is then the connection's, also for a batch its caller stopped.
  *
  * <p>A {@code COMMIT} of the client's whose outcome it cannot know is no such exception: the batch then throws a
  * {@link TransactionOutcomeUnknownException}, which names the transaction that {@code COMMIT} was sent into, or, for one

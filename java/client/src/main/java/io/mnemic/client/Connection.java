@@ -146,7 +146,8 @@ public interface Connection extends AutoCloseable {
      * @throws BatchException naming the statement that failed, with the answers before it; nothing committed
      *     but what a statement of it commits by itself, such as a {@code COMMIT} or a {@code GRANT}. Once such a
      *     {@code COMMIT}, or a statement outside a transaction, succeeded, it is thrown whatever stopped the batch, and holds
-     *     the cancellation or the timeout too, an interrupt's included
+     *     the cancellation or the timeout too, an interrupt's included. A statement outside a transaction that was never
+     *     answered may be saved, so then it is thrown with the connection's failure instead
      * @throws CancelledException when the options or an interrupt stopped the batch, its {@code COMMIT} included, and none of
      *     its statements is known to have saved anything
      * @throws ConnectionException when the {@code COMMIT} was written and never answered, so the batch may have committed;

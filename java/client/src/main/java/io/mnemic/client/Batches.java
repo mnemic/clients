@@ -129,6 +129,17 @@ final class Batches {
             return (last == Kind.COMMITS || last == Kind.ENDS) && holdsNothing();
         }
 
+        /**
+         * Whether the statement behind the answers may be saved though it is never answered: it works outside every
+         * transaction and migration of the batch's, which the end of the connection would roll back.
+         */
+        boolean savesWithoutAnswer() {
+            return !whole
+                    && kinds.get(outcomes.size()) == Kind.WORK
+                    && !holds.holdsTransaction()
+                    && !holds.holdsMigration();
+        }
+
         /** Whether the statement at an index is a {@code COMMIT}. */
         boolean commits(int index) {
             return kinds.get(index) == Kind.COMMITS;
@@ -270,6 +281,10 @@ final class Batches {
             if (why != null) {
                 throw stoppedFailure(why, refused, List.of(), false);
             }
+            if (refused instanceof CancelledException) {
+                // An interrupt, which stops the batch as its options do.
+                throw refused;
+            }
             BatchException failed = new BatchException(-1, List.of(), refused);
             boolean unwritten = beginning.refusedOnEnd()
                     || (beginning.terminal() instanceof Event.RequestFailed lost && !lost.written());
@@ -335,16 +350,20 @@ final class Batches {
                 failedAt = answeredMeanwhile(connection, progress, unanswered);
             }
             MnemicException refusal = rollback(connection, lease);
+            ConnectionException lost = null;
             if (failure == null) {
                 failedAt = outcomes.size();
-            } else if (failedAt < deliveries.size() && progress.commits(failedAt)) {
-                ConnectionException lost = neverAnswered(deliveries.get(failedAt));
-                if (lost != null) {
+            } else if (failedAt < deliveries.size()) {
+                lost = neverAnswered(deliveries.get(failedAt));
+                if (lost != null && progress.commits(failedAt)) {
                     throw inDoubt(lost, "a COMMIT among the batch's statements");
                 }
             }
-            // An answer in doubt is told as itself, since a cancellation says that nothing took effect.
-            if (why != null && !(failure instanceof TransactionOutcomeUnknownException)) {
+            if (lost != null && progress.savesWithoutAnswer()) {
+                // It may be saved, which a cancellation would hide.
+                failure = lost;
+            } else if (why != null && !(failure instanceof TransactionOutcomeUnknownException)) {
+                // An answer in doubt is told as itself, since a cancellation says that nothing took effect.
                 failure = stoppedFailure(why, failure, statements, progress.saved);
             }
             if (failure == null) {

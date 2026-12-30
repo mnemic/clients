@@ -79,7 +79,7 @@ An interrupt is Java's own cancellation, the one `StructuredTaskScope` sends and
 
 ### Batches follow the BEGIN-then-pipeline recipe
 
-`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancelled or timed out one is a `CancelledException` or `RequestTimeoutException` until something of it is saved, then a `BatchException`. A `COMMIT` never answered is the `ConnectionException`.
+`batch(statements, options)` follows the requests page's recipe and the conventions' [batches](../../spec/Clients/conventions.md#batches): a failure is a `BatchException` with the failing index (-1 for `BEGIN`, the statement count for `COMMIT`), the outcomes before it, and the failure; a cancelled or timed out one is a `CancelledException` or `RequestTimeoutException` until something of it is, or may be, saved, then a `BatchException`, with the connection's failure inside when a statement outside a transaction got no answer. A `COMMIT` never answered is the `ConnectionException`.
 
 ### Subscriptions end by the conventions' rules
 
@@ -87,7 +87,7 @@ An interrupt is Java's own cancellation, the one `StructuredTaskScope` sends and
 
 ### Telemetry goes through an instrumentation interface
 
-The client reports each operation and each pool to an `Instrumentation` the connection options name, an operation started on the thread that runs it; a connection without one pays a `null` check per operation. The artifact `io.mnemic:mnemic-client-opentelemetry`, the module `io.mnemic.client.opentelemetry`, implements it as `MnemicTelemetry` over the OpenTelemetry API with the conventions' [telemetry](../../spec/Clients/conventions.md#telemetry) values, under the instrumentation scope of the client's Maven coordinates, `io.mnemic:mnemic-client`, with the release the client's module or jar manifest records as its version. A batch of one is reported as that statement, since the semantic conventions never count a batch of one.
+The client reports each operation and each pool to an `Instrumentation` the connection options name, an operation started on the thread that runs it; a connection without one pays a `null` check per operation. The artifact `io.mnemic:mnemic-client-opentelemetry`, the module `io.mnemic.client.opentelemetry`, implements it as `MnemicTelemetry` over the OpenTelemetry API with the conventions' [telemetry](../../spec/Clients/conventions.md#telemetry) values, under the instrumentation scope of the client's Maven coordinates, `io.mnemic:mnemic-client`, with the release the client's module or jar manifest records as its version. A batch of one is reported as that statement.
 
 ### Kotlin coroutines run each blocking call on a virtual thread of its own
 
@@ -140,7 +140,7 @@ The manual's `Clients/Java/` pages are the user guide, and the build's `guide` p
 - **Giving the pool's lease back between attempts.** Rejected because the conventions run an attempt after a retryable error on the same connection, and a lease given back is reset and may come back as another connection; the function keeps the lease while its connection lives and takes a new one only where the deciding failure says so.
 - **The Kotlin transaction builder's own retry loop.** Rejected because the rules of retrying and committing would then have two owners in one build; the builder drives the Java transaction function instead.
 - **detekt for the Kotlin bodies rule.** Rejected because detekt 1.23 refuses to run with a Kotlin compiler newer than its own and 2.0 is still an alpha; the rule is a short task of the build's own.
-- **A batch of one statement as `BATCH`, as the TypeScript client reports it.** Rejected because the semantic conventions say a batch size is never 1; Python reports a batch of one as its statement too.
+- **A batch of one statement as `BATCH`, as the TypeScript client reports it.** Rejected because the semantic conventions say a batch size is never 1.
 - **Decoding rows into records by reflection over their components.** Rejected because a record's component names cannot say a column's MQL name or what its values hold, and reflection into an application's records needs its packages opened to the client on the module path; a decoder is plain code, which an application writes and the generator writes too.
 - **A Gradle plugin for code generation.** Rejected because generation reads a live server, so it is a step run on demand whose file is committed and checked, not part of an offline build; a `JavaExec` task over the plain jar does it in a few lines, and the standalone jar serves every other build tool.
 - **One file per generated type.** Rejected because `--check` and determinism then cover a set of files and the files a catalog no longer generates; one class holding nested records keeps both to one file, as the other generators write one.

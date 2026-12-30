@@ -42,7 +42,8 @@ class BatchBoundariesTest {
      * A server that keeps what is saved. It answers a session's statements one after the other, each a while after it read
      * it, so its log tells what a client wrote before it had an answer. {@code INSERT <n>} saves a row with its
      * transaction, or by itself without one; {@code FAILS} fails as a read does, which leaves the transaction to commit;
-     * {@code WAIT} runs until it is cancelled, which nothing else heeds; {@code LOST} ends the stream.
+     * {@code WAIT} runs until it is cancelled, which nothing else heeds; {@code LOST} ends the stream; {@code SILENT <n>}
+     * saves as {@code INSERT} does and is never answered, nor is anything behind it.
      */
     private static final class Ledger implements FakeServer.Handler {
         private static final int TRANSACTION = 0x01;
@@ -167,6 +168,10 @@ class BatchBoundariesTest {
                     }
                     case "LOST" -> {
                         session.endStream();
+                        return;
+                    }
+                    case "SILENT" -> {
+                        (state == 0 ? saved : rows).add(mql.substring("SILENT ".length()));
                         return;
                     }
                     default -> answer = FakeServer.mqlOk(id, state, 2, 0);
@@ -377,6 +382,128 @@ class BatchBoundariesTest {
                     CancelledException.class, () -> connection.batch(statements(batch), cancelledAt(ledger, "WAIT")));
             assertTrue(ledger.saved.isEmpty());
             assertTrue(connection.sessionState().isEmpty());
+        }
+    }
+
+    /** A connection whose caller waits no longer than this for the answer of what it cancelled. */
+    private static Connection impatient(FakeServer server) {
+        return Mnemic.connect(
+                server.url("shop"),
+                ConnectionOptions.builder()
+                        .cancellationGrace(Duration.ofMillis(100))
+                        .build());
+    }
+
+    /** Options that stop a batch once the server read a statement that begins with {@code SILENT}. */
+    private static BatchOptions stoppedAtSilence(Ledger ledger, String by) {
+        CancelHandle handle = new CancelHandle();
+        if (by.equals("timeout")) {
+            return BatchOptions.none().timeout(Duration.ofMillis(800));
+        }
+        ledger.onRead = mql -> {
+            if (mql.startsWith("SILENT")) {
+                handle.cancel();
+            }
+        };
+        return BatchOptions.none().cancelHandle(handle);
+    }
+
+    /**
+     * A statement with no transaction of the batch's around it saves by itself, so one the caller stopped and that got no
+     * answer may be saved, which the cancellation or the timeout alone would hide.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+                    handle  | INSERT 1, ROLLBACK, SILENT 2              | 2
+                    timeout | INSERT 1, ROLLBACK, SILENT 2              | 2
+                    handle  | INSERT 1, COMMIT, SILENT 2                | 1 2
+                    timeout | INSERT 1, COMMIT, SILENT 2                | 1 2
+                    handle  | COMMIT, JOIN TRANSACTION, SILENT 2        | ''
+                    """)
+    void aStoppedBatchWhoseStatementMayBeSavedSaysSo(String by, String batch, String saved) throws Exception {
+        Ledger ledger = new Ledger();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = impatient(server)) {
+            BatchException stopped = assertThrows(
+                    BatchException.class, () -> connection.batch(statements(batch), stoppedAtSilence(ledger, by)));
+            assertEquals(2, stopped.index());
+            assertEquals(2, stopped.outcomes().size());
+            assertEquals(
+                    RequestOutcome.UNKNOWN,
+                    assertInstanceOf(ConnectionException.class, stopped.failure())
+                            .outcome());
+            assertFalse(RetryPolicy.attempts(5).retries(stopped));
+            assertEquals(saved, String.join(" ", ledger.saved));
+        }
+    }
+
+    /** What the batch's own transaction holds ends with the connection, so a statement of it with no answer is not saved. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+                    handle  | INSERT 1, SILENT 2
+                    timeout | INSERT 1, SILENT 2
+                    handle  | INSERT 1, ROLLBACK, BEGIN TRANSACTION, SILENT 2
+                    timeout | INSERT 1, ROLLBACK, BEGIN TRANSACTION, SILENT 2
+                    handle  | INSERT 1, ROLLBACK, BEGIN MIGRATION 1, SILENT 2
+                    """)
+    void aStoppedBatchWhoseTransactionEndsWithTheConnectionIsTheCancellation(String by, String batch) throws Exception {
+        Ledger ledger = new Ledger();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = impatient(server)) {
+            CancelledException stopped = assertThrows(
+                    CancelledException.class, () -> connection.batch(statements(batch), stoppedAtSilence(ledger, by)));
+            assertEquals(by.equals("timeout"), stopped instanceof RequestTimeoutException);
+            assertTrue(ledger.saved.isEmpty());
+        }
+    }
+
+    /** The same behind a COMMIT of the list, whose batch says how far it came with the cancellation as its failure. */
+    @Test
+    void aStoppedBatchThatSavedSomethingHoldsTheCancellationOfItsNextTransaction() throws Exception {
+        Ledger ledger = new Ledger();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = impatient(server)) {
+            BatchException stopped = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(
+                            statements("INSERT 1, COMMIT, BEGIN TRANSACTION, SILENT 2"),
+                            stoppedAtSilence(ledger, "handle")));
+            assertEquals(3, stopped.index());
+            assertInstanceOf(CancelledException.class, stopped.failure());
+            assertEquals(List.of("1"), ledger.saved);
+        }
+    }
+
+    /** An interrupt that comes before the BEGIN was written stops a batch that sent nothing. */
+    @Test
+    void aBatchInterruptedBeforeItsBeginIsWrittenIsTheCancellation() throws Exception {
+        Ledger ledger = new Ledger();
+        List<Statement> interrupting = new AbstractList<>() {
+            @Override
+            public Statement get(int index) {
+                return Statement.of("INSERT 1");
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Stream<Statement> stream() {
+                // The batch was checked by now, and nothing of it is sent yet.
+                Thread.currentThread().interrupt();
+                return super.stream();
+            }
+        };
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            CancelledException stopped = assertThrows(CancelledException.class, () -> connection.batch(interrupting));
+            assertTrue(Thread.interrupted(), "an interrupt stays set");
+            assertInstanceOf(InterruptedException.class, stopped.getCause());
+            assertEquals(List.of(), ledger.log);
+        } finally {
+            Thread.interrupted();
         }
     }
 

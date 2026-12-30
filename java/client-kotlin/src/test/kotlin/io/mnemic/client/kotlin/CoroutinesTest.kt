@@ -26,6 +26,7 @@ import java.io.IOException
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.stream.Stream
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -243,6 +244,39 @@ class CoroutinesTest {
                 assertFalse(engine.statements.contains("COMMIT"))
                 assertTrue(connection.isOpen)
                 assertTrue(connection.sessionState().isEmpty)
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling a batch before anything of it was sent is the coroutine's cancellation`(): Unit = runBlocking {
+        val engine = FakeEngine()
+        FakeServer(engine).use { server ->
+            connect(server.url("shop")).use { connection ->
+                var thrown: Throwable? = null
+                val job =
+                    launch(start = CoroutineStart.LAZY) {
+                        val own = currentCoroutineContext()
+                        val statements =
+                            object : java.util.AbstractList<Statement>() {
+                                override val size = 1
+
+                                override fun get(index: Int): Statement = Statement.of("INSERT")
+
+                                override fun stream(): Stream<Statement> {
+                                    // The batch was checked by now, and nothing of it is sent yet.
+                                    own.cancel()
+                                    while (!Thread.currentThread().isInterrupted) {
+                                        Thread.onSpinWait()
+                                    }
+                                    return Stream.of(get(0))
+                                }
+                            }
+                        thrown = runCatching { connection.awaitBatch(statements) }.exceptionOrNull()
+                    }
+                job.join()
+                assertIs<CancellationException>(thrown)
+                assertFalse(engine.statements.contains("BEGIN TRANSACTION"))
             }
         }
     }

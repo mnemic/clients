@@ -45,9 +45,10 @@ type scenario struct {
 		Batch       []string
 	}
 	Then struct {
-		Outcome  string
-		Runs     *int
-		Received [][]string
+		Outcome     string
+		Transaction string
+		Runs        *int
+		Received    [][]string
 	}
 }
 
@@ -227,6 +228,28 @@ func scenarioOutcome(err error) string {
 	return kind
 }
 
+// playedOutcome is what an error reports, held against what the scenario wants: a batch's error is told from the failure it
+// holds only where the scenario asks.
+func playedOutcome(err error, wanted string) string {
+	var batch *mnemic.BatchError
+	switch {
+	case wanted == "any failure" && err != nil:
+		return wanted
+	case strings.HasPrefix(wanted, "stopped at ") && errors.As(err, &batch):
+		return fmt.Sprintf("stopped at %d, %s", batch.Index, scenarioOutcome(batch.Err))
+	}
+	return scenarioOutcome(err)
+}
+
+// playedTransaction is the transaction an unknown outcome names, or empty.
+func playedTransaction(err error) string {
+	var unknown *mnemic.TxOutcomeUnknownError
+	if !errors.As(err, &unknown) {
+		return ""
+	}
+	return unknown.TxID.String()
+}
+
 // scenarioTarget is what a step runs on: a transaction, or the pool.
 type scenarioTarget interface {
 	Exec(ctx context.Context, mql string, args ...any) (mnemic.Result, error)
@@ -344,9 +367,9 @@ func TestScenarios(t *testing.T) {
 				server := &scriptedServer{script: &script, played: played, listener: listener, ended: make(chan struct{}), answered: map[string]int{}}
 				go server.accept()
 				runs, err := server.play(t)
-				outcome := scenarioOutcome(err)
-				if played.Then.Outcome == "any failure" && err != nil {
-					outcome = "any failure"
+				outcome := playedOutcome(err, played.Then.Outcome)
+				if want := played.Then.Transaction; want != "" && playedTransaction(err) != want {
+					t.Errorf("%v names the transaction %q, want %s", err, playedTransaction(err), want)
 				}
 				server.mu.Lock()
 				defer server.mu.Unlock()

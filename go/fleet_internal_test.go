@@ -741,6 +741,38 @@ func TestABatchAmongSeveralServers(t *testing.T) {
 	}
 }
 
+// A batch that ends its transaction itself. The end of the connection leaves no transaction to name where a COMMIT among the
+// statements is lost, or the last one with no transaction open; and none of it is sent again.
+func TestABatchWithACommitOfItsOwnAmongSeveralServers(t *testing.T) {
+	for name, c := range map[string]struct {
+		answers  string
+		batch    []BatchStatement
+		doubt    bool
+		received []string
+	}{
+		"its own COMMIT got no answer": {`"COMMIT": ["(close)"]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}, {MQL: "BEGIN TRANSACTION"}, {MQL: "INSERT"}}, true, []string{"BEGIN", "INSERT", "COMMIT"}},
+		"neither did the statement in front of it": {`"INSERT": [], "COMMIT": ["(close)"]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}}, true, []string{"BEGIN", "INSERT", "COMMIT"}},
+		"the last COMMIT, behind its own, got none": {`"COMMIT": [["done, no transaction"], ["(close)"]]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}}, true, []string{"BEGIN", "INSERT", "COMMIT", "COMMIT"}},
+		"its own COMMIT was answered, and not the BEGIN behind it": {`"BEGIN": [["began"], ["(close)"]]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}, {MQL: "BEGIN TRANSACTION"}}, false, []string{"BEGIN", "INSERT", "COMMIT", "BEGIN"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, nil)
+			_, err := pool.Batch(context.Background(), c.batch, BatchOptions{})
+			doubt := err != nil && strings.Contains(err.Error(), "outcome of the commit is unknown") && strings.Contains(err.Error(), "apply it twice")
+			if !errors.As(err, new(*ConnectionError)) || errors.As(err, new(*TxOutcomeUnknownError)) || errors.As(err, new(*BatchError)) == c.doubt || doubt != c.doubt {
+				t.Errorf("the batch gave %T %v", err, err)
+			}
+			if got := p.servers["a"].words(); !slices.Equal(got, c.received) {
+				t.Errorf("the server received %v, want %v", got, c.received)
+			}
+		})
+	}
+}
+
 // The caller's context stopped the batch, whatever comes of its statement then, so only the caller starts it again.
 func TestABatchItsCallerStoppedIsNotSentAgain(t *testing.T) {
 	stops := map[string]func() (context.Context, context.CancelFunc){

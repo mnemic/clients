@@ -784,9 +784,12 @@ type BatchStatement struct {
 
 // BatchError is a batch that stopped: the statement at Index failed or was cancelled, and nothing the batch sent
 // committed, unless a statement of it was a COMMIT of its own. Index is -1 when BEGIN TRANSACTION
-// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT whose outcome the client
-// cannot know is no such error: Batch then returns a *TxOutcomeUnknownError or, for one written and never answered without
-// the Config's ReportUnknownCommitOutcomes, the connection's failure, whose message says that the batch may have committed.
+// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT of the client's whose
+// outcome it cannot know is no such error: Batch then returns a *TxOutcomeUnknownError naming the transaction that COMMIT
+// was sent into or, for one written and never answered without the Config's ReportUnknownCommitOutcomes, the connection's
+// failure, whose message says that the batch may have committed. Nor is a COMMIT among the statements that was written and
+// never answered: it is that failure of the connection whatever the Config asks for, since what stands behind it is not
+// saved and its transaction says nothing of the batch.
 type BatchError struct {
 	Index   int
 	Results []Result
@@ -950,6 +953,9 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 				tried, failure = fails, withRollback(failure, err)
 			}
 		}
+		if lost := lostCommit(requests[min(failedAt, len(requests)):]); lost != nil {
+			return nil, tried, batchInDoubt(lost, "a COMMIT among the batch's statements")
+		}
 		return nil, tried, &BatchError{Index: failedAt, Results: results, Err: failure}
 	}
 	if released() {
@@ -970,21 +976,58 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 			}
 		}
 		// A batch's error says that nothing of it committed, which an unknown outcome does not.
-		if err = c.commitFailure(err, r, opened.TxID, opened.HasTxID); errors.As(err, new(*TxOutcomeUnknownError)) {
+		held, known := heldAfter(opened, results)
+		if err = c.commitFailure(err, r, held, known); errors.As(err, new(*TxOutcomeUnknownError)) {
 			return nil, tried, err
 		}
 		if mayHaveCommitted(err, r.wasSent()) {
-			return nil, tried, batchInDoubt(err)
+			return nil, tried, batchInDoubt(err, "the batch's COMMIT")
 		}
 		return nil, tried, &BatchError{Index: len(statements), Results: results, Err: withRollback(err, rollbackErr)}
 	}
 	return results, group.Attempt{}, nil
 }
 
-// batchInDoubt is the connection's failure under a batch's COMMIT, written and never answered, where the Config does not
-// ask for unknown outcomes: the same kind of error, which says what running the batch again may do.
-func batchInDoubt(err error) error {
-	const text = "the connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and running the batch again may apply it twice"
+// heldAfter is the transaction a batch's session holds once it answered its BEGIN TRANSACTION and its statements, as their
+// answers report it by their session state and the transaction they name; known is false when it holds none it began, or
+// none the client can name. A statement of the batch may end the transaction and another begin the next.
+func heldAfter(opened Result, results []Result) (tx UUID, known bool) {
+	tx, known = opened.TxID, opened.HasTxID
+	for _, answer := range results {
+		switch {
+		case answer.SessionState&SessionTransaction == 0:
+			known = false
+		case answer.HasTxID:
+			tx, known = answer.TxID, true
+		}
+	}
+	return tx, known
+}
+
+// lostCommit is the failure of the first COMMIT among the statements a batch stopped at and those behind it that was
+// written and never answered, or nil. It is nil too when an error the server answered stopped the batch, which aborted its
+// transaction. The server may have run that COMMIT also when the batch stopped at a statement in front of it, whose answer
+// was lost first or whose rows ended early for its caller's cancellation.
+func lostCommit(stopped []*request) error {
+	for i, r := range stopped {
+		r.mu.Lock()
+		_, err := r.outcome()
+		refused := r.serverErr != nil
+		r.mu.Unlock()
+		if i == 0 && refused {
+			return nil
+		}
+		if strings.EqualFold(leadingWord(r.mql), "COMMIT") && attemptOf(r, err).End == group.Lost {
+			return err
+		}
+	}
+	return nil
+}
+
+// batchInDoubt is the connection's failure under what, a batch's COMMIT or one among its statements, written and never
+// answered, where no transaction is named: the same kind of error, which says what running the batch again may do.
+func batchInDoubt(err error, what string) error {
+	text := "the connection ended before " + what + " was answered, so the outcome of the commit is unknown, and running the batch again may apply it twice"
 	var fault *ProtocolError
 	if errors.As(err, &fault) {
 		return &ProtocolError{Category: fault.Category, Message: text + ": " + fault.Message, Outcome: fault.Outcome, Err: err}

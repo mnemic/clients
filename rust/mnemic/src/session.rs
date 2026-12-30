@@ -918,6 +918,18 @@ impl Session {
         self.cancel(id, CancelReason::Abandoned, now);
     }
 
+    /// Gives up on a batch's statements in order: each is abandoned, but the `awaited` one only cancelled, so that its
+    /// answer can still be read.
+    pub(crate) fn give_up(&mut self, ids: &[u32], awaited: Option<u32>, now: Instant) {
+        for id in ids {
+            if awaited == Some(*id) {
+                self.cancel(*id, CancelReason::Abandoned, now);
+            } else {
+                self.abandon(*id, now);
+            }
+        }
+    }
+
     /// Cancels a statement: one not written is withdrawn, one written gets one `CancelRequest`, and its own answer
     /// settles it unless the grace runs out first.
     pub(crate) fn cancel(&mut self, id: u32, reason: CancelReason, now: Instant) {

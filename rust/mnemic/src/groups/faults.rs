@@ -73,6 +73,7 @@ in_both! {
     what_a_failed_batch_saved_is_never_forgotten
     what_a_batch_given_up_may_save_is_never_forgotten
     a_batch_whose_time_ran_out_is_not_sent_again
+    a_commit_behind_a_query_given_up_may_have_taken_effect
     a_current_answer_right_after_a_lost_write_ends_the_doubt
     an_address_that_leads_to_another_server_keeps_no_call_busy
     a_statement_that_takes_long_to_send_is_not_cut_off
@@ -449,18 +450,26 @@ fn a_batch_is_sent_again_until_its_commit_is_written<C: Client>() {
     }
 }
 
+/// Whether it is the failure of the connection under a `COMMIT` of a batch that names no transaction.
+fn is_in_doubt(error: &Error) -> bool {
+    let text = error.to_string();
+    matches!(error, Error::Connection(_))
+        && text.contains("outcome of the commit is unknown")
+        && text.contains("apply it twice")
+}
+
 /// A `COMMIT` among the statements of a batch may have taken effect, so what follows it is no reason to send it again. It is
 /// one behind white space and comments too, in any case.
 fn a_batch_that_commits_itself_is_not_sent_again<C: Client>() {
     let committed = json!(["position 7, current", "done, no transaction"]);
     let cases = [
-        (committed.clone(), json!(["(close)"]), 7),
-        (committed, json!(["Transient/BUSY, nothing in doubt"]), 7),
-        // Nobody knows whether this one took effect.
-        (json!(["(close)"]), json!(["done"]), -1),
+        (committed.clone(), json!(["(close)"]), 7, false),
+        (committed, json!(["Transient/BUSY, nothing in doubt"]), 7, false),
+        // Nobody knows whether this one took effect. No transaction is named, since the one it ended says nothing of the rest.
+        (json!(["(close)"]), json!(["done"]), -1, true),
     ];
     let written = ["COMMIT", "\r\n\t/*one/*in*/another*/--line\ncommit"];
-    for (commit, (first, then, position)) in
+    for (commit, (first, then, position, doubt)) in
         written.iter().flat_map(|commit| cases.iter().map(move |case| (*commit, case)))
     {
         let position = *position;
@@ -470,7 +479,9 @@ fn a_batch_that_commits_itself_is_not_sent_again<C: Client>() {
             "servers": {"a": {"tells": writes(), "answers": answers}, "b": {"tells": only_reads()}}
         }));
         let client = C::open(play.config());
-        assert!(client.batch(&["INSERT", commit, "BEGIN", "UPDATE"]).is_err());
+        let error = client.batch(&["INSERT", commit, "BEGIN", "UPDATE"]).expect_err("it failed");
+        assert_eq!(is_in_doubt(&error), *doubt, "{answers}: {error:?}");
+        assert_eq!(matches!(error, Error::Batch(_)), !doubt, "{answers}: {error:?}");
         assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
         client.close();
         assert_eq!(play.received("a").iter().filter(|word| *word == "INSERT").count(), 1, "{answers}");
@@ -586,6 +597,21 @@ fn a_batch_whose_time_ran_out_is_not_sent_again<C: Client>() {
         client.close();
         assert_eq!(play.received("a"), ["BEGIN", "INSERT"], "{end}");
     }
+}
+
+/// The rows of a query end early for its timeout, which aborts nothing, so the `COMMIT` behind it may have run.
+fn a_commit_behind_a_query_given_up_may_have_taken_effect<C: Client>() {
+    let play = started(&json!({
+        "url": "tcp://app:secret@{a}/shop",
+        "times": {"graceMs": 1000},
+        "servers": {"a": {"tells": writes(), "answers": {"ROWS": ["schema", {"waitMs": 400}, "end of rows"], "COMMIT": []}}}
+    }));
+    let client = C::open(play.config());
+    let query = Statement::new("ROWS").with_timeout(Duration::from_millis(200));
+    let error = client.batch_on(false, vec![query, Statement::new("COMMIT")], None).expect_err("it was given up");
+    client.close();
+    assert!(is_in_doubt(&error), "{error:?}: {}", play.seen());
+    assert_eq!(play.received("a"), ["BEGIN", "ROWS", "COMMIT"]);
 }
 
 /// The read has its connection already, so it is sent within the same millisecond as the client learned of the loss.

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid, leading_word};
 
 use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
+use crate::outcome::Outcome;
 use crate::statement::Statement;
 
 /// The attempts a transaction function makes by default, its first run included.
@@ -343,8 +344,10 @@ pub(crate) struct Record {
     cleanup_failed: bool,
     /// The first statement that succeeded and left the session without the transaction.
     ended_in: Option<u32>,
-    /// The work's own `COMMIT` statements, by request identifier.
+    /// The `COMMIT` statements of the work's own or among a batch's, by request identifier.
     commits: Vec<u32>,
+    /// The failure of the first of them that was written and never answered.
+    lost_commit: Option<Error>,
 }
 
 /// The failure of a statement the server received, by its request identifier, which a connection gives its requests
@@ -410,6 +413,9 @@ impl Shared {
             };
             // A COMMIT of the work's own, written and never answered, may have committed.
             let in_doubt = matches!(error, Error::Connection(_) | Error::Protocol(_)) && record.commits.contains(&id);
+            if in_doubt {
+                record.lost_commit.get_or_insert_with(|| error.clone());
+            }
             let stops = stops || in_doubt;
             if first {
                 record.first = Some(Failed { id, error: error.clone(), abandoned, stops });
@@ -455,6 +461,23 @@ impl Shared {
     /// The first failure of a statement the server received, which keeps the transaction from committing.
     pub(crate) fn first_failure(&self) -> Option<Error> {
         self.with(|record| record.first.as_ref().map(|f| f.error.clone()))
+    }
+
+    /// The failure of the first `COMMIT` among the statements of a batch that was written and never answered; `None` too
+    /// when `stopped`, the failure the batch stopped at, is an error the server answered, which aborted the transaction. The
+    /// server may have run that `COMMIT` also when the batch stopped at a statement in front of it, whose answer was lost
+    /// first or whose rows ended early for its caller's cancellation.
+    pub(crate) fn lost_commit(&self, stopped: &Error) -> Option<Error> {
+        let answered = match stopped {
+            Error::TransactionOutcomeUnknown(unknown) => unknown.cause().is_none(),
+            stopped => stopped.server_error().is_some(),
+        };
+        if answered { None } else { self.with(|record| record.lost_commit.clone()) }
+    }
+
+    /// The last `COMMIT` among these statements, whose answer a stopped batch awaits: it settles every one before it.
+    pub(crate) fn last_commit(&self, ids: &[u32]) -> Option<u32> {
+        self.with(|record| record.commits.iter().rev().find(|id| ids.contains(id)).copied())
     }
 
     /// Notes statement `id`, by its text: whether it is a `COMMIT` of the work's own.
@@ -556,8 +579,8 @@ pub(crate) enum Sender {
     Transaction(Option<Shared>),
     /// A batch, a statement the application gave it, whose failure is settled into the batch's record.
     Batch(Shared),
-    /// A transaction or a batch, its `COMMIT` of the transaction its `BEGIN TRANSACTION` named; `settles` when the client
-    /// asks what became of it where the answer is lost.
+    /// A transaction or a batch, its `COMMIT` of the transaction `begun`, which a `BEGIN TRANSACTION` named; `settles` when
+    /// the client asks what became of it where the answer is lost.
     Commit { begun: Option<Uuid>, settles: bool },
     /// The client, its question what became of a transaction.
     Question,
@@ -584,6 +607,15 @@ pub(crate) fn plain(mql: &str) -> ExecuteMql {
 /// read last reports it: a refused `COMMIT` already ended the transaction.
 pub(crate) fn holds_transaction(state: SessionState) -> bool {
     state.contains(SessionState::TRANSACTION)
+}
+
+/// The transaction a batch's session holds once it answered its `BEGIN TRANSACTION` and its statements, as their answers
+/// report it by their session state and the transaction they name; `None` when it holds none it began, or none the client can
+/// name. A statement of the batch may end the transaction and another begin the next.
+pub(crate) fn held_after(begun: &Outcome, outcomes: &[Outcome]) -> Option<Uuid> {
+    outcomes.iter().fold(begun.transaction_id(), |held, answer| {
+        if holds_transaction(answer.session_state()) { answer.transaction_id().or(held) } else { None }
+    })
 }
 
 /// The text of the `ROLLBACK` that ends a failed attempt.

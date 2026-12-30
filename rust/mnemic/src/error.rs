@@ -233,9 +233,12 @@ pub enum BatchStep {
 
 /// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
 /// batch committed nothing but what its statements commit by themselves, as a `COMMIT` of its own or a `GRANT` does. A
-/// `COMMIT` whose outcome the client cannot know is no such error: the batch then fails with [`Error::TransactionOutcomeUnknown`] or, for one written and never
-/// answered on a connection that does not report unknown commit outcomes, with the connection's failure, whose message
-/// says that the batch may have committed.
+/// `COMMIT` of the client's whose outcome it cannot know is no such error: the batch then fails with
+/// [`Error::TransactionOutcomeUnknown`], which names the transaction that `COMMIT` was sent into, or, for one written and
+/// never answered on a connection that does not report unknown commit outcomes, with the connection's failure, whose message
+/// says that the batch may have committed. Nor is a `COMMIT` among the statements that was written and never answered: it is
+/// that failure of the connection on every connection, since what stands behind it is not saved and its transaction says
+/// nothing of the batch.
 #[derive(Clone, Debug)]
 pub struct BatchError {
     pub(crate) step: BatchStep,
@@ -454,13 +457,13 @@ impl Error {
         }
     }
 
-    /// The connection's failure under a batch's `COMMIT`, written and never answered, on a connection that does not report
-    /// unknown commit outcomes: the same kind of error, whose message says what running the batch again may do.
-    pub(crate) fn of_batch_commit(self) -> Self {
+    /// The connection's failure under `what`, a batch's `COMMIT` or one among its statements, written and never answered,
+    /// where no transaction is named: the same kind of error, whose message says what running the batch again may do.
+    pub(crate) fn of_batch_commit(self, what: &str) -> Self {
         let message = |cause: &str| {
             format!(
-                "the connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and \
-                 running the batch again may apply it twice: {cause}"
+                "the connection ended before {what} was answered, so the outcome of the commit is unknown, and running the \
+                 batch again may apply it twice: {cause}"
             )
         };
         match self {

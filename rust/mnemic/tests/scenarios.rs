@@ -163,6 +163,29 @@ fn outcome_of(error: Option<&Error>) -> String {
     }
 }
 
+/// What an error reports, held against the outcome a scenario wants: a batch's error is told from the failure it holds only
+/// where the scenario asks.
+fn played_outcome(error: Option<&Error>, wanted: &Json) -> String {
+    match error {
+        Some(Error::Batch(batch)) if str_of(wanted).starts_with("stopped at ") => {
+            let mnemic::BatchStep::Statement(i) = batch.step() else {
+                return format!("{batch:?}");
+            };
+            format!("stopped at {i}, {}", outcome_of(Some(batch.error())))
+        }
+        error => outcome_of(error),
+    }
+}
+
+/// The transaction an unknown outcome names, the one a batch's error holds included.
+fn named_by(error: Option<&Error>) -> Option<String> {
+    match error? {
+        Error::TransactionOutcomeUnknown(unknown) => Some(unknown.transaction_id().to_string()),
+        Error::Batch(batch) => named_by(Some(batch.error())),
+        _ => None,
+    }
+}
+
 fn statement(step: &Json, text: &str) -> Statement {
     let statement = Statement::new(text);
     if step["timeout"].is_null() { statement } else { statement.with_timeout(TIMEOUT) }
@@ -300,7 +323,8 @@ fn the_client_answers_every_scenario_as_every_client_does() {
                     })
                 };
                 let then = &scenario["then"];
-                let outcome = outcome_of(error.as_ref());
+                let outcome = played_outcome(error.as_ref(), &then["outcome"]);
+                let named = named_by(error.as_ref());
                 let mut received = server.received.lock().expect("no panic").clone();
                 // Nobody waits for the answer of a statement given up on, so this client writes its ROLLBACK behind it.
                 let given_up = dropping || steps.iter().any(|step| !step["leave"].is_null());
@@ -314,12 +338,13 @@ fn the_client_answers_every_scenario_as_every_client_does() {
                 // A caller that dropped the future never learns how the statement ended.
                 let any = (dropping || then["outcome"] == "any failure") && error.is_some();
                 if (!any && then["outcome"] != outcome.as_str())
+                    || then["transaction"].as_str().is_some_and(|wanted| named.as_deref() != Some(wanted))
                     || then["received"]
                         != Json::from(received.iter().map(|c| Json::from(c.clone())).collect::<Vec<_>>())
                     || then["runs"].as_u64().is_some_and(|wanted| wanted != runs)
                 {
                     let name = str_of(&scenario["name"]);
-                    writeln!(wrong, "{name} ({api}): {outcome} after {runs} runs, received {received:?}")
+                    writeln!(wrong, "{name} ({api}): {outcome} of {named:?} after {runs} runs, received {received:?}")
                         .expect("room");
                 }
             }

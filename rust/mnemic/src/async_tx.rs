@@ -23,7 +23,7 @@ use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
     Attempt, Backoff, FailedRun, Finish, Isolation, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
-    TransactionOptions, holds_transaction, is_lost, out_of_time, plain, rollback_failed, within,
+    TransactionOptions, held_after, holds_transaction, is_lost, out_of_time, plain, rollback_failed, within,
 };
 
 /// A transaction on one connection, begun by [`Connection::begin`] or a lease's `begin`. Its statements are sent
@@ -186,10 +186,10 @@ impl Connection {
         let mut guard = BatchGuard { conn: self.clone(), ids: Vec::new(), next: 0, open: true };
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self
-                .shared()
-                .with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone())))
-            {
+            match self.shared().with(|s, now| {
+                s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone()))
+                    .inspect(|id| record.sent(*id, statement.text()))
+            }) {
                 Ok(id) => guard.ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));
@@ -210,21 +210,27 @@ impl Connection {
             }
         }
         if let Some((i, error)) = failure {
-            let rolled_back = guard.stop().await;
+            let rolled_back = guard.stop(&record).await;
+            if let Some(lost) = record.lost_commit(&error) {
+                return Err(lost.of_batch_commit("a COMMIT among the batch's statements"));
+            }
             return Err(stop(BatchStep::Statement(i), outcomes, error, rolled_back));
         }
-        let committed = self
-            .execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: begun.transaction_id(), settles: false })
-            .await;
+        // The transaction this COMMIT ends: the batch's own, unless its statements ended that one.
+        let held = held_after(&begun, &outcomes);
+        let committed =
+            self.execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: held, settles: false }).await;
         guard.open = false;
         match committed {
             Ok(_) => Ok(outcomes),
             Err(error) => {
                 let rolled_back = rollback(self).await.err().filter(|rollback| !is_lost(rollback));
-                match error.of_commit(begun.transaction_id()) {
+                match error.of_commit(held) {
                     // A batch's error says that nothing committed, which an unknown outcome does not.
                     unknown @ Error::TransactionOutcomeUnknown(_) => Err(unknown),
-                    error if error.outcome() == Some(RequestOutcome::Unknown) => Err(error.of_batch_commit()),
+                    error if error.outcome() == Some(RequestOutcome::Unknown) => {
+                        Err(error.of_batch_commit("the batch's COMMIT"))
+                    }
                     error => Err(stop(BatchStep::Commit, outcomes, error, rolled_back)),
                 }
             }
@@ -517,28 +523,32 @@ struct BatchGuard {
 
 impl BatchGuard {
     /// Stops the batch at its first failure: the statements not answered yet are cancelled, those not written
-    /// withdrawn, and the transaction rolled back behind them, whose answer arrives once theirs did.
+    /// withdrawn, and the transaction rolled back behind them, whose answer arrives once theirs did. A `COMMIT` among them
+    /// may have taken effect, so its answer is awaited too: no `ROLLBACK` is sent where the answers read so far report no
+    /// transaction.
     /// Returns the error the `ROLLBACK` was answered with.
-    async fn stop(&mut self) -> Option<Error> {
-        self.abandon();
+    async fn stop(&mut self, record: &Record) -> Option<Error> {
+        let commit = record.last_commit(&self.ids[self.next.min(self.ids.len())..]);
+        self.abandon(commit);
+        if let Some(commit) = commit {
+            // Its failure is in the record.
+            let _ = self.conn.rows_of(commit, Recording::none(), None).await;
+        }
         self.open = false;
         rollback(&self.conn).await.err().filter(|rollback| !is_lost(rollback))
     }
 
-    fn abandon(&mut self) {
+    /// Gives up on the statements not answered yet; the `awaited` one is cancelled as they are, and its answer kept.
+    fn abandon(&mut self, awaited: Option<u32>) {
         let rest: Vec<u32> = self.ids.drain(self.next.min(self.ids.len())..).collect();
-        self.conn.shared().with(|s, now| {
-            for id in rest {
-                s.abandon(id, now);
-            }
-        });
+        self.conn.shared().with(|s, now| s.give_up(&rest, awaited, now));
     }
 }
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
         if self.open {
-            self.abandon();
+            self.abandon(None);
             if self.conn.is_open() {
                 self.conn.execute_detached(ROLLBACK);
             }

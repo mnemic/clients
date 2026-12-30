@@ -17,7 +17,7 @@ use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
     Attempt, Backoff, FailedRun, Finish, Isolation, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
-    TransactionOptions, holds_transaction, is_lost, out_of_time, plain, rollback_failed, within,
+    TransactionOptions, held_after, holds_transaction, is_lost, out_of_time, plain, rollback_failed, within,
 };
 
 /// A transaction on one connection, begun by [`Connection::begin`] or a lease's `begin`. Its statements are sent
@@ -155,10 +155,10 @@ impl Connection {
         let mut ids = Vec::with_capacity(requests.len());
         let mut failure = None;
         for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self
-                .inner()
-                .with(|s, now| s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone())))
-            {
+            match self.inner().with(|s, now| {
+                s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone()))
+                    .inspect(|id| record.sent(*id, statement.text()))
+            }) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     failure = Some((i, e));
@@ -178,25 +178,33 @@ impl Connection {
         }
         if let Some((i, error)) = failure {
             // The statements not answered yet are cancelled, those not written withdrawn, and the transaction rolled
-            // back behind them, whose answer arrives once theirs did.
-            self.inner().with(|s, now| {
-                for id in &ids[next.min(ids.len())..] {
-                    s.abandon(*id, now);
-                }
-            });
+            // back behind them, whose answer arrives once theirs did. A COMMIT among them may have taken effect, so its
+            // answer is awaited too: no ROLLBACK is sent where the answers read so far report no transaction.
+            let rest = &ids[next.min(ids.len())..];
+            let commit = record.last_commit(rest);
+            self.inner().with(|s, now| s.give_up(rest, commit, now));
+            if let Some(commit) = commit {
+                // Its failure is in the record.
+                let _ = self.rows_of(commit, Recording::none(), None);
+            }
             let rolled_back = rollback(self).err().filter(|rollback| !is_lost(rollback));
+            if let Some(lost) = record.lost_commit(&error) {
+                return Err(lost.of_batch_commit("a COMMIT among the batch's statements"));
+            }
             return Err(stop(BatchStep::Statement(i), outcomes, error, rolled_back));
         }
-        match self
-            .execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: begun.transaction_id(), settles: false })
-        {
+        // The transaction this COMMIT ends: the batch's own, unless its statements ended that one.
+        let held = held_after(&begun, &outcomes);
+        match self.execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: held, settles: false }) {
             Ok(_) => Ok(outcomes),
             Err(error) => {
                 let rolled_back = rollback(self).err().filter(|rollback| !is_lost(rollback));
-                match error.of_commit(begun.transaction_id()) {
+                match error.of_commit(held) {
                     // A batch's error says that nothing committed, which an unknown outcome does not.
                     unknown @ Error::TransactionOutcomeUnknown(_) => Err(unknown),
-                    error if error.outcome() == Some(RequestOutcome::Unknown) => Err(error.of_batch_commit()),
+                    error if error.outcome() == Some(RequestOutcome::Unknown) => {
+                        Err(error.of_batch_commit("the batch's COMMIT"))
+                    }
                     error => Err(stop(BatchStep::Commit, outcomes, error, rolled_back)),
                 }
             }

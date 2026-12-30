@@ -711,9 +711,11 @@ class Transaction:
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
             # because its answer never came has no connection left to roll back on.
-            rollback_error = connection._end_transaction(via=self._lease, by_hand=True)
-            if rollback_error is not None:
-                raise RollbackFailedError(failed, rollback_error) from None
+            # What the session holds then may be what another caller began behind the COMMIT.
+            if not connection._session.passed_on(held):
+                rollback_error = connection._end_transaction(via=self._lease, by_hand=True)
+                if rollback_error is not None:
+                    raise RollbackFailedError(failed, rollback_error) from None
             if failed is not answered:
                 raise failed from None
             raise
@@ -1407,7 +1409,10 @@ class Connection:
             lease._commits_itself = run.commits_itself
         if given_back():
             raise lease_released()
-        self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease)
+        begun = self._execute(
+            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease
+        )
+        run.begun = begun.tx_id
         if lease is not None:
             lease._begun = True
         unregister = nothing
@@ -1444,14 +1449,14 @@ class Connection:
         except MnemicError as error:
             unregister()
             # A lease given back meanwhile ended the transaction: the pool's reset rolled it back.
-            if not given_back():
+            if not given_back() and run.owns(self._session.transaction):
                 self._end_transaction(instrument=False, via=lease, migration=True)
             failure = run.failure(error)
             raise failure from failure.__cause__
         except BaseException:
             unregister()
             if not given_back():
-                self._abort_batch(run.answers, lease)
+                self._abort_batch(run, lease)
             raise
         unregister()
         run.held = self._session.transaction
@@ -1463,7 +1468,7 @@ class Connection:
             self._finish(answer, unregister)
         except MnemicError as error:
             failure = run.failure(error)
-            if not given_back():
+            if not given_back() and run.owns(self._session.transaction):
                 note_rollback(failure, self._end_transaction(instrument=False, via=lease, migration=True))
             raise failure from failure.__cause__
         return run.outcomes
@@ -1505,18 +1510,26 @@ class Connection:
             self._arm_grace(answer)
         self._flush()
 
-    def _abort_batch(self, answers: list[PendingAnswer], lease: Lease | None) -> None:
-        """A batch interrupted by something other than an answer: cancel the rest and roll back, without waiting, unless
-        the batch's `lease` was given back, whose pool's reset rolled back."""
+    def _abort_batch(self, run: BatchRun, lease: Lease | None) -> None:
+        """A batch interrupted by something other than an answer: cancel the rest and roll back what it may have open,
+        without waiting, unless the batch's `lease` was given back, whose pool's reset rolled back. When the ROLLBACK
+        could end another thread's transaction, the connection closes instead."""
+        shared = False
         with self._cond:
-            cancelled = [answer for answer in answers if self._session.abandon(answer)]
-            if self._session.usable and self._admits(lease):
-                # Behind the cancelled statements, so it runs once they settled; its answer is read and dropped.
-                self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
+            cancelled = [answer for answer in run.answers if self._session.abandon(answer)]
+            boundary = run.boundary
+            open_yet = (boundary is not None and not boundary.done) or run.owns(self._session.transaction)
+            if open_yet and self._session.usable and self._admits(lease):
+                shared = boundary is not None and not self._session.left_alone(boundary)
+                if not shared:
+                    # Behind the cancelled statements, so it runs once they settled; its answer is read and dropped.
+                    self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
         for answer in cancelled:
             self._arm_grace(answer)
+        if shared:
+            self.close()
         self._flush()
-        for answer in answers:
+        for answer in run.answers:
             self._statement_ended(answer)
 
     def _end_transaction(

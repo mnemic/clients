@@ -206,12 +206,14 @@ class PendingAnswer:
         "events",
         "held",
         "inside",
+        "meets_others",
         "mql",
         "only_reads",
         "operation",
         "outlasts",
         "own",
         "reason",
+        "refused",
         "request_id",
         "sent_at",
         "settled_later",
@@ -264,6 +266,12 @@ class PendingAnswer:
         self.inside = False
         """Whether the session held a transaction, a joined one or a migration when it was sent, with no answer pending
         that could tell otherwise."""
+        self.meets_others = False
+        """Whether, a `BEGIN` or a `JOIN`, it may have met a transaction or a migration of another caller: an answer was
+        pending as it was sent, and not only such as nobody waits for and leave the session holding nothing."""
+        self.refused = False
+        """Whether, a `BEGIN` or a `JOIN`, the server surely refuses it: the session held a transaction, a joined one or
+        a migration when it was sent, and nothing pending could end that."""
         self.outlasts = False
         """Whether it was sent inside a transaction and may save something although that is never committed."""
         self.only_reads = False
@@ -508,7 +516,14 @@ class Session:
         word = first_word(mql) if held or awaits else ""
         # Inside a transaction its `COMMIT` saves something, and one that commits beside it, such as `GRANT`.
         answer.outlasts = held and word != "ROLLBACK" and word not in COMMITS_NOTHING_ITSELF
-        if word in BOUNDARIES:
+        if word in ("BEGIN", "JOIN"):
+            before = [earlier for earlier in self.answers.values() if earlier is not answer]
+            words = [first_word(earlier.mql or "ROLLBACK") for earlier in before]
+            answer.refused = held and ENDS.isdisjoint(words)
+            answer.meets_others = not answer.refused and (
+                not all(earlier.abandoned for earlier in before) or (held and "ROLLBACK" not in words)
+            )
+        if word in BOUNDARIES and not answer.refused:
             self._boundary = answer
         answer.only_reads = options is not None and options.read is not None
         return answer
@@ -522,15 +537,37 @@ class Session:
 
     def left_open(self, answer: PendingAnswer) -> bool:
         """Whether a statement its caller stopped waiting for may leave the session in a transaction, a joined one or a
-        migration that nobody knows of: a `BEGIN` or a `JOIN`, unless the session held one before it, inside which the
-        server refuses it, a `COMMIT`, which its cancel may keep from running, and a `ROLLBACK` the server refused."""
+        migration that nobody knows of: a `BEGIN` or a `JOIN`, unless the server surely refuses it, a `COMMIT`, which
+        its cancel may keep from running, and a `ROLLBACK` the server refused."""
         word = first_word(answer.mql or "")
         terminal = answer.terminal
         if word == "ROLLBACK":
             return isinstance(terminal, ErrorFrame) and bool(terminal.session_state & HOLDS)
-        if word != "COMMIT" and (word not in ("BEGIN", "JOIN") or answer.inside):
+        if word != "COMMIT" and (word not in ("BEGIN", "JOIN") or answer.refused):
             return False
         return terminal is None or (isinstance(terminal, (MqlOk, ErrorFrame)) and bool(terminal.session_state & HOLDS))
+
+    def left_alone(self, answer: PendingAnswer) -> bool:
+        """Whether a `ROLLBACK` sent now surely meets only what this `BEGIN` or `JOIN` began, or what this `COMMIT` was
+        to end, and nothing of another caller on the connection: none can have held a transaction or a migration before
+        the `BEGIN`, and no other statement that changes what the session holds went out behind it or the `COMMIT`."""
+        boundary = self._boundary
+        return not answer.meets_others and (boundary is None or boundary.request_id <= answer.request_id)
+
+    def passed_on(self, ended: uuid.UUID | None) -> bool:
+        """Whether the session holds another transaction than the one a refused `COMMIT` was sent into: another caller
+        of the connection began it behind that `COMMIT`, so it is not this one's to roll back."""
+        return self.transaction is not None and self.transaction != ended
+
+    def end_for_others(self) -> list[Event]:
+        """End the connection instead of sending a `ROLLBACK` that may meet another caller's transaction, so that every
+        caller is told that the connection was lost."""
+        return self.protocol.connection_lost(
+            ConnectionAbortedError(
+                "a BEGIN or a COMMIT was cancelled while another caller's statement was under way, and a ROLLBACK "
+                "could have ended that caller's transaction, so the connection was closed"
+            )
+        )
 
     @property
     def joins(self) -> bool:
@@ -685,8 +722,9 @@ class Session:
 
     def _behind_refused_rollback(self, events: list[Event]) -> list[Event]:
         """These events, and the connection's end once the server refused a `ROLLBACK` nobody waits for and the session
-        goes on holding what it was to end. Whatever succeeded behind the refusal ran inside that, and the connection's
-        end takes it back, so it fails as every other request does."""
+        goes on holding what it was to end. Whatever succeeded behind the refusal ran inside that. The connection's end
+        takes it back, unless the session only joined the transaction, so it fails with its outcome unknown, as every
+        other request does."""
         for place, refusal in enumerate(events):
             if not isinstance(refusal, ErrorFrame) or not refusal.session_state & HOLDS:
                 continue
@@ -694,10 +732,12 @@ class Session:
             if answer is None or not answer.abandoned or first_word(answer.mql or "") != "ROLLBACK":
                 continue
             cause = ConnectionAbortedError(
-                f"the server refused a ROLLBACK with {refusal.code}, so the connection closed to end the transaction"
+                f"the server refused a ROLLBACK with {refusal.code}, so the connection was closed"
             )
             ending = self.protocol.connection_lost(cause)
-            lost = ConnectionLostError(f"The connection ended with a transaction the request ran in: {cause}")
+            lost = ConnectionLostError(
+                f"The request ran behind a ROLLBACK that failed, so what the request did is unknown: {cause}"
+            )
             lost.__cause__ = cause
             return [
                 *events[: place + 1],

@@ -519,9 +519,11 @@ class AsyncTransaction:
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
             # because its answer never came has no connection left to roll back on.
-            rollback_error = await connection._end_transaction(by_hand=True)
-            if rollback_error is not None:
-                raise RollbackFailedError(failed, rollback_error) from None
+            # What the session holds then may be what another caller began behind the COMMIT.
+            if not connection._session.passed_on(held):
+                rollback_error = await connection._end_transaction(by_hand=True)
+                if rollback_error is not None:
+                    raise RollbackFailedError(failed, rollback_error) from None
             if failed is not answered:
                 raise failed from None
             raise
@@ -1114,7 +1116,10 @@ class AsyncConnection:
             lease._commits_itself = run.commits_itself
         if given_back():
             raise lease_released()
-        await self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True)
+        begun = await self._execute(
+            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True
+        )
+        run.begun = begun.tx_id
         if lease is not None:
             lease._begun = True
         unregister = nothing
@@ -1149,14 +1154,14 @@ class AsyncConnection:
         except MnemicError as error:
             unregister()
             # A lease given back meanwhile ended the transaction: the pool's reset rolled it back.
-            if not given_back():
+            if not given_back() and run.owns(self._session.transaction):
                 await self._end_transaction(instrument=False, migration=True)
             failure = run.failure(error)
             raise failure from failure.__cause__
         except BaseException:
             unregister()
             if not given_back():
-                self._abort_batch(run.answers)
+                self._abort_batch(run)
             raise
         unregister()
         run.held = self._session.transaction
@@ -1168,7 +1173,7 @@ class AsyncConnection:
             await self._finish(answer, unregister)
         except MnemicError as error:
             failure = run.failure(error)
-            if not given_back():
+            if not given_back() and run.owns(self._session.transaction):
                 note_rollback(failure, await self._end_transaction(instrument=False, migration=True))
             raise failure from failure.__cause__
         return run.outcomes
@@ -1210,20 +1215,26 @@ class AsyncConnection:
                 self._arm_grace(answer)
         self._flush()
 
-    def _abort_batch(self, answers: list[PendingAnswer]) -> None:
-        """A batch interrupted by a cancelled task: cancel the rest and roll back behind them, without waiting."""
-        for answer in answers:
+    def _abort_batch(self, run: BatchRun) -> None:
+        """A batch interrupted by a cancelled task: cancel the rest and roll back what it may have open behind them,
+        without waiting."""
+        for answer in run.answers:
             if self._session.abandon(answer):
                 self._arm_grace(answer)
-        self._roll_back_behind()
-        for answer in answers:
+        boundary = run.boundary
+        if (boundary is not None and not boundary.done) or run.owns(self._session.transaction):
+            self._roll_back_behind(boundary)
+        for answer in run.answers:
             self._statement_ended(answer)
 
-    def _roll_back_behind(self) -> None:
+    def _roll_back_behind(self, given_up: PendingAnswer | None = None) -> None:
         """Send a ROLLBACK behind what is pending, whose answer is read and dropped. None ends a transaction the
-        session joined, which only its creator ends, so a session that may hold one closes."""
+        session joined, which only its creator ends, so a session that may hold one closes. So does the connection when
+        the ROLLBACK behind a BEGIN or a COMMIT `given_up` could end another task's transaction."""
         if self._session.joins:
             self._abort()
+        elif given_up is not None and not self._session.left_alone(given_up):
+            self._dispatch(self._session.end_for_others())
         elif self._session.usable:
             self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
             self._flush()
@@ -1424,7 +1435,7 @@ class AsyncConnection:
             self._abandon(answer)
         if not isinstance(error, Exception):
             if self._session.left_open(answer):
-                self._roll_back_behind()
+                self._roll_back_behind(answer)
             self._unsubscribe_behind(answer)
         self._settled(answer)
 

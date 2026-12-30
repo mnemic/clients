@@ -429,7 +429,7 @@ class BatchRun:
     failed read, which leaves its transaction to be committed. A batch without a boundary goes out in one piece.
     """
 
-    __slots__ = ("_alone", "_boundaries", "_count", "answers", "commits_itself", "held", "outcomes", "saved")
+    __slots__ = ("_alone", "_boundaries", "_count", "answers", "begun", "commits_itself", "held", "outcomes", "saved")
 
     def __init__(self, texts: Sequence[str]) -> None:
         self.commits_itself = may_commit_itself(texts)
@@ -445,6 +445,8 @@ class BatchRun:
         self.saved = False
         """Whether something of the batch is saved for certain: a `COMMIT` among its statements succeeded, or a
         statement outside a transaction."""
+        self.begun: uuid.UUID | None = None
+        """The transaction of the batch's own `BEGIN TRANSACTION`."""
         self.held: uuid.UUID | None = None
         """The transaction the last `COMMIT` is sent into, when an answer named one."""
 
@@ -452,6 +454,20 @@ class BatchRun:
     def parted(self) -> bool:
         """Whether the batch holds a boundary."""
         return bool(self._boundaries)
+
+    @property
+    def boundary(self) -> PendingAnswer | None:
+        """The answer of the boundary sent last."""
+        return next((self.answers[index] for index in reversed(self._boundaries) if index < len(self.answers)), None)
+
+    def owns(self, held: uuid.UUID | None) -> bool:
+        """Whether what the session holds by the last answer, the transaction `held` or else a migration, is the batch's
+        own to roll back, by the answers to its own statements. Behind a `COMMIT` of the batch another caller of the
+        connection may have begun one."""
+        for index in reversed(self._boundaries):
+            if index < len(self.answers) and isinstance(answer := self.answers[index].terminal, MqlOk):
+                return self._boundaries[index] not in ENDS and held in (None, answer.tx_id)
+        return held in (None, self.begun)
 
     def next(self, state: SessionState) -> range:
         """The statements that go out now, by their positions, on a session whose last answer reported `state`; empty

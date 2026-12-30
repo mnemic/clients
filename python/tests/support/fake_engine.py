@@ -115,6 +115,8 @@ class _Session:
         self.sock = sock
         self.index = index
         self.write_lock = threading.Lock()
+        self.held_back = b""
+        """An answer that goes out with the next one."""
         self.requests: queue.Queue[tuple[int, int, bytes] | None] = queue.Queue()
         self.cancelled: dict[int, threading.Event] = defaultdict(threading.Event)
         self.state = 0
@@ -128,6 +130,7 @@ class _Session:
         """The first STRING parameter of the statement running."""
 
     def send(self, data: bytes) -> None:
+        data, self.held_back = self.held_back + data, b""
         with self.write_lock:
             try:
                 self.sock.sendall(data)
@@ -308,7 +311,17 @@ class _Session:
             elif command == "COMMIT" and self.engine.doubt_commits and not spared:
                 self._error(request_id, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN", "The outcome is not known.")
             elif command == "COMMIT" and self.engine.refuse_commits and not spared:
-                self._error(request_id, ErrorClass.CONFLICT, "TX_CONFLICT_SERIALIZABLE", "What it read has changed.")
+                refusal = harness.error(
+                    request_id,
+                    "TX_CONFLICT_SERIALIZABLE",
+                    error_class=ErrorClass.CONFLICT,
+                    state=self.state,
+                    message="What it read has changed.",
+                )
+                if self.engine.refusals_wait:
+                    self.held_back = refusal
+                else:
+                    self.send(refusal)
             elif command == "COMMIT" and self.engine.lose_commits and not spared:
                 self.end()
                 return False
@@ -492,6 +505,8 @@ class FakeEngine:
         """Seconds a statement that began takes, whether cancelled meanwhile or not, by its first word."""
         self.refuse_commits = False
         """When set, a COMMIT is answered `Conflict / TX_CONFLICT_SERIALIZABLE`."""
+        self.refusals_wait = False
+        """When set, that refusal goes out in one write with the answer to the statement behind the COMMIT."""
         self.delay_commits = 0.0
         """Seconds a COMMIT that began takes, whether cancelled meanwhile or not."""
         self.doubt_commits = False

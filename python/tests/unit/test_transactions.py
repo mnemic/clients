@@ -848,7 +848,7 @@ BATCHES_THAT_WAIT = pytest.mark.parametrize(
 def test_closing_the_connection_under_a_commit_of_a_batch_is_the_connections_end_wherever_the_commit_stands(
     engine: FakeEngine, kind: str, batch: list[str]
 ) -> None:
-    """That one among the statements is in doubt is said in words."""
+    """The `COMMIT` was written, so its outcome is unknown, which the message says and the class does not."""
     engine.hang_commits = True
 
     def waits() -> bool:
@@ -873,10 +873,11 @@ def test_closing_the_connection_under_a_commit_of_a_batch_is_the_connections_end
 
             await asyncio.gather(connection.batch(batch), close())
 
-    with pytest.raises(mnemic.ConnectionClosedError, match="closed before the request was answered") as raised:
+    doubt = r"outcome of the commit is unknown.*may apply it twice: .*closed before the request was answered"
+    with pytest.raises(mnemic.ConnectionClosedError, match=doubt) as raised:
         blocking() if kind == "blocking" else asyncio.run(concurrent())
     assert type(raised.value) is mnemic.ConnectionClosedError
-    assert ("outcome of the commit is unknown" in str(raised.value)) is ("COMMIT" in batch)
+    assert raised.value.__cause__ is None, "the application closed it"
 
 
 @BATCHES_THAT_WAIT

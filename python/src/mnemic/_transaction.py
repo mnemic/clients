@@ -507,8 +507,6 @@ class BatchRun:
             if isinstance(error, TransactionOutcomeUnknownError):
                 return error
         if answer is not None and never_answered(answer) and is_commit(answer):
-            if isinstance(error, ConnectionClosedError) and not self._boundaries:
-                return error
             return _batch_in_doubt(error)
         if not self.saved:
             if last or (answer is None and (index == 0 or not reports_the_end(error))):

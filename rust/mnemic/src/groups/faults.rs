@@ -85,6 +85,7 @@ in_both! {
     the_timers_go_on_after_a_panic
     no_text_shows_the_password
     a_write_behind_a_commit_of_the_functions_own_is_never_forgotten
+    a_write_behind_a_begin_the_server_refuses_is_never_forgotten
     rows_of_a_write_dropped_early_are_never_forgotten
     a_server_that_ends_each_session_is_not_stormed
     a_server_that_answers_nothing_is_found_out_while_more_is_sent
@@ -905,6 +906,37 @@ fn a_write_behind_a_commit_of_the_functions_own_is_never_forgotten<C: Client>() 
     assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
     client.close();
     assert_eq!(play.declared("b"), [Some((5000, 7)), Some((0, -1))]);
+}
+
+/// A write sent before the `BEGIN` in front of it is answered commits alone where the server refuses that `BEGIN`.
+fn a_write_behind_a_begin_the_server_refuses_is_never_forgotten<C: Client>() {
+    for asks in [false, true] {
+        let play = started(&json!({
+            "url": "tcp://app:secret@{a}/shop",
+            "servers": {
+                "a": {"tells": writes(), "answers": {
+                    "BEGIN": [{"waitMs": 300}, "Transient/BUSY, nothing in doubt"],
+                    "UPDATE": ["(close)"]
+                }},
+                "b": {"tells": only_reads()}
+            }
+        }));
+        let mut config = play.config();
+        config.config = config.config.clone().with_unknown_commit_outcomes(asks);
+        let client = C::open(config);
+        let lease = client.hold();
+        std::thread::scope(|scope| {
+            let begin = scope.spawn(|| client.runs_on(&lease, "BEGIN"));
+            until("the BEGIN is on its way", || play.received("a") == ["BEGIN"]);
+            assert!(client.runs_on(&lease, "UPDATE").error.is_some());
+            assert!(begin.join().unwrap().error.is_some());
+        });
+        client.give_back(lease);
+        assert!(client.query(stale("ROWS"), Duration::ZERO).error.is_none());
+        client.close();
+        assert_eq!(play.received("a"), ["BEGIN", "UPDATE"]);
+        assert_eq!(play.declared("b"), [Some((0, -1))], "it asks for outcomes: {asks}, {}", play.seen());
+    }
 }
 
 fn rows_of_a_write_dropped_early_are_never_forgotten<C: Client>() {

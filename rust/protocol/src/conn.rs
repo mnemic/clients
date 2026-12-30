@@ -9,9 +9,10 @@ use std::sync::Arc;
 use crate::connect::{Connect, Features};
 use crate::error::{ErrorClass, FaultCategory, ProtocolError, ServerError, SessionState, ValueError};
 use crate::frames::{
-    ChangeNotification, ConnectOk, ErrorFrame, ExecuteMql, MAX_PING_ECHO, MqlOk, PluginNotification, Pong, ResetOk,
-    ResultEnd, SchemaChanged, SessionEnded, SessionTerminated, StatementAnnotations, SubscriptionEnded,
-    SubscriptionKind, connect_body, encode_cancel, encode_connect, encode_execute, encode_ping, encode_reset,
+    ChangeNotification, ConnectOk, ErrorFrame, ExecuteMql, MAX_PING_ECHO, MqlOk, PluginNotification, Pong,
+    RequestOptions, ResetOk, ResultEnd, SchemaChanged, SessionEnded, SessionTerminated, StatementAnnotations,
+    SubscriptionEnded, SubscriptionKind, connect_body, encode_cancel, encode_connect, encode_execute, encode_ping,
+    encode_reset, execute_body,
 };
 use crate::framing::{FrameReader, MAX_FRAME_LENGTH, MAX_FRAME_LENGTH_BEFORE_CONNECT, Opcode};
 use crate::group::{ServerReport, unasked};
@@ -579,9 +580,12 @@ impl Connection {
     /// Refuses a statement [`execute`](Self::execute) would refuse for what it holds, and sends nothing: a value no request
     /// carries, or a frame longer than the server reads.
     pub fn check_execute(request: &ExecuteMql) -> Result<(), CommandError> {
-        let mut frame = Vec::new();
-        encode_execute(&mut frame, 0, request).map_err(CommandError::Invalid)?;
-        let length = frame.len() - 4;
+        // Most statements hold a text alone, which nothing refuses but its length: they cost no copy.
+        let text_alone = request.parameters.is_empty() && request.options == RequestOptions::default();
+        if text_alone && request.mql.len() < MAX_FRAME_LENGTH / 2 {
+            return Ok(());
+        }
+        let length = 1 + execute_body(0, request).map_err(CommandError::Invalid)?.len();
         if length > MAX_FRAME_LENGTH { Err(written_frame_too_long(length, MAX_FRAME_LENGTH)) } else { Ok(()) }
     }
 

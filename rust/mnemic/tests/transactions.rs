@@ -16,14 +16,14 @@ mod support;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use mnemic::TransactionOptions;
 use mnemic::{BatchStep, Config, Error, ErrorClass, PoolConfig, RequestOutcome, RetryPolicy, ServerError};
-use support::{CANCEL, EXECUTE, Peer, serve, serve_each};
+use support::{CANCEL, EXECUTE, Peer, serve, serve_each, statement_of};
 
 const CONFLICT: u8 = 2;
 const RESOURCE_PRESSURE: u8 = 5;
@@ -583,6 +583,271 @@ async fn a_batch_dropped_before_its_begin_was_written_sends_nothing() {
     for statement in written {
         statement.await.unwrap();
     }
+    conn.execute(NEXT).await.unwrap();
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+/// A server with one session, whose rows it keeps, and which answers nothing from the first `held` statement on until the client gives
+/// up on a statement, which `runs` all the same or not at all. `busy` has it refuse the held one, a `BEGIN`.
+struct Shared {
+    held: &'static str,
+    busy: bool,
+    runs: bool,
+    stored: Arc<Mutex<Vec<String>>>,
+    /// The rows of the transaction the session holds, which a failed statement makes abort-only.
+    open: Option<Vec<String>>,
+    aborted: bool,
+}
+
+impl Shared {
+    fn serve(mut self, reached: tokio::sync::oneshot::Sender<()>) -> (String, std::thread::JoinHandle<()>) {
+        serve(move |peer| {
+            peer.accept_connect();
+            let (mut waiting, mut holds, mut reached) = (Vec::new(), None, Some(reached));
+            while let Some((opcode, body)) = peer.read() {
+                let given_up = (opcode == CANCEL).then(|| u32::from_le_bytes(body[..4].try_into().unwrap()));
+                if opcode == EXECUTE {
+                    let (id, text) = statement_of(&body);
+                    if text == self.held && reached.is_some() {
+                        holds = Some(id);
+                        reached.take().unwrap().send(()).unwrap();
+                    }
+                    waiting.push((id, text));
+                }
+                if holds.is_none() || given_up.is_some() {
+                    for (id, text) in waiting.drain(..) {
+                        self.run(peer, id, &text, holds == Some(id), given_up == Some(id));
+                    }
+                    holds = None;
+                }
+            }
+        })
+    }
+
+    fn run(&mut self, peer: &mut Peer, id: u32, text: &str, held: bool, given_up: bool) {
+        let refusal = match (text, &mut self.open) {
+            _ if given_up && !self.runs => Some((ErrorClass::Cancellation.as_byte(), "CANCELLED")),
+            _ if held && self.busy => Some((TRANSIENT, "BUSY")),
+            ("BEGIN TRANSACTION", None) => {
+                self.open = Some(Vec::new());
+                return peer.begun(id);
+            }
+            ("COMMIT" | "ROLLBACK", None) | ("BEGIN TRANSACTION", Some(_)) => Some((USER, "INVALID_TRANSACTION_STATE")),
+            ("COMMIT" | "ROLLBACK", open) => {
+                let rows = open.take().unwrap();
+                let aborted = std::mem::take(&mut self.aborted);
+                if text == "COMMIT" && !aborted {
+                    self.stored.lock().unwrap().extend(rows);
+                }
+                (text == "COMMIT" && aborted).then_some((USER, "TX_ABORTED"))
+            }
+            (_, Some(_)) if self.aborted => Some((USER, "TX_ABORTED")),
+            ("BAD", _) => Some((USER, "UNIQUE_VIOLATION")),
+            (row, Some(rows)) => {
+                rows.push(row.to_owned());
+                None
+            }
+            (row, None) => {
+                self.stored.lock().unwrap().push(row.to_owned());
+                None
+            }
+        };
+        self.aborted |= refusal.is_some() && text != "BEGIN TRANSACTION" && self.open.is_some();
+        let state = if self.open.is_some() { IN_TRANSACTION } else { 0 };
+        match refusal {
+            Some((class, code)) => peer.error_state(id, state, class, code),
+            None => peer.mql_ok_state(id, state, Some(1)),
+        }
+    }
+}
+
+type Begin<'a> = Pin<Box<dyn Future<Output = mnemic::Result<mnemic::Transaction<'static>>> + Send + 'a>>;
+
+/// Goes on with a transaction whose `BEGIN` was sent, and tells whether it was told that it committed.
+async fn goes_on(begin: Begin<'_>, rows: [&str; 2]) -> bool {
+    let Ok(tx) = begin.await else { return false };
+    for row in rows {
+        drop(tx.execute(row).await);
+    }
+    tx.commit().await.is_ok()
+}
+
+fn sent<F: Future + ?Sized>(call: &mut Pin<Box<F>>) {
+    assert!(call.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+}
+
+/// Whether what the server stored is what the tasks were told: the transaction's rows when it committed, and the next statement's.
+async fn is_true(
+    conn: mnemic::Connection,
+    committed: bool,
+    server: std::thread::JoinHandle<()>,
+    stored: &Mutex<Vec<String>>,
+) -> bool {
+    let next = conn.execute(NEXT).await.is_ok();
+    drop(conn.close().await);
+    server.join().unwrap();
+    let stored = stored.lock().unwrap();
+    let has = |row: &str| stored.iter().any(|stored| stored == row);
+    has("INSERT 2") == committed && has("INSERT 3") == committed && has(NEXT) == next
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_before_another_tasks_begin_was_answered_ends_no_transaction_silently() {
+    let mut wrong = Vec::new();
+    for (call, last, run) in WAITS {
+        for runs in [true, false] {
+            let stored = Arc::default();
+            let (reached, wait) = tokio::sync::oneshot::channel();
+            let server =
+                Shared { held: last, busy: false, runs, stored: Arc::clone(&stored), open: None, aborted: false };
+            let (url, server) = server.serve(reached);
+            let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+            let mut begin: Begin<'_> = Box::pin(conn.begin());
+            tokio::select! {
+                biased;
+                () = run(&conn) => panic!("{call} ended before it was dropped at its {last}"),
+                () = async { wait.await.unwrap(); sent(&mut begin); } => (),
+            }
+            let committed = goes_on(begin, ["INSERT 2", "INSERT 3"]).await;
+            if !is_true(conn, committed, server, &stored).await {
+                wrong.push((call, last, runs));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "another task was told what is not so behind {wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_at_a_begin_behind_another_tasks_begin_leaves_nothing_open() {
+    let mut wrong = Vec::new();
+    for (call, _, run) in WAITS.into_iter().filter(|(_, last, _)| *last == "BEGIN TRANSACTION") {
+        for (busy, runs) in [(false, true), (false, false), (true, true), (true, false)] {
+            let stored = Arc::default();
+            let (reached, wait) = tokio::sync::oneshot::channel();
+            let server = Shared {
+                held: "BEGIN TRANSACTION",
+                busy,
+                runs,
+                stored: Arc::clone(&stored),
+                open: None,
+                aborted: false,
+            };
+            let (url, server) = server.serve(reached);
+            let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+            let mut begin: Begin<'_> = Box::pin(conn.begin());
+            sent(&mut begin);
+            wait.await.unwrap();
+            let mut dropped = run(&conn);
+            sent(&mut dropped);
+            drop(dropped);
+            let committed = goes_on(begin, ["INSERT 2", "INSERT 3"]).await;
+            if !is_true(conn, committed, server, &stored).await {
+                wrong.push((call, busy, runs));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "another task was told what is not so behind {wrong:?}");
+}
+
+/// The session surely holds the other task's transaction, so the server refuses the `BEGIN` and there is nothing to take back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_at_a_begin_in_another_tasks_transaction_leaves_it_alone() {
+    for (call, _, run) in WAITS.into_iter().filter(|(_, last, _)| *last == "BEGIN TRANSACTION") {
+        let stored = Arc::default();
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let server = Shared {
+            held: "INSERT 2",
+            busy: false,
+            runs: true,
+            stored: Arc::clone(&stored),
+            open: None,
+            aborted: false,
+        };
+        let (url, server) = server.serve(reached);
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        let mut first = Box::pin(tx.execute("INSERT 2"));
+        sent(&mut first);
+        wait.await.unwrap();
+        let mut dropped = run(&conn);
+        sent(&mut dropped);
+        drop(dropped);
+        first.await.unwrap();
+        tx.execute("INSERT 3").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(is_true(conn, true, server, &stored).await, "{call}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_commit_leaves_the_transaction_begun_behind_it_alone() {
+    for batch in [false, true] {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (go_on, asked) = std::sync::mpsc::channel::<()>();
+        let (url, server) = serve(move |peer| {
+            peer.accept_connect();
+            let id = expect(peer, "BEGIN TRANSACTION");
+            peer.begun(id);
+            let id = expect(peer, "INSERT 1");
+            peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+            let commit = expect(peer, "COMMIT");
+            reached.send(()).unwrap();
+            let begin = expect(peer, "BEGIN TRANSACTION");
+            asked.recv().unwrap();
+            peer.error_state(commit, 0, CONFLICT, "TX_CONFLICT_FWW");
+            peer.begun(begin);
+            let id = expect(peer, "INSERT 2");
+            peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+            let id = expect(peer, "COMMIT");
+            peer.mql_ok(id, None);
+            peer.drain();
+        });
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let mut refused: Pin<Box<dyn Future<Output = mnemic::Result<()>> + Send>> = if batch {
+            Box::pin(async { conn.batch(["INSERT 1"]).await.map(drop) })
+        } else {
+            Box::pin(async {
+                let tx = conn.begin().await?;
+                tx.execute("INSERT 1").await?;
+                tx.commit().await
+            })
+        };
+        let mut begin: Begin<'_> = Box::pin(conn.begin());
+        tokio::select! {
+            biased;
+            _ = refused.as_mut() => panic!("the COMMIT was answered too early"),
+            () = async { wait.await.unwrap(); sent(&mut begin); } => (),
+        }
+        // The answer to the BEGIN is read before the refused call goes on.
+        go_on.send(()).unwrap();
+        let tx = begin.await.unwrap();
+        assert!(refused.await.is_err());
+        tx.execute("INSERT 2").await.unwrap();
+        tx.commit().await.unwrap();
+        conn.close().await.unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_goes_out_behind_another_tasks_begin_the_server_refused() {
+    let (url, server) = serve(|peer| {
+        peer.accept_connect();
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.begun(id);
+        let id = expect(peer, "BEGIN TRANSACTION");
+        peer.error_state(id, IN_TRANSACTION, USER, "INVALID_TRANSACTION_STATE");
+        for (statement, state) in [("ROLLBACK", 0), (NEXT, 0)] {
+            let id = expect(peer, statement);
+            peer.mql_ok_state(id, state, None);
+        }
+        peer.drain();
+    });
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let tx = conn.begin().await.unwrap();
+    assert!(conn.begin().await.is_err());
+    drop(tx);
     conn.execute(NEXT).await.unwrap();
     conn.close().await.unwrap();
     server.join().unwrap();

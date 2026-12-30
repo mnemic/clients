@@ -849,12 +849,6 @@ impl Connection {
         self.execute_recorded(&Statement::new(mql), self.inner().record(mql), sender)
     }
 
-    /// Sends a statement nobody awaits, whose answer is read and dropped.
-    pub(crate) fn execute_detached(&self, mql: &str) {
-        let request = crate::transaction::plain(mql);
-        let _ = self.inner().with(|s, now| s.execute_detached(&request, now));
-    }
-
     /// Runs a `SUBSCRIBE` statement and returns its subscription, which delivers the notifications the server sends
     /// for it from its `MqlOk` on. Any other statement is refused before it is sent.
     pub fn subscribe(&self, statement: impl Into<Statement>) -> Result<Subscription> {

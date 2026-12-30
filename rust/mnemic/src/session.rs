@@ -118,7 +118,8 @@ struct Slot {
     commits: Option<Uuid>,
     /// When it was sent.
     sent_at: Option<Instant>,
-    /// Whether it may have written to the database on its own, so that the position of what it wrote counts.
+    /// Whether it may have written to the database on its own, so that the position of what it wrote counts. A statement
+    /// behind a `BEGIN` not answered yet may have.
     writes: bool,
     /// Whether it may have done so beside the transaction it ran in.
     beside: bool,
@@ -126,10 +127,26 @@ struct Slot {
     settles: bool,
     /// Whether a transaction is open behind it, for a statement that begins or ends one.
     leaves_open: Option<bool>,
-    /// Whether the session holds a transaction, a joined one or a migration as it runs.
+    /// What is known of the session as it runs, for a `BEGIN`.
     #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
-    inside: bool,
+    meets: Meets,
 }
+
+/// What a `BEGIN` meets in its session, as far as the client can know when it sends it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Meets {
+    /// A transaction, a joined one or a migration that nothing sent before it can end, so the server refuses it.
+    Something,
+    /// Nothing: no other answer was awaited.
+    Nothing,
+    /// What the requests before it leave there, whose answers were awaited.
+    #[default]
+    Unknown,
+}
+
+/// Why a connection is closed whose session may hold the transaction of another call.
+const SHARED: &str =
+    "a call was given up while others used its connection, and a ROLLBACK could have ended a transaction of theirs";
 
 /// How a subscription ended: by the application, quietly, or by the server or the connection, with an error read
 /// after the notifications before it.
@@ -188,6 +205,9 @@ pub(crate) struct Session {
     /// either (`conventions.md#retrying-transactions`). It holds no more than the requests queued when the connection
     /// ended, once.
     unwritten: HashSet<u32>,
+    /// The last statement sent that may have begun a transaction, or may have ended one so that the next `BEGIN` can. The
+    /// client's own `COMMIT` is none, since the `BEGIN` before it is.
+    boundary: Option<u32>,
     /// The `Connect` the core sent again without what its server does not know, and the one its caller awaits.
     repeated: Option<(u32, u32)>,
     /// What receives each statement's answer.
@@ -320,6 +340,7 @@ impl Session {
             grace_lapsed: false,
             idle_waker: None,
             unwritten: HashSet::new(),
+            boundary: None,
             repeated: None,
             handler: config.statement_answered.clone(),
             told_of: None,
@@ -618,10 +639,25 @@ impl Session {
         self.send(request, timeout, now, &sender, Slot { subscribe: true, ..Slot::default() })
     }
 
-    /// Sends a statement nobody awaits, such as the `ROLLBACK` of a transaction dropped while open: its answer is
-    /// read and dropped.
-    pub(crate) fn execute_detached(&mut self, request: &ExecuteMql, now: Instant) -> Result<u32> {
-        self.send(request, None, now, &Sender::Transaction(None), Slot { abandoned: true, ..Slot::default() })
+    /// Takes back what a call given up on may have left open, with a `ROLLBACK` nobody awaits, whose answer is read and
+    /// dropped. Where that could end the transaction of another call on the connection, whose statements would then commit one by
+    /// one, it closes the connection instead, which tells every call so.
+    pub(crate) fn take_back(&mut self, record: &Watch, now: Instant) {
+        self.roll_back_or_close(!self.is_shared(record), now);
+    }
+
+    /// Whether the session may hold the transaction of another call than the one of `record`, whose `ROLLBACK` would end it.
+    pub(crate) fn is_shared(&self, record: &Watch) -> bool {
+        self.boundary.is_some_and(|id| !record.is_bounded_by(id))
+    }
+
+    fn roll_back_or_close(&mut self, is_its_own: bool, now: Instant) {
+        if is_its_own {
+            let slot = Slot { abandoned: true, ..Slot::default() };
+            let _ = self.send(&plain(ROLLBACK), None, now, &Sender::Transaction(None), slot);
+        } else {
+            self.close(Some(SHARED), now);
+        }
     }
 
     /// Sends `UNSUBSCRIBE` for a subscription, which stops being routed once it is answered; a detached one is not
@@ -661,14 +697,16 @@ impl Session {
         let last = self.slots.iter().filter(|(_, s)| s.terminal.is_none() && s.leaves_open.is_some());
         let last = last.max_by_key(|(id, _)| **id).and_then(|(_, s)| s.leaves_open);
         let inside = last.unwrap_or_else(|| held.into_iter().any(|bit| self.core.session_state().contains(bit)));
+        // The server may still refuse a BEGIN it has not answered, and what stands behind it then commits by itself.
+        let surely_inside = inside && last.is_none();
         let first = |word: &str| leading_word(&request.mql).is_some_and(|w| w.eq_ignore_ascii_case(word));
         // What commits beside the transaction is saved whatever becomes of that, whoever sent it.
         let may_stay = inside && may_commit_beside_its_transaction(&request.mql);
         let beside = may_stay && matches!(sender, Sender::Batch(_));
         let writes = match sender {
-            Sender::Application { .. } | Sender::Transaction(_) | Sender::Batch(_) => {
+            Sender::Application { .. } | Sender::Begin(_) | Sender::Transaction(_) | Sender::Batch(_) => {
                 request.options.read.is_none()
-                    && if inside { may_stay || first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
+                    && if surely_inside { may_stay || first("COMMIT") } else { !first("ROLLBACK") && !first("BEGIN") }
             }
             Sender::Question => false,
             Sender::Commit { .. } => true,
@@ -681,6 +719,18 @@ impl Session {
             _ => None,
         };
         let settles = matches!(sender, Sender::Commit { settles: true, .. });
+        let alone = self.slots.values().all(|s| s.terminal.is_some());
+        // Only a COMMIT or a ROLLBACK ends a transaction, but any failed statement a migration.
+        let stays = alone || !self.core.session_state().contains(SessionState::MIGRATION);
+        let meets = match (surely_inside && stays, alone) {
+            (true, _) => Meets::Something,
+            (false, true) => Meets::Nothing,
+            (false, false) => Meets::Unknown,
+        };
+        let is_boundary = match sender {
+            Sender::Commit { .. } => false,
+            _ => first("COMMIT") || (first("BEGIN") || first("JOIN")) && meets != Meets::Something,
+        };
         let sent = if self.unknown_commit_outcomes || (self.asks_outcomes && self.is_of_a_group()) {
             let mut asking = request.clone();
             asking.options.report_commit_outcome = true;
@@ -697,13 +747,19 @@ impl Session {
             self.core.execute(request)
         };
         let id = sent.map_err(|e| self.refusal(e))?;
+        if is_boundary {
+            self.boundary = Some(id);
+            if let Sender::Begin(record) | Sender::Transaction(Some(record)) | Sender::Batch(record) = sender {
+                record.bounded(id);
+            }
+        }
         let timeout = timeout.map(|t| (now.checked_add(t).unwrap_or(now + Duration::from_secs(86_400 * 365)), t));
         self.timers_changed |= timeout.is_some();
         let paused = self.is_paused();
         let mql = self.handler.is_some().then(|| request.mql.clone());
         self.slots.insert(
             id,
-            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, inside, ..slot },
+            Slot { timeout, mql, commits, sent_at: Some(now), writes, beside, settles, leaves_open, meets, ..slot },
         );
         self.await_a_probe(now);
         // A request awaiting its answer makes the connection read past a full subscription.
@@ -923,15 +979,18 @@ impl Session {
 
     /// Gives up on a `BEGIN TRANSACTION` of the client's own. Nobody learns whether it began, so behind one written goes a
     /// `ROLLBACK` nobody awaits, before the connection's next statement, which the server refuses when nothing had begun. Not
-    /// where the session held something already: the server refuses the `BEGIN` there, and the `ROLLBACK` would end that.
+    /// where the session held something already: the server refuses the `BEGIN` there, and the `ROLLBACK` would end that. Where
+    /// another answer was awaited as it was sent, or another call's `BEGIN` stands behind it, nobody knows whose transaction the
+    /// `ROLLBACK` would end, so the connection closes.
     #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
     pub(crate) fn abandon_begin(&mut self, id: u32, now: Instant) {
         let slot = self.slots.get(&id);
-        let refused = slot.is_none_or(|slot| slot.inside || matches!(slot.terminal, Some(Err(_))));
+        let refused = slot.is_none_or(|slot| slot.meets == Meets::Something || matches!(slot.terminal, Some(Err(_))));
+        let began = slot.is_some_and(|slot| slot.meets == Meets::Nothing || slot.terminal.is_some());
         let may_have_begun = !refused && !self.is_queued(id);
         self.abandon(id, now);
         if may_have_begun {
-            let _ = self.execute_detached(&plain(ROLLBACK), now);
+            self.roll_back_or_close(began && self.boundary == Some(id), now);
         }
     }
 

@@ -504,9 +504,10 @@ impl Lease {
         self.conn().reset().await
     }
 
-    /// Begins a transaction on the leased connection. The transaction borrows the lease, so the lease cannot be given
-    /// back, by [`release`](Self::release) or a drop, while the transaction lives, and nothing of it reaches the
-    /// connection once its next holder has it (`conventions.md#connection-pools`):
+    /// Begins a transaction on the leased connection. Tasks that share the lease can lose its connection, as
+    /// [`Connection::begin`] says. The transaction borrows the lease, so the lease cannot be given back, by
+    /// [`release`](Self::release) or a drop, while the transaction lives, and nothing of it reaches the connection once
+    /// its next holder has it (`conventions.md#connection-pools`):
     ///
     /// ```compile_fail,E0505
     /// # async fn example(pool: &mnemic::Pool) -> mnemic::Result<()> {

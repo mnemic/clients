@@ -771,12 +771,6 @@ impl Connection {
         self.execute_recorded(&Statement::new(mql), self.shared().record(mql), sender).await
     }
 
-    /// Sends a statement nobody awaits, whose answer is read and dropped.
-    pub(crate) fn execute_detached(&self, mql: &str) {
-        let request = crate::transaction::plain(mql);
-        let _ = self.shared().with(|s, now| s.execute_detached(&request, now));
-    }
-
     /// Sends a Ping and returns the time its Pong took.
     pub async fn ping(&self) -> Result<Duration> {
         struct Ping {

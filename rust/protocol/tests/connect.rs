@@ -6,7 +6,8 @@
 
 use mnemic_protocol::{
     Cancel, CommandError, Connect, Connection, ErrorClass, Event, ExecuteMql, Failure, FaultCategory, Features, Opcode,
-    Phase, RequestOptions, SessionParameter, Uuid, encode_connect, encode_frame, order_session_parameters,
+    Page, Param, Parameter, Phase, RequestOptions, SessionParameter, Uuid, encode_connect, encode_frame,
+    order_session_parameters,
 };
 
 fn text16(out: &mut Vec<u8>, text: &str) {
@@ -167,7 +168,16 @@ fn a_statement_is_checked_as_it_would_be_sent() {
     let longest = insert(16_777_216 - REST);
     assert_eq!(Connection::check_execute(&longest), Ok(()));
     let refusal = CommandError::TooLong { length: 16_777_217, limit: 16_777_216 };
-    assert_eq!(Connection::check_execute(&insert(16_777_217 - REST)), Err(refusal));
+    assert_eq!(Connection::check_execute(&insert(16_777_217 - REST)), Err(refusal.clone()));
+    // A short text with a parameter: its name's length, its name, its type and the length of its value.
+    let value = |length: usize| Parameter::new("v", Param::String("x".repeat(length)));
+    let with = |length: usize| ExecuteMql { parameters: vec![value(length)], ..insert(9) };
+    assert_eq!(Connection::check_execute(&with(16_777_216 - REST - 9 - 7)), Ok(()));
+    assert_eq!(Connection::check_execute(&with(16_777_217 - REST - 9 - 7)), Err(refusal));
+    // What a short text without parameters is refused for.
+    let options = RequestOptions { page: Some(Page { offset: 0, limit: 0 }), ..RequestOptions::default() };
+    let refused = Connection::check_execute(&ExecuteMql { options, ..insert(9) });
+    assert!(matches!(refused, Err(CommandError::Invalid(_))), "{refused:?}");
 }
 
 #[test]

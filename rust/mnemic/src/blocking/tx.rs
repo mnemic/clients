@@ -66,10 +66,11 @@ impl Connection {
         until: Option<(Instant, Duration)>,
     ) -> Result<Transaction<'static>> {
         let first = Statement::new(isolation.begin());
-        let begun = self.execute_recorded(&within(&first, until), recording, &Sender::Transaction(None))?;
+        let record = Record::default();
+        let begun = self.execute_recorded(&within(&first, until), recording, &Sender::Begin(record.clone()))?;
         Ok(Transaction {
             conn: self.clone(),
-            record: Record::default(),
+            record,
             id: begun.transaction_id(),
             open: true,
             settles: false,
@@ -148,7 +149,7 @@ impl Connection {
             return Ok(Vec::new());
         }
         let begun = self
-            .execute_unrecorded(&plain(isolation.begin()), &Sender::Transaction(None))
+            .execute_unrecorded(&plain(isolation.begin()), &Sender::Begin(record.clone()))
             .map_err(|e| not_begun(e, record.stops()))?;
         let mut progress = Progress::new(&begun, statements);
         let mut failure = None;
@@ -182,7 +183,7 @@ impl Connection {
             }
         }
         if let Some(error) = failure {
-            let rolled_back = rollback(self, holds_of_batch).err().filter(|rollback| !is_lost(rollback));
+            let rolled_back = rollback(self, &record, holds_of_batch, None).err().filter(|rollback| !is_lost(rollback));
             return Err(progress.stopped(error, rolled_back, record.stops()));
         }
         if !progress.commits() {
@@ -192,7 +193,8 @@ impl Connection {
         match self.execute_unrecorded(&plain("COMMIT"), &commit) {
             Ok(_) => Ok(progress.into_outcomes()),
             Err(error) => {
-                let rolled_back = rollback(self, holds_of_batch).err().filter(|rollback| !is_lost(rollback));
+                let rolled_back =
+                    rollback(self, &record, holds_of_batch, Some(&error)).err().filter(|rollback| !is_lost(rollback));
                 Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
@@ -254,8 +256,18 @@ where
 /// Ends a failed transaction with `ROLLBACK`, by the rules of the async API's: sent only while the session holds the
 /// transaction and the connection is open, no failure when the session ended before it was written, and when written
 /// and then failed, closing the connection and returned.
-fn rollback(conn: &Connection, holds: fn(SessionState) -> bool) -> Result<()> {
-    if !holds(conn.session_state()) || !conn.is_open() {
+fn rollback(
+    conn: &Connection,
+    record: &Record,
+    holds: fn(SessionState) -> bool,
+    answered: Option<&Error>,
+) -> Result<()> {
+    let state = answered.and_then(Error::server_error).and_then(mnemic_protocol::ServerError::session_state);
+    if !holds(state.unwrap_or_else(|| conn.session_state())) || !conn.is_open() {
+        return Ok(());
+    }
+    if conn.inner().lock().is_shared(record) {
+        conn.inner().with(|s, now| s.take_back(record, now));
         return Ok(());
     }
     let statement = Statement::new(ROLLBACK);
@@ -322,13 +334,13 @@ impl Transaction<'_> {
     /// Rolls the transaction back: `ROLLBACK` while the session holds it; a session that ended rolled it back.
     pub fn rollback(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn, holds_transaction)
+        rollback(&self.conn, &self.record, holds_transaction, None)
     }
 
     fn finish(mut self) -> std::result::Result<(), Box<Finish>> {
         self.open = false;
         if let Some(failure) = self.record.first_failure() {
-            let rollback = rollback(&self.conn, holds_transaction).err();
+            let rollback = rollback(&self.conn, &self.record, holds_transaction, None).err();
             // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
             let failure = self.record.first_failure().unwrap_or(failure);
             return Err(Box::new(Finish { failure, committing: false, rollback }));
@@ -339,8 +351,8 @@ impl Transaction<'_> {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
             Err(failure) => {
+                let rollback = rollback(&self.conn, &self.record, holds_transaction, Some(&failure)).err();
                 let failure = failure.of_commit(held);
-                let rollback = rollback(&self.conn, holds_transaction).err();
                 Err(Box::new(Finish { failure, committing: true, rollback }))
             }
         }
@@ -349,14 +361,14 @@ impl Transaction<'_> {
     /// Rolls back after the work failed.
     fn abort(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn, holds_transaction)
+        rollback(&self.conn, &self.record, holds_transaction, None)
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open && self.conn.is_open() && holds_transaction(self.conn.session_state()) {
-            self.conn.execute_detached(ROLLBACK);
+            self.conn.inner().with(|s, now| s.take_back(&self.record, now));
         }
     }
 }

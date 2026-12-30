@@ -349,6 +349,8 @@ pub(crate) struct Record {
     commits: Vec<u32>,
     /// The transaction a statement of the application began, while the session holds it.
     held: Option<Uuid>,
+    /// Its `BEGIN` and the statements of the application that may begin or end a transaction, by request identifier.
+    boundaries: Vec<u32>,
 }
 
 /// The failure of a statement the server received, by its request identifier, which a connection gives its requests
@@ -468,6 +470,15 @@ impl Shared {
         }
     }
 
+    /// Request `id` is a boundary of the transaction's or the batch's own.
+    pub(crate) fn bounded(&self, id: u32) {
+        self.with(|record| record.boundaries.push(id));
+    }
+
+    pub(crate) fn is_bounded_by(&self, id: u32) -> bool {
+        self.with(|record| record.boundaries.contains(&id))
+    }
+
     /// Statement `id` succeeded, and its answer reported a session that holds a transaction it began or not, and named
     /// `transaction`, as the one that begins it does. The session hands the answers over in their order.
     pub(crate) fn answered(&self, id: u32, holds: bool, transaction: Option<Uuid>) {
@@ -569,8 +580,10 @@ pub(crate) fn may_commit_beside_its_transaction(mql: &str) -> bool {
 pub(crate) enum Sender {
     /// The application, on its own; `collected` when the client reads the whole answer before its caller sees any of it.
     Application { collected: bool },
-    /// A transaction or a batch, its `BEGIN TRANSACTION` and `ROLLBACK` included, which names none. The statement of a
-    /// transaction settles its failure into the transaction's record.
+    /// A transaction or a batch, its `BEGIN TRANSACTION`, which names none.
+    Begin(Shared),
+    /// A transaction or a batch, its `ROLLBACK` included, which names none. The statement of a transaction settles its failure
+    /// into the transaction's record.
     Transaction(Option<Shared>),
     /// A batch, a statement the application gave it, whose failure is settled into the batch's record.
     Batch(Shared),

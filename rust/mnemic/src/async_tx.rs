@@ -56,6 +56,9 @@ impl std::fmt::Debug for Transaction<'_> {
 
 impl Connection {
     /// Begins a transaction of the server's default isolation, returning it once the server answered.
+    ///
+    /// Tasks that run transactions on one shared connection can lose it when one of them gives up, by dropping the future of
+    /// its `begin` or its `commit`, so open a connection or a lease for each unit of work.
     pub async fn begin(&self) -> Result<Transaction<'static>> {
         self.begin_with(Isolation::Default).await
     }
@@ -74,10 +77,11 @@ impl Connection {
         until: Option<(Instant, Duration)>,
     ) -> Result<Transaction<'static>> {
         let first = Statement::new(isolation.begin());
-        let begun = self.begun(&within(&first, until), recording).await?;
+        let record = Record::default();
+        let begun = self.begun(&within(&first, until), recording, &record).await?;
         Ok(Transaction {
             conn: self.clone(),
-            record: Record::default(),
+            record,
             id: begun.transaction_id(),
             open: true,
             settles: false,
@@ -87,8 +91,8 @@ impl Connection {
     }
 
     /// Sends a `BEGIN TRANSACTION` and returns its answer. Dropped before it came, it leaves no transaction open.
-    async fn begun(&self, begin: &Statement, mut recording: Recording) -> Result<Outcome> {
-        let id = self.send_recorded(begin, &mut recording, &Sender::Transaction(None))?;
+    async fn begun(&self, begin: &Statement, mut recording: Recording, record: &Record) -> Result<Outcome> {
+        let id = self.send_recorded(begin, &mut recording, &Sender::Begin(record.clone()))?;
         let answer = async move { self.rows_of(id, recording, None).await?.into_outcome().await };
         Begin { conn: self, id, answer: Box::pin(answer), done: false }.await
     }
@@ -110,6 +114,9 @@ impl Connection {
     /// Each run is a clone of `work`, so it begins with the values `work` was given. `work` may borrow whatever its caller
     /// does, also in a task of its own (`tokio::spawn`), but it cannot change a variable of its caller: what a run learns is
     /// what it returns.
+    ///
+    /// Tasks that run transactions on one shared connection can lose it when one of them drops its future, so open a
+    /// connection or a lease for each unit of work.
     pub async fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
@@ -146,7 +153,8 @@ impl Connection {
     /// transaction themselves, no `COMMIT` follows them, and the batch is a success.
     ///
     /// Dropping the future, at any moment, stops the batch and rolls its open transaction back, and nothing tells what its
-    /// statements had saved by then, such as by a `COMMIT` of their own.
+    /// statements had saved by then, such as by a `COMMIT` of their own. It closes a connection on which
+    /// another task may have begun a transaction meanwhile, so open a connection or a lease for each unit of work.
     pub async fn batch<I>(&self, statements: I) -> Result<Vec<Outcome>>
     where
         I: IntoIterator,
@@ -195,11 +203,17 @@ impl Connection {
             return Ok(Vec::new());
         }
         let begun = self
-            .begun(&Statement::new(isolation.begin()), Recording::none())
+            .begun(&Statement::new(isolation.begin()), Recording::none(), &record)
             .await
             .map_err(|e| not_begun(e, record.stops()))?;
         let mut progress = Progress::new(&begun, statements);
-        let mut guard = BatchGuard { conn: self.clone(), ids: Vec::with_capacity(requests.len()), next: 0, open: true };
+        let mut guard = BatchGuard {
+            conn: self.clone(),
+            record: record.clone(),
+            ids: Vec::with_capacity(requests.len()),
+            next: 0,
+            open: true,
+        };
         let mut failure = None;
         while failure.is_none()
             && let Some(piece) = progress.piece()
@@ -233,7 +247,7 @@ impl Connection {
             }
         }
         if let Some(error) = failure {
-            let rolled_back = guard.stop().await;
+            let rolled_back = guard.stop(None).await;
             return Err(progress.stopped(error, rolled_back, record.stops()));
         }
         if !progress.commits() {
@@ -247,7 +261,7 @@ impl Connection {
                 Ok(progress.into_outcomes())
             }
             Err(error) => {
-                let rolled_back = guard.stop().await;
+                let rolled_back = guard.stop(Some(&error)).await;
                 Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
@@ -310,9 +324,21 @@ where
 /// state reports, and the connection is open: a refused `COMMIT` already ended it, and a session that ended rolled
 /// it back. A `ROLLBACK` the session ended before it was written is no failure; one written that then failed, by an
 /// error, the end of the connection or a `SessionTerminated`, closes the connection, whose end rolls the transaction
-/// back, and is returned (`conventions.md#retrying-transactions`).
-async fn rollback(conn: &Connection, holds: fn(SessionState) -> bool) -> Result<()> {
-    if !holds(conn.session_state()) || !conn.is_open() {
+/// back, and is returned (`conventions.md#retrying-transactions`). `answered` is the failure of the transaction's own `COMMIT`,
+/// whose answer tells what it left, whatever another call began since. Where the session may hold another call's transaction, the
+/// connection closes, and no `ROLLBACK` goes out ([`Session::take_back`](crate::session::Session::take_back)).
+async fn rollback(
+    conn: &Connection,
+    record: &Record,
+    holds: fn(SessionState) -> bool,
+    answered: Option<&Error>,
+) -> Result<()> {
+    let state = answered.and_then(Error::server_error).and_then(mnemic_protocol::ServerError::session_state);
+    if !holds(state.unwrap_or_else(|| conn.session_state())) || !conn.is_open() {
+        return Ok(());
+    }
+    if conn.shared().lock().is_shared(record) {
+        conn.shared().with(|s, now| s.take_back(record, now));
         return Ok(());
     }
     let statement = Statement::new(ROLLBACK);
@@ -445,6 +471,9 @@ impl Transaction<'_> {
 
     /// Commits the transaction: `COMMIT` once every statement succeeded, or, after a failed statement, `ROLLBACK`
     /// and that statement's failure.
+    ///
+    /// Dropping the future rolls back what the session then may still hold, and closes a connection on which another task may
+    /// have begun a transaction meanwhile, so open a connection or a lease for each unit of work.
     pub async fn commit(self) -> Result<()> {
         self.finish().await.map_err(|finish| finish.into_error())
     }
@@ -465,7 +494,7 @@ impl Transaction<'_> {
     /// which cancels the `COMMIT` or the `ROLLBACK` it waits for, rolls back what the session then may still hold.
     async fn end(&self) -> std::result::Result<(), Box<Finish>> {
         if let Some(failure) = self.record.first_failure() {
-            let rollback = rollback(&self.conn, holds_transaction).await.err();
+            let rollback = rollback(&self.conn, &self.record, holds_transaction, None).await.err();
             // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
             let failure = self.record.first_failure().unwrap_or(failure);
             return Err(Box::new(Finish { failure, committing: false, rollback }));
@@ -476,8 +505,8 @@ impl Transaction<'_> {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
             Err(failure) => {
+                let rollback = rollback(&self.conn, &self.record, holds_transaction, Some(&failure)).await.err();
                 let failure = failure.of_commit(held);
-                let rollback = rollback(&self.conn, holds_transaction).await.err();
                 Err(Box::new(Finish { failure, committing: true, rollback }))
             }
         }
@@ -485,7 +514,7 @@ impl Transaction<'_> {
 
     /// Rolls back, as after the work failed.
     async fn abort(mut self) -> Result<()> {
-        let rolled_back = rollback(&self.conn, holds_transaction).await;
+        let rolled_back = rollback(&self.conn, &self.record, holds_transaction, None).await;
         self.open = false;
         rolled_back
     }
@@ -494,7 +523,7 @@ impl Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open && self.conn.is_open() && holds_transaction(self.conn.session_state()) {
-            self.conn.execute_detached(ROLLBACK);
+            self.conn.shared().with(|s, now| s.take_back(&self.record, now));
         }
     }
 }
@@ -568,6 +597,7 @@ impl Drop for TransactionRows<'_> {
 /// The statements of a batch still in flight; dropping the batch's future cancels them and rolls back.
 struct BatchGuard {
     conn: Connection,
+    record: Record,
     ids: Vec<u32>,
     next: usize,
     open: bool,
@@ -576,10 +606,13 @@ struct BatchGuard {
 impl BatchGuard {
     /// Stops the batch at its first failure: the statements not answered yet are cancelled, those not written
     /// withdrawn, and the transaction rolled back behind them, whose answer arrives once theirs did.
-    /// Returns the error the `ROLLBACK` was answered with.
-    async fn stop(&mut self) -> Option<Error> {
+    /// Returns the error the `ROLLBACK` was answered with. `answered` is the failure of the batch's own `COMMIT`.
+    async fn stop(&mut self, answered: Option<&Error>) -> Option<Error> {
         self.abandon();
-        let rolled_back = rollback(&self.conn, holds_of_batch).await.err().filter(|rollback| !is_lost(rollback));
+        let rolled_back = rollback(&self.conn, &self.record, holds_of_batch, answered)
+            .await
+            .err()
+            .filter(|rollback| !is_lost(rollback));
         // Open until then: dropped on the way, the batch cancels this ROLLBACK, and another has to follow it.
         self.open = false;
         rolled_back
@@ -600,7 +633,7 @@ impl Drop for BatchGuard {
         if self.open {
             self.abandon();
             if self.conn.is_open() {
-                self.conn.execute_detached(ROLLBACK);
+                self.conn.shared().with(|s, now| s.take_back(&self.record, now));
             }
         }
     }

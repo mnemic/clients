@@ -265,6 +265,7 @@ class _Session:
             if in_transaction:
                 self.aborted = True
             return True
+        time.sleep(self.engine.delays.get(command, 0.0))
         if command == "CLOSE":
             self.end()
             return False
@@ -483,6 +484,8 @@ class FakeEngine:
         self.spare: dict[str, int] = {}
         """The `BEGIN`s and `COMMIT`s still to answer as usual before `lose_begins` and what is set for a COMMIT count,
         by the word."""
+        self.delays: dict[str, float] = {}
+        """Seconds a statement that began takes, whether cancelled meanwhile or not, by its first word."""
         self.refuse_commits = False
         """When set, a COMMIT is answered `Conflict / TX_CONFLICT_SERIALIZABLE`."""
         self.delay_commits = 0.0

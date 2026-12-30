@@ -841,6 +841,31 @@ def test_the_next_read_does_not_miss_what_a_batch_of_a_cancelled_task_saved(wher
         asyncio.run(run())
 
 
+@both
+@pytest.mark.parametrize("ended", [False, True])
+def test_the_next_read_does_not_miss_a_statement_sent_beside_the_commit_of_its_transaction(
+    kind: str, ended: bool
+) -> None:
+    """The application's own COMMIT ends the transaction, so what is sent behind it commits by itself, whether that
+    COMMIT is `ended` by then or still unanswered. Another statement is unanswered in front of the one that is lost."""
+    first = "OTHER" if ended else "COMMIT"
+    told = [{"waitMs": 200}, "position 7, current", "done"]
+    answers: Json = {"COMMIT": ["done"], "INSERT": ["(close)"], first: told}
+    with _batches_on(kind, "lease", answers) as (group, pool, lease), ThreadPoolExecutor(2) as threads:
+        transaction = lease.transaction()
+        transaction.begin()
+        if ended:
+            transaction.execute("COMMIT")
+        answered = threads.submit(transaction.execute, first)
+        assert eventually(lambda: first in _words(group, "a"))
+        with pytest.raises(mnemic.MnemicError):
+            transaction.execute("INSERT")
+        answered.result()
+        read = _next_read(group, pool)
+        assert read is not None
+        assert read[0] == 0
+
+
 @pytest.mark.parametrize("where", ["pool", "lease"])
 @pytest.mark.parametrize("itself", [True, False])
 def test_the_next_read_does_not_miss_what_an_interrupted_batch_saved(

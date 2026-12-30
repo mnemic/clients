@@ -412,8 +412,8 @@ class AsyncTransaction:
     """A transaction on one connection: `async with connection.transaction() as transaction:`.
 
     The block begins it; leaving the block commits it, and leaving it by an exception rolls it back and lets the
-    exception go on. A cancelled task rolls it back without waiting for the answer. A lease's transaction ends when the
-    lease is given back; see `Transaction`.
+    exception go on. A cancelled task rolls it back without waiting for the answer, also while its `BEGIN` or `COMMIT`
+    is unanswered. A lease's transaction ends when the lease is given back; see `Transaction`.
     """
 
     def __init__(self, connection: AsyncConnection, isolation: Isolation | None = None) -> None:
@@ -789,7 +789,7 @@ class AsyncConnection:
         try:
             first = first_answer(answer, await self._next(answer))
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         return AsyncRows(self, answer, first, unregister)
@@ -807,7 +807,9 @@ class AsyncConnection:
 
         Past its `timeout`, or once `cancel` is cancelled, from another task or thread, the statement is cancelled,
         and a write whose answer shows it completed returns its outcome. Cancelling the awaiting task sends the cancel
-        and propagates at once; the answer is then read and dropped, so what the statement did is lost.
+        and propagates at once; the answer is then read and dropped, so what the statement did is lost. Nothing it
+        began stays open in the session: a transaction or a migration is rolled back, and a `JOIN TRANSACTION` closes
+        the connection, since no `ROLLBACK` ends what it joined.
         """
         return await self._execute(statement, parameters, options, timeout, cancel)
 
@@ -851,7 +853,7 @@ class AsyncConnection:
         try:
             outcome = await self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         unregister()
@@ -883,12 +885,13 @@ class AsyncConnection:
         *,
         timeout: float | None = None,
     ) -> AsyncSubscription:
-        """Run a `SUBSCRIBE` statement and deliver its notifications; see `Connection.subscribe`."""
+        """Run a `SUBSCRIBE` statement and deliver its notifications; see `Connection.subscribe`. The subscription of a
+        cancelled task ends once its answer names it."""
         answer, _ = await self._send(statement, parameters, None, timeout, None, subscribe=True)
         try:
             outcome = await self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, nothing)
+            self._give_up(answer, nothing, error)
             self._end(answer, error)
             raise
         self._settled(answer)
@@ -1217,9 +1220,22 @@ class AsyncConnection:
             self._statement_ended(answer)
 
     def _roll_back_behind(self) -> None:
-        """Send a ROLLBACK behind what is pending, whose answer is read and dropped."""
-        if self._session.usable:
+        """Send a ROLLBACK behind what is pending, whose answer is read and dropped. None ends a transaction the
+        session joined, which only its creator ends, so a session that may hold one closes."""
+        if self._session.joins:
+            self._abort()
+        elif self._session.usable:
             self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
+            self._flush()
+
+    def _unsubscribe_behind(self, answer: PendingAnswer) -> None:
+        """End the subscription a statement nobody waits for any more made, once its answer names it."""
+        made = answer.terminal
+        if isinstance(made, MqlOk) and made.subscription_id is not None and self._session.usable:
+            feed = self._session.feeds.get(made.subscription_id)
+            if feed is not None:
+                feed.closing = True
+            self._session.discard(self._session.execute(UNSUBSCRIBE, {"id": made.subscription_id}, None))
             self._flush()
 
     async def _end_transaction(
@@ -1371,8 +1387,8 @@ class AsyncConnection:
         if self._write_ready is not None:
             try:
                 await asyncio.shield(self._write_ready)
-            except BaseException:
-                self._give_up(answer, unregister)
+            except BaseException as error:
+                self._give_up(answer, unregister, error)
                 raise
         return answer, unregister
 
@@ -1399,11 +1415,17 @@ class AsyncConnection:
                     continue
             return await self._wait(answer)
 
-    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None]) -> None:
-        """A caller stopped reading an answer, by an exception or a cancelled task: cancel it and drop the rest."""
+    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None], error: BaseException) -> None:
+        """A caller stopped reading an answer, by an exception or a cancelled task: cancel it and drop the rest. What
+        the statement of a cancelled task leaves the session holding, although it was cancelled, ends with it, since
+        nobody was told of it."""
         unregister()
         if not answer.done:
             self._abandon(answer)
+        if not isinstance(error, Exception):
+            if self._session.left_open(answer):
+                self._roll_back_behind()
+            self._unsubscribe_behind(answer)
         self._settled(answer)
 
     def _cancel(self, answer: PendingAnswer, reason: CancelReason) -> None:
@@ -1518,6 +1540,8 @@ class AsyncConnection:
         if isinstance(waiter, asyncio.Future) and not waiter.done():
             waiter.set_result(None)
         if isinstance(answer, PendingAnswer) and answer.done:
+            if answer.abandoned:
+                self._unsubscribe_behind(answer)
             settler = answer.settler
             if isinstance(settler, asyncio.Future) and not settler.done():
                 settler.set_result(None)

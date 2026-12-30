@@ -204,6 +204,7 @@ class PendingAnswer:
         "done",
         "events",
         "held",
+        "inside",
         "mql",
         "only_reads",
         "operation",
@@ -259,6 +260,9 @@ class PendingAnswer:
         self.own = False
         """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them:
         one the client sent for it, or one that found the session inside a transaction."""
+        self.inside = False
+        """Whether the session held a transaction, a joined one or a migration when it was sent, with no answer pending
+        that could tell otherwise."""
         self.outlasts = False
         """Whether it was sent inside a transaction and may save something although that is never committed."""
         self.only_reads = False
@@ -438,6 +442,9 @@ class Session:
         self.feeds: dict[str, Feed] = {}
         """The subscriptions made through `subscribe`, by identifier, while they last."""
         self._feed_requests: set[int] = set()
+        self._boundary: PendingAnswer | None = None
+        """The statement sent last that may change what the session holds, of those not sent alone on a session that
+        held nothing."""
 
     @classmethod
     def inherited(cls) -> Session:
@@ -495,16 +502,39 @@ class Session:
         answer = self._track(self.protocol.execute(mql, parameters, options))
         answer.mql = mql
         answer.commits = commits
-        answer.own = own or (held and not awaits)
-        answer.outlasts = held and _may_outlast_its_transaction(mql)
+        answer.inside = held and not awaits
+        answer.own = own or answer.inside
+        word = first_word(mql) if held or awaits else ""
+        # Inside a transaction its `COMMIT` saves something, and one that commits beside it, such as `GRANT`.
+        answer.outlasts = held and word != "ROLLBACK" and word not in COMMITS_NOTHING_ITSELF
+        if word in BOUNDARIES:
+            self._boundary = answer
         answer.only_reads = options is not None and options.read is not None
         return answer
 
     @property
     def within(self) -> bool:
-        """Whether a statement sent on a transaction now is the transaction's own, as far as the answers read tell: one
-        behind a `COMMIT` the application wrote itself is not."""
-        return bool(self.protocol.session_state & HOLDS or self.protocol.pending_requests)
+        """Whether a statement sent on a transaction now is the transaction's own for certain: one behind a `COMMIT` the
+        application wrote itself is not, whether that was answered or not."""
+        boundary = self._boundary
+        return bool(self.protocol.session_state & HOLDS) and (boundary is None or boundary.done)
+
+    def left_open(self, answer: PendingAnswer) -> bool:
+        """Whether a statement its caller stopped waiting for may leave the session in a transaction, a joined one or a
+        migration that nobody knows of: a `BEGIN` or a `JOIN`, unless the session held one before it, inside which the
+        server refuses it, and a `COMMIT`, which its cancel may keep from running."""
+        word = first_word(answer.mql or "")
+        if word != "COMMIT" and (word not in ("BEGIN", "JOIN") or answer.inside):
+            return False
+        terminal = answer.terminal
+        return terminal is None or (isinstance(terminal, (MqlOk, ErrorFrame)) and bool(terminal.session_state & HOLDS))
+
+    @property
+    def joins(self) -> bool:
+        """Whether the session holds a transaction it joined, or may by the time a `JOIN` is answered."""
+        return bool(self.protocol.session_state & SessionState.JOINED_TRANSACTION) or any(
+            first_word(answer.mql or "") == "JOIN" for answer in self.answers.values()
+        )
 
     def _asking(self, options: RequestOptions | None, own: bool) -> RequestOptions:
         """The request's options, asking for the outcome of its commit, and naming a fresh transaction for a statement
@@ -577,13 +607,15 @@ class Session:
         """Cancel a request still answering: queue its CancelRequest and remember why.
 
         Returns whether it was cancelled now, when the transport arms the cancellation grace: an answer that does not
-        reach its terminal frame within it closes the connection.
+        reach its terminal frame within it closes the connection. A `ROLLBACK` nobody waits for any more runs all the
+        same: cancelled, it would leave the transaction open.
         """
         if answer.done or answer.reason is not None:
             return False
         answer.reason = reason
         answer.held = sum(event.size for event in answer.events if isinstance(event, RowReceived))
-        if self.usable and self.protocol.authenticated:
+        runs = reason is CancelReason.ABANDONED and first_word(answer.mql or "") == "ROLLBACK"
+        if self.usable and self.protocol.authenticated and not runs:
             self.protocol.cancel(answer.request_id)
         return True
 
@@ -801,13 +833,15 @@ def collected(abandoned: deque[int], request_id: int, dropped: deque[str] | None
 
 COMMITS_NOTHING_ITSELF: Final = frozenset({"FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"})
 """The first words of the statements known to do all they do in their transaction. No list of the others is complete."""
+ENDS: Final = frozenset({"COMMIT", "ROLLBACK", "ABORT"})
+"""The first words of the statements that end the transaction or the migration a session holds."""
+BOUNDARIES: Final = ENDS | {"BEGIN", "JOIN"}
+"""The first words of the statements that change which transaction or migration a session holds."""
 
 
-def _may_outlast_its_transaction(mql: str) -> bool:
-    """Whether a statement inside a transaction may save something although that is never committed: its `COMMIT`, or
-    one that commits beside it, such as `GRANT`. A `ROLLBACK` saves nothing."""
-    word = (leading_word(mql) or "").upper()
-    return word != "ROLLBACK" and word not in COMMITS_NOTHING_ITSELF
+def first_word(mql: str) -> str:
+    """A statement's first word in capitals, empty for one that begins with none."""
+    return (leading_word(mql) or "").upper()
 
 
 def dropped_of(answer: PendingAnswer, observer: Observer[Any] | None) -> deque[str] | None:

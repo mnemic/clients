@@ -10,8 +10,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
-from mnemic._client import COMMITS_NOTHING_ITSELF, HOLDS, Outcome, PendingAnswer, sent_failure
-from mnemic._lexer import leading_word
+from mnemic._client import (
+    BOUNDARIES,
+    COMMITS_NOTHING_ITSELF,
+    ENDS,
+    HOLDS,
+    Outcome,
+    PendingAnswer,
+    first_word,
+    sent_failure,
+)
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
@@ -75,20 +83,9 @@ DEFAULT_UNSUBSCRIBE_TIMEOUT: Final = 10.0
 """Seconds a subscription's `UNSUBSCRIBE` may take when it is closed."""
 
 
-ENDS: Final = frozenset({COMMIT, ROLLBACK, "ABORT"})
-"""The first words of the statements that end the transaction or the migration a session holds."""
-BOUNDARIES: Final = ENDS | {"BEGIN", "JOIN"}
-"""The first words of the statements that change which transaction or migration a session holds."""
-
-
-def _first_word(mql: str) -> str:
-    """A statement's first word in capitals, empty for one that begins with none."""
-    return (leading_word(mql) or "").upper()
-
-
 def is_commit(answer: PendingAnswer) -> bool:
     """Whether a statement is a `COMMIT` by its first word, whose letters are of either case."""
-    return _first_word(answer.mql or "") == COMMIT
+    return first_word(answer.mql or "") == COMMIT
 
 
 ROLLED_BACK: Final = SessionState.TRANSACTION | SessionState.MIGRATION
@@ -419,7 +416,7 @@ def may_commit_itself(texts: Iterable[str]) -> bool:
     one that commits beside the open transaction, such as `GRANT`. No list of those stays complete, so every statement
     counts whose first word is none of the few known to be safe. What it committed outlives the session, so such a
     batch is never sent a second time."""
-    return any(_first_word(text) not in COMMITS_NOTHING_ITSELF for text in texts)
+    return any(first_word(text) not in COMMITS_NOTHING_ITSELF for text in texts)
 
 
 class BatchRun:
@@ -436,7 +433,7 @@ class BatchRun:
 
     def __init__(self, texts: Sequence[str]) -> None:
         self.commits_itself = may_commit_itself(texts)
-        words = [_first_word(text) for text in texts] if self.commits_itself else []
+        words = [first_word(text) for text in texts] if self.commits_itself else []
         self._boundaries = {index: word for index, word in enumerate(words) if word in BOUNDARIES}
         self._count = len(texts)
         self._alone = False

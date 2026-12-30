@@ -9,10 +9,12 @@ grace closes its connection, since what it did is unknown.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from typing import Any, Final
 
 import pytest
 
@@ -21,6 +23,7 @@ from mnemic._client import CancelReason, PendingAnswer, Session
 from mnemic._secret import Secret
 from mnemic.protocol.events import RequestFailed, RowReceived
 from support import harness
+from support.both import eventually
 from support.fake_engine import FakeEngine
 
 
@@ -292,6 +295,171 @@ def test_asyncio_timeout_around_a_request_cancels_it(engine: FakeEngine) -> None
                     await connection.execute("SLEEP 5000")
             assert (await connection.execute("OK")).affected_count == 0
             assert engine.log.cancels
+
+    asyncio.run(run())
+
+
+async def _in_a_block(session: Any) -> None:
+    async with session.transaction() as transaction:
+        await transaction.execute("INSERT A")
+
+
+async def _in_a_function(session: Any) -> None:
+    await session.run_transaction(lambda transaction: transaction.execute("INSERT A"))
+
+
+OPENS: Final[dict[str, Callable[[Any], Awaitable[Any]]]] = {
+    "a batch": lambda session: session.batch(["INSERT A"]),
+    "a transaction by hand": _in_a_block,
+    "a transaction function": _in_a_function,
+    "its text": lambda session: session.execute("BEGIN TRANSACTION"),
+    "the text of a migration": lambda session: session.query("BEGIN MIGRATION 1"),
+}
+"""The calls of a session that begin a transaction or a migration."""
+
+
+@contextlib.asynccontextmanager
+async def _session_of(engine: FakeEngine, where: str, **options: Any) -> AsyncIterator[Any]:
+    """A connection, or a lease of a pool."""
+    options = {"heartbeat_interval": None, **options}
+    if where == "connection":
+        async with await mnemic.AsyncConnection.connect(engine.url, **options) as connection:
+            yield connection
+    else:
+        async with mnemic.AsyncConnectionPool(engine.url, **options) as pool, pool.connection() as lease:
+            yield lease
+
+
+@contextlib.asynccontextmanager
+async def _cancelled(engine: FakeEngine, what: Awaitable[Any], word: str) -> AsyncIterator[None]:
+    """Cancel the task of a call once the engine read the statement `word` of it."""
+    before = engine.log.texts().count(word)
+    task = asyncio.ensure_future(what)
+    await asyncio.to_thread(eventually, lambda: engine.log.texts().count(word) > before)
+    yield
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("where", ["connection", "lease"])
+@pytest.mark.parametrize("what", OPENS)
+def test_a_task_cancelled_before_its_begin_is_answered_leaves_nothing_open(
+    engine: FakeEngine, what: str, where: str
+) -> None:
+    """The BEGIN succeeds all the same, and the next statement would run in a transaction nobody commits."""
+    engine.delays["BEGIN"] = 0.1
+    begin = "BEGIN MIGRATION 1" if "migration" in what else "BEGIN TRANSACTION"
+
+    async def run() -> None:
+        async with _session_of(engine, where) as session:
+            async with _cancelled(engine, OPENS[what](session), begin):
+                pass
+            outcome = await session.execute("INSERT B")
+            assert outcome.session_state == mnemic.SessionState.NONE
+
+    asyncio.run(run())
+    texts = engine.log.texts()
+    assert texts[:3] == [begin, "ROLLBACK", "INSERT B"]
+
+
+@pytest.mark.parametrize("what", OPENS)
+def test_a_task_cancelled_as_its_begin_is_answered_leaves_nothing_open(engine: FakeEngine, what: str) -> None:
+    """Its answer was read, and the task that waits for it is cancelled before it goes on."""
+    tasks: list[asyncio.Task[Any]] = []
+
+    def answered(answer: mnemic.StatementAnswer) -> None:
+        if answer.mql.startswith("BEGIN"):
+            tasks[0].cancel()
+
+    async def run() -> None:
+        async with _session_of(engine, "connection", on_statement_answered=answered) as session:
+            tasks.append(asyncio.ensure_future(OPENS[what](session)))
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            assert (await session.execute("INSERT B")).session_state == mnemic.SessionState.NONE
+
+    asyncio.run(run())
+    assert engine.log.texts()[1:] == ["ROLLBACK", "INSERT B"]
+
+
+def test_a_cancelled_begin_leaves_the_transaction_the_session_held_before_it(engine: FakeEngine) -> None:
+    """The server refuses a second BEGIN, so there is nothing of it to roll back."""
+    engine.delays["BEGIN"] = 0.1
+
+    async def run() -> None:
+        async with _session_of(engine, "connection") as session:
+            await session.execute("BEGIN TRANSACTION")
+            async with _cancelled(engine, session.batch(["INSERT A"]), "BEGIN TRANSACTION"):
+                pass
+            await session.execute("INSERT B")
+
+    asyncio.run(run())
+    assert "ROLLBACK" not in engine.log.texts()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_task_cancelled_while_a_join_is_unanswered_closes_the_connection(engine: FakeEngine, batch: bool) -> None:
+    """No ROLLBACK ends a transaction the session joined, which only its creator ends."""
+    engine.delays["JOIN"] = 0.1
+    join = "JOIN TRANSACTION '00000000-0000-0000-0000-000000000001'"
+
+    async def run() -> None:
+        async with _session_of(engine, "connection") as session:
+            async with _cancelled(engine, session.batch(["COMMIT", join]) if batch else session.execute(join), join):
+                pass
+            with pytest.raises(mnemic.ConnectionClosedError):
+                await session.execute("INSERT B")
+
+    asyncio.run(run())
+    assert "INSERT B" not in engine.log.texts()
+
+
+@pytest.mark.parametrize("ends", ["COMMIT", "ROLLBACK"])
+def test_a_task_cancelled_before_the_end_of_its_transaction_ran_leaves_nothing_open(
+    engine: FakeEngine, ends: str
+) -> None:
+    """The end waits behind another task's statement. Cancelled there, it would never run, and the transaction would
+    refuse every statement of the connection."""
+
+    async def run() -> None:
+        async with _session_of(engine, "connection") as session:
+            transaction = session.transaction()
+            await transaction.begin()
+            busy = asyncio.ensure_future(transaction.execute("SLEEP 200"))
+            await asyncio.to_thread(eventually, lambda: "SLEEP 200" in engine.log.texts())
+            task = asyncio.ensure_future(transaction.commit() if ends == "COMMIT" else transaction.rollback())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await busy
+            assert (await session.execute("INSERT B")).session_state == mnemic.SessionState.NONE
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_a_task_cancelled_while_its_subscribe_is_unanswered_leaves_no_subscription(
+    engine: FakeEngine, early: bool
+) -> None:
+    engine.delays["SUBSCRIBE"] = 0.1
+    tasks: list[asyncio.Task[Any]] = []
+
+    def answered(answer: mnemic.StatementAnswer) -> None:
+        if answer.mql.startswith("SUBSCRIBE") and not early:
+            tasks[0].cancel()
+
+    async def run() -> None:
+        async with _session_of(engine, "connection", on_statement_answered=answered) as session:
+            tasks.append(asyncio.ensure_future(session.subscribe("SUBSCRIBE TO Orders")))
+            if early:
+                await asyncio.to_thread(eventually, lambda: "SUBSCRIBE TO Orders" in engine.log.texts())
+                tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            await session.execute("OK")
+            assert (await session.execute("OK")).session_state == mnemic.SessionState.NONE
 
     asyncio.run(run())
 

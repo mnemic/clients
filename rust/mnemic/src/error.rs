@@ -233,7 +233,7 @@ pub enum BatchStep {
 
 /// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
 /// batch committed nothing but what its statements commit by themselves, as a `GRANT` does, a `COMMIT` of its own that the
-/// outcomes hold, and each statement that ran outside a transaction, behind such a `COMMIT` or a `ROLLBACK`: one whose answer
+/// outcomes hold, and each statement that ran outside its transaction, behind such a `COMMIT` or a `ROLLBACK`: one whose answer
 /// the end of the connection took may be saved too. Once something of the batch is saved by such a `COMMIT` or outside a
 /// transaction, the error is never [retryable](Error::is_retryable), since running the batch again would apply that twice. A
 /// `COMMIT` of the client's whose outcome it cannot know is no such error: the batch then fails with

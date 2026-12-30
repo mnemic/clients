@@ -867,9 +867,48 @@ static BEGIN_IS_REFUSED: [Behind; 2] = [
     Behind { list: &BEGINS_AGAIN, refused: false, early: true, succeeds: false },
 ];
 
+/// Lists that stop at their fourth statement, in the other call's transaction: refused, or cancelled and never answered.
+static GOES_ON: [Behind; 2] = [
+    Behind {
+        list: &["INSERT 1", "COMMIT", "INSERT 3", "BAD", "INSERT 4"],
+        refused: false,
+        early: false,
+        succeeds: false,
+    },
+    Behind {
+        list: &["INSERT 1", "COMMIT", "INSERT 3", "WAIT", "INSERT 4"],
+        refused: false,
+        early: false,
+        succeeds: false,
+    },
+];
+
 impl Behind {
+    /// Whether the batch stops at a statement no answer comes to, which costs the connection.
+    fn is_lost(&self) -> bool {
+        self.list.contains(&"WAIT")
+    }
+
+    fn statements(&self) -> impl Iterator<Item = mnemic::Statement> {
+        self.list.iter().map(|&text| {
+            let statement = mnemic::Statement::new(text);
+            if text == "WAIT" { statement.with_timeout(Duration::from_millis(50)) } else { statement }
+        })
+    }
+
+    fn check(&self, batch: mnemic::Result<Vec<mnemic::Outcome>>) {
+        assert_eq!(batch.is_ok(), self.succeeds, "{:?}: {batch:?}", self.list);
+        if self.is_lost() {
+            let Err(Error::Batch(batch)) = batch else { panic!("{batch:?}") };
+            assert_eq!((batch.step(), batch.outcomes().len()), (BatchStep::Statement(3), 3));
+            let lost = batch.error();
+            assert!(matches!(lost, Error::Connection(_)), "the other call may have saved it: {lost:?}");
+            assert_eq!(lost.outcome(), Some(RequestOutcome::Unknown));
+        }
+    }
+
     /// A server that takes nothing between the batch and the other call's `INSERT 2` and `COMMIT`, no `COMMIT` or `ROLLBACK`
-    /// of the batch's clean-up above all.
+    /// of the batch's clean-up above all, and nothing behind the statement the batch stops at.
     fn serve(&'static self, reached: impl FnOnce() + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
         serve(move |peer| {
             peer.accept_connect();
@@ -885,15 +924,24 @@ impl Behind {
             } else {
                 peer.mql_ok(commit, None);
             }
-            let early = self.early.then(|| next(peer, self.list[2]));
+            let mut early = self.early.then(|| next(peer, self.list[2]));
             peer.begun(begin);
-            if let Some(&text) = self.list.get(2).filter(|_| !self.refused) {
-                let id = early.unwrap_or_else(|| next(peer, text));
+            for &text in self.list.iter().skip(2).filter(|_| !self.refused) {
+                let id = early.take().unwrap_or_else(|| next(peer, text));
                 match text {
                     "BAD" => peer.error_state(id, IN_TRANSACTION, USER, "UNKNOWN_OBJECT"),
                     "BEGIN TRANSACTION" => peer.error_state(id, IN_TRANSACTION, USER, "INVALID_TRANSACTION_STATE"),
-                    _ => peer.mql_ok_state(id, IN_TRANSACTION, Some(1)),
+                    "WAIT" => {
+                        assert_eq!(peer.expect(CANCEL)[..4], id.to_le_bytes());
+                        assert!(peer.read().is_none(), "the client sent more than the cancel");
+                        return;
+                    }
+                    _ => {
+                        peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
+                        continue;
+                    }
                 }
+                break;
             }
             let id = next(peer, "INSERT 2");
             peer.mql_ok_state(id, IN_TRANSACTION, Some(1));
@@ -904,23 +952,27 @@ impl Behind {
     }
 }
 
+const GRACE: Duration = Duration::from_millis(200);
+
 async fn leaves_what_is_behind_alone(cases: &'static [Behind]) {
     for case in cases {
         let (reached, wait) = tokio::sync::oneshot::channel();
         let (url, server) = case.serve(move || reached.send(()).unwrap());
-        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
-        let mut batch = Box::pin(conn.batch(case.list.iter().copied()));
+        let conn = mnemic::Connection::connect_with(&config(&url).with_cancel_grace(GRACE)).await.unwrap();
+        let mut batch = Box::pin(conn.batch(case.statements()));
         tokio::select! {
             biased;
             _ = batch.as_mut() => panic!("the COMMIT was answered too early"),
             wait = wait => wait.unwrap(),
         }
         let (batch, tx) = tokio::join!(batch, conn.begin());
-        assert_eq!(batch.is_ok(), case.succeeds, "{:?}", case.list);
+        case.check(batch);
         let tx = tx.unwrap();
-        tx.execute("INSERT 2").await.unwrap();
-        tx.commit().await.unwrap();
-        conn.close().await.unwrap();
+        if !case.is_lost() {
+            tx.execute("INSERT 2").await.unwrap();
+            tx.commit().await.unwrap();
+            conn.close().await.unwrap();
+        }
         server.join().unwrap();
     }
 }
@@ -929,16 +981,18 @@ fn blocking_leaves_what_is_behind_alone(cases: &'static [Behind]) {
     for case in cases {
         let (reached, wait) = std::sync::mpsc::channel();
         let (url, server) = case.serve(move || reached.send(()).unwrap());
-        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url).with_cancel_grace(GRACE)).unwrap();
         std::thread::scope(|scope| {
-            let batch = scope.spawn(|| conn.batch(case.list.iter().copied()));
+            let batch = scope.spawn(|| conn.batch(case.statements()));
             wait.recv().unwrap();
             let tx = conn.begin().unwrap();
-            assert_eq!(batch.join().unwrap().is_ok(), case.succeeds, "{:?}", case.list);
-            tx.execute("INSERT 2").unwrap();
-            tx.commit().unwrap();
+            case.check(batch.join().unwrap());
+            if !case.is_lost() {
+                tx.execute("INSERT 2").unwrap();
+                tx.commit().unwrap();
+                conn.close().unwrap();
+            }
         });
-        conn.close().unwrap();
         server.join().unwrap();
     }
 }
@@ -951,6 +1005,17 @@ async fn a_batch_that_ended_itself_leaves_the_transaction_begun_behind_it_alone(
 #[test]
 fn blocking_a_batch_that_ended_itself_leaves_the_transaction_begun_behind_it_alone() {
     blocking_leaves_what_is_behind_alone(&ENDS_ITSELF);
+}
+
+/// The other call may end its transaction at any time, and what the server ran behind the failure would then be saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_in_the_transaction_of_another_call_sends_nothing_behind_a_failure() {
+    leaves_what_is_behind_alone(&GOES_ON).await;
+}
+
+#[test]
+fn blocking_a_batch_in_the_transaction_of_another_call_sends_nothing_behind_a_failure() {
+    blocking_leaves_what_is_behind_alone(&GOES_ON);
 }
 
 #[tokio::test(flavor = "multi_thread")]

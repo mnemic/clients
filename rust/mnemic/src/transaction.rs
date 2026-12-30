@@ -657,14 +657,14 @@ impl<'a> Progress<'a> {
 
     /// The statements to write now that every one before them succeeded, without waiting for each other's answers, or `None`
     /// once all of them did. One that changes what the session holds goes alone, since the server runs what stands behind an
-    /// error, and a failed read leaves a transaction that a `COMMIT` behind it would commit. Outside a transaction the session
-    /// began each one goes alone, since it commits by itself.
+    /// error, and a failed read leaves a transaction that a `COMMIT` behind it would commit. Outside a transaction the batch
+    /// began each one goes alone, since it commits by itself, or with the transaction another call began meanwhile.
     pub(crate) fn piece(&self) -> Option<Range<usize>> {
         let from = self.outcomes.len();
         let left = self.statements.get(from..).filter(|left| !left.is_empty())?;
         let many = if self.whole {
             left.len()
-        } else if holds_transaction(self.state) {
+        } else if !self.over && holds_transaction(self.state) {
             let next = left.iter().position(|statement| begins_with(statement.text(), &BOUNDARIES));
             next.unwrap_or(left.len()).max(1)
         } else {

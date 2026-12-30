@@ -662,8 +662,12 @@ describe('a batch of a client that follows a group', () => {
       script(network, { 'DELETE FROM [Last]': [{ kind: 'close' }] });
       const outcome = await client.batch(statements).catch((error: unknown) => error);
       expect(sent(network, 'BEGIN'), JSON.stringify(statements)).toHaveLength(begun);
-      if (begun === 1) {
-        expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: statements.indexOf('DELETE FROM [Last]') });
+      const last = statements.indexOf('DELETE FROM [Last]');
+      if (last === 0 && /commit;?$/iu.test(statements[1])) {
+        // The server may have run the COMMIT written behind the statement it was lost at.
+        expect(outcome).toMatchObject({ name: 'MnemicConnectionError', outcome: 'unknown' });
+      } else if (begun === 1) {
+        expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: last });
       } else {
         expect(outcome).toHaveLength(2);
       }
@@ -688,6 +692,25 @@ describe('a batch of a client that follows a group', () => {
     expect(error).toBeInstanceOf(MnemicTransactionOutcomeUnknownError);
     expect((error as MnemicTransactionOutcomeUnknownError).txId).toMatch(GUID);
     expect(sent(network, 'BEGIN')).toHaveLength(1);
+  });
+
+  it('that began a second transaction names that one when the answer to its last COMMIT is lost', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { BEGIN: [{ kind: 'ok' }, { kind: 'ok', txId: groupId(2) }], COMMIT: [{ kind: 'ok' }, { kind: 'close' }] });
+    const error = await failed(client.batch(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT 2']));
+    expect(error).toMatchObject({ name: 'MnemicTransactionOutcomeUnknownError', txId: groupId(2) });
+    expect(sent(network, 'INSERT', 'SHOW')).toEqual(['a INSERT 1', 'a INSERT 2']);
+  });
+
+  it('names no transaction when the answer to a COMMIT among its statements is lost, and is not sent again', async () => {
+    const network = new GroupNetwork('a', 'b');
+    const client = clientOf(network);
+    script(network, { COMMIT: { kind: 'close' } });
+    const error = await failed(client.batch(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT 2']));
+    expect(error).toMatchObject({ name: 'MnemicConnectionError', outcome: 'unknown' });
+    expect(String(error)).toMatch(/outcome of the commit is unknown.*apply it twice/u);
+    expect(sent(network, 'INSERT 1', 'SHOW')).toEqual(['a INSERT 1']);
   });
 });
 

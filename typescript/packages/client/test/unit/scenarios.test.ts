@@ -36,7 +36,12 @@ interface Scenario {
   readonly options?: { readonly reportUnknownCommitOutcomes?: boolean };
   readonly connections?: readonly Readonly<Record<string, Actions>>[];
   readonly run: Step & { readonly transaction?: readonly Step[]; readonly batch?: readonly string[] };
-  readonly then: { readonly outcome: string; readonly runs?: number; readonly received: readonly (readonly string[])[] };
+  readonly then: {
+    readonly outcome: string;
+    readonly transaction?: string;
+    readonly runs?: number;
+    readonly received: readonly (readonly string[])[];
+  };
 }
 
 const FOLDER = new URL('../../../../../scenarios/', import.meta.url);
@@ -86,10 +91,11 @@ class ScriptedServer {
     const connects = this.#scenario.then.received[0]?.[0]?.startsWith('Connect') === true;
     const unanswered = new Map<number, string>();
     let buffer = Buffer.alloc(0);
+    let closed = false;
     socket.on('error', () => undefined);
     socket.on('data', (data: Buffer) => {
       buffer = Buffer.concat([buffer, data]);
-      while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE(0) && !socket.destroyed) {
+      while (!closed && buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE(0) && !socket.destroyed) {
         const length = buffer.readUInt32LE(0);
         const opcode = buffer.readUInt8(4);
         const body = buffer.subarray(5, 4 + length);
@@ -127,6 +133,7 @@ class ScriptedServer {
         }
         for (const action of actions) {
           if (action === '(close)') {
+            closed = true;
             socket.end();
             this.#end();
             return;
@@ -176,6 +183,22 @@ function outcomeOf(error: unknown): string {
     return `${error instanceof MnemicProtocolError ? 'fault' : 'connection'}${doubtful ? ', may have committed' : ''}`;
   }
   return error instanceof Error ? `${error.name}: ${error.message}` : typeof error;
+}
+
+/** The outcome a scenario wants an error held against: a batch's error is told from the failure it holds only where it asks. */
+function playedOutcome(error: unknown, wanted: string): string {
+  if (wanted === 'any failure' && error !== null) {
+    return wanted;
+  }
+  return wanted.startsWith('stopped at ') && error instanceof MnemicBatchError
+    ? `stopped at ${String(error.index)}, ${outcomeOf(error.cause)}`
+    : outcomeOf(error);
+}
+
+/** The transaction an unknown outcome names, the one a batch's error holds included. */
+function transactionOf(error: unknown): string | null {
+  const failure = error instanceof MnemicBatchError ? error.cause : error;
+  return failure instanceof MnemicTransactionOutcomeUnknownError ? failure.txId : null;
 }
 
 async function step(target: Transaction | Client, given: Step, server: ScriptedServer): Promise<void> {
@@ -234,8 +257,12 @@ for (const scenario of SCENARIOS) {
         await client.close();
         server.close();
       }
-      const outcome = scenario.then.outcome === 'any failure' && error !== null ? 'any failure' : outcomeOf(error);
-      const played = { outcome, received: server.received, ...(scenario.then.runs === undefined ? {} : { runs }) };
+      const played = {
+        outcome: playedOutcome(error, scenario.then.outcome),
+        received: server.received,
+        ...(scenario.then.transaction === undefined ? {} : { transaction: transactionOf(error) }),
+        ...(scenario.then.runs === undefined ? {} : { runs }),
+      };
       expect(played, outcomeOf(error)).toEqual(scenario.then);
     },
     20_000,

@@ -28,7 +28,8 @@ import {
 
 /** What the engine does with one statement: answer it, fail it, or leave it unanswered until a test answers it. */
 export type Answer =
-  | { readonly kind: 'ok'; readonly affected?: bigint; readonly position?: bigint }
+  /** `txId` is the transaction a `BEGIN TRANSACTION` begins in place of `TX_ID`. */
+  | { readonly kind: 'ok'; readonly affected?: bigint; readonly position?: bigint; readonly txId?: string }
   | { readonly kind: 'rows'; readonly ids: readonly number[]; readonly statementOutcome?: boolean; readonly position?: bigint }
   /** With `outcome`, the error says that nothing, or that the engine's transaction, may have taken effect. */
   | { readonly kind: 'error'; readonly errorClass: ErrorClass; readonly code: string; readonly outcome?: 0 | 1; readonly position?: bigint }
@@ -94,6 +95,8 @@ export class FakeEngine {
   /** The subscriptions the session holds, by identifier: `SUBSCRIBE` adds one, `UNSUBSCRIBE` removes the last one, a reset all. */
   readonly subscriptions = new Set<string>();
   #nextSubscription = 1;
+  /** Whether the server ended the stream: what still arrives, as statements sent behind the one it ended at, finds nobody. */
+  #gone = false;
 
   constructor(server: FakeServer = new FakeServer()) {
     this.server = server;
@@ -107,6 +110,9 @@ export class FakeEngine {
   }
 
   #onFrame(frame: Frame, server: FakeServer): void {
+    if (this.#gone) {
+      return;
+    }
     switch (frame.opcode) {
       case Opcode.Connect:
       case Opcode.ConnectWithSessionParameters:
@@ -150,6 +156,11 @@ export class FakeEngine {
     return this.subscriptions.size > 0 ? 0x10 : 0;
   }
 
+  #end(): void {
+    this.#gone = true;
+    this.server.end();
+  }
+
   /** Answers a statement, a held one included. */
   answer(requestId: number, mql: string, answer: Answer): void {
     const server = this.server;
@@ -159,15 +170,15 @@ export class FakeEngine {
         return;
       case 'close':
         this.#tellPosition(requestId, answer.position);
-        server.end();
+        this.#end();
         return;
       case 'terminate':
         server.send(Opcode.SessionTerminated, sessionTerminated('The session was terminated: the server is stopping.'));
-        server.end();
+        this.#end();
         return;
       case 'end':
         server.send(Opcode.SessionEnded, sessionEnded());
-        server.end();
+        this.#end();
         return;
       case 'error':
         // A refused COMMIT ends the transaction; a failed statement inside one leaves it held, abort-only, until ROLLBACK.
@@ -229,7 +240,10 @@ export class FakeEngine {
         }
         if (mql.startsWith('BEGIN TRANSACTION')) {
           this.inTransaction = true;
-          server.send(Opcode.MqlOk, mqlOk(requestId, { sessionState: this.state, txId: TX_ID, message: 'Transaction started.' }));
+          server.send(
+            Opcode.MqlOk,
+            mqlOk(requestId, { sessionState: this.state, txId: answer.txId ?? TX_ID, message: 'Transaction started.' }),
+          );
           return;
         }
         if (mql === 'COMMIT' || mql === 'ROLLBACK') {

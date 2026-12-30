@@ -11,6 +11,7 @@ use Mnemic\Internal\Binary;
 use Mnemic\Mql\Scanner;
 use Mnemic\Protocol\FrameReader;
 use Mnemic\Protocol\Opcode;
+use Mnemic\SessionState;
 use Revolt\EventLoop;
 
 /**
@@ -30,6 +31,8 @@ final class EngineConnection
     private bool $open = true;
     private bool $handshaking;
     private bool $inTransaction = false;
+    /** How many transactions the session began. */
+    private int $begun = 0;
     private bool $settings = false;
     private int $subscriptions = 0;
     private int $nextSubscription = 1;
@@ -202,7 +205,8 @@ final class EngineConnection
     {
         while ($this->open && $this->holding === null && $this->queue !== []) {
             [$id, $kind, $text] = $this->queue[0];
-            if (isset($this->cancelled[$id]) && $kind === 'execute') {
+            $deaf = $this->engine->deafCommits && $this->engine->commitsBefore === 0 && strtoupper(Scanner::leadingWord($text) ?? '') === 'COMMIT';
+            if (isset($this->cancelled[$id]) && $kind === 'execute' && !$deaf) {
                 array_shift($this->queue);
                 $this->send(Harness::error($id, 'CANCELLED', ErrorClass::Cancellation, $this->state(), 'Statement cancelled.'));
                 continue;
@@ -280,6 +284,9 @@ final class EngineConnection
         $this->engine->texts[] = $text;
         $command = strtoupper(Scanner::leadingWord($text) ?? '');
         $engine = $this->engine;
+        if ($engine->onStatement !== null) {
+            ($engine->onStatement)($command);
+        }
         if ($command === $engine->endsAt) {
             $engine->endsAt = null;
             $command = 'END';
@@ -296,9 +303,22 @@ final class EngineConnection
                     return 'closed';
                 }
                 $this->inTransaction = true;
-                $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat("\x11", 16)));
+                $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat(\chr(0x11 + $this->begun++ % 0x11), 16)));
+                return null;
+            case 'JOIN':
+                $engine->extraState |= SessionState::JOINED_TRANSACTION;
+                $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat("\x33", 16)));
                 return null;
             case 'COMMIT':
+                if ($engine->commitsBefore > 0) {
+                    $engine->commitsBefore--;
+                    $this->inTransaction = false;
+                    $this->send(Harness::mqlOk($id, $this->state()));
+                    return null;
+                }
+                if ($engine->deafCommits) {
+                    return 'deaf';
+                }
                 if ($engine->doubts > 0) {
                     $engine->doubts--;
                     $this->inTransaction = false;

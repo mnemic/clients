@@ -62,7 +62,9 @@ interface Session
 
     /**
      * Run statements as one atomic batch: `BEGIN TRANSACTION`, every statement pipelined behind its answer, and
-     * `COMMIT` once every one succeeded; their outcomes in order. An empty batch sends nothing.
+     * `COMMIT` once every one succeeded; their outcomes in order. An empty batch sends nothing. A timeout or a cancelled handle
+     * that ends the connection while a `COMMIT` is unanswered, the last one or one among the statements, throws no
+     * cancellation but what is thrown for a `COMMIT` whose outcome is unknown (`BatchException`).
      *
      * @param list<string|Statement> $statements
      *

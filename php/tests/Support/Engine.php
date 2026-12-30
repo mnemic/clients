@@ -14,7 +14,9 @@ use Revolt\EventLoop;
  * batch and subscription tests. It answers each connection's requests in order, as a server runs them:
  *
  *     SET …           MqlOk, session state Settings
- *     BEGIN …         MqlOk with a transaction identity, session state Transaction
+ *     BEGIN …         MqlOk with a transaction identity, 16 times 0x11 for the connection's first, 0x12 for its second
+ *                     and so on, over again behind 0x21, session state Transaction
+ *     JOIN …          MqlOk with a transaction identity of threes, session state JoinedTransaction
  *     COMMIT          MqlOk; a Conflict error while conflicts remain; SessionTerminated and the end while
  *                     terminations remain; the end, without an answer, while commit drops remain
  *     ROLLBACK        MqlOk; Internal/INTERNAL_ERROR while rollback failures remain; the end while drops remain
@@ -60,6 +62,12 @@ final class Engine
     public string $stops = 'CANCELLED';
     /** How many `COMMIT`s are answered Cancellation/COMMIT_OUTCOME_UNKNOWN, before those the drops meet. */
     public int $doubts = 0;
+    /** How many `COMMIT`s are answered as usual before the doubts and the drops count. */
+    public int $commitsBefore = 0;
+    /** Whether a `COMMIT` gets no answer, a CancelRequest included, but for those answered as usual before. */
+    public bool $deafCommits = false;
+    /** @var ?\Closure(string): void what runs as a statement's turn comes, before its answer, with its command */
+    public ?\Closure $onStatement = null;
     /** Whether the next BEGIN ends the connection without an answer. */
     public bool $dropsBegin = false;
     /** State bits every answer reports beside the session's own. */
@@ -190,12 +198,13 @@ final class Engine
         }
         $this->connections = [];
         $this->texts = [];
-        $this->conflicts = $this->terminations = $this->rollbackFailures = $this->rollbackDrops = $this->commitDrops = 0;
+        $this->conflicts = $this->terminations = $this->rollbackFailures = $this->rollbackDrops = $this->commitDrops = $this->commitsBefore = 0;
         $this->connects = $this->resets = $this->pings = $this->cancels = 0;
         $this->asked = [];
         $this->stops = 'CANCELLED';
         $this->doubts = $this->extraState = 0;
-        $this->dropsBegin = false;
+        $this->dropsBegin = $this->deafCommits = false;
+        $this->onStatement = null;
         $this->named = [];
         $this->endsAt = null;
         $this->predatesParameters = $this->predatesFeatures = false;

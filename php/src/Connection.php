@@ -34,7 +34,9 @@ use Mnemic\Internal\Pending;
 use Mnemic\Internal\Socket;
 use Mnemic\Internal\StreamWait;
 use Mnemic\Internal\TransactionRunner;
+use Mnemic\Mql\Scanner;
 use Mnemic\Protocol\ConnectOk;
+use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\Text;
 use Mnemic\Telemetry\Operation;
@@ -842,6 +844,11 @@ final class Connection implements Session
             if (!$released()) {
                 $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
+            // Neither a batch's error nor a cancellation, which says that nothing took effect.
+            $lost = self::commitInDoubt($requests, $failedAt);
+            if ($lost !== null) {
+                throw self::batchInDoubt($lost);
+            }
             if ($failure instanceof CancelledException) {
                 throw $failure;
             }
@@ -853,14 +860,15 @@ final class Connection implements Session
         $pending = null;
         try {
             $left = $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now());
-            $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: $transaction);
+            $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: self::heldAfter($transaction, $outcomes));
         } catch (\Throwable $error) {
             $progress->committed = $pending !== null && $pending->wasSent();
             if (!$released()) {
                 $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
             // A batch's error says that nothing of it committed, which nobody can tell here.
-            if ($error instanceof TransactionOutcomeUnknownException || $error instanceof CancelledException) {
+            if ($error instanceof TransactionOutcomeUnknownException || $error instanceof CancelledException
+                || ($error instanceof ServerException && $error->errorCode === ServerException::COMMIT_OUTCOME_UNKNOWN)) {
                 throw $error;
             }
             if (Failures::mayHaveCommitted($error, $progress->committed)) {
@@ -872,8 +880,49 @@ final class Connection implements Session
     }
 
     /**
-     * The connection's failure under a batch's `COMMIT`, written and never answered, on a connection that does not report
-     * unknown commit outcomes: the same kind of error, whose message says what running the batch again may do.
+     * The transaction the session holds after the statements of a batch were answered so, into which the batch's last `COMMIT`
+     * is sent: the one the batch began, `$begun`, unless statements of the batch ended it and began another, whose answer
+     * names it. Null when the session holds none of its own, so that none ended before is named.
+     *
+     * @param list<Outcome> $outcomes
+     */
+    private static function heldAfter(?Uuid $begun, array $outcomes): ?Uuid
+    {
+        $held = $begun;
+        foreach ($outcomes as $outcome) {
+            $held = $outcome->sessionState->holdsTransaction() ? $outcome->transactionId ?? $held : null;
+        }
+        return $held;
+    }
+
+    /**
+     * The failure of the connection under the first `COMMIT` among a batch's statements that was written and never answered,
+     * from the one the batch stopped at on, null without one. An Error the server answered that one with aborted the transaction,
+     * so the `COMMIT` behind it is in no doubt, unlike one behind a query whose rows a cancellation ended early, which aborts
+     * nothing. The notice that ends a session fails only requests that never ran.
+     *
+     * @param list<Pending> $requests
+     */
+    private static function commitInDoubt(array $requests, int $stoppedAt): ?MnemicException
+    {
+        $behind = \array_slice($requests, $stoppedAt);
+        if ($behind === [] || $behind[0]->terminal instanceof ErrorFrame) {
+            return null;
+        }
+        foreach ($behind as $request) {
+            if ($request->written && $request->failure !== null && !$request->failure instanceof ServerException
+                && strtoupper(Scanner::leadingWord($request->text ?? '') ?? '') === 'COMMIT') {
+                return $request->failure;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The connection's failure under a batch's `COMMIT`, written and never answered, that names no transaction: the last one on
+     * a connection that does not report unknown commit outcomes, or sent into no transaction, and any among its statements,
+     * since the server would say of the one that ended that it committed, and the application would take what stands behind it
+     * for saved too. It is the same kind of error, whose message says what running the batch again may do.
      */
     private static function batchInDoubt(\Throwable $error): MnemicException
     {

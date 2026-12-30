@@ -28,7 +28,7 @@ use PHPUnit\Framework\TestCase;
  * process of its own (tests/Support/scenario-server.php).
  *
  * @phpstan-type Step array{execute?: string, query?: string, call?: string, timeout?: bool, leave?: bool, catch?: bool, pause?: bool}
- * @phpstan-type Scenario array{name: string, url?: string, options?: array{reportUnknownCommitOutcomes?: bool}, run: array{execute?: string, query?: string, timeout?: bool, transaction?: list<Step>, batch?: list<string>}, then: array{outcome: string, runs?: int, received: list<list<string>>}}
+ * @phpstan-type Scenario array{name: string, url?: string, options?: array{reportUnknownCommitOutcomes?: bool}, run: array{execute?: string, query?: string, timeout?: bool, transaction?: list<Step>, batch?: list<string>}, then: array{outcome: string, transaction?: string, runs?: int, received: list<list<string>>}}
  */
 final class ScenariosTest extends TestCase
 {
@@ -94,12 +94,20 @@ final class ScenariosTest extends TestCase
         $lines = explode("\n", trim((string) stream_get_contents($this->pipes[1])));
         proc_close($server);
         $then = $scenario['then'];
+        $stopped = '';
+        if (str_starts_with($then['outcome'], 'stopped at ') && $error instanceof BatchException) {
+            $stopped = 'stopped at ' . $error->index . ', ';
+            $error = $error->getPrevious();
+        }
         $played = [
-            'outcome' => $then['outcome'] === 'any failure' && $error !== null ? $then['outcome'] : self::outcome($error),
+            'outcome' => $then['outcome'] === 'any failure' && $error !== null ? $then['outcome'] : $stopped . self::outcome($error),
             'received' => json_decode(end($lines), true, 8, \JSON_THROW_ON_ERROR),
         ];
         if (isset($then['runs'])) {
             $played['runs'] = $runs;
+        }
+        if (isset($then['transaction'])) {
+            $played['transaction'] = $error instanceof TransactionOutcomeUnknownException ? $error->transactionId->toString() : null;
         }
         self::assertEquals($then, $played, (string) $error?->getMessage());
     }

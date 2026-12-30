@@ -12,6 +12,7 @@ use Mnemic\ConnectionOptions;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
+use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Pool;
@@ -213,6 +214,36 @@ final class RevoltTest extends TestCase
         self::assertSame(['first leased', 'first released', 'second leased'], $order);
         self::assertSame(1, $this->engine->connects);
         $pool->close();
+    }
+
+    /** Its last `COMMIT`, which the client sends, or one among its statements: nobody knows what either did. */
+    public function testABatchWhoseConnectionAnotherFiberClosesUnderACommitMayHaveCommitted(): void
+    {
+        foreach ([['INSERT'], ['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT']] as $batch) {
+            $this->engine->texts = [];
+            $this->engine->deafCommits = true;
+            /** @var ?Connection $connection */
+            $connection = null;
+            [$error] = self::concurrently(
+                function () use ($batch, &$connection): ?\Throwable {
+                    $connection = Connection::connect($this->engine->url(), $this->options());
+                    try {
+                        $connection->batch($batch);
+                    } catch (MnemicException $error) {
+                        return $error;
+                    }
+                    return null;
+                },
+                function () use (&$connection): void {
+                    while (!\in_array('COMMIT', $this->engine->commands(), true)) {
+                        self::sleep(0.01);
+                    }
+                    $connection?->close();
+                },
+            );
+            self::assertInstanceOf(ConnectionLostException::class, $error);
+            self::assertStringContainsString('may apply it twice', $error->getMessage());
+        }
     }
 
     public function testAHandleAnotherFiberCancelsReachesTheStatement(): void

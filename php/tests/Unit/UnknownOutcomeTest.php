@@ -6,11 +6,15 @@ declare(strict_types=1);
 
 namespace Mnemic\Tests\Unit;
 
+use Mnemic\CancelHandle;
 use Mnemic\Connection;
 use Mnemic\ErrorClass;
 use Mnemic\Exception\BatchException;
+use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionException;
+use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\MnemicException;
+use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\RequestOptions;
@@ -29,7 +33,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class UnknownOutcomeTest extends EngineTestCase
 {
-    /** The transaction every BEGIN of the engine returns. */
+    /** The transaction the first BEGIN of a connection returns. */
     private const string BEGUN = '11111111-1111-1111-1111-111111111111';
     /** The transaction the engine leaves in doubt. */
     private const string DOUBTED = '22222222-2222-2222-2222-222222222222';
@@ -186,6 +190,210 @@ final class UnknownOutcomeTest extends EngineTestCase
         }
     }
 
+    /**
+     * @return iterable<string, array{list<string>, int, string}>
+     */
+    public static function lastCommits(): iterable
+    {
+        yield 'its own transaction' => [['INSERT'], 0, self::BEGUN];
+        yield 'one begun behind a COMMIT' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT'], 1, '12121212-1212-1212-1212-121212121212'];
+        yield 'one begun behind a ROLLBACK' => [['INSERT', 'ROLLBACK', 'BEGIN TRANSACTION', 'FROM Orders'], 0, '12121212-1212-1212-1212-121212121212'];
+        yield 'a third' => [['COMMIT', 'BEGIN TRANSACTION', 'COMMIT', 'BEGIN TRANSACTION'], 2, '13131313-1313-1313-1313-131313131313'];
+    }
+
+    /**
+     * The one the batch began, unless statements of the batch ended that and began another.
+     *
+     * @param list<string> $batch
+     */
+    #[DataProvider('lastCommits')]
+    public function testTheLastCommitOfABatchInDoubtNamesTheTransactionItWasSentInto(array $batch, int $before, string $transaction): void
+    {
+        foreach ([[1, 0], [0, 1]] as [$doubts, $drops]) {
+            $this->engine->reset();
+            [$this->engine->doubts, $this->engine->commitDrops, $this->engine->commitsBefore] = [$doubts, $drops, $before];
+            $connection = $this->reporting();
+            $unknown = self::unknown(self::failure(static fn(): array => $connection->batch($batch)), ErrorClass::Cancellation, 'COMMIT_OUTCOME_UNKNOWN');
+            self::assertSame($transaction, $unknown->transactionId->toString());
+            self::assertCount(\count($batch) + 2, $this->engine->commands());
+            $connection->close();
+        }
+    }
+
+    /**
+     * @return iterable<string, array{list<string>}>
+     */
+    public static function nothingOpen(): iterable
+    {
+        yield 'behind its COMMIT' => [['INSERT', 'COMMIT']];
+        yield 'behind a statement that committed alone' => [['INSERT', 'COMMIT', 'INSERT']];
+        yield 'behind a ROLLBACK of the second' => [['COMMIT', 'BEGIN TRANSACTION', 'ROLLBACK']];
+        yield 'in a transaction the session joined' => [['COMMIT', 'JOIN TRANSACTION']];
+    }
+
+    /**
+     * Not the transaction a statement of the batch ended before, whose end was answered: its fate is not what is unknown.
+     *
+     * @param list<string> $batch
+     */
+    #[DataProvider('nothingOpen')]
+    public function testTheLastCommitOfABatchSentIntoNoTransactionNamesNone(array $batch): void
+    {
+        [$this->engine->commitDrops, $this->engine->commitsBefore] = [1, 1];
+        $connection = $this->reporting();
+        self::doubtful(self::failure(static fn(): array => $connection->batch($batch)), ConnectionException::class);
+        self::assertCount(\count($batch) + 2, $this->engine->commands());
+        $connection->close();
+    }
+
+    public function testTheLastCommitOfABatchSentIntoNoTransactionAndAnsweredInDoubtIsNoErrorOfTheBatch(): void
+    {
+        [$this->engine->doubts, $this->engine->commitsBefore] = [1, 1];
+        $connection = $this->reporting();
+        $failure = self::failure(static fn(): array => $connection->batch(['INSERT', 'COMMIT']));
+        self::assertInstanceOf(ServerException::class, $failure);
+        self::assertNotInstanceOf(TransactionOutcomeUnknownException::class, $failure);
+        self::assertSame('COMMIT_OUTCOME_UNKNOWN', $failure->errorCode);
+        $connection->close();
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, int, class-string<MnemicException>}>
+     */
+    public static function commitsAmongTheStatements(): iterable
+    {
+        yield 'the COMMIT' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT'], 0, ConnectionException::class];
+        yield 'the second COMMIT' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'commit'], 1, ConnectionException::class];
+        yield 'a statement in front of it' => [['INSERT', 'DROP', 'COMMIT', 'BEGIN TRANSACTION'], 0, ConnectionException::class];
+        yield 'a statement in front of it, past the timeout' => [['INSERT', 'DEAF', 'COMMIT', 'BEGIN TRANSACTION'], 0, ConnectionException::class];
+    }
+
+    /**
+     * The server would say that the first transaction committed, and nobody that what stands behind it did not. A `COMMIT`
+     * is in doubt too when the connection ended before the answer of a statement in front of it.
+     *
+     * @param list<string> $batch
+     * @param class-string<MnemicException> $kind
+     */
+    #[DataProvider('commitsAmongTheStatements')]
+    public function testACommitAmongTheStatementsOfABatchInDoubtNamesNoTransaction(array $batch, int $before, string $kind): void
+    {
+        foreach ([true, false] as $asked) {
+            $this->engine->reset();
+            [$this->engine->commitDrops, $this->engine->commitsBefore] = [1, $before];
+            $connection = $this->connect($this->options(cancelGrace: 0.1, reportUnknownCommitOutcomes: $asked));
+            $timeout = \in_array('DEAF', $batch, true) ? 0.1 : null;
+            self::doubtful(self::failure(static fn(): array => $connection->batch($batch, timeout: $timeout)), $kind);
+            $connection->close();
+        }
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, string, bool}>
+     */
+    public static function stoppedCommits(): iterable
+    {
+        foreach (['timeout' => false, 'handle' => true] as $means => $handle) {
+            yield 'its last COMMIT, by the ' . $means => [['INSERT'], 'COMMIT', $handle];
+            yield 'a COMMIT of its own, by the ' . $means => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT'], 'COMMIT', $handle];
+            yield 'a COMMIT behind a query, by the ' . $means => [['INSERT', 'PREFIX', 'COMMIT', 'BEGIN TRANSACTION'], 'PREFIX', $handle];
+        }
+    }
+
+    /**
+     * A cancellation would say that nothing took effect, and nobody knows that. A query whose rows end early for the
+     * cancel aborts nothing, so the `COMMIT` behind it may have run too.
+     *
+     * @param list<string> $batch
+     */
+    #[DataProvider('stoppedCommits')]
+    public function testABatchStoppedWhileACommitOfItIsUnansweredIsNeverACancellation(array $batch, string $at, bool $handle): void
+    {
+        foreach ([true, false] as $asked) {
+            $failure = $this->stopped($batch, $at, $handle, $asked);
+            if ($asked && $batch === ['INSERT']) {
+                $unknown = self::unknown($failure, ErrorClass::Cancellation, 'COMMIT_OUTCOME_UNKNOWN');
+                self::assertSame(self::BEGUN, $unknown->transactionId->toString());
+            } else {
+                self::doubtful($failure, ConnectionLostException::class);
+            }
+        }
+    }
+
+    /**
+     * The cancellation the server answered aborted the transaction, so the `COMMIT` behind it saved nothing, answered or not.
+     */
+    public function testABatchStoppedAtAStatementInFrontOfACommitIsTheCancellation(): void
+    {
+        foreach ([true, false] as $handle) {
+            $failure = $this->stopped(['INSERT', 'HANG', 'COMMIT', 'BEGIN TRANSACTION'], 'HANG', $handle, false);
+            self::assertInstanceOf(CancelledException::class, $failure);
+            self::assertSame('CANCELLED', $failure->server?->errorCode);
+        }
+    }
+
+    /**
+     * The failure of a batch on a connection whose `COMMIT`s get no answer, which its caller stops by a handle once the
+     * engine runs the statement `$at`, or by a timeout.
+     *
+     * @param list<string> $batch
+     */
+    private function stopped(array $batch, string $at, bool $handle, bool $asked): MnemicException
+    {
+        $this->engine->reset();
+        $this->engine->deafCommits = true;
+        $cancel = new CancelHandle();
+        $this->engine->onStatement = static function (string $command) use ($at, $handle, $cancel): void {
+            if ($handle && $command === $at) {
+                $cancel->cancel();
+            }
+        };
+        $connection = $this->connect($this->options(cancelGrace: 0.1, reportUnknownCommitOutcomes: $asked));
+        $failure = self::failure(static fn(): array => $connection->batch($batch, timeout: $handle ? null : 0.3, cancel: $cancel));
+        $connection->close();
+        return $failure;
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, int, class-string<\Throwable>}>
+     */
+    public static function stopsWithoutDoubt(): iterable
+    {
+        yield 'the COMMIT was answered and the BEGIN was not' => [['INSERT', 'COMMIT', 'DROP', 'BEGIN TRANSACTION'], 2, ConnectionException::class];
+        yield 'the BEGIN was answered too' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'DROP', 'INSERT'], 3, ConnectionException::class];
+        yield 'the session was terminated' => [['INSERT', 'TERMINATE', 'COMMIT', 'BEGIN TRANSACTION'], 1, ServerException::class];
+        yield 'an error was answered' => [['FAIL', 'COMMIT', 'BEGIN TRANSACTION'], 0, ServerException::class];
+        yield 'the COMMIT was not written' => [['DROP', ...array_fill(0, 2000, 'INSERT'), 'COMMIT'], 0, ConnectionException::class];
+    }
+
+    /**
+     * @param list<string> $batch
+     * @param class-string<\Throwable> $kind
+     */
+    #[DataProvider('stopsWithoutDoubt')]
+    public function testABatchThatStopsWithNoCommitInDoubtFailsAtItsStatement(array $batch, int $index, string $kind): void
+    {
+        $connection = $this->reporting();
+        $failure = self::failure(static fn(): array => $connection->batch($batch));
+        self::assertInstanceOf(BatchException::class, $failure);
+        self::assertSame($index, $failure->index);
+        self::assertInstanceOf($kind, $failure->getPrevious());
+        self::assertNotInstanceOf(TransactionOutcomeUnknownException::class, $failure->getPrevious());
+        $connection->close();
+    }
+
+    public function testACommitAmongTheStatementsOfABatchAnsweredInDoubtIsTheBatchsError(): void
+    {
+        $this->engine->doubts = 1;
+        $connection = $this->reporting();
+        $failure = self::failure(static fn(): array => $connection->batch(['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT']));
+        self::assertInstanceOf(BatchException::class, $failure);
+        self::assertSame(1, $failure->index);
+        self::assertInstanceOf(ServerException::class, $failure->getPrevious());
+        self::assertSame('COMMIT_OUTCOME_UNKNOWN', $failure->getPrevious()->errorCode);
+        $connection->close();
+    }
+
     public function testABeginNeverAnsweredRunsItsTransactionAgainOnANewConnection(): void
     {
         $this->engine->dropsBegin = true;
@@ -211,6 +419,18 @@ final class UnknownOutcomeTest extends EngineTestCase
             return $error;
         }
         self::fail('The statement succeeded.');
+    }
+
+    /**
+     * Require a failure to be the connection's, saying that the batch may have committed, and to name no transaction.
+     *
+     * @param class-string<MnemicException> $kind
+     */
+    private static function doubtful(MnemicException $failure, string $kind): void
+    {
+        self::assertInstanceOf($kind, $failure);
+        self::assertStringContainsString('outcome of the commit is unknown', $failure->getMessage());
+        self::assertStringContainsString('may apply it twice', $failure->getMessage());
     }
 
     /** Require a failure to be the unknown outcome of a commit, and never one to retry. */

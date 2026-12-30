@@ -9,6 +9,7 @@ namespace Mnemic\Tests\Unit;
 use Mnemic\ConnectionOptions;
 use Mnemic\ErrorClass;
 use Mnemic\Exception\BatchException;
+use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Internal\Failures;
@@ -110,6 +111,23 @@ final class ServerGroupAttemptsTest extends TestCase
                 }
                 self::assertCount($begun, array_filter($group->servers['a']->received, static fn(string $word): bool => $word === 'BEGIN'));
                 self::assertSame(0, $pool->stats()->leased);
+                $pool->close();
+            });
+        }
+    }
+
+    /** The server would say `committed` of the only transaction the batch had, which is not the whole batch. */
+    #[DataProvider('waiters')]
+    public function testABatchThatCommittedItselfNamesNoTransactionWhenACommitOfItIsInDoubt(bool $loop): void
+    {
+        foreach ([[[['(close)']], ['BEGIN', 'INSERT', 'COMMIT']], [[['done, no transaction'], ['(close)']], ['BEGIN', 'INSERT', 'COMMIT', 'COMMIT']]] as [$commits, $sent]) {
+            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['COMMIT' => $commits]], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($sent): void {
+                $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+                $error = self::failure(static fn() => $pool->batch(['INSERT 1', 'COMMIT']));
+                self::assertInstanceOf(ConnectionLostException::class, $error);
+                self::assertStringContainsString('may apply it twice', $error->getMessage());
+                self::assertSame($sent, array_values(array_intersect($group->servers['a']->received, ['BEGIN', 'INSERT', 'COMMIT', 'ROLLBACK'])));
+                self::assertNotContains('BEGIN', $group->servers['b']->received);
                 $pool->close();
             });
         }

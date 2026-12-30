@@ -118,6 +118,11 @@ type Tx struct {
 	id    UUID
 	hasID bool
 	mu    sync.Mutex
+	// held is the transaction the session holds, when holds is set, by the answer of the last statement that ended or began
+	// one, the request heldAt: the application may end the transaction with a statement and begin the next.
+	held   UUID
+	holds  bool
+	heldAt uint32
 	// failure is the first failure of a statement the transaction sent, failureID that statement's request
 	// identifier; cleanup is set once any of its statements failed with ROLLBACK_CLEANUP_FAILED; ends are the failures
 	// of statements refused unsent because the connection had ended, which report that end when the work returns one
@@ -160,7 +165,7 @@ func (c *Conn) beginRequest(ctx context.Context, isolation Isolation, via *Lease
 	if err != nil {
 		return nil, r, err
 	}
-	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID}, r, nil
+	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID, held: result.TxID, holds: result.HasTxID}, r, nil
 }
 
 // ID is the transaction's identity, which JOIN TRANSACTION names.
@@ -187,6 +192,7 @@ func (tx *Tx) record(err error, r *request) {
 			}
 			tx.mu.Unlock()
 		}
+		tx.follow(r)
 		return
 	}
 	sent := r.wasSent()
@@ -205,6 +211,23 @@ func (tx *Tx) record(err error, r *request) {
 	case errors.As(err, &canceled) && canceled.Server == nil:
 	case tx.failure == nil || r.id < tx.failureID:
 		tx.failure, tx.failureID, tx.final, tx.tried = err, r.id, final, attemptOf(r, err)
+	}
+}
+
+// follow keeps which transaction the session holds by the answer of a statement that ended or began one. The answers come
+// here in any order, and the last by the order the statements were written counts.
+func (tx *Tx) follow(r *request) {
+	if boundary(r.mql) == "" {
+		return
+	}
+	r.mu.Lock()
+	answer, _ := r.outcome()
+	r.mu.Unlock()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if r.id > tx.heldAt {
+		tx.heldAt = r.id
+		tx.held, tx.holds = answer.held(tx.held, tx.holds)
 	}
 }
 
@@ -253,7 +276,7 @@ func (tx *Tx) rollback() (refused bool, err error) {
 	if tx.givenBack() {
 		return false, nil
 	}
-	if refused, err = rollback(tx.c, tx.lease); errors.Is(err, ErrLeaseReleased) {
+	if refused, err = rollback(tx.c, tx.lease, SessionTransaction); errors.Is(err, ErrLeaseReleased) {
 		return false, nil
 	}
 	return refused, err
@@ -347,8 +370,9 @@ func (tx *Tx) cleanupFailed() bool {
 // Commit sends COMMIT once every statement of the transaction answered successfully; after a failed statement it
 // rolls back instead and returns that failure. A COMMIT the server answers with an Error committed nothing. The
 // Commit of a transaction whose lease was released is refused with ErrLeaseReleased, and ends it. A COMMIT whose
-// outcome the client cannot know returns a *TxOutcomeUnknownError naming the transaction: one the server answered so, and,
-// with the Config's ReportUnknownCommitOutcomes, one written and never answered.
+// outcome the client cannot know returns a *TxOutcomeUnknownError naming the transaction the COMMIT was sent into, another
+// than ID's once a statement of the application's ended that one and a second began the next: one the server answered so,
+// and, with the Config's ReportUnknownCommitOutcomes, one written and never answered.
 //
 // A ROLLBACK Commit writes after a failed statement or a failed COMMIT that then fails, answered with an error or lost
 // with its connection, closes the connection, and Commit returns the failure joined with the rollback's (conventions.md#retrying-transactions), so the failure still
@@ -365,7 +389,10 @@ func (tx *Tx) Commit(ctx context.Context) error {
 	}
 	_, r, err := tx.c.exec(ctx, "COMMIT", nil, tx.lease, true)
 	if err != nil {
-		err = tx.c.commitFailure(err, r, tx.id, tx.hasID)
+		tx.mu.Lock()
+		held, holds := tx.held, tx.holds
+		tx.mu.Unlock()
+		err = tx.c.commitFailure(err, r, held, holds)
 	}
 	tx.record(err, r)
 	if err != nil {
@@ -394,7 +421,7 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		return ErrTxDone
 	}
 	_ = tx.settle()
-	r, err := rollbackWith(ctx, tx.c, tx.lease)
+	r, err := rollbackWith(ctx, tx.c, tx.lease, SessionTransaction)
 	if !errors.Is(err, ErrLeaseReleased) {
 		switch {
 		case r.refused():
@@ -412,18 +439,14 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 	return ErrTxDone
 }
 
-func holdsTransaction(c *Conn) bool {
-	return c.SessionState()&SessionTransaction != 0
-}
-
-// rollback sends ROLLBACK when the session holds a transaction; a ROLLBACK that fails or does not answer within the
+// rollback sends ROLLBACK when the session holds one of what; a ROLLBACK that fails or does not answer within the
 // connection's grace closes the connection, whose end rolls the session back. It reports refused when the server answered
 // with an error. Made through the lease via, it is refused unsent with ErrLeaseReleased once via was released, whose
 // pool's reset rolled the session back.
-func rollback(c *Conn, via *Lease) (refused bool, err error) {
+func rollback(c *Conn, via *Lease, what SessionState) (refused bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*c.cfg.cancelGrace())
 	defer cancel()
-	r, err := rollbackWith(ctx, c, via)
+	r, err := rollbackWith(ctx, c, via, what)
 	return r.refused(), err
 }
 
@@ -438,15 +461,15 @@ func (r *request) refused() bool {
 }
 
 // rollbackWith is rollback within ctx (conventions.md#retrying-transactions). It sends ROLLBACK only while the session
-// holds the transaction, as the answer read last reports: a refused COMMIT ended it already, and a session that ended
+// holds one of what, as the answer read last reports: a refused COMMIT ended it already, and a session that ended
 // before the ROLLBACK was written, its connection faulted, closed or terminated, rolled it back with it, so nothing is
 // sent and nothing failed; a ROLLBACK the client could not write for another reason closes the connection, whose end
 // rolls the session back. A ROLLBACK written and failed is returned, and the connection closed: after one answered with an
 // error the session may still hold the transaction, and one lost with its connection left no such session. Made through the lease via, a ROLLBACK the lease refused
 // once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased and touches
 // the connection no further.
-func rollbackWith(ctx context.Context, c *Conn, via *Lease) (*request, error) {
-	if c.ended() || !holdsTransaction(c) {
+func rollbackWith(ctx context.Context, c *Conn, via *Lease, what SessionState) (*request, error) {
+	if c.ended() || c.SessionState()&what == 0 {
 		return nil, nil
 	}
 	_, r, err := c.exec(ctx, "ROLLBACK", nil, via, true)
@@ -782,9 +805,15 @@ type BatchStatement struct {
 	Args []any
 }
 
-// BatchError is a batch that stopped: the statement at Index failed or was cancelled, and nothing the batch sent
-// committed, unless a statement of it was a COMMIT of its own. Index is -1 when BEGIN TRANSACTION
-// failed and the number of statements when COMMIT did; Results are the answers before it. A COMMIT of the client's whose
+// BatchError is a batch that stopped: the statement at Index failed or was cancelled. Index is -1 when BEGIN TRANSACTION
+// failed and the number of statements when COMMIT did; Results are the answers before it. Nothing the batch sent committed
+// but what a COMMIT among its statements committed that Results hold, and each statement that ran outside a transaction,
+// behind such a COMMIT or a ROLLBACK, since it commits by itself: one whose answer the end of the connection took may be
+// saved too. Once something of the batch is saved so, the server's error it holds is never Retryable, since running the batch
+// again would apply that twice.
+//
+// A context that ended is a batch's error too, which holds the *CanceledError: Results tell whether something was saved
+// before it. A COMMIT of the client's whose
 // outcome it cannot know is no such error: Batch then returns a *TxOutcomeUnknownError naming the transaction that COMMIT
 // was sent into or, for one written and never answered without the Config's ReportUnknownCommitOutcomes, the connection's
 // failure, whose message says that the batch may have committed. Nor is a COMMIT among the statements that was written and
@@ -817,6 +846,11 @@ var errBatchStopped = errors.New("mnemic: the batch stopped at an earlier statem
 // CancelRequest for each written and unanswered, reads their answers, rolls back when the session still holds the
 // transaction and returns a *BatchError. Every statement is checked before anything is sent. A batch does not retry,
 // and is one operation for telemetry, BATCH, its own statements none.
+//
+// The statements may end the transaction with a COMMIT or a ROLLBACK of their own and begin another. Such a statement is
+// sent once every statement before it succeeded, and nothing behind it before it did. Outside a transaction the statements
+// go one at a time, each once the one before succeeded, and each commits by itself. When the statements ended their last
+// transaction themselves, Batch sends no COMMIT and returns their answers.
 func (c *Conn) Batch(ctx context.Context, statements []BatchStatement, opts BatchOptions) ([]Result, error) {
 	results, _, err := c.runBatch(ctx, statements, opts, nil)
 	return results, err
@@ -886,6 +920,8 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	if released() {
 		return nil, fails, &BatchError{Index: -1, Err: ErrLeaseReleased}
 	}
+	// A batch whose statements leave its transaction alone goes out whole.
+	whole := !slices.ContainsFunc(statements, isBoundary)
 	opened, beginning, err := c.untraced(ctx, begin, lease)
 	if err != nil {
 		tried := attemptOf(beginning, err)
@@ -894,72 +930,86 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		}
 		return nil, tried, &BatchError{Index: -1, Err: err}
 	}
-	// Every statement is queued at once: the core writes each as the pending window has room.
-	requests := make([]*request, 0, len(statements))
-	failedAt := -1
-	var failure error
-	tried := fails
-	if released() {
-		failedAt, failure, statements = 0, ErrLeaseReleased, nil
-	}
-	c.mu.Lock()
-	if err := c.admitLocked(lease); err != nil && len(statements) > 0 {
-		failedAt, failure, statements, tried = 0, err, nil, begun(attemptOf(nil, err))
-	}
-	sentAt := c.link.f.now()
-	for i, req := range statements {
-		c.askOutcomeLocked(&req, true, false)
-		id, err := c.core.Execute(req)
-		if err != nil {
-			failedAt, failure, tried = i, err, begun(attemptOf(nil, err))
-			break
+	var (
+		results = make([]Result, 0, len(statements))
+		state   = opened.SessionState
+		// stopped is the statement whose answer stopped the batch, and behind those of its piece behind it.
+		stopped *request
+		behind  []*request
+		failure error
+		tried   group.Attempt
+		// saved is set once something of the batch is saved for good, and over once its last statement to change what the
+		// session holds ended that.
+		saved, over bool
+	)
+	reported := func(index int, err, rollbackErr error) error {
+		if saved {
+			err, rollbackErr = afterSave(err), afterSave(rollbackErr)
 		}
-		r := c.trackStatement(id, req.MQL, true)
-		r.inTx, r.sentAt = true, sentAt
-		requests = append(requests, r)
+		return &BatchError{Index: index, Results: results, Err: withRollback(err, rollbackErr)}
 	}
-	c.flushLocked()
-	events := c.core.TakeEvents()
-	c.mu.Unlock()
-	c.dispatch(events)
-	for _, r := range requests {
-		r.watch(ctx)
-	}
-	results := make([]Result, 0, len(statements))
-	for i, r := range requests {
-		<-r.finishedCh
-		r.mu.Lock()
-		result, err := r.outcome()
-		r.mu.Unlock()
-		if err != nil {
-			failedAt, failure, tried = i, err, begun(attemptOf(r, err))
-			break
+	for failure == nil && len(results) < len(statements) {
+		piece := statements[len(results):]
+		piece = piece[:pieceOf(piece, whole || state&SessionTransaction != 0)]
+		var requests []*request
+		switch {
+		case released():
+			failure = ErrLeaseReleased
+		case len(results) > 0 && ctx.Err() != nil:
+			failure = &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeNotSent}
+		default:
+			requests, failure = c.queue(ctx, piece, lease)
 		}
-		results = append(results, result)
+		if failure != nil {
+			tried = begun(attemptOf(nil, failure))
+		}
+		for i, r := range requests {
+			<-r.finishedCh
+			r.mu.Lock()
+			result, err := r.outcome()
+			r.mu.Unlock()
+			if err != nil {
+				failure, tried, stopped, behind = err, begun(attemptOf(r, err)), r, requests[i+1:]
+				break
+			}
+			results = append(results, result)
+			if !whole {
+				if word := boundary(r.mql); word != "" {
+					saved, over = saved || word == "COMMIT", word != "BEGIN" && word != "JOIN"
+				} else {
+					saved = saved || state&insideTransaction == 0
+				}
+				state = result.SessionState
+			}
+		}
 	}
 	if failure != nil {
 		// One CancelRequest for each statement written and unanswered, the unwritten ones withdrawn, their answers
 		// read, and the transaction rolled back.
-		rest := requests[min(failedAt+1, len(requests)):]
-		for _, r := range rest {
+		for _, r := range behind {
 			r.cancel(errBatchStopped)
 		}
-		for _, r := range rest {
+		for _, r := range behind {
 			<-r.finishedCh
 		}
+		var rollbackErr error
 		if !released() {
-			if refused, err := rollback(c, lease); refused {
+			if refused, err := rollback(c, lease, batchHolds); refused {
 				// The session may still hold the transaction, so nothing runs again.
-				tried, failure = fails, withRollback(failure, err)
+				tried, rollbackErr = fails, err
 			}
 		}
-		if lost := lostCommit(requests[min(failedAt, len(requests)):]); lost != nil {
-			return nil, tried, batchInDoubt(lost, "a COMMIT among the batch's statements")
+		if stopped != nil && boundary(stopped.mql) == "COMMIT" && attemptOf(stopped, failure).End == group.Lost {
+			return nil, tried, batchInDoubt(failure, "a COMMIT among the batch's statements")
 		}
-		return nil, tried, &BatchError{Index: failedAt, Results: results, Err: failure}
+		return nil, tried, reported(len(results), failure, rollbackErr)
+	}
+	if over && state&insideTransaction == 0 {
+		// The statements ended the transaction themselves, and there is none left to commit.
+		return results, group.Attempt{}, nil
 	}
 	if released() {
-		return nil, fails, &BatchError{Index: len(statements), Results: results, Err: ErrLeaseReleased}
+		return nil, fails, reported(len(statements), ErrLeaseReleased, nil)
 	}
 	if _, r, err := c.untraced(ctx, "COMMIT", lease); err != nil {
 		tried := attemptOf(r, err)
@@ -969,7 +1019,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		var rollbackErr error
 		if !released() {
 			refused := false
-			if refused, rollbackErr = rollback(c, lease); refused {
+			if refused, rollbackErr = rollback(c, lease, batchHolds); refused {
 				tried = fails
 			} else {
 				rollbackErr = nil
@@ -983,9 +1033,85 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		if mayHaveCommitted(err, r.wasSent()) {
 			return nil, tried, batchInDoubt(err, "the batch's COMMIT")
 		}
-		return nil, tried, &BatchError{Index: len(statements), Results: results, Err: withRollback(err, rollbackErr)}
+		return nil, tried, reported(len(statements), err, rollbackErr)
 	}
 	return results, group.Attempt{}, nil
+}
+
+// queue hands a piece of a batch to the connection at once: the core writes each statement as the pending window has room.
+// It returns the requests it handed over, and why it handed over no more.
+func (c *Conn) queue(ctx context.Context, piece []protocol.ExecuteMql, lease *Lease) ([]*request, error) {
+	requests := make([]*request, 0, len(piece))
+	c.mu.Lock()
+	failure := c.admitLocked(lease)
+	sentAt := c.link.f.now()
+	for _, req := range piece {
+		if failure != nil {
+			break
+		}
+		c.askOutcomeLocked(&req, true, false)
+		var id uint32
+		if id, failure = c.core.Execute(req); failure == nil {
+			r := c.trackStatement(id, req.MQL, true)
+			r.inTx, r.sentAt = true, sentAt
+			requests = append(requests, r)
+		}
+	}
+	c.flushLocked()
+	events := c.core.TakeEvents()
+	c.mu.Unlock()
+	c.dispatch(events)
+	for _, r := range requests {
+		r.watch(ctx)
+	}
+	return requests, failure
+}
+
+// batchHolds is what the ROLLBACK of a stopped batch ends: its transaction, or a migration its statements began, which
+// nothing else ends when its caller stopped the batch.
+const batchHolds = SessionTransaction | SessionMigration
+
+// boundary is the first word of a statement that changes which transaction or migration the session holds, in capitals, or
+// empty for any other statement.
+func boundary(mql string) string {
+	switch word := strings.ToUpper(leadingWord(mql)); word {
+	case "BEGIN", "COMMIT", "ROLLBACK", "JOIN", "ABORT":
+		return word
+	}
+	return ""
+}
+
+func isBoundary(req protocol.ExecuteMql) bool { return boundary(req.MQL) != "" }
+
+// pieceOf is how many of a batch's statements that are left, one at least, are written without waiting for each other's
+// answers. holds says that the session holds a transaction it began. A boundary goes alone, once everything before it
+// succeeded and before anything behind it is written, since the server runs what stands behind an error, and a failed read
+// leaves a transaction that a COMMIT behind it would commit. Outside a transaction the session began each statement goes
+// alone, since it commits by itself.
+func pieceOf(left []protocol.ExecuteMql, holds bool) int {
+	if !holds {
+		return 1
+	}
+	if next := slices.IndexFunc(left, isBoundary); next >= 0 {
+		return max(next, 1)
+	}
+	return len(left)
+}
+
+// afterSave is a failure of a batch of which something is saved, nil for nil: the server's error is a copy no retry
+// follows, also where it is why the connection ended.
+func afterSave(err error) error {
+	switch e := err.(type) {
+	case *Error:
+		kept := *e
+		kept.BatchSaved = true
+		return &kept
+	case *ConnectionError:
+		kept := *e
+		kept.Err = afterSave(e.Err)
+		return &kept
+	}
+	return err
 }
 
 // heldAfter is the transaction a batch's session holds once it answered its BEGIN TRANSACTION and its statements, as their
@@ -994,34 +1120,21 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 func heldAfter(opened Result, results []Result) (tx UUID, known bool) {
 	tx, known = opened.TxID, opened.HasTxID
 	for _, answer := range results {
-		switch {
-		case answer.SessionState&SessionTransaction == 0:
-			known = false
-		case answer.HasTxID:
-			tx, known = answer.TxID, true
-		}
+		tx, known = answer.held(tx, known)
 	}
 	return tx, known
 }
 
-// lostCommit is the failure of the first COMMIT among the statements a batch stopped at and those behind it that was
-// written and never answered, or nil. It is nil too when an error the server answered stopped the batch, which aborted its
-// transaction. The server may have run that COMMIT also when the batch stopped at a statement in front of it, whose answer
-// was lost first or whose rows ended early for its caller's cancellation.
-func lostCommit(stopped []*request) error {
-	for i, r := range stopped {
-		r.mu.Lock()
-		_, err := r.outcome()
-		refused := r.serverErr != nil
-		r.mu.Unlock()
-		if i == 0 && refused {
-			return nil
-		}
-		if strings.EqualFold(leadingWord(r.mql), "COMMIT") && attemptOf(r, err).End == group.Lost {
-			return err
-		}
+// held is the transaction the session holds once it gave the answer, tx being the one it held before, if known: none
+// when the answer reports none the session began, and else the one the answer names, if it names one.
+func (answer Result) held(tx UUID, known bool) (UUID, bool) {
+	switch {
+	case answer.SessionState&SessionTransaction == 0:
+		return tx, false
+	case answer.HasTxID:
+		return answer.TxID, true
 	}
-	return nil
+	return tx, known
 }
 
 // batchInDoubt is the connection's failure under what, a batch's COMMIT or one among its statements, written and never

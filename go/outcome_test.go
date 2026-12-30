@@ -282,6 +282,61 @@ func TestACommitWhoseOutcomeIsUnknown(t *testing.T) {
 	}
 }
 
+// TestACommitByHandNamesTheTransactionItWasSentInto names the one a statement of the application's began last, and none
+// once one of them ended the transaction and no other began.
+func TestACommitByHandNamesTheTransactionItWasSentInto(t *testing.T) {
+	second := mnemic.MustParseUUID("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14")
+	for name, c := range map[string]struct {
+		statements []string
+		tx         *mnemic.UUID
+	}{
+		"nothing of its own":           {[]string{"INSERT"}, &begun},
+		"a COMMIT and a BEGIN":         {[]string{"INSERT", "COMMIT", "BEGIN TRANSACTION", "INSERT"}, &second},
+		"a ROLLBACK and a BEGIN":       {[]string{"ROLLBACK", "BEGIN TRANSACTION"}, &second},
+		"a COMMIT, and nothing behind": {[]string{"INSERT", "COMMIT"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := commitOn(t, func(ctx context.Context, conn *mnemic.Conn) error {
+				tx, err := conn.Begin(ctx, mnemic.IsolationDefault)
+				if err != nil {
+					return err
+				}
+				for _, mql := range c.statements {
+					if _, err := tx.Exec(ctx, mql); err != nil {
+						return err
+					}
+				}
+				return tx.Commit(ctx)
+			}, reportUnknown, func(p *peer, id uint32) {
+				// commitOn answered an INSERT at the start.
+				rest := c.statements[1:]
+				if c.statements[0] != "INSERT" {
+					rest = c.statements
+				}
+				for _, mql := range rest {
+					switch mql {
+					case "BEGIN TRANSACTION":
+						answer := beginOk(id)
+						answer[len(answer)-2] = second[15]
+						p.send(answer)
+					case "INSERT":
+						p.send(kit.MqlOk(id, protocol.SessionTransaction, 1, ""))
+					default:
+						p.send(kit.MqlOk(id, 0, -1, ""))
+					}
+					id, _ = p.expect(protocol.OpExecuteMql)
+				}
+				_ = p.nc.Close()
+			})
+			if c.tx != nil {
+				unknownOutcome(t, err, *c.tx, mnemic.ClassCancellation, "COMMIT_OUTCOME_UNKNOWN")
+			} else if !errors.As(err, new(*mnemic.ConnectionError)) || errors.As(err, new(*mnemic.TxOutcomeUnknownError)) {
+				t.Fatalf("a COMMIT sent into no transaction failed with %T %v", err, err)
+			}
+		})
+	}
+}
+
 // TestATransactionWhoseBeginWasNeverAnsweredRunsAgain runs it on another connection, since a BEGIN commits nothing and
 // names nothing.
 func TestATransactionWhoseBeginWasNeverAnsweredRunsAgain(t *testing.T) {

@@ -1055,6 +1055,8 @@ func TestWhatAFailedBatchSavedByItselfIsNotMissed(t *testing.T) {
 		"its COMMIT in doubt":                         {"INSERT|COMMIT", `"COMMIT": ` + doubt, current, ""},
 		"in doubt behind its COMMIT":                  {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ` + doubt, current, ""},
 		"in doubt behind its ROLLBACK and a refusal":  {"ROLLBACK|INSERT|UPDATE", `"INSERT": ` + refused + `, "UPDATE": ` + doubt, current, ""},
+		"in doubt behind its ROLLBACK":                {"ROLLBACK|UPDATE", `"UPDATE": ` + doubt, current, ""},
+		"lost behind its ROLLBACK":                    {"ROLLBACK|UPDATE", `"UPDATE": ` + closes, current, ""},
 		"its COMMIT lost":                             {"INSERT|COMMIT", `"COMMIT": ` + closes, current, ""},
 		"lost behind its COMMIT":                      {"INSERT|COMMIT|UPDATE", `"COMMIT": ` + committed + `, "UPDATE": ` + closes, current, ""},
 		"lost behind its ROLLBACK and a refusal":      {"ROLLBACK|INSERT|UPDATE", `"INSERT": ` + refused + `, "UPDATE": ` + closes, current, ""},
@@ -1072,6 +1074,11 @@ func TestWhatAFailedBatchSavedByItselfIsNotMissed(t *testing.T) {
 			if name == "lost, and nothing saved" && way == "a pool" {
 				// It sends such a batch again (TestABatchAmongSeveralServers).
 				continue
+			}
+			want := c.want
+			if strings.HasSuffix(name, "and a refusal") && way != "a function" {
+				// A batch stops at the refusal and writes nothing behind it, and a function goes on.
+				want = before
 			}
 			t.Run(name+" on "+way, func(t *testing.T) {
 				p, pool := following(t, "{a},{b}/shop", `"a": {`+takesWrites+`, "answers": {"KNOWN": ["position 7, current", "done"], `+c.answers+`}}, "b": {`+onlyReads+`}`,
@@ -1109,8 +1116,8 @@ func TestWhatAFailedBatchSavedByItselfIsNotMissed(t *testing.T) {
 				b := p.servers["b"]
 				b.mu.Lock()
 				defer b.mu.Unlock()
-				if got := fmt.Sprint(b.declared[len(b.declared)-1]); got != c.want {
-					t.Errorf("the next read went out with %v, want %v", got, c.want)
+				if got := fmt.Sprint(b.declared[len(b.declared)-1]); got != want {
+					t.Errorf("the next read went out with %v, want %v", got, want)
 				}
 			})
 		}

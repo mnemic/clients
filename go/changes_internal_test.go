@@ -287,6 +287,69 @@ func TestWhichStatementsSaveNothingByThemselves(t *testing.T) {
 	}
 }
 
+// Once something of a batch is saved, nothing says that it may run again: not the server's error it holds, and not a
+// transaction function whose work ran it on another connection.
+func TestABatchOfWhichSomethingIsSavedNeverRunsAgain(t *testing.T) {
+	const (
+		conflict = `"Conflict/WRITE_CONFLICT, nothing in doubt"`
+		inside   = `"Conflict/WRITE_CONFLICT, in the transaction"`
+	)
+	for name, c := range map[string]struct {
+		answers string
+		batch   []string
+		index   int
+		saved   bool
+	}{
+		"a statement behind its own COMMIT": {`"FAILS": [` + conflict + `]`, []string{"WORK", "COMMIT", "FAILS"}, 2, true},
+		"a statement of the transaction behind its own COMMIT": {`"FAILS": [` + inside + `]`,
+			[]string{"WORK", "COMMIT", "BEGIN TRANSACTION", "FAILS"}, 3, true},
+		"its last COMMIT, behind its own": {`"FIRST": ["done, in the transaction"], "COMMIT": [["done, no transaction"], [` + conflict + `]]`,
+			[]string{"WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"}, 4, true},
+		"a statement behind one that committed by itself": {`"AFTER": ["done, no transaction"], "FAILS": [` + conflict + `]`,
+			[]string{"WORK", "ROLLBACK", "AFTER", "FAILS"}, 3, true},
+		"its own COMMIT": {`"COMMIT": [` + conflict + `]`, []string{"WORK", "COMMIT", "BEGIN TRANSACTION"}, 1, false},
+		"a statement of the transaction behind its own ROLLBACK": {`"FAILS": [` + inside + `]`,
+			[]string{"WORK", "ROLLBACK", "BEGIN TRANSACTION", "FAILS"}, 3, false},
+		"a statement": {`"FAILS": [` + inside + `]`, []string{"WORK", "FAILS"}, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, others := following(t, "{a}/shop", `"a": {`+takesWrites+`}`, nil)
+			lease, err := others.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
+			batch := make([]BatchStatement, len(c.batch))
+			for i, mql := range c.batch {
+				batch[i].MQL = mql
+			}
+			opts := TxOptions{Retry: RetryPolicy{MaxAttempts: 2, InitialDelay: time.Nanosecond}}
+			for where, function := range map[string]func(context.Context, TxOptions, func(*Tx) error) error{
+				"a pool": others.RunTx, "a lease": lease.RunTx, "a connection": lease.c.RunTx,
+			} {
+				_, pool := following(t, "{a}/shop", `"a": {`+takesWrites+`, "answers": {`+c.answers+`}}`, nil)
+				runs := 0
+				err := function(t.Context(), opts, func(*Tx) error {
+					runs++
+					_, err := pool.Batch(t.Context(), batch, BatchOptions{})
+					return err
+				})
+				var (
+					stopped *BatchError
+					server  *Error
+				)
+				if !errors.As(err, &stopped) || !errors.As(err, &server) || !errors.Is(err, ClassConflict) {
+					t.Fatalf("on %s the batch gave %T %v", where, err, err)
+				}
+				if stopped.Index != c.index || len(stopped.Results) != c.index || server.Retryable() == c.saved || runs == 1 != c.saved {
+					t.Errorf("on %s it stopped at %d with %d answers, retryable %v, and the function ran %d times: %v",
+						where, stopped.Index, len(stopped.Results), server.Retryable(), runs, err)
+				}
+			}
+		})
+	}
+}
+
 // A batch that ends its transaction itself, handed to a connection that had ended, counts as not written, and so goes to
 // another.
 func TestABatchOfWhichNothingWasWrittenIsSentAgain(t *testing.T) {

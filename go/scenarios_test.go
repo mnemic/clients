@@ -3,6 +3,7 @@
 package mnemic_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -130,14 +131,20 @@ func (s *scriptedServer) serve(conn net.Conn, index int) {
 	}
 	connects := strings.HasPrefix(s.played.Then.Received[0][0], "Connect")
 	unanswered := map[uint32]string{}
-	head := make([]byte, 4)
-	for {
-		if _, err := io.ReadFull(conn, head); err != nil {
-			return
+	// request is one that was read: its identifier, and the text its answer stands under.
+	type request struct {
+		id  uint32
+		key string
+	}
+	stream := bufio.NewReader(conn)
+	next := func() (request, error) {
+		head := make([]byte, 4)
+		if _, err := io.ReadFull(stream, head); err != nil {
+			return request{}, err
 		}
 		data := make([]byte, binary.LittleEndian.Uint32(head))
-		if _, err := io.ReadFull(conn, data); err != nil {
-			return
+		if _, err := io.ReadFull(stream, data); err != nil {
+			return request{}, err
 		}
 		opcode, body := data[0], data[1:]
 		id := binary.LittleEndian.Uint32(body)
@@ -145,7 +152,7 @@ func (s *scriptedServer) serve(conn net.Conn, index int) {
 		switch opcode {
 		case 0x70:
 			_, _ = conn.Write(append(append(head, 0x71), body...))
-			continue
+			return request{}, nil
 		case 0x60, 0x63:
 			key = map[byte]string{0x60: "Connect", 0x63: "ConnectWithSessionParameters"}[opcode]
 			if connects {
@@ -171,7 +178,42 @@ func (s *scriptedServer) serve(conn net.Conn, index int) {
 			}
 			receive(key)
 		}
+		return request{id, key}, nil
+	}
+	// read is what arrived during a wait and is not answered yet.
+	var read []request
+	for {
+		var asked request
+		if len(read) > 0 {
+			asked, read = read[0], read[1:]
+		} else {
+			var err error
+			if asked, err = next(); err != nil {
+				return
+			}
+		}
+		id, key := asked.id, asked.key
+		if key == "" {
+			continue
+		}
 		actions := s.actions(index, key)
+		if len(actions) > 0 && actions[0] == "(wait)" {
+			for {
+				_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				_, err := stream.Peek(1)
+				_ = conn.SetReadDeadline(time.Time{})
+				if err != nil {
+					break
+				}
+				early, err := next()
+				if err != nil {
+					break
+				}
+				read = append(read, early)
+			}
+			receive("(answer)")
+			actions = actions[1:]
+		}
 		if len(actions) == 0 || actions[len(actions)-1] == "row" {
 			unanswered[id] = key
 		}
@@ -236,6 +278,9 @@ func playedOutcome(err error, wanted string) string {
 	case wanted == "any failure" && err != nil:
 		return wanted
 	case strings.HasPrefix(wanted, "stopped at ") && errors.As(err, &batch):
+		if len(batch.Results) != max(batch.Index, 0) {
+			return fmt.Sprintf("stopped at %d with %d answers", batch.Index, len(batch.Results))
+		}
 		return fmt.Sprintf("stopped at %d, %s", batch.Index, scenarioOutcome(batch.Err))
 	}
 	return scenarioOutcome(err)

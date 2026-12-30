@@ -105,6 +105,9 @@ type ServerError struct {
 	// Cancelled is set on the error a cancelled statement's *mnemic.CanceledError holds: it is what stopped the statement
 	// its caller had cancelled, so nothing runs the work again, whatever its class.
 	Cancelled bool
+	// BatchSaved is set on the error a *mnemic.BatchError holds when something of the batch was saved before it, by a COMMIT
+	// among its statements or by a statement that committed by itself, so nothing runs the batch again, whatever its class.
+	BatchSaved bool
 }
 
 // Error renders the class, the code and the message.
@@ -120,9 +123,9 @@ func (e *ServerError) Is(target error) bool {
 
 // Retryable reports whether a transaction that failed with the error may run again: when its class is one a retry may
 // cure, and never when the error left a commit in doubt, whatever its class, since running the work again could apply it
-// twice, nor when it answered a statement its caller had cancelled.
+// twice, nor when it answered a statement its caller had cancelled or stopped a batch of which something is saved.
 func (e *ServerError) Retryable() bool {
-	return !e.OutcomeUnknown && !e.Cancelled && e.Class.Retryable()
+	return !e.OutcomeUnknown && !e.Cancelled && !e.BatchSaved && e.Class.Retryable()
 }
 
 // AnswersCancellation reports whether the error, answering a statement its caller cancelled, is that cancellation

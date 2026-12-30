@@ -54,6 +54,7 @@ func scripted(t *testing.T, url, servers string) *groupPlayer {
 	}
 	p := readGroups(t).player(t, s)
 	p.short, p.timers = p.timers, defaultGroupTimes()
+	p.frames["joined"] = hex.EncodeToString(kit.MqlOk(0, protocol.SessionJoinedTransaction, -1, ""))
 	p.frames["subscribed"] = hex.EncodeToString(kit.SubscribeOk(0, "sub_1", protocol.SubscriptionChange))
 	p.frames["no such database"] = hex.EncodeToString(kit.Error(0, 0, protocol.ClassUser, "UNKNOWN_DATABASE", "Unknown."))
 	if busy, err := hex.DecodeString(p.frames["Transient/BUSY, nothing in doubt"]); err != nil {
@@ -742,7 +743,7 @@ func TestABatchAmongSeveralServers(t *testing.T) {
 }
 
 // A batch that ends its transaction itself. The end of the connection leaves no transaction to name where a COMMIT among the
-// statements is lost, or the last one with no transaction open; and none of it is sent again.
+// statements is lost, or the last one in a transaction the session only joined; and none of it is sent again.
 func TestABatchWithACommitOfItsOwnAmongSeveralServers(t *testing.T) {
 	for name, c := range map[string]struct {
 		answers  string
@@ -752,10 +753,10 @@ func TestABatchWithACommitOfItsOwnAmongSeveralServers(t *testing.T) {
 	}{
 		"its own COMMIT got no answer": {`"COMMIT": ["(close)"]`,
 			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}, {MQL: "BEGIN TRANSACTION"}, {MQL: "INSERT"}}, true, []string{"BEGIN", "INSERT", "COMMIT"}},
-		"neither did the statement in front of it": {`"INSERT": [], "COMMIT": ["(close)"]`,
-			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}}, true, []string{"BEGIN", "INSERT", "COMMIT"}},
-		"the last COMMIT, behind its own, got none": {`"COMMIT": [["done, no transaction"], ["(close)"]]`,
-			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}}, true, []string{"BEGIN", "INSERT", "COMMIT", "COMMIT"}},
+		"the statement in front of its own COMMIT got none, so that COMMIT was never written": {`"INSERT": ["(close)"]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}}, false, []string{"BEGIN", "INSERT"}},
+		"the last COMMIT, in a transaction it joined, got none": {`"JOIN": ["joined"], "COMMIT": [["done, no transaction"], ["(close)"]]`,
+			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}, {MQL: "JOIN TRANSACTION @id"}}, true, []string{"BEGIN", "INSERT", "COMMIT", "JOIN", "COMMIT"}},
 		"its own COMMIT was answered, and not the BEGIN behind it": {`"BEGIN": [["began"], ["(close)"]]`,
 			[]BatchStatement{{MQL: "INSERT"}, {MQL: "COMMIT"}, {MQL: "BEGIN TRANSACTION"}}, false, []string{"BEGIN", "INSERT", "COMMIT", "BEGIN"}},
 	} {

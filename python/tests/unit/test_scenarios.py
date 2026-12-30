@@ -237,10 +237,14 @@ def test_the_client_answers_a_scenario_as_every_client_does(name: str, api: str)
         server.close()
     then = scenario["then"]
     outcome = outcome_of(error)
+    if then["outcome"].startswith("stopped at ") and isinstance(error, mnemic.BatchError):
+        outcome, error = f"stopped at {error.index}, {outcome}", error.error
     if then["outcome"] == "any failure":
         assert error is not None
         outcome = then["outcome"]
     played: dict[str, Any] = {"outcome": outcome, "received": server.received}
     if "runs" in then:
         played["runs"] = runs
+    if "transaction" in then:
+        played["transaction"] = str(getattr(error, "tx_id", None))
     assert played == then, repr(error)

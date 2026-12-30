@@ -85,12 +85,12 @@ from mnemic._transaction import (
     may_commit_itself,
     note_rollback,
     nothing_committed,
+    open_transaction,
     transaction_not_active,
     went_with_the_session,
 )
 from mnemic._url import Reads
 from mnemic.errors import (
-    CancellationError,
     ConnectionFailedError,
     ConnectionLostError,
     InterfaceError,
@@ -1057,7 +1057,7 @@ class AsyncConnection:
 
         Past `timeout`, or once `cancel` is cancelled, from another task or thread, it stops and raises the
         cancellation. Cancelling the awaiting task stops the batch the same way, without waiting for the rollback's
-        answer.
+        answer, and raises `CancelledError` though a `COMMIT` may be unanswered, whose outcome is unknown then.
         """
         return await self._batch_on(statements, timeout, cancel, None)
 
@@ -1152,12 +1152,13 @@ class AsyncConnection:
         unregister()
         if given_back():
             raise lease_released()
+        held = open_transaction(begun.tx_id, answers)
         try:
-            await self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id)
+            await self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=held)
         except (ConnectionLostError, ProtocolError) as lost:
             raise batch_in_doubt(lost) from lost
         except ServerError as answered:
-            error = commit_failure(answered, begun.tx_id)
+            error = commit_failure(answered, held)
             if not given_back():
                 note_rollback(error, await self._end_transaction(instrument=False))
             if error is not answered:
@@ -1175,9 +1176,8 @@ class AsyncConnection:
                 self._latest = answer
                 self._statement_ended(answer)
                 await self._stop(answers[index + 1 :])
-                if answer.reason is not None and isinstance(error, CancellationError):
-                    raise
-                raise batch_failure(index, answers, outcomes, error) from error
+                failure = batch_failure(index, answers, outcomes, error)
+                raise failure from failure.__cause__
             self._statement_ended(answer)
         return outcomes
 

@@ -16,6 +16,7 @@ from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     BatchError,
+    CancellationError,
     ConnectionClosedError,
     ConnectionLostError,
     ErrorClass,
@@ -30,6 +31,7 @@ from mnemic.errors import (
     TransportError,
     outcome_unknown,
 )
+from mnemic.protocol.events import RequestFailed
 from mnemic.protocol.frames import MqlOk, ResultEnd, encode_execute_mql
 from mnemic.protocol.framing import MAX_FRAME_LENGTH
 from mnemic.types import SessionState
@@ -159,20 +161,51 @@ def reports_the_end(error: BaseException) -> bool:
 
 def commit_failure(error: ServerError, tx_id: uuid.UUID | None) -> ServerError:
     """The failure of the `COMMIT` of the transaction `tx_id`, which its `BEGIN TRANSACTION` returned: one answered
-    `COMMIT_OUTCOME_UNKNOWN` is a `TransactionOutcomeUnknownError` naming the transaction, and any other is itself."""
+    `COMMIT_OUTCOME_UNKNOWN` is a `TransactionOutcomeUnknownError` naming the transaction, and any other, or one of a
+    transaction nobody can name, is itself."""
     if tx_id is None or isinstance(error, TransactionOutcomeUnknownError) or error.code != COMMIT_OUTCOME_UNKNOWN:
         return error
     return outcome_unknown(error.message, error.error_class, error.code, tx_id, error.session_state)
 
 
 def batch_in_doubt(error: ConnectionLostError | ProtocolError) -> MnemicError:
-    """The failure of the connection under a batch's `COMMIT`, written and never answered, on a connection that does not
-    report unknown commit outcomes: an error of the same kind, never a `BatchError`, whose message says what running
-    the batch again may do."""
+    """The failure of the connection under a batch's `COMMIT`, written and never answered, that names no transaction:
+    the last one on a connection that does not report unknown commit outcomes, or sent into no transaction, and any of
+    the batch's own statements. An error of the same kind, never a `BatchError`, whose message says what running the
+    batch again may do."""
     return type(error)(
         "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and "
         f"running the batch again may apply it twice: {error}"
     )
+
+
+def open_transaction(begun: uuid.UUID | None, answers: Iterable[PendingAnswer]) -> uuid.UUID | None:
+    """The transaction the session holds after these answers to a batch's statements, into which the batch's last
+    `COMMIT` is sent: the one the batch began, `begun`, unless statements of the batch ended it and began another,
+    whose answer names it. `None` when the session holds none of its own, so that none ended before is named."""
+    held = begun
+    for answer in answers:
+        terminal = answer.terminal
+        if isinstance(terminal, (MqlOk, ResultEnd)) and not holds_transaction(terminal.session_state):
+            held = None
+        elif isinstance(terminal, MqlOk) and terminal.tx_id is not None:
+            held = terminal.tx_id
+    return held
+
+
+def _commit_in_doubt(answers: Iterable[PendingAnswer]) -> MnemicError | None:
+    """The failure of the connection under the first `COMMIT` among these statements of a batch that was written and
+    never answered, `None` without one. The notice that ends a session fails only requests that never ran."""
+    for answer in answers:
+        terminal = answer.terminal
+        if (
+            is_commit(answer)
+            and isinstance(terminal, RequestFailed)
+            and terminal.written
+            and not isinstance(terminal.error, (SessionTerminatedError, SessionEndedError))
+        ):
+            return terminal.error
+    return None
 
 
 def nothing_committed(answers: Iterable[PendingAnswer]) -> str:
@@ -183,18 +216,38 @@ def nothing_committed(answers: Iterable[PendingAnswer]) -> str:
 
 def batch_failure(
     index: int, answers: Sequence[PendingAnswer], outcomes: Sequence[object], error: MnemicError
-) -> BatchError:
-    """The error of a batch whose statement `index` failed. It says that nothing was committed unless a statement before
-    it, such as a `COMMIT` of the batch's own, had left the session without the transaction, or one of them may have
-    committed something by itself."""
+) -> MnemicError:
+    """What a batch raises whose statement `index` failed with `error`, once every answer behind it is settled, its
+    cause set: the cancellation itself when the caller stopped the batch, and otherwise a `BatchError`. That one says
+    that nothing was committed unless a statement before it, such as a `COMMIT` of the batch's own, had left the session
+    without the transaction, or one of them may have committed something by itself.
+
+    When the connection ended while a `COMMIT` among the statements was written and unanswered, nobody can say that, nor
+    that nothing took effect, so the failure is the connection's, as it is under the batch's last `COMMIT`:
+    `batch_in_doubt`, or its `ConnectionClosedError` when it was closed here. It names no transaction, since the server
+    would say of the one that `COMMIT` ends that it committed, and the application would take what stands behind it for
+    saved too. An Error the server answered in front of that `COMMIT` leaves nothing in doubt, unlike a query that a
+    cancellation ended early, which aborts nothing.
+    """
+    lost = None if isinstance(error, ServerError) and error.answered else _commit_in_doubt(answers[index:])
+    if isinstance(lost, (ConnectionLostError, ProtocolError)):
+        doubt = batch_in_doubt(lost)
+        doubt.__cause__ = lost
+        return doubt
+    if lost is not None:
+        return lost
+    if answers[index].reason is not None and isinstance(error, CancellationError):
+        return error
     ended = any(
         isinstance(answer.terminal, (MqlOk, ResultEnd)) and not holds_transaction(answer.terminal.session_state)
         for answer in answers[:index]
     )
     known = ", after a statement before it had ended the transaction" if ended else f", so {nothing_committed(answers)}"
-    return BatchError(
+    failure = BatchError(
         f"Statement {index} of the batch failed{known}: {error}", index=index, outcomes=tuple(outcomes), error=error
     )
+    failure.__cause__ = error
+    return failure
 
 
 class Rerun(enum.Enum):

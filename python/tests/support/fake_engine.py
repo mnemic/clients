@@ -7,12 +7,14 @@ does. A statement is a command:
 
 | Text | Answer |
 |---|---|
-| `BEGIN TRANSACTION …` | MqlOk with a transaction id; the session holds a transaction |
+| `BEGIN TRANSACTION …` | MqlOk with a transaction id, `begun_id` of its number; the session holds a transaction |
+| `JOIN …` | MqlOk with a transaction id, `begun_id(200)`; the session joined a transaction |
 | `COMMIT`, `ROLLBACK` | MqlOk; the transaction ends; `COMMIT` of an aborted one is `User / TX_ABORTED` |
 | `SET …` | MqlOk; the session holds settings |
 | `SLEEP <ms>` | MqlOk after the time, or `Cancellation / CANCELLED` when cancelled first |
 | `WRITE <ms>` | MqlOk with count 1 after the time, whether cancelled or not: a write that completed |
 | `ROWS <n> [<ms per row>]` | n INT32 rows; a cancel stops them with `Cancellation / CANCELLED` |
+| `SCAN <n>` | once a cancel arrived, n INT32 rows and the end of a query, which aborts nothing |
 | `ROWS_FAIL <n> <class> <code>` | n INT32 rows, then that Error, which aborts an open transaction |
 | `RETURNING <n> <ms> [<gap>]` | the schema after the time, n rows of outcome 1 `gap` ms later, cancelled or not |
 | `FLOOD <n> <ms per row>` | n INT32 rows whether cancelled or not, then no terminal frame until the connection ends |
@@ -98,6 +100,11 @@ class Log:
         ]
 
 
+def begun_id(number: int) -> uuid.UUID:
+    """The id of the transaction a connection began as its `number`th, counted from 1."""
+    return uuid.UUID(int=uuid.UUID(bytes=bytes(range(16))).int + (number - 1 << 96))
+
+
 class _Session:
     def __init__(self, engine: FakeEngine, sock: socket.socket, index: int) -> None:
         self.engine = engine
@@ -108,6 +115,8 @@ class _Session:
         self.cancelled: dict[int, threading.Event] = defaultdict(threading.Event)
         self.state = 0
         self.aborted = False
+        self.begun = 0
+        """The transactions the session began."""
         self.ended = threading.Event()
         self.subscriptions: dict[str, int] = {}
         self.next_subscription = 0
@@ -232,11 +241,23 @@ class _Session:
         self.ended.wait()
         return False
 
+    def _spared(self, command: str) -> bool:
+        """Whether the statement is one of those `spare` still lets the engine answer as usual."""
+        with self.engine.lock:
+            if not self.engine.spare.get(command):
+                return False
+            self.engine.spare[command] -= 1
+            return True
+
     def statement(self, request_id: int, text: str) -> bool:
         words = _command(text)
         command = words[0].upper() if words else ""
         in_transaction = bool(self.state & 0x01)
-        if self.cancelled[request_id].is_set() and command not in ("WRITE", "RETURNING"):
+        spared = self._spared(command)
+        if command == "COMMIT" and self.engine.hang_commits and not spared:
+            self.ended.wait()
+            return False
+        if self.cancelled[request_id].is_set() and command not in ("WRITE", "RETURNING", "SCAN"):
             self._error(request_id, ErrorClass.CANCELLATION, "CANCELLED", "Statement cancelled.")
             if in_transaction:
                 self.aborted = True
@@ -255,7 +276,7 @@ class _Session:
         if in_transaction and self.aborted and command not in ("ROLLBACK", "COMMIT"):
             self._error(request_id, ErrorClass.USER, "TX_ABORTED", "Current transaction is aborted.")
             return True
-        if command == "BEGIN" and self.engine.lose_begins:
+        if command == "BEGIN" and self.engine.lose_begins and not spared:
             with self.engine.lock:
                 self.engine.lose_begins -= 1
             self.end()
@@ -263,16 +284,17 @@ class _Session:
         if command == "BEGIN":
             self.state |= 0x01
             self.aborted = False
-            self._ok(request_id, tx_id=bytes(range(16)))
+            self.begun += 1
+            self._ok(request_id, tx_id=begun_id(self.begun).bytes)
         elif command in ("COMMIT", "ROLLBACK"):
             aborted = self.aborted
             self.state &= ~0x01
             self.aborted = False
             if command == "COMMIT" and aborted:
                 self._error(request_id, ErrorClass.USER, "TX_ABORTED", "COMMIT refused: the transaction was aborted.")
-            elif command == "COMMIT" and self.engine.doubt_commits:
+            elif command == "COMMIT" and self.engine.doubt_commits and not spared:
                 self._error(request_id, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN", "The outcome is not known.")
-            elif command == "COMMIT" and self.engine.lose_commits:
+            elif command == "COMMIT" and self.engine.lose_commits and not spared:
                 self.end()
                 return False
             elif command == "COMMIT" and self.engine.terminate_commits:
@@ -297,6 +319,9 @@ class _Session:
                 self._error(request_id, ErrorClass.INTERNAL, self.engine.fail_rollbacks, "The rollback failed.")
             else:
                 self._ok(request_id)
+        elif command == "JOIN":
+            self.state |= 0x02
+            self._ok(request_id, tx_id=begun_id(200).bytes)
         elif command == "SET":
             self.state |= 0x08
             self._ok(request_id)
@@ -351,6 +376,12 @@ class _Session:
                 if (pause and self._wait(request_id, pause)) or self.cancelled[request_id].is_set():
                     self._error(request_id, ErrorClass.CANCELLATION, "CANCELLED", "Statement cancelled.")
                     return True
+                self.send(harness.row(request_id, harness.int32_row(value)))
+            self.send(harness.result_end(request_id, state=self.state))
+        elif command == "SCAN":
+            self.cancelled[request_id].wait()
+            self.send(harness.result_schema(request_id, INT32_SCHEMA))
+            for value in range(1, int(words[1]) + 1):
                 self.send(harness.row(request_id, harness.int32_row(value)))
             self.send(harness.result_end(request_id, state=self.state))
         elif command == "ROWS_FAIL":
@@ -437,12 +468,17 @@ class FakeEngine:
         self.lock = threading.Lock()
         self.log = Log()
         self.conflicts: dict[str, int] = defaultdict(int)
+        self.spare: dict[str, int] = {}
+        """The `BEGIN`s and `COMMIT`s still to answer as usual before `lose_begins`, `lose_commits`, `hang_commits`
+        and `doubt_commits` count, by the word."""
         self.doubt_commits = False
         """When set, a COMMIT is answered `COMMIT_OUTCOME_UNKNOWN`."""
         self.lose_begins = 0
         """`BEGIN TRANSACTION`s still to close the connection without an answer."""
         self.lose_commits = False
         """When set, a COMMIT closes the connection without an answer: its outcome is unknown."""
+        self.hang_commits = False
+        """When set, a COMMIT gets no answer until the connection ends, whether cancelled or not."""
         self.terminate_commits = 0
         """COMMITs still to answer with a SessionTerminated notice, which fails the COMMIT the session never ran."""
         self.refuse_then_terminate_commits = 0

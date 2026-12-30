@@ -298,6 +298,28 @@ def test_a_batch_that_committed_itself_is_not_sent_again_when_its_server_stops(k
 
 
 @both
+@pytest.mark.parametrize(
+    ("answers", "sent"),
+    [
+        ([["(close)"]], ["BEGIN", "INSERT", "COMMIT"]),
+        ([["done, no transaction"], ["(close)"]], ["BEGIN", "INSERT", "COMMIT", "COMMIT"]),
+    ],
+)
+def test_a_batch_that_committed_itself_names_no_transaction_when_a_commit_of_it_is_in_doubt(
+    kind: str, answers: list[list[str]], sent: list[str]
+) -> None:
+    """The server would say `committed` of the only one it had, which is not the whole batch."""
+    with (
+        _group({"answers": {"COMMIT": answers}}) as group,
+        pool_of(kind, url=_url(group)) as pool,
+    ):
+        with pytest.raises(mnemic.ConnectionLostError, match="may apply it twice"):
+            pool.batch(["INSERT 1", "COMMIT"])
+        assert _words(group, "a") == sent
+        assert "BEGIN" not in _words(group, "b")
+
+
+@both
 @pytest.mark.parametrize("itself", [False, True])
 def test_a_batch_whose_connection_ended_before_the_last_commit_was_written(
     kind: str, itself: bool, monkeypatch: pytest.MonkeyPatch

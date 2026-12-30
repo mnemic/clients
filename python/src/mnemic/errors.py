@@ -217,8 +217,8 @@ def _rebuild_no_server_error(
 
 class BatchError(MnemicError):
     """A statement of a batch failed, so the batch committed nothing but what its statements commit by themselves, as
-    a `COMMIT` or a `GRANT` among them does. A batch whose last `COMMIT`, which the
-    client sends, failed raises that failure instead.
+    a `COMMIT` or a `GRANT` among them does. A batch whose last `COMMIT`, which the client sends, failed raises that
+    failure instead, and so does one whose connection ended while a `COMMIT` among its statements awaited its answer.
 
     `index` is the failed statement's position, `outcomes` the answers of the statements before it, and `error` the
     failure, which is also the exception's cause.

@@ -90,12 +90,12 @@ from mnemic._transaction import (
     may_commit_itself,
     note_rollback,
     nothing_committed,
+    open_transaction,
     transaction_not_active,
     went_with_the_session,
 )
 from mnemic._url import Address, Reads
 from mnemic.errors import (
-    CancellationError,
     ConnectionFailedError,
     ConnectionLostError,
     InterfaceError,
@@ -1335,7 +1335,11 @@ class Connection:
         reads their answers, rolls back and raises a `BatchError` naming the statement. Past `timeout`, or once
         `cancel` is cancelled, it stops the same way and raises the cancellation. Rows statements answer with are
         counted and dropped. A `COMMIT` that was never answered raises the connection's failure, whose message says that
-        the batch may have committed, or, with `report_unknown_commit_outcomes`, a `TransactionOutcomeUnknownError`.
+        the batch may have committed, or, with `report_unknown_commit_outcomes`, a `TransactionOutcomeUnknownError`,
+        which names the transaction that `COMMIT` was sent into: the last one a `BEGIN TRANSACTION` among the statements
+        began, if one did. A `COMMIT` among the statements that was never answered always raises the connection's
+        failure, since no transaction stands for the whole batch then, also when `timeout` or `cancel` stopped the
+        batch. An interrupt, such as `KeyboardInterrupt`, is raised as it is, though a `COMMIT` may be unanswered.
         """
         return self._batch_on(statements, timeout, cancel, None)
 
@@ -1433,12 +1437,13 @@ class Connection:
         unregister()
         if given_back():
             raise lease_released()
+        held = open_transaction(begun.tx_id, answers)
         try:
-            self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=begun.tx_id, via=lease)
+            self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=held, via=lease)
         except (ConnectionLostError, ProtocolError) as lost:
             raise batch_in_doubt(lost) from lost
         except ServerError as answered:
-            error = commit_failure(answered, begun.tx_id)
+            error = commit_failure(answered, held)
             if not given_back():
                 note_rollback(error, self._end_transaction(instrument=False, via=lease))
             if error is not answered:
@@ -1456,9 +1461,8 @@ class Connection:
                 self._latest = answer
                 self._statement_ended(answer)
                 self._stop(answers[index + 1 :])
-                if answer.reason is not None and isinstance(error, CancellationError):
-                    raise
-                raise batch_failure(index, answers, outcomes, error) from error
+                failure = batch_failure(index, answers, outcomes, error)
+                raise failure from failure.__cause__
             self._statement_ended(answer)
         return outcomes
 

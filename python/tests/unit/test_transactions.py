@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 import uuid
 from collections.abc import Iterator
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
 import mnemic
+from mnemic._client import PendingAnswer
 from mnemic._transaction import may_commit_itself
-from support.fake_engine import FakeEngine
+from support.both import KINDS, eventually, pool_of
+from support.fake_engine import FakeEngine, begun_id
 
 FAST = mnemic.RetryPolicy(attempts=4, initial_delay=0.001, max_delay=0.01)
 
@@ -668,3 +671,262 @@ def test_a_commit_answered_in_doubt_names_the_transaction_its_begin_returned(eng
         assert raised.code == "COMMIT_OUTCOME_UNKNOWN"
         assert isinstance(raised, mnemic.CancellationError)
     assert runs == (2 if way == "run_transaction" else 0)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("ends", ["lost", "answered in doubt"])
+@pytest.mark.parametrize(
+    ("batch", "commits", "number"),
+    [
+        (["INSERT A"], 0, 1),
+        (["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT B"], 1, 2),
+        (["INSERT A", "ROLLBACK", "BEGIN TRANSACTION", "RETURNING 2 1"], 0, 2),
+        (["COMMIT", "BEGIN TRANSACTION", "COMMIT", "BEGIN TRANSACTION"], 2, 3),
+    ],
+)
+def test_the_last_commit_of_a_batch_in_doubt_names_the_transaction_it_was_sent_into(
+    engine: FakeEngine, kind: str, ends: str, batch: list[str], commits: int, number: int
+) -> None:
+    """The one the batch began, unless statements of the batch ended that and began another."""
+    engine.lose_commits, engine.doubt_commits = ends == "lost", ends != "lost"
+    engine.spare = {"COMMIT": commits}
+    with pool_of(kind, url=engine.url, report_unknown_commit_outcomes=True) as pool:
+        with pytest.raises(mnemic.TransactionOutcomeUnknownError) as raised:
+            pool.batch(batch)
+        assert raised.value.tx_id == begun_id(number)
+    assert engine.log.texts() == ["BEGIN TRANSACTION", *batch, "COMMIT"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("batch", "commits"),
+    [
+        (["INSERT A", "COMMIT"], 1),
+        (["INSERT A", "COMMIT", "INSERT B"], 1),
+        (["COMMIT", "BEGIN TRANSACTION", "ROLLBACK"], 1),
+        (["COMMIT", "JOIN TRANSACTION"], 1),
+    ],
+)
+def test_the_last_commit_of_a_batch_sent_into_no_transaction_names_none(
+    engine: FakeEngine, kind: str, batch: list[str], commits: int
+) -> None:
+    """Not the one a statement of the batch ended before, whose end was answered: its fate is not what is unknown."""
+    engine.lose_commits, engine.spare = True, {"COMMIT": commits}
+    with (
+        pool_of(kind, url=engine.url, report_unknown_commit_outcomes=True) as pool,
+        pytest.raises(mnemic.ConnectionLostError, match=r"outcome of the commit is unknown.*may apply it twice"),
+    ):
+        pool.batch(batch)
+    assert engine.log.texts() == ["BEGIN TRANSACTION", *batch, "COMMIT"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize(
+    ("batch", "commits", "failure"),
+    [
+        (["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT B"], 0, mnemic.ConnectionLostError),
+        (["INSERT A", "COMMIT", "BEGIN TRANSACTION", "commit"], 1, mnemic.ConnectionLostError),
+        (["INSERT A", "CLOSE", "COMMIT", "BEGIN TRANSACTION"], 0, mnemic.ConnectionLostError),
+        (["INSERT A", "FAULT", "COMMIT", "BEGIN TRANSACTION"], 0, mnemic.ProtocolError),
+        (["INSERT A", "HANG", "COMMIT", "BEGIN TRANSACTION"], 0, mnemic.ConnectionLostError),
+    ],
+)
+def test_a_commit_among_the_statements_of_a_batch_in_doubt_names_no_transaction(
+    engine: FakeEngine, kind: str, asked: bool, batch: list[str], commits: int, failure: type[mnemic.MnemicError]
+) -> None:
+    """The server would say that the first transaction committed, and nobody that what stands behind it did not. A
+    `COMMIT` is in doubt too when the connection ended before the answer of a statement in front of it."""
+    engine.lose_commits, engine.spare = True, {"COMMIT": commits}
+    timeout = 0.2 if "HANG" in batch else None
+    with (
+        pool_of(kind, url=engine.url, report_unknown_commit_outcomes=asked, cancel_grace=0.1) as pool,
+        pytest.raises(failure, match=r"outcome of the commit is unknown.*may apply it twice") as raised,
+    ):
+        pool.batch(batch, timeout=timeout)
+    assert type(raised.value) is failure
+    read = engine.log.texts()
+    assert read == ["BEGIN TRANSACTION", *batch][: len(read)], "nothing is sent again, nor the last COMMIT"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("batch", "index", "failure"),
+    [
+        (["INSERT A", "COMMIT", "CLOSE", "BEGIN TRANSACTION", "INSERT B"], 2, mnemic.ConnectionLostError),
+        (["INSERT A", "COMMIT", "BEGIN TRANSACTION", "CLOSE", "INSERT B"], 3, mnemic.ConnectionLostError),
+        (["INSERT A", "TERMINATE", "COMMIT", "BEGIN TRANSACTION"], 1, mnemic.SessionTerminatedError),
+        (["FAIL USER UNIQUE_VIOLATION", "CLOSE", "COMMIT", "BEGIN TRANSACTION"], 0, mnemic.UserError),
+        (["CLOSE", *["INSERT A"] * 2000, "COMMIT"], 0, mnemic.ConnectionLostError),
+    ],
+    ids=["COMMIT answered", "BEGIN answered", "session terminated", "error answered", "COMMIT not written"],
+)
+def test_a_batch_that_stops_with_no_commit_in_doubt_fails_at_its_statement(
+    engine: FakeEngine, kind: str, batch: list[str], index: int, failure: type[mnemic.MnemicError]
+) -> None:
+    with (
+        pool_of(kind, url=engine.url, report_unknown_commit_outcomes=True) as pool,
+        pytest.raises(mnemic.BatchError) as raised,
+    ):
+        pool.batch(batch)
+    assert raised.value.index == index
+    assert type(raised.value.error) is failure
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_commit_among_the_statements_of_a_batch_answered_in_doubt_is_the_batchs_error(
+    engine: FakeEngine, kind: str
+) -> None:
+    engine.doubt_commits = True
+    with pool_of(kind, url=engine.url) as pool, pytest.raises(mnemic.BatchError) as raised:
+        pool.batch(["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT B"])
+    assert raised.value.index == 1
+    assert isinstance(raised.value.error, mnemic.CancellationError)
+    assert raised.value.error.code == "COMMIT_OUTCOME_UNKNOWN"
+
+
+STOPPED = r"outcome of the commit is unknown.*may apply it twice"
+"""What the failure of a batch says whose `COMMIT` was written and never answered."""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("means", ["timeout", "handle"])
+@pytest.mark.parametrize(
+    ("batch", "stopped_at"),
+    [
+        (["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT B"], "COMMIT"),
+        (["INSERT A", "SCAN 2", "COMMIT", "BEGIN TRANSACTION"], "SCAN 2"),
+    ],
+    ids=["at the COMMIT", "at a query before it"],
+)
+def test_a_batch_stopped_while_a_commit_among_its_statements_is_unanswered_is_never_a_cancellation(
+    engine: FakeEngine, kind: str, asked: bool, means: str, batch: list[str], stopped_at: str
+) -> None:
+    """A cancellation would say that nothing took effect, and nobody knows that. A query that ends early for the
+    cancel aborts nothing, so the `COMMIT` behind it may have run too."""
+    engine.hang_commits = True
+    handle = mnemic.CancelHandle()
+
+    def stop() -> None:
+        eventually(lambda: stopped_at in engine.log.texts())
+        handle.cancel()
+
+    stopper = threading.Thread(target=stop, daemon=True)
+    with pool_of(kind, url=engine.url, report_unknown_commit_outcomes=asked, cancel_grace=0.1) as pool:
+        if means == "handle":
+            stopper.start()
+        with pytest.raises(mnemic.ConnectionLostError, match=STOPPED) as raised:
+            pool.batch(batch, **({"timeout": 0.3} if means == "timeout" else {"cancel": handle}))
+    assert type(raised.value) is mnemic.ConnectionLostError
+    assert isinstance(raised.value.__cause__, mnemic.ConnectionLostError)
+    read = engine.log.texts()
+    assert read == ["BEGIN TRANSACTION", *batch][: len(read)], "nothing is sent again, nor the last COMMIT"
+
+
+@pytest.mark.parametrize("means", ["timeout", "handle"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_batch_whose_statement_answers_its_cancellation_in_front_of_a_commit_is_the_cancellation(
+    engine: FakeEngine, kind: str, means: str
+) -> None:
+    """The answered cancellation aborted the transaction, so the `COMMIT` behind it saved nothing, answered or not."""
+    engine.hang_commits = True
+    handle = mnemic.CancelHandle()
+
+    def stop() -> None:
+        eventually(lambda: "SLEEP 60000" in engine.log.texts())
+        handle.cancel()
+
+    with pool_of(kind, url=engine.url, cancel_grace=0.1) as pool:
+        if means == "handle":
+            threading.Thread(target=stop, daemon=True).start()
+        with pytest.raises(mnemic.CancellationError) as raised:
+            pool.batch(
+                ["INSERT A", "SLEEP 60000", "COMMIT"],
+                **({"timeout": 0.3} if means == "timeout" else {"cancel": handle}),
+            )
+    assert isinstance(raised.value, mnemic.RequestTimeoutError) is (means == "timeout")
+
+
+BATCHES_THAT_WAIT = pytest.mark.parametrize(
+    "batch",
+    [["INSERT A"], ["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT B"]],
+    ids=["its last COMMIT", "a COMMIT of its own"],
+)
+"""Batches that wait for the answer of a `COMMIT`, the last one, which the client sends, or one of the statements."""
+
+
+@BATCHES_THAT_WAIT
+@pytest.mark.parametrize("kind", KINDS)
+def test_closing_the_connection_under_a_commit_of_a_batch_fails_it_alike_wherever_the_commit_stands(
+    engine: FakeEngine, kind: str, batch: list[str]
+) -> None:
+    engine.hang_commits = True
+
+    def waits() -> bool:
+        return eventually(lambda: "COMMIT" in engine.log.texts())
+
+    def blocking() -> None:
+        with mnemic.connect(engine.url, heartbeat_interval=None) as connection:
+
+            def close() -> None:
+                waits()
+                connection.close()
+
+            threading.Thread(target=close, daemon=True).start()
+            connection.batch(batch)
+
+    async def concurrent() -> None:
+        async with await mnemic.AsyncConnection.connect(engine.url, heartbeat_interval=None) as connection:
+
+            async def close() -> None:
+                await asyncio.to_thread(waits)
+                await connection.close()
+
+            await asyncio.gather(connection.batch(batch), close())
+
+    with pytest.raises(mnemic.ConnectionClosedError, match="closed before the request was answered") as raised:
+        blocking() if kind == "blocking" else asyncio.run(concurrent())
+    assert type(raised.value) is mnemic.ConnectionClosedError
+
+
+@BATCHES_THAT_WAIT
+def test_a_task_cancelled_under_a_commit_of_a_batch_raises_its_cancellation(
+    engine: FakeEngine, batch: list[str]
+) -> None:
+    engine.hang_commits = True
+
+    async def run() -> None:
+        async with await mnemic.AsyncConnection.connect(
+            engine.url, heartbeat_interval=None, cancel_grace=0.1
+        ) as connection:
+            task = asyncio.create_task(connection.batch(batch))
+            await asyncio.to_thread(eventually, lambda: "COMMIT" in engine.log.texts())
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert engine.log.texts().count("BEGIN TRANSACTION") == 1
+
+
+@BATCHES_THAT_WAIT
+def test_an_interrupt_under_a_commit_of_a_batch_is_raised_as_it_is(
+    engine: FakeEngine, batch: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine.hang_commits = True
+    wait = mnemic.Connection._wait
+
+    def interrupted(self: mnemic.Connection, answer: PendingAnswer, deadline: float | None = None) -> Any:
+        if answer.mql != "COMMIT":
+            return wait(self, answer, deadline)
+        assert eventually(lambda: "COMMIT" in engine.log.texts())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mnemic.Connection, "_wait", interrupted)
+    with (
+        mnemic.connect(engine.url, heartbeat_interval=None, cancel_grace=0.1) as connection,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        connection.batch(batch)
+    assert engine.log.texts().count("BEGIN TRANSACTION") == 1

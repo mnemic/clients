@@ -6,14 +6,17 @@ from __future__ import annotations
 from typing import Any, Final
 
 from opentelemetry import metrics, trace
-from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider, UpDownCounter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 SPANS: Final = InMemorySpanExporter()
-METRICS: Final = InMemoryMetricReader()
+METRICS: Final = InMemoryMetricReader(
+    # Every pool of every test in the process is a series of its own, more than the 2,000 the SDK keeps by default.
+    cardinality_limits=dict.fromkeys((Counter, Histogram, UpDownCounter), 1_000_000)
+)
 
 
 def _install() -> None:

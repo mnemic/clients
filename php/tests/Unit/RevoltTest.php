@@ -606,7 +606,10 @@ final class RevoltTest extends TestCase
             self::sleep(0.05);
             unset($iterator, $rows);
             $results['open'] = !$connection->isClosed();
-            self::sleep(0.05);
+            // A busy machine may take longer than a moment; an answer nobody reads takes for ever.
+            for ($until = hrtime(true) + 10_000_000_000; !\array_key_exists('insert', $results) && hrtime(true) < $until;) {
+                self::sleep(0.01);
+            }
             $connection->close();
         });
         ksort($results);

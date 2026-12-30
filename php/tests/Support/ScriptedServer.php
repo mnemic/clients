@@ -9,6 +9,7 @@ namespace Mnemic\Tests\Support;
 use Mnemic\Protocol\ClientFrames;
 use Mnemic\Protocol\Opcode;
 use Mnemic\Protocol\ServerGroup;
+use PHPUnit\Framework\Assert;
 
 /**
  * One server of a scenario of `groups.json`: a listener on the loopback, what it tells of its group, and its connections.
@@ -87,7 +88,10 @@ final class ScriptedServer
         stream_set_blocking($listener, false);
         if (isset($script['readsBytesPerSecond'])) {
             [$this->slowly, $this->readsPerSecond] = [\PHP_INT_MAX, Kit::int($script['readsBytesPerSecond'])];
-            $socket = \extension_loaded('sockets') ? socket_import_stream($listener) : false;
+            if (!\extension_loaded('sockets')) {
+                Assert::markTestSkipped('A server that reads slowly needs ext-sockets, for a small receive buffer.');
+            }
+            $socket = socket_import_stream($listener);
             \assert($socket !== false && socket_set_option($socket, \SOL_SOCKET, \SO_RCVBUF, 65_536));
         }
         $this->listener = $listener;

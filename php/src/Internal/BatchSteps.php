@@ -9,6 +9,7 @@ namespace Mnemic\Internal;
 use Mnemic\Mql\Scanner;
 use Mnemic\Outcome;
 use Mnemic\SessionState;
+use Mnemic\Uuid;
 
 /**
  * The statements of a batch as far as they were answered, and which may be written next.
@@ -31,14 +32,17 @@ final class BatchSteps
     public bool $saved = false;
     /** @var list<Outcome> the answers of the statements that succeeded, up to the first that did not */
     public array $outcomes = [];
+    /** Whether the batch began a transaction or a migration that no statement of it ended. */
+    private bool $open = true;
     /** @var list<?string> each statement's first word when it is a boundary */
     private readonly array $boundaries;
 
     /**
      * @param list<string> $texts
      * @param SessionState $holds what the session held by the last answer
+     * @param ?Uuid $own the transaction the batch began last
      */
-    public function __construct(array $texts, private SessionState $holds)
+    public function __construct(array $texts, private SessionState $holds, private ?Uuid $own)
     {
         $this->boundaries = array_map(static function (string $text): ?string {
             $word = strtoupper(Scanner::leadingWord($text) ?? '');
@@ -62,6 +66,19 @@ final class BatchSteps
         $this->saved = $this->saved || $boundary === 'COMMIT' || (!$this->whole && $boundary === null && $this->holdsNothing());
         $this->outcomes[] = $outcome;
         $this->holds = $outcome->sessionState;
+        if ($boundary !== null) {
+            $this->open = !\in_array($boundary, self::ENDS, true);
+            $this->own = $outcome->transactionId;
+        }
+    }
+
+    /**
+     * Whether what the session holds by the last answer, the transaction `$held` or else a migration, is the batch's own to
+     * roll back. Behind a `COMMIT` of the batch another caller of the connection may have begun one.
+     */
+    public function owns(?Uuid $held): bool
+    {
+        return $this->open && ($held === null || ($this->own !== null && $held->equals($this->own)));
     }
 
     /** Whether the list itself ended the last that it opened, so that the client has nothing left to commit. */

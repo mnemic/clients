@@ -344,12 +344,17 @@ final class EngineConnection
                     return 'closed';
                 }
                 $this->inTransaction = false;
+                $answer = Harness::mqlOk($id, $this->state());
                 if ($engine->conflicts > 0) {
                     $engine->conflicts--;
-                    $this->send(Harness::error($id, 'TX_CONFLICT_FWW', ErrorClass::Conflict, $this->state()));
+                    $answer = Harness::error($id, 'TX_CONFLICT_FWW', ErrorClass::Conflict, $this->state());
+                }
+                if ($engine->commitsWait > 0) {
+                    $engine->commitsWait--;
+                    $this->out .= $answer;
                     return null;
                 }
-                $this->send(Harness::mqlOk($id, $this->state()));
+                $this->send($answer);
                 return null;
             case 'ABORT':
                 $this->inMigration = false;

@@ -65,6 +65,8 @@ final class Engine
     public int $doubts = 0;
     /** How many `COMMIT`s are answered as usual before the doubts and the drops count. */
     public int $commitsBefore = 0;
+    /** How many `COMMIT`s that run are answered in one write with the statement behind them. */
+    public int $commitsWait = 0;
     /** Whether a `COMMIT` gets no answer, a CancelRequest included, but for those answered as usual before. */
     public bool $deafCommits = false;
     /** @var ?\Closure(string): void what runs as a statement's turn comes, before its answer, with its command */
@@ -203,7 +205,7 @@ final class Engine
         $this->connects = $this->resets = $this->pings = $this->cancels = 0;
         $this->asked = [];
         $this->stops = 'CANCELLED';
-        $this->doubts = $this->extraState = 0;
+        $this->doubts = $this->extraState = $this->commitsWait = 0;
         $this->dropsBegin = $this->deafCommits = false;
         $this->onStatement = null;
         $this->named = [];

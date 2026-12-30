@@ -243,7 +243,7 @@ final class TransactionRunner
             $connection->run('COMMIT', [], null, null, null, true, $pending, own: true, commits: $transaction->id(), followedUp: $follows);
         } catch (\Throwable $error) {
             $sent = $pending !== null && $pending->wasSent();
-            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackIfHeld(), !Failures::mayHaveCommitted($error, $sent), false)
+            return self::failed($error, $error, Failures::endedSession($error), $transaction->rollbackBehindCommit($transaction->id()), !Failures::mayHaveCommitted($error, $sent), false)
                 ->ending(AttemptEnd::ofTransaction($error, false, $sent), $transaction->id(), $value);
         }
         return Attempt::succeeded($value);

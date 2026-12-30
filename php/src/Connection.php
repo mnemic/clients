@@ -807,7 +807,7 @@ final class Connection implements Session
         } finally {
             $progress->begun = $begin?->wasSent() === true;
         }
-        $steps = new BatchSteps(array_column($statements, 0), $begun->sessionState);
+        $steps = new BatchSteps(array_column($statements, 0), $begun->sessionState, $begun->transactionId);
         $total = \count($statements);
         /** @var list<Pending> $requests */
         $requests = [];
@@ -846,7 +846,7 @@ final class Connection implements Session
             foreach ($rest as $request) {
                 $this->link->await(static fn(): bool => $request->isSettled(), $request->graceDeadline);
             }
-            if (!$released()) {
+            if (!$released() && $steps->owns($this->link->heldTransaction())) {
                 $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld(migration: true));
             }
             // Neither a batch's error nor a cancellation, which says that nothing took effect.
@@ -873,7 +873,7 @@ final class Connection implements Session
             $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: $this->link->heldTransaction());
         } catch (\Throwable $error) {
             $progress->committed = $pending !== null && $pending->wasSent();
-            if (!$released()) {
+            if (!$released() && $steps->owns($this->link->heldTransaction())) {
                 $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
             // A batch's error says that nothing of it committed, which nobody can tell here.

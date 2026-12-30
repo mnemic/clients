@@ -179,13 +179,14 @@ final class Transaction
             throw $this->rolledBackAfter($failure);
         }
         $pending = null;
+        $committed = $this->connection->link()->heldTransaction();
         try {
-            $outcome = $this->connection->run('COMMIT', [], null, $timeout, null, true, $pending, own: true, commits: $this->connection->link()->heldTransaction());
+            $outcome = $this->connection->run('COMMIT', [], null, $timeout, null, true, $pending, own: true, commits: $committed);
             $this->succeeded($pending);
             return $outcome;
         } catch (\Throwable $error) {
             $this->record($error, $pending);
-            throw $this->rolledBackAfter($error);
+            throw self::with($error, $this->rollbackBehindCommit($committed));
         }
     }
 
@@ -195,8 +196,24 @@ final class Transaction
      */
     private function rolledBackAfter(\Throwable $failure): \Throwable
     {
-        $rollback = $this->rollbackIfHeld();
+        return self::with($failure, $this->rollbackIfHeld());
+    }
+
+    private static function with(\Throwable $failure, ?\Throwable $rollback): \Throwable
+    {
         return $rollback === null ? $failure : new RollbackFailedException($failure, $rollback);
+    }
+
+    /**
+     * The same as `rollbackIfHeld` once a `COMMIT` sent into `$committed` failed. It may have ended that transaction, and
+     * what the session holds then is what another caller of the connection began behind it, which stays.
+     *
+     * @internal
+     */
+    public function rollbackBehindCommit(?Uuid $committed): ?\Throwable
+    {
+        $held = $this->connection->link()->heldTransaction();
+        return $held !== null && ($committed === null || !$held->equals($committed)) ? null : $this->rollbackIfHeld();
     }
 
     /**

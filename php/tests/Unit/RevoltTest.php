@@ -21,11 +21,15 @@ use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\Row;
+use Mnemic\RetryPolicy;
 use Mnemic\StatementAnswer;
 use Mnemic\Tests\Support\Engine;
 use Mnemic\Tests\Support\EngineWaiter;
 use Mnemic\Tests\Support\Harness;
+use Mnemic\Transaction;
+use Mnemic\TransactionOptions;
 use Mnemic\Transport\RevoltWaiter;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 
@@ -140,6 +144,51 @@ final class RevoltTest extends TestCase
         $suspension = EventLoop::getSuspension();
         EventLoop::delay($seconds, static fn() => $suspension->resume());
         $suspension->suspend();
+    }
+
+    /**
+     * A COMMIT the server refuses ended its transaction, as one that succeeded did, so what the session holds by the last
+     * answer is what another fiber began behind it, which no clean-up rolls back.
+     */
+    #[TestWith(['a transaction'])]
+    #[TestWith(['a transaction function'])]
+    #[TestWith(['a batch'])]
+    #[TestWith(['a batch that commits itself'])]
+    public function testWhatFailsBehindItsCommitLeavesTheTransactionAnotherFiberBegan(string $what): void
+    {
+        $this->engine->commitsWait = 1;
+        $this->engine->conflicts = $what === 'a batch that commits itself' ? 0 : 1;
+        $connection = Connection::connect($this->engine->url(), $this->options());
+        $connection->execute('OK');
+        $other = null;
+        $this->engine->onStatement = static function (string $ran) use ($connection, &$other): void {
+            if ($ran === 'COMMIT' && $other === null) {
+                EventLoop::queue(static function () use ($connection, &$other): void {
+                    $other = $connection->begin();
+                });
+            }
+        };
+        $failures = self::concurrently(static function () use ($connection, $what): ?\Throwable {
+            try {
+                match ($what) {
+                    'a transaction' => $connection->begin()->commit(),
+                    'a transaction function' => $connection->runTransaction(static fn(): int => 1, new TransactionOptions(retry: new RetryPolicy(maxAttempts: 1))),
+                    'a batch' => $connection->batch(['INSERT A']),
+                    default => $connection->batch(['INSERT A', 'COMMIT', 'FAIL']),
+                };
+                return null;
+            } catch (\Throwable $failure) {
+                return $failure;
+            }
+        });
+        self::assertInstanceOf(MnemicException::class, $failures[0]);
+        $this->engine->onStatement = null;
+        self::assertInstanceOf(Transaction::class, $other);
+        self::assertNotContains('ROLLBACK', $this->engine->texts);
+        self::assertTrue($connection->sessionState()->holdsTransaction());
+        $other->execute('INSERT B');
+        $other->commit();
+        $connection->close();
     }
 
     public function testTwoFibersRunSideBySideOnTwoConnectionsOfOneLoop(): void

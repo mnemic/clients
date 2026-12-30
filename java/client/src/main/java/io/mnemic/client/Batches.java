@@ -91,7 +91,10 @@ final class Batches {
         /** Whether a {@code COMMIT} of the list, or a statement that commits by itself, succeeded, which stays saved. */
         boolean saved;
 
-        /** Whether the batch began a transaction or a migration that no statement of it ended. */
+        /**
+         * Whether the batch began a transaction or a migration that no statement of it ended, by the answer to the last of
+         * its boundaries. What a later answer reports may be what another caller of the connection began behind that one.
+         */
         private boolean open;
 
         /** The transaction the batch began last. */
@@ -113,12 +116,12 @@ final class Batches {
             // One inside the batch's transaction that commits beside it, as a GRANT does, is not known by its answer.
             saved |= kind == Kind.COMMITS || (!whole && kind == Kind.WORK && holdsNothing());
             outcomes.add(outcome);
+            holds = outcome.sessionState();
             if (kind == Kind.BEGINS) {
                 begun(outcome);
             } else if (kind != Kind.WORK) {
-                open = false;
+                open = !holdsNothing();
             }
-            holds = outcome.sessionState();
         }
 
         /**
@@ -140,16 +143,18 @@ final class Batches {
             int next = submitted.size();
             return whole
                     || next == outcomes.size()
-                    || (holds.holdsTransaction() && kinds.get(next) == Kind.WORK && kinds.get(next - 1) == Kind.WORK);
+                    || (open
+                            && holds.holdsTransaction()
+                            && kinds.get(next) == Kind.WORK
+                            && kinds.get(next - 1) == Kind.WORK);
         }
 
-        /** Whether the list itself ended the last that it opened, so that the client has nothing left to commit. */
+        /**
+         * Whether the list itself ended the last that it opened, so that the client has nothing left to commit, also when a
+         * statement behind that ran in a transaction another caller began.
+         */
         boolean endedItself() {
-            Kind last = Kind.WORK;
-            for (Kind kind : kinds) {
-                last = kind == Kind.WORK ? last : kind;
-            }
-            return (last == Kind.COMMITS || last == Kind.ENDS) && holdsNothing();
+            return !open;
         }
 
         /**
@@ -159,8 +164,7 @@ final class Batches {
         boolean savesWithoutAnswer() {
             return !whole
                     && kinds.get(outcomes.size()) == Kind.WORK
-                    && !holds.holdsTransaction()
-                    && !holds.holdsMigration();
+                    && !(open && (holds.holdsTransaction() || holds.holdsMigration()));
         }
 
         /** Whether the statement at an index is a {@code COMMIT}. */

@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Batches whose statements end the batch's transaction or begin another: what is written before which answer, and what the
@@ -71,8 +72,11 @@ class BatchBoundariesTest {
         /** The {@code COMMIT}, counted from 1, under which the stream ends once it saved its rows; none when 0. */
         volatile int lostCommit;
 
-        /** Whether a {@code COMMIT} loses a conflict, its answer written with the one of the statement behind it. */
+        /** Whether a {@code COMMIT} loses a conflict, its answer written with the one of the {@code BEGIN} behind it. */
         volatile boolean conflict;
+
+        /** Whether a {@code COMMIT} that succeeds is answered so. */
+        volatile boolean together;
 
         @Override
         public void handle(FakeServer.Session session, int opcode, byte[] body) {
@@ -121,6 +125,10 @@ class BatchBoundariesTest {
                 byte[] answer;
                 switch (mql.split(" ", -1)[0]) {
                     case "BEGIN" -> {
+                        if ((state & (TRANSACTION | MIGRATION)) != 0) {
+                            answer = FakeServer.error(id, ErrorClass.USER, "INVALID_TRANSACTION_STATE", state);
+                            break;
+                        }
                         aborted = false;
                         rows.clear();
                         if (mql.startsWith("BEGIN MIGRATION")) {
@@ -139,17 +147,21 @@ class BatchBoundariesTest {
                     }
                     case "COMMIT" -> {
                         commits++;
-                        if (conflict) {
+                        if (conflict || together) {
+                            byte[] ended = conflict
+                                    ? FakeServer.error(id, ErrorClass.CONFLICT, "TX_CONFLICT_FWW", 0)
+                                    : FakeServer.mqlOk(id, 0, 2, 0);
+                            saved.addAll(conflict ? List.of() : rows);
                             conflict = false;
+                            together = false;
                             rows.clear();
                             state = TRANSACTION;
                             UUID behind = UUID.randomUUID();
                             begun.add(behind);
                             long next = line.take().requestId();
-                            byte[] refused = FakeServer.error(id, ErrorClass.CONFLICT, "TX_CONFLICT_FWW", 0);
                             byte[] began = FakeServer.mqlOk(next, state, 2, 0, behind, null, 0);
-                            byte[] both = Arrays.copyOf(refused, refused.length + began.length);
-                            System.arraycopy(began, 0, both, refused.length, began.length);
+                            byte[] both = Arrays.copyOf(ended, ended.length + began.length);
+                            System.arraycopy(began, 0, both, ended.length, began.length);
                             session.send(both);
                             continue;
                         }
@@ -549,6 +561,116 @@ class BatchBoundariesTest {
                 transaction.commit();
                 assertEquals(List.of("1", "2"), ledger.saved);
             }
+        }
+    }
+
+    /** What another thread begins once the server read the list's COMMIT, whose answer comes in one write with the BEGIN's. */
+    private static CompletableFuture<Transaction> begunBehindTheCommit(
+            Ledger ledger, Connection connection, Consumer<String> then) {
+        CompletableFuture<Transaction> other = new CompletableFuture<>();
+        ledger.together = true;
+        ledger.onRead = mql -> {
+            if (mql.equals("COMMIT") && ledger.together) {
+                Thread.ofVirtual().start(() -> other.complete(connection.begin()));
+            }
+            then.accept(mql);
+        };
+        return other;
+    }
+
+    /**
+     * A list that ended its transaction itself is done with its last statement, also when that ran in a transaction another
+     * thread began behind the COMMIT: the state in its answer speaks of the other's, which no COMMIT of the batch may end.
+     */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {"INSERT 1, INSERT 2, COMMIT", "INSERT 1, COMMIT, INSERT 2", "INSERT 1, COMMIT, OK, INSERT 2"})
+    void aBatchThatEndedItselfNeverCommitsWhatAnotherThreadBeganBehindIt(String batch) throws Exception {
+        Ledger ledger = new Ledger();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            CompletableFuture<Transaction> other = begunBehindTheCommit(ledger, connection, mql -> {});
+            assertEquals(
+                    statements(batch).size(),
+                    connection.batch(statements(batch)).size());
+            Transaction transaction = other.get(10, TimeUnit.SECONDS);
+            assertEquals(1, ledger.log.stream().filter("COMMIT"::equals).count(), ledger.log.toString());
+            assertFalse(ledger.log.contains("ROLLBACK"), ledger.log.toString());
+            transaction.execute("INSERT 3");
+            transaction.commit();
+            assertEquals(List.of("1", "2", "3"), ledger.saved);
+        }
+    }
+
+    /** The list's own BEGIN is refused while another thread's transaction is open, so nothing is ended for it. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aBatchWhoseBeginIsRefusedLeavesTheTransactionInItsWay(boolean stopped) throws Exception {
+        Ledger ledger = new Ledger();
+        CancelHandle handle = new CancelHandle();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            CompletableFuture<Transaction> other = begunBehindTheCommit(ledger, connection, mql -> {
+                if (stopped && mql.equals("BEGIN TRANSACTION ISOLATION SNAPSHOT")) {
+                    handle.cancel();
+                }
+            });
+            BatchException refused = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(
+                            statements("INSERT 1, COMMIT, BEGIN TRANSACTION ISOLATION SNAPSHOT, INSERT 2"),
+                            BatchOptions.none().cancelHandle(handle)));
+            assertEquals(2, refused.index());
+            assertEquals(stopped, refused.failure() instanceof CancelledException);
+            Transaction transaction = other.get(10, TimeUnit.SECONDS);
+            assertFalse(ledger.log.contains("ROLLBACK"), ledger.log.toString());
+            transaction.execute("INSERT 3");
+            transaction.commit();
+            assertEquals(List.of("1", "3"), ledger.saved);
+        }
+    }
+
+    /** In a transaction another thread began, which may end it at any time, the batch's statements go one by one. */
+    @Test
+    void inTheTransactionOfAnotherThreadNothingRunsBehindAStatementThatFails() throws Exception {
+        Ledger ledger = new Ledger();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            CompletableFuture<Transaction> other = begunBehindTheCommit(ledger, connection, mql -> {});
+            BatchException failed = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(statements("INSERT 1, COMMIT, INSERT 2, FAILS, INSERT 4")));
+            assertEquals(3, failed.index());
+            other.get(10, TimeUnit.SECONDS).commit();
+            assertFalse(ledger.log.contains("INSERT 4"), ledger.log.toString());
+            assertEquals(List.of("1", "2"), ledger.saved);
+        }
+    }
+
+    /** That thread may have committed it under a statement with no answer, which may be saved then. */
+    @Test
+    void aStoppedStatementInTheTransactionOfAnotherThreadMayBeSaved() throws Exception {
+        Ledger ledger = new Ledger();
+        CancelHandle handle = new CancelHandle();
+        try (FakeServer server = new FakeServer(ledger);
+                Connection connection = impatient(server)) {
+            CompletableFuture<Transaction> other = begunBehindTheCommit(ledger, connection, mql -> {
+                if (mql.equals("SILENT 3")) {
+                    handle.cancel();
+                }
+            });
+            BatchException stopped = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(
+                            statements("INSERT 1, COMMIT, INSERT 2, SILENT 3"),
+                            BatchOptions.none().cancelHandle(handle)));
+            assertEquals(3, stopped.index());
+            assertTrue(other.isDone(), "the statement ran in the other's transaction");
+            assertEquals(
+                    RequestOutcome.UNKNOWN,
+                    assertInstanceOf(ConnectionException.class, stopped.failure())
+                            .outcome());
         }
     }
 

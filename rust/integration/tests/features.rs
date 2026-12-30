@@ -2,13 +2,14 @@
 
 //! Pools, transactions, batches, subscriptions and OpenTelemetry against a live server, through both APIs: a pool
 //! runs work at once on several connections and resets a session its holder changed; a transaction function commits
-//! and rolls back; a batch commits as one and commits nothing when a statement fails; a subscription on a pool
+//! and rolls back; a batch commits as one and commits nothing when a statement fails, a `COMMIT` of its own behind that
+//! statement included, and one that ends with its own `COMMIT` is a success; a subscription on a pool
 //! delivers a change another connection made; and the OpenTelemetry crate reports a span and a duration per
 //! statement and a pool's connections. Every test fails, never skips, when the environment names no server.
 
 use std::time::Duration;
 
-use mnemic::{BatchStep, ChangeType, Error, Key, Notification, PoolConfig, TransactionOptions};
+use mnemic::{BatchStep, ChangeType, Error, Key, Notification, PoolConfig, Statement, TransactionOptions};
 use mnemic_integration::{Database, servers};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
@@ -92,6 +93,63 @@ async fn a_transaction_commits_and_rolls_back() {
     assert_eq!(stock, [("A".to_owned(), 2)], "the failed transaction committed nothing");
     assert!(!shop.holds_session_state() || !shop.session_state().contains(mnemic::SessionState::TRANSACTION));
     shop.close().await.unwrap();
+}
+
+/// Batches with a `COMMIT` of their own: one whose read fails in front of it, one that ends with it, and one given up at a slow
+/// read behind it.
+fn with_their_own_commit() -> [Vec<Statement>; 3] {
+    let insert =
+        |sku: &str| Statement::new("INSERT INTO [Shop].[Stock] ([Sku]: @sku, [Count]: 1)").bind("sku", &sku.to_owned());
+    let slow = "FROM SERIES 1 TO 1000000 [a] CROSS JOIN SERIES 1 TO 1000000 [b] SELECT COUNT(*) AS [N]";
+    let slow = Statement::new(slow).with_timeout(Duration::from_millis(500));
+    let commit = || Statement::new("COMMIT");
+    [
+        vec![insert("A"), "FROM [Shop].[Nowhere]".into(), commit(), "BEGIN TRANSACTION".into(), insert("B")],
+        vec![insert("A"), commit()],
+        vec![insert("B"), commit(), slow, insert("C")],
+    ]
+}
+
+/// Where a batch stopped, whose error holds the outcomes of every statement before that.
+fn stopped_at(failure: &Error) -> usize {
+    match failure {
+        Error::Batch(batch) if batch.step() == BatchStep::Statement(batch.outcomes().len()) => batch.outcomes().len(),
+        _ => panic!("a failed batch names where it stopped: {failure:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_a_batch_may_end_its_transaction_itself() {
+    let database = stock();
+    let shop = mnemic::Connection::connect_with(&database.config()).await.unwrap();
+    let seen = mnemic::blocking::Connection::connect_with(&database.config()).unwrap();
+    let [fails, ends, given_up] = with_their_own_commit();
+    for _ in 0..20 {
+        assert_eq!(stopped_at(&shop.batch(fails.clone()).await.unwrap_err()), 1);
+        assert_eq!((count(&seen), shop.session_state().is_empty()), (0, true), "nothing is saved or left open");
+    }
+    assert_eq!(shop.batch(ends).await.unwrap().len(), 2);
+    assert_eq!(count(&seen), 1);
+    assert_eq!(stopped_at(&shop.batch(given_up).await.unwrap_err()), 2);
+    assert_eq!(count(&seen), 2, "what the COMMIT saved stays");
+    shop.close().await.unwrap();
+}
+
+#[test]
+fn blocking_a_batch_may_end_its_transaction_itself() {
+    let database = stock();
+    let shop = mnemic::blocking::Connection::connect_with(&database.config()).unwrap();
+    let seen = mnemic::blocking::Connection::connect_with(&database.config()).unwrap();
+    let [fails, ends, given_up] = with_their_own_commit();
+    for _ in 0..20 {
+        assert_eq!(stopped_at(&shop.batch(fails.clone()).unwrap_err()), 1);
+        assert_eq!((count(&seen), shop.session_state().is_empty()), (0, true), "nothing is saved or left open");
+    }
+    assert_eq!(shop.batch(ends).unwrap().len(), 2);
+    assert_eq!(count(&seen), 1);
+    assert_eq!(stopped_at(&shop.batch(given_up).unwrap_err()), 2);
+    assert_eq!(count(&seen), 2, "what the COMMIT saved stays");
+    shop.close().unwrap();
 }
 
 #[test]

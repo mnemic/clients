@@ -8,12 +8,13 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mnemic_protocol::{ExecuteMql, RequestOptions, SessionState, Uuid, leading_word};
 
-use crate::error::{CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
+use crate::error::{BatchError, BatchStep, CancelReason, Cancelled, Error, RequestOutcome, RollbackFailed};
 use crate::outcome::Outcome;
 use crate::statement::Statement;
 
@@ -346,8 +347,8 @@ pub(crate) struct Record {
     ended_in: Option<u32>,
     /// The `COMMIT` statements of the work's own or among a batch's, by request identifier.
     commits: Vec<u32>,
-    /// The failure of the first of them that was written and never answered.
-    lost_commit: Option<Error>,
+    /// The transaction a statement of the application began, while the session holds it.
+    held: Option<Uuid>,
 }
 
 /// The failure of a statement the server received, by its request identifier, which a connection gives its requests
@@ -413,9 +414,6 @@ impl Shared {
             };
             // A COMMIT of the work's own, written and never answered, may have committed.
             let in_doubt = matches!(error, Error::Connection(_) | Error::Protocol(_)) && record.commits.contains(&id);
-            if in_doubt {
-                record.lost_commit.get_or_insert_with(|| error.clone());
-            }
             let stops = stops || in_doubt;
             if first {
                 record.first = Some(Failed { id, error: error.clone(), abandoned, stops });
@@ -463,23 +461,6 @@ impl Shared {
         self.with(|record| record.first.as_ref().map(|f| f.error.clone()))
     }
 
-    /// The failure of the first `COMMIT` among the statements of a batch that was written and never answered; `None` too
-    /// when `stopped`, the failure the batch stopped at, is an error the server answered, which aborted the transaction. The
-    /// server may have run that `COMMIT` also when the batch stopped at a statement in front of it, whose answer was lost
-    /// first or whose rows ended early for its caller's cancellation.
-    pub(crate) fn lost_commit(&self, stopped: &Error) -> Option<Error> {
-        let answered = match stopped {
-            Error::TransactionOutcomeUnknown(unknown) => unknown.cause().is_none(),
-            stopped => stopped.server_error().is_some(),
-        };
-        if answered { None } else { self.with(|record| record.lost_commit.clone()) }
-    }
-
-    /// The last `COMMIT` among these statements, whose answer a stopped batch awaits: it settles every one before it.
-    pub(crate) fn last_commit(&self, ids: &[u32]) -> Option<u32> {
-        self.with(|record| record.commits.iter().rev().find(|id| ids.contains(id)).copied())
-    }
-
     /// Notes statement `id`, by its text: whether it is a `COMMIT` of the work's own.
     pub(crate) fn sent(&self, id: u32, mql: &str) {
         if leading_word(mql).is_some_and(|word| word.eq_ignore_ascii_case("COMMIT")) {
@@ -487,9 +468,23 @@ impl Shared {
         }
     }
 
-    /// Statement `id` succeeded, and its answer reported a session that holds no transaction.
-    pub(crate) fn left_no_transaction(&self, id: u32) {
-        self.with(|record| record.ended_in = Some(record.ended_in.map_or(id, |first| first.min(id))));
+    /// Statement `id` succeeded, and its answer reported a session that holds a transaction it began or not, and named
+    /// `transaction`, as the one that begins it does. The session hands the answers over in their order.
+    pub(crate) fn answered(&self, id: u32, holds: bool, transaction: Option<Uuid>) {
+        self.with(|record| {
+            if !holds {
+                record.ended_in = Some(record.ended_in.map_or(id, |first| first.min(id)));
+                record.held = None;
+            } else if transaction.is_some() {
+                record.held = transaction;
+            }
+        });
+    }
+
+    /// The transaction the session holds, `begun` until a statement of the application's ended it, and then the one another
+    /// began, if one did.
+    pub(crate) fn held(&self, begun: Option<Uuid>) -> Option<Uuid> {
+        self.with(|record| record.held.or(if record.ended_in.is_none() { begun } else { None }))
     }
 
     /// Whether the work ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent as a statement before any
@@ -609,13 +604,126 @@ pub(crate) fn holds_transaction(state: SessionState) -> bool {
     state.contains(SessionState::TRANSACTION)
 }
 
-/// The transaction a batch's session holds once it answered its `BEGIN TRANSACTION` and its statements, as their answers
-/// report it by their session state and the transaction they name; `None` when it holds none it began, or none the client can
-/// name. A statement of the batch may end the transaction and another begin the next.
-pub(crate) fn held_after(begun: &Outcome, outcomes: &[Outcome]) -> Option<Uuid> {
-    outcomes.iter().fold(begun.transaction_id(), |held, answer| {
-        if holds_transaction(answer.session_state()) { answer.transaction_id().or(held) } else { None }
-    })
+/// Whether the session holds what the `ROLLBACK` of a stopped batch ends: its transaction, or a migration its statements
+/// began, which nothing else ends when the client gave up on the statement the batch stopped at.
+pub(crate) fn holds_of_batch(state: SessionState) -> bool {
+    holds_transaction(state) || state.contains(SessionState::MIGRATION)
+}
+
+/// The words that begin the statements which change what transaction or migration a session holds.
+const BOUNDARIES: [&str; 5] = ["BEGIN", "COMMIT", "ROLLBACK", "JOIN", "ABORT"];
+
+/// How far a batch came by the answers read so far, which decides what may be written next, whether a `COMMIT` follows and
+/// what a failure is reported as: the rules both APIs' batches go by (`conventions.md#batches`).
+pub(crate) struct Progress<'a> {
+    statements: &'a [Statement],
+    /// Whether no statement changes what the session holds, so that all of them go out at once.
+    whole: bool,
+    state: SessionState,
+    held: Option<Uuid>,
+    /// Whether something is saved for good, by a `COMMIT` among the statements or by one that ran outside a transaction.
+    saved: bool,
+    /// Whether the last statement that changed what the session holds ended that.
+    over: bool,
+    outcomes: Vec<Outcome>,
+}
+
+impl<'a> Progress<'a> {
+    /// The progress of a batch whose `BEGIN TRANSACTION` was answered with `begun`.
+    pub(crate) fn new(begun: &Outcome, statements: &'a [Statement]) -> Self {
+        Self {
+            statements,
+            whole: !statements.iter().any(|statement| begins_with(statement.text(), &BOUNDARIES)),
+            state: begun.session_state(),
+            held: begun.transaction_id(),
+            saved: false,
+            over: false,
+            outcomes: Vec::with_capacity(statements.len()),
+        }
+    }
+
+    /// The statements to write now that every one before them succeeded, without waiting for each other's answers, or `None`
+    /// once all of them did. One that changes what the session holds goes alone, since the server runs what stands behind an
+    /// error, and a failed read leaves a transaction that a `COMMIT` behind it would commit. Outside a transaction the session
+    /// began each one goes alone, since it commits by itself.
+    pub(crate) fn piece(&self) -> Option<Range<usize>> {
+        let from = self.outcomes.len();
+        let left = self.statements.get(from..).filter(|left| !left.is_empty())?;
+        let many = if self.whole {
+            left.len()
+        } else if holds_transaction(self.state) {
+            let next = left.iter().position(|statement| begins_with(statement.text(), &BOUNDARIES));
+            next.unwrap_or(left.len()).max(1)
+        } else {
+            1
+        };
+        Some(from..from + many)
+    }
+
+    /// The next statement succeeded with `outcome`.
+    pub(crate) fn answered(&mut self, outcome: Outcome) {
+        let statement = self.statements[self.outcomes.len()].text();
+        let state = outcome.session_state();
+        if begins_with(statement, &BOUNDARIES) {
+            self.saved |= begins_with(statement, &["COMMIT"]);
+            self.over = !begins_with(statement, &["BEGIN", "JOIN"]);
+        } else if !self.whole {
+            self.saved |= !holds_of_batch(self.state) && !self.state.contains(SessionState::JOINED_TRANSACTION);
+        }
+        self.held = if holds_transaction(state) { outcome.transaction_id().or(self.held) } else { None };
+        self.state = state;
+        self.outcomes.push(outcome);
+    }
+
+    /// Whether the client's own `COMMIT` follows the statements: not where they ended their last transaction or migration
+    /// themselves, which leaves nothing to commit.
+    pub(crate) fn commits(&self) -> bool {
+        !self.over || holds_of_batch(self.state) || self.state.contains(SessionState::JOINED_TRANSACTION)
+    }
+
+    /// The transaction the session holds, which the client's own `COMMIT` ends: the batch's own, unless its statements ended
+    /// that one and began another; `None` when it holds none it began, or none the client can name.
+    pub(crate) fn held(&self) -> Option<Uuid> {
+        self.held
+    }
+
+    pub(crate) fn into_outcomes(self) -> Vec<Outcome> {
+        self.outcomes
+    }
+
+    /// The failure of a batch that stopped at its next statement. A `COMMIT` among the statements that was written and never
+    /// answered is the connection's failure and names no transaction, since what stands behind it is not saved.
+    pub(crate) fn stopped(self, error: Error, rollback: Option<Error>, stops: bool) -> Error {
+        let at = self.outcomes.len();
+        if begins_with(self.statements[at].text(), &["COMMIT"])
+            && matches!(error, Error::Connection(_) | Error::Protocol(_))
+            && error.outcome() == Some(RequestOutcome::Unknown)
+        {
+            return error.of_batch_commit("a COMMIT among the batch's statements");
+        }
+        self.failed(BatchStep::Statement(at), error, rollback, stops)
+    }
+
+    /// The failure of a batch whose own `COMMIT` failed.
+    pub(crate) fn uncommitted(self, error: Error, rollback: Option<Error>, stops: bool) -> Error {
+        match error.of_commit(self.held) {
+            // A batch's error says that its last transaction is not saved, which an unknown outcome does not.
+            unknown @ Error::TransactionOutcomeUnknown(_) => unknown,
+            error if error.outcome() == Some(RequestOutcome::Unknown) => error.of_batch_commit("the batch's COMMIT"),
+            error => self.failed(BatchStep::Commit, error, rollback, stops),
+        }
+    }
+
+    fn failed(self, step: BatchStep, error: Error, rollback: Option<Error>, stops: bool) -> Error {
+        let (error, rollback) =
+            if self.saved { (error.of_saved_batch(), rollback.map(Error::of_saved_batch)) } else { (error, rollback) };
+        Error::Batch(Box::new(BatchError { step, outcomes: self.outcomes, error, rollback, stops }))
+    }
+}
+
+/// The failure of a batch whose `BEGIN TRANSACTION` failed.
+pub(crate) fn not_begun(error: Error, stops: bool) -> Error {
+    Error::Batch(Box::new(BatchError { step: BatchStep::Begin, outcomes: Vec::new(), error, rollback: None, stops }))
 }
 
 /// The text of the `ROLLBACK` that ends a failed attempt.

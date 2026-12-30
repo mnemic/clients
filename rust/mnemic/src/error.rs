@@ -232,7 +232,10 @@ pub enum BatchStep {
 }
 
 /// A batch that stopped at its first failure: where, the outcomes of its statements before it, and the failure. The
-/// batch committed nothing but what its statements commit by themselves, as a `COMMIT` of its own or a `GRANT` does. A
+/// batch committed nothing but what its statements commit by themselves, as a `GRANT` does, a `COMMIT` of its own that the
+/// outcomes hold, and each statement that ran outside a transaction, behind such a `COMMIT` or a `ROLLBACK`: one whose answer
+/// the end of the connection took may be saved too. Once something of the batch is saved by such a `COMMIT` or outside a
+/// transaction, the error is never [retryable](Error::is_retryable), since running the batch again would apply that twice. A
 /// `COMMIT` of the client's whose outcome it cannot know is no such error: the batch then fails with
 /// [`Error::TransactionOutcomeUnknown`], which names the transaction that `COMMIT` was sent into, or, for one written and
 /// never answered on a connection that does not report unknown commit outcomes, with the connection's failure, whose message
@@ -457,6 +460,22 @@ impl Error {
         }
     }
 
+    /// The failure of a batch of which something is saved, which no retry follows.
+    pub(crate) fn of_saved_batch(self) -> Self {
+        match self {
+            Self::Server(error) => Self::Server(error.with_batch_saved()),
+            Self::SessionEnded(mut ended) => {
+                ended.error = ended.error.with_batch_saved();
+                Self::SessionEnded(ended)
+            }
+            Self::Cancelled(mut cancelled) => {
+                cancelled.server = cancelled.server.map(ServerError::with_batch_saved);
+                Self::Cancelled(cancelled)
+            }
+            error => error,
+        }
+    }
+
     /// The connection's failure under `what`, a batch's `COMMIT` or one among its statements, written and never answered,
     /// where no transaction is named: the same kind of error, whose message says what running the batch again may do.
     pub(crate) fn of_batch_commit(self, what: &str) -> Self {
@@ -521,7 +540,7 @@ impl Error {
 
     /// Whether the [server error](Self::server_error) is of a class a retried transaction runs again on: `Transient`,
     /// `Conflict` or `ResourcePressure`, by the class alone, and never one of unknown outcome, nor one that stopped a
-    /// statement its caller cancelled, which is that cancellation.
+    /// statement its caller cancelled, which is that cancellation, nor one that stopped a batch of which something is saved.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {

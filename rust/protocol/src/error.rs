@@ -244,6 +244,7 @@ pub struct ServerError {
     session_state: Option<SessionState>,
     in_doubt: Option<Uuid>,
     nothing_committed: bool,
+    batch_saved: bool,
 }
 
 /// The server's code for a commit whose outcome it cannot know.
@@ -265,6 +266,7 @@ impl ServerError {
             session_state,
             in_doubt: None,
             nothing_committed: false,
+            batch_saved: false,
         }
     }
 
@@ -286,6 +288,14 @@ impl ServerError {
     #[must_use]
     pub fn nothing_committed(&self) -> bool {
         self.nothing_committed
+    }
+
+    /// The error as the one that stopped a batch of which something was saved before it, by a `COMMIT` among its statements or
+    /// by a statement that committed by itself: nothing runs the batch again, whatever the error's class.
+    #[must_use]
+    pub fn with_batch_saved(mut self) -> Self {
+        self.batch_saved = true;
+        self
     }
 
     /// The transaction that may have committed all the same, for an error that leaves a commit in doubt
@@ -319,11 +329,11 @@ impl ServerError {
         self.session_state
     }
 
-    /// Whether the error's class is one a retried transaction runs again on; never one that leaves a commit in doubt,
-    /// whatever its class.
+    /// Whether the error's class is one a retried transaction runs again on; never one that leaves a commit in doubt, nor
+    /// one that stopped a batch of which something is saved, whatever its class.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        self.class.is_retryable() && self.in_doubt.is_none() && self.code != COMMIT_OUTCOME_UNKNOWN
+        self.class.is_retryable() && self.in_doubt.is_none() && !self.batch_saved && self.code != COMMIT_OUTCOME_UNKNOWN
     }
 
     /// Whether the error, answering a request its caller cancelled, is that cancellation

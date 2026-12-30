@@ -870,3 +870,184 @@ async fn a_statement_dropped_before_it_was_written_keeps_nothing_from_committing
     conn.close().await.unwrap();
     server.join().unwrap();
 }
+
+/// A session that runs what it reads, whatever is cancelled: each `BEGIN` begins another transaction, a later one after a
+/// while, `BAD` is a read that fails and leaves the transaction as it was, `FAILS` a write that meets a conflict, every
+/// `conflict`th `COMMIT` meets one too, and the `lost`th ends the connection, none of either for 0.
+fn session(peer: &mut Peer, conflict: usize, lost: usize) {
+    peer.accept_connect();
+    let (mut state, mut begun, mut commits) = (0, 0, 0);
+    while let Some((opcode, body)) = peer.read() {
+        if opcode != EXECUTE {
+            continue;
+        }
+        let (id, text) = support::statement_of(&body);
+        match text.split(' ').next().unwrap() {
+            "BEGIN" => {
+                if begun > 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                begun += 1;
+                state = IN_TRANSACTION;
+                peer.begun_as(id, transaction(begun));
+            }
+            "COMMIT" => {
+                (state, commits) = (0, commits + 1);
+                if commits == lost {
+                    return;
+                } else if conflict > 0 && commits % conflict == 0 {
+                    peer.error_state(id, state, CONFLICT, "TX_CONFLICT_FWW");
+                } else {
+                    peer.mql_ok_state(id, state, None);
+                }
+            }
+            "ROLLBACK" => {
+                state = 0;
+                peer.mql_ok_state(id, state, None);
+            }
+            "BAD" => peer.error_state(id, state, VALIDATION, "UNKNOWN_FIELD"),
+            "FAILS" => peer.error_state(id, state, CONFLICT, "TX_CONFLICT_FWW"),
+            _ => peer.mql_ok_state(id, state, Some(1)),
+        }
+    }
+}
+
+/// The identity of the `n`th transaction a [`session`] begins.
+fn transaction(n: u8) -> mnemic::Uuid {
+    mnemic::Uuid::from_bytes([n; 16])
+}
+
+/// A failed read leaves a transaction that a `COMMIT` behind it would commit, and a `BEGIN` behind that would leave open.
+const BEHIND_A_FAILED_READ: [&str; 5] = ["INSERT", "BAD", "COMMIT", "BEGIN TRANSACTION", "INSERT"];
+
+#[tokio::test]
+async fn async_a_stopped_batch_leaves_no_transaction_open() {
+    let (url, server) = serve(|peer| session(peer, 0, 0));
+    let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+    let error = conn.batch(BEHIND_A_FAILED_READ).await.unwrap_err();
+    assert!(matches!(&error, Error::Batch(batch) if batch.step() == BatchStep::Statement(1)), "{error:?}");
+    let next = conn.execute("UPDATE").await.unwrap();
+    assert!(next.session_state().is_empty(), "the next statement ran in {:?}", next.session_state());
+    conn.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn blocking_a_stopped_batch_leaves_no_transaction_open() {
+    let (url, server) = serve(|peer| session(peer, 0, 0));
+    let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+    let error = conn.batch(BEHIND_A_FAILED_READ).unwrap_err();
+    assert!(matches!(&error, Error::Batch(batch) if batch.step() == BatchStep::Statement(1)), "{error:?}");
+    let next = conn.execute("UPDATE").unwrap();
+    assert!(next.session_state().is_empty(), "the next statement ran in {:?}", next.session_state());
+    conn.close().unwrap();
+    server.join().unwrap();
+}
+
+/// Batches that meet a conflict, with the `COMMIT` that meets it, how many outcomes stand before it, and whether something
+/// of the batch is saved by then.
+const CONFLICTS: [(&[&str], usize, usize, bool); 7] = [
+    (&["INSERT", "COMMIT", "FAILS"], 0, 2, true),
+    (&["INSERT", "COMMIT", "BEGIN TRANSACTION", "FAILS"], 0, 3, true),
+    (&["INSERT", "COMMIT", "BEGIN TRANSACTION", "INSERT"], 2, 4, true),
+    (&["INSERT", "ROLLBACK", "INSERT", "FAILS"], 0, 3, true),
+    (&["INSERT", "COMMIT", "BEGIN TRANSACTION"], 1, 1, false),
+    (&["INSERT", "ROLLBACK", "BEGIN TRANSACTION", "FAILS"], 0, 3, false),
+    (&["INSERT", "FAILS"], 0, 1, false),
+];
+
+/// No test of the error says that the batch may run again once something of it is saved, and a transaction function whose
+/// work ran it on another connection, `runs` times, ran it once.
+fn assert_runs_again_only_when_nothing_is_saved(error: &Error, runs: usize, outcomes: usize, saved: bool) {
+    let Error::Batch(batch) = error else { panic!("{error:?}") };
+    let server = error.server_error().expect("the server's error");
+    assert_eq!((batch.outcomes().len(), server.class()), (outcomes, ErrorClass::Conflict), "{error:?}");
+    let retryable = [error.is_retryable(), batch.error().is_retryable(), server.is_retryable()];
+    assert_eq!((retryable, runs == 1), ([!saved; 3], saved), "after {runs} runs: {error:?}");
+}
+
+#[tokio::test]
+async fn async_a_batch_of_which_something_is_saved_never_runs_again() {
+    for (batch, conflict, outcomes, saved) in CONFLICTS {
+        let (url, server) = serve(move |peer| session(peer, conflict, 0));
+        let (other, others) = serve(|peer| session(peer, 0, 0));
+        let conn = mnemic::Connection::connect_with(&config(&url)).await.unwrap();
+        let function = mnemic::Connection::connect_with(&config(&other)).await.unwrap();
+        let runs = AtomicUsize::new(0);
+        let failed = function.transaction(fast(), async |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            conn.batch(batch.iter().copied()).await
+        });
+        assert_runs_again_only_when_nothing_is_saved(&failed.await.unwrap_err(), runs.into_inner(), outcomes, saved);
+        conn.close().await.unwrap();
+        function.close().await.unwrap();
+        server.join().unwrap();
+        others.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_a_batch_of_which_something_is_saved_never_runs_again() {
+    for (batch, conflict, outcomes, saved) in CONFLICTS {
+        let (url, server) = serve(move |peer| session(peer, conflict, 0));
+        let (other, others) = serve(|peer| session(peer, 0, 0));
+        let conn = mnemic::blocking::Connection::connect_with(&config(&url)).unwrap();
+        let function = mnemic::blocking::Connection::connect_with(&config(&other)).unwrap();
+        let mut runs = 0;
+        let failed = function.transaction(fast(), |_| {
+            runs += 1;
+            conn.batch(batch.iter().copied())
+        });
+        assert_runs_again_only_when_nothing_is_saved(&failed.unwrap_err(), runs, outcomes, saved);
+        conn.close().unwrap();
+        function.close().unwrap();
+        server.join().unwrap();
+        others.join().unwrap();
+    }
+}
+
+/// Statements of a transaction by hand whose `COMMIT` then gets no answer, which of their `COMMIT`s that is, and the
+/// transaction it was sent into, if any.
+const BY_HAND: [(&[&str], usize, Option<u8>); 4] = [
+    (&["INSERT"], 1, Some(1)),
+    (&["INSERT", "COMMIT", "BEGIN TRANSACTION", "INSERT"], 2, Some(2)),
+    (&["ROLLBACK", "BEGIN TRANSACTION"], 1, Some(2)),
+    (&["INSERT", "COMMIT"], 2, None),
+];
+
+fn assert_names(error: &Error, sent_into: Option<u8>) {
+    match (error, sent_into) {
+        (Error::TransactionOutcomeUnknown(unknown), Some(n)) => assert_eq!(unknown.transaction_id(), transaction(n)),
+        (Error::Connection(_), None) => {}
+        _ => panic!("a COMMIT sent into {sent_into:?} failed with {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn async_a_commit_by_hand_names_the_transaction_it_was_sent_into() {
+    for (statements, lost, sent_into) in BY_HAND {
+        let (url, server) = serve(move |peer| session(peer, 0, lost));
+        let conn = mnemic::Connection::connect_with(&config(&url).with_unknown_commit_outcomes(true)).await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        for statement in statements {
+            tx.execute(*statement).await.unwrap();
+        }
+        assert_names(&tx.commit().await.unwrap_err(), sent_into);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn blocking_a_commit_by_hand_names_the_transaction_it_was_sent_into() {
+    for (statements, lost, sent_into) in BY_HAND {
+        let (url, server) = serve(move |peer| session(peer, 0, lost));
+        let conn =
+            mnemic::blocking::Connection::connect_with(&config(&url).with_unknown_commit_outcomes(true)).unwrap();
+        let tx = conn.begin().unwrap();
+        for statement in statements {
+            tx.execute(*statement).unwrap();
+        }
+        assert_names(&tx.commit().unwrap_err(), sent_into);
+        server.join().unwrap();
+    }
+}

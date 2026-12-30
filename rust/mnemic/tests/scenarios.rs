@@ -2,7 +2,7 @@
 //! The repository's `scenarios/`, whose `server.json` says how to read them, played to the async pool, there also with
 //! each cancelled statement's future dropped, and to the blocking pool.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -76,12 +76,12 @@ impl Server {
         let connects = str_of(&self.scenario["then"]["received"][0][0]).starts_with("Connect");
         let receive = |what: &str| self.received.lock().expect("no panic")[index].push(what.to_owned());
         let mut unanswered = HashMap::new();
-        let mut head = [0; 4];
-        while stream.read_exact(&mut head).is_ok() {
+        // The next request, by its identifier and the text its answer stands under, `None` at the end of the stream.
+        let next = |stream: &mut TcpStream, unanswered: &mut HashMap<u32, String>| loop {
+            let mut head = [0; 4];
+            stream.read_exact(&mut head).ok()?;
             let mut data = vec![0; u32::from_le_bytes(head) as usize];
-            if stream.read_exact(&mut data).is_err() {
-                return;
-            }
+            stream.read_exact(&mut data).ok()?;
             let (opcode, body) = (data[0], &data[1..]);
             let id = u32::from_le_bytes(body[..4].try_into().expect("four bytes"));
             let key = match opcode {
@@ -113,7 +113,25 @@ impl Server {
                     key.to_owned()
                 }
             };
-            let actions = self.actions(index, &key);
+            return Some((id, key));
+        };
+        // What arrived during a wait and is not answered yet.
+        let mut read = VecDeque::new();
+        while let Some((id, key)) = read.pop_front().or_else(|| next(&mut stream, &mut unanswered)) {
+            let mut actions = self.actions(index, &key);
+            if actions.first().is_some_and(|first| first == "(wait)") {
+                actions.remove(0);
+                loop {
+                    stream.set_read_timeout(Some(Duration::from_millis(100))).expect("a time");
+                    let arrived = stream.peek(&mut [0]).is_ok_and(|bytes| bytes > 0);
+                    stream.set_read_timeout(None).expect("no time");
+                    let Some(early) = arrived.then(|| next(&mut stream, &mut unanswered)).flatten() else {
+                        break;
+                    };
+                    read.push_back(early);
+                }
+                receive("(answer)");
+            }
             if actions.last().is_none_or(|last| last == "row") {
                 unanswered.insert(id, key);
             }
@@ -168,9 +186,15 @@ fn outcome_of(error: Option<&Error>) -> String {
 fn played_outcome(error: Option<&Error>, wanted: &Json) -> String {
     match error {
         Some(Error::Batch(batch)) if str_of(wanted).starts_with("stopped at ") => {
-            let mnemic::BatchStep::Statement(i) = batch.step() else {
-                return format!("{batch:?}");
+            let i = match batch.step() {
+                mnemic::BatchStep::Statement(i) => i,
+                // Behind every statement, whose outcomes it holds.
+                mnemic::BatchStep::Commit => batch.outcomes().len(),
+                mnemic::BatchStep::Begin => return format!("{batch:?}"),
             };
+            if batch.outcomes().len() != i {
+                return format!("stopped at {i} with {} outcomes", batch.outcomes().len());
+            }
             format!("stopped at {i}, {}", outcome_of(Some(batch.error())))
         }
         error => outcome_of(error),

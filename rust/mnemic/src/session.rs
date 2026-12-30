@@ -918,18 +918,6 @@ impl Session {
         self.cancel(id, CancelReason::Abandoned, now);
     }
 
-    /// Gives up on a batch's statements in order: each is abandoned, but the `awaited` one only cancelled, so that its
-    /// answer can still be read.
-    pub(crate) fn give_up(&mut self, ids: &[u32], awaited: Option<u32>, now: Instant) {
-        for id in ids {
-            if awaited == Some(*id) {
-                self.cancel(*id, CancelReason::Abandoned, now);
-            } else {
-                self.abandon(*id, now);
-            }
-        }
-    }
-
     /// Cancels a statement: one not written is withdrawn, one written gets one `CancelRequest`, and its own answer
     /// settles it unless the grace runs out first.
     pub(crate) fn cancel(&mut self, id: u32, reason: CancelReason, now: Instant) {
@@ -1130,13 +1118,13 @@ impl Session {
         if let (Some(watch), Err(error)) = (&slot.watch, &terminal) {
             watch.settled(id, error, self.unwritten.contains(&id), slot.reason.is_some());
         }
-        if let (
-            Some(watch),
-            Ok(Terminal::Ok(MqlOk { session_state, .. }, _) | Terminal::End(ResultEnd { session_state, .. }, _)),
-        ) = (&slot.watch, &terminal)
-            && !holds_transaction(*session_state)
-        {
-            watch.left_no_transaction(id);
+        let answered = match &terminal {
+            Ok(Terminal::Ok(ok, _)) => Some((ok.session_state, ok.transaction_id)),
+            Ok(Terminal::End(end, _)) => Some((end.session_state, None)),
+            _ => None,
+        };
+        if let (Some(watch), Some((state, transaction))) = (&slot.watch, answered) {
+            watch.answered(id, holds_transaction(state), transaction);
         }
         if slot.abandoned {
             self.slots.remove(&id);

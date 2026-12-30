@@ -73,7 +73,7 @@ in_both! {
     what_a_failed_batch_saved_is_never_forgotten
     what_a_batch_given_up_may_save_is_never_forgotten
     a_batch_whose_time_ran_out_is_not_sent_again
-    a_commit_behind_a_query_given_up_may_have_taken_effect
+    a_commit_behind_a_query_given_up_is_never_written
     a_current_answer_right_after_a_lost_write_ends_the_doubt
     an_address_that_leads_to_another_server_keeps_no_call_busy
     a_statement_that_takes_long_to_send_is_not_cut_off
@@ -527,7 +527,6 @@ fn what_a_failed_batch_saved_is_never_forgotten<C: Client>() {
     let (busy, in_doubt) = (json!(["Transient/BUSY, nothing in doubt"]), json!(["Transient/BUSY, in doubt"]));
     let (behind_commit, next) = (["INSERT", "COMMIT", "UPDATE"], ["INSERT", "COMMIT", "BEGIN", "UPDATE"]);
     let (behind_rollback, behind_grant) = (["ROLLBACK", "INSERT", "UPDATE"], ["INSERT", "GRANT", "UPDATE"]);
-    let told_later = json!(["position 9, current", "done, no transaction"]);
     let batches: &[FailedBatch<'_>] = &[
         // The UPDATE commits by itself.
         (&behind_commit, json!({"COMMIT": told, "UPDATE": refused}), KNOWN),
@@ -537,8 +536,8 @@ fn what_a_failed_batch_saved_is_never_forgotten<C: Client>() {
         (&behind_commit, json!({"COMMIT": untold, "UPDATE": refused}), UNKNOWN),
         (&behind_commit, json!({"COMMIT": lost, "UPDATE": untold}), UNKNOWN),
         (&behind_commit, json!({"COMMIT": in_doubt, "UPDATE": untold}), UNKNOWN),
-        // What stands before the COMMIT is refused, and what stands behind it is on its way already.
-        (&behind_commit, json!({"INSERT": refused, "COMMIT": untold, "UPDATE": untold}), UNKNOWN),
+        // What stands before the COMMIT is refused, so nothing behind it is written.
+        (&behind_commit, json!({"INSERT": refused, "COMMIT": untold, "UPDATE": untold}), NOTHING),
         // The UPDATE runs in a transaction of its own, which the end of the session takes back.
         (&next, json!({"COMMIT": told, "UPDATE": refused}), KNOWN),
         (&next, json!({"COMMIT": told, "UPDATE": lost}), KNOWN),
@@ -551,8 +550,8 @@ fn what_a_failed_batch_saved_is_never_forgotten<C: Client>() {
         (&behind_rollback, json!({"INSERT": untold, "UPDATE": refused}), UNKNOWN),
         (&behind_rollback, json!({"INSERT": lost, "UPDATE": untold}), UNKNOWN),
         (&behind_rollback, json!({"INSERT": in_doubt, "UPDATE": untold}), UNKNOWN),
-        // The UPDATE is saved behind the refusal. The client stops waiting for it, or its answer was there already.
-        (&behind_rollback, json!({"INSERT": refused, "UPDATE": told_later}), &[(0, -1), (5000, 9)]),
+        // Outside a transaction too.
+        (&behind_rollback, json!({"INSERT": refused, "UPDATE": untold}), NOTHING),
         (&behind_grant, json!({"GRANT": told_inside, "UPDATE": refused}), KNOWN),
         (&behind_grant, json!({"GRANT": told_inside, "UPDATE": lost}), KNOWN),
         (&behind_grant, json!({"GRANT": inside, "UPDATE": refused}), UNKNOWN),
@@ -599,8 +598,8 @@ fn a_batch_whose_time_ran_out_is_not_sent_again<C: Client>() {
     }
 }
 
-/// The rows of a query end early for its timeout, which aborts nothing, so the `COMMIT` behind it may have run.
-fn a_commit_behind_a_query_given_up_may_have_taken_effect<C: Client>() {
+/// The rows of a query end early for its timeout, which aborts nothing, so a `COMMIT` behind it would commit what stands before.
+fn a_commit_behind_a_query_given_up_is_never_written<C: Client>() {
     let play = started(&json!({
         "url": "tcp://app:secret@{a}/shop",
         "times": {"graceMs": 1000},
@@ -610,8 +609,13 @@ fn a_commit_behind_a_query_given_up_may_have_taken_effect<C: Client>() {
     let query = Statement::new("ROWS").with_timeout(Duration::from_millis(200));
     let error = client.batch_on(false, vec![query, Statement::new("COMMIT")], None).expect_err("it was given up");
     client.close();
-    assert!(is_in_doubt(&error), "{error:?}: {}", play.seen());
-    assert_eq!(play.received("a"), ["BEGIN", "ROWS", "COMMIT"]);
+    let Error::Batch(batch) = &error else { panic!("{error:?}: {}", play.seen()) };
+    assert!(
+        matches!(batch.error(), Error::Cancelled(_)) && batch.step() == crate::BatchStep::Statement(0),
+        "{error:?}"
+    );
+    // The end of the rows reported no transaction, so there is none to roll back.
+    assert_eq!(play.received("a"), ["BEGIN", "ROWS"]);
 }
 
 /// The read has its connection already, so it is sent within the same millisecond as the client learned of the loss.

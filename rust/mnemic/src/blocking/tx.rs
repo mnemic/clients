@@ -7,17 +7,18 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mnemic_protocol::{ResultSchema, Uuid};
+use mnemic_protocol::{ResultSchema, SessionState, Uuid};
 
 use super::{Connection, Rows};
 use crate::decode::Row;
-use crate::error::{BatchError, BatchStep, Error, RequestOutcome, Result};
+use crate::error::{Error, Result};
 use crate::outcome::Outcome;
 use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
-    Attempt, Backoff, FailedRun, Finish, Isolation, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
-    TransactionOptions, held_after, holds_transaction, is_lost, out_of_time, plain, rollback_failed, within,
+    Attempt, Backoff, FailedRun, Finish, Isolation, Progress, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
+    TransactionOptions, holds_of_batch, holds_transaction, is_lost, not_begun, out_of_time, plain, rollback_failed,
+    within,
 };
 
 /// A transaction on one connection, begun by [`Connection::begin`] or a lease's `begin`. Its statements are sent
@@ -142,71 +143,57 @@ impl Connection {
 
     fn run_batch(&self, statements: &[Statement], isolation: Isolation) -> Result<Vec<Outcome>> {
         let record = Record::default();
-        let stop = |step, outcomes, error, rollback| {
-            Error::Batch(Box::new(BatchError { step, outcomes, error, rollback, stops: record.stops() }))
-        };
         let requests = batch_requests(statements)?;
         if requests.is_empty() {
             return Ok(Vec::new());
         }
         let begun = self
             .execute_unrecorded(&plain(isolation.begin()), &Sender::Transaction(None))
-            .map_err(|e| stop(BatchStep::Begin, Vec::new(), e, None))?;
-        let mut ids = Vec::with_capacity(requests.len());
+            .map_err(|e| not_begun(e, record.stops()))?;
+        let mut progress = Progress::new(&begun, statements);
         let mut failure = None;
-        for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.inner().with(|s, now| {
-                s.execute(request, statement.timeout(), now, &Sender::Batch(record.clone()))
-                    .inspect(|id| record.sent(*id, statement.text()))
-            }) {
-                Ok(id) => ids.push(id),
-                Err(e) => {
-                    failure = Some((i, e));
-                    break;
-                }
-            }
-        }
-        let mut outcomes = Vec::with_capacity(ids.len());
-        let mut next = 0;
-        while next < ids.len() && failure.is_none() {
-            let answered = self.rows_of(ids[next], Recording::none(), None).and_then(Rows::into_outcome);
-            match answered {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(e) => failure = Some((next, e)),
-            }
-            next += 1;
-        }
-        if let Some((i, error)) = failure {
-            // The statements not answered yet are cancelled, those not written withdrawn, and the transaction rolled
-            // back behind them, whose answer arrives once theirs did. A COMMIT among them may have taken effect, so its
-            // answer is awaited too: no ROLLBACK is sent where the answers read so far report no transaction.
-            let rest = &ids[next.min(ids.len())..];
-            let commit = record.last_commit(rest);
-            self.inner().with(|s, now| s.give_up(rest, commit, now));
-            if let Some(commit) = commit {
-                // Its failure is in the record.
-                let _ = self.rows_of(commit, Recording::none(), None);
-            }
-            let rolled_back = rollback(self).err().filter(|rollback| !is_lost(rollback));
-            if let Some(lost) = record.lost_commit(&error) {
-                return Err(lost.of_batch_commit("a COMMIT among the batch's statements"));
-            }
-            return Err(stop(BatchStep::Statement(i), outcomes, error, rolled_back));
-        }
-        // The transaction this COMMIT ends: the batch's own, unless its statements ended that one.
-        let held = held_after(&begun, &outcomes);
-        match self.execute_unrecorded(&plain("COMMIT"), &Sender::Commit { begun: held, settles: false }) {
-            Ok(_) => Ok(outcomes),
-            Err(error) => {
-                let rolled_back = rollback(self).err().filter(|rollback| !is_lost(rollback));
-                match error.of_commit(held) {
-                    // A batch's error says that nothing committed, which an unknown outcome does not.
-                    unknown @ Error::TransactionOutcomeUnknown(_) => Err(unknown),
-                    error if error.outcome() == Some(RequestOutcome::Unknown) => {
-                        Err(error.of_batch_commit("the batch's COMMIT"))
+        while failure.is_none()
+            && let Some(piece) = progress.piece()
+        {
+            let mut ids = Vec::with_capacity(piece.len());
+            for at in piece {
+                match self.inner().with(|s, now| {
+                    s.execute(&requests[at], statements[at].timeout(), now, &Sender::Batch(record.clone()))
+                        .inspect(|id| record.sent(*id, statements[at].text()))
+                }) {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
                     }
-                    error => Err(stop(BatchStep::Commit, outcomes, error, rolled_back)),
                 }
+            }
+            for (next, id) in ids.iter().enumerate() {
+                match self.rows_of(*id, Recording::none(), None).and_then(Rows::into_outcome) {
+                    Ok(outcome) => progress.answered(outcome),
+                    Err(e) => {
+                        // The statements behind it are cancelled, those not written withdrawn, and the transaction rolled
+                        // back behind them, whose answer arrives once theirs did.
+                        self.inner().with(|s, now| ids[next + 1..].iter().for_each(|id| s.abandon(*id, now)));
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            let rolled_back = rollback(self, holds_of_batch).err().filter(|rollback| !is_lost(rollback));
+            return Err(progress.stopped(error, rolled_back, record.stops()));
+        }
+        if !progress.commits() {
+            return Ok(progress.into_outcomes());
+        }
+        let commit = Sender::Commit { begun: progress.held(), settles: false };
+        match self.execute_unrecorded(&plain("COMMIT"), &commit) {
+            Ok(_) => Ok(progress.into_outcomes()),
+            Err(error) => {
+                let rolled_back = rollback(self, holds_of_batch).err().filter(|rollback| !is_lost(rollback));
+                Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
     }
@@ -267,8 +254,8 @@ where
 /// Ends a failed transaction with `ROLLBACK`, by the rules of the async API's: sent only while the session holds the
 /// transaction and the connection is open, no failure when the session ended before it was written, and when written
 /// and then failed, closing the connection and returned.
-fn rollback(conn: &Connection) -> Result<()> {
-    if !holds_transaction(conn.session_state()) || !conn.is_open() {
+fn rollback(conn: &Connection, holds: fn(SessionState) -> bool) -> Result<()> {
+    if !holds(conn.session_state()) || !conn.is_open() {
         return Ok(());
     }
     let statement = Statement::new(ROLLBACK);
@@ -335,23 +322,25 @@ impl Transaction<'_> {
     /// Rolls the transaction back: `ROLLBACK` while the session holds it; a session that ended rolled it back.
     pub fn rollback(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn)
+        rollback(&self.conn, holds_transaction)
     }
 
     fn finish(mut self) -> std::result::Result<(), Box<Finish>> {
         self.open = false;
         if let Some(failure) = self.record.first_failure() {
-            let rollback = rollback(&self.conn).err();
+            let rollback = rollback(&self.conn, holds_transaction).err();
             // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
             let failure = self.record.first_failure().unwrap_or(failure);
             return Err(Box::new(Finish { failure, committing: false, rollback }));
         }
-        match self.conn.execute_plain("COMMIT", &Sender::Commit { begun: self.id, settles: self.settles }) {
+        // Another transaction than the one it was made for, when a statement ended that one and a second began this.
+        let held = self.record.held(self.id);
+        match self.conn.execute_plain("COMMIT", &Sender::Commit { begun: held, settles: self.settles }) {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
             Err(failure) => {
-                let failure = failure.of_commit(self.id);
-                let rollback = rollback(&self.conn).err();
+                let failure = failure.of_commit(held);
+                let rollback = rollback(&self.conn, holds_transaction).err();
                 Err(Box::new(Finish { failure, committing: true, rollback }))
             }
         }
@@ -360,7 +349,7 @@ impl Transaction<'_> {
     /// Rolls back after the work failed.
     fn abort(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn)
+        rollback(&self.conn, holds_transaction)
     }
 }
 

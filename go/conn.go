@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"sync"
@@ -51,6 +52,8 @@ type Conn struct {
 	requested chan struct{}
 	// ending is the last statement that may end what the session holds.
 	ending *request
+	// opened is the request that began the transaction or the migration the session holds, by the answers read, 0 for none.
+	opened uint32
 	subs   map[string]*Subscription
 	pings  []chan error
 	// holder is the lease the connection is leased to, nil while it is not leased. A request made through a lease is
@@ -413,6 +416,7 @@ func (c *Conn) readLoop() {
 			c.mu.Lock()
 			c.core.Receive(buf[:n])
 			events := c.core.TakeEvents()
+			c.followLocked(events)
 			c.flushLocked()
 			phase := c.core.Phase()
 			c.mu.Unlock()
@@ -893,6 +897,47 @@ func (c *Conn) trackStatement(id uint32, mql string, discard bool) *request {
 		}
 	}
 	return r
+}
+
+// followLocked notes by the answers among events which request began what the session holds, with c.mu held: several
+// callers may use the connection, and each ends only what its own request began.
+func (c *Conn) followLocked(events []protocol.Event) {
+	for _, event := range events {
+		var state SessionState
+		switch e := event.(type) {
+		case protocol.MqlOk:
+			if state = e.SessionState; state&ownWork != 0 && c.opened == 0 {
+				c.opened = e.RequestID
+			}
+		case protocol.ResultEnded:
+			state = e.End.SessionState
+		case protocol.ErrorReceived:
+			state = e.Frame.SessionState
+		case protocol.ConnectOk, protocol.ResetOk:
+		default:
+			continue
+		}
+		if state&ownWork == 0 {
+			c.opened = 0
+		}
+	}
+}
+
+// mayBeginAnotherLocked reports whether the session may hold another call's transaction once it ran what was handed over,
+// with c.mu held: a BEGIN or JOIN stands behind an unanswered statement that may end the one it holds. One that no such
+// statement stands before is surely refused.
+func (c *Conn) mayBeginAnotherLocked() bool {
+	ends, begins := uint32(math.MaxUint32), uint32(0)
+	for id, r := range c.reqs {
+		switch boundary(r.mql) {
+		case "":
+		case "BEGIN", "JOIN":
+			begins = max(begins, id)
+		default:
+			ends = min(ends, id)
+		}
+	}
+	return begins > ends
 }
 
 func (c *Conn) request(id uint32) *request {

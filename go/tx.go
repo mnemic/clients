@@ -123,6 +123,8 @@ type Tx struct {
 	held   UUID
 	holds  bool
 	heldAt uint32
+	// opened is the request that began the transaction: the BEGIN, or the last one a statement of the application's was.
+	opened uint32
 	// failure is the first failure of a statement the transaction sent, failureID that statement's request
 	// identifier; cleanup is set once any of its statements failed with ROLLBACK_CLEANUP_FAILED; ends are the failures
 	// of statements refused unsent because the connection had ended, which report that end when the work returns one
@@ -165,7 +167,7 @@ func (c *Conn) beginRequest(ctx context.Context, isolation Isolation, via *Lease
 	if err != nil {
 		return nil, r, err
 	}
-	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID, held: result.TxID, holds: result.HasTxID}, r, nil
+	return &Tx{c: c, lease: via, id: result.TxID, hasID: result.HasTxID, held: result.TxID, holds: result.HasTxID, opened: r.id}, r, nil
 }
 
 // ID is the transaction's identity, which JOIN TRANSACTION names.
@@ -228,6 +230,9 @@ func (tx *Tx) follow(r *request) {
 	if r.id > tx.heldAt {
 		tx.heldAt = r.id
 		tx.held, tx.holds = answer.held(tx.held, tx.holds)
+		if answer.SessionState&SessionTransaction != 0 && boundary(r.mql) == "BEGIN" {
+			tx.opened = r.id
+		}
 	}
 }
 
@@ -270,13 +275,20 @@ func (tx *Tx) end() {
 	tx.mu.Unlock()
 }
 
+// began is the request that began the transaction the handle ends.
+func (tx *Tx) began() uint32 {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.opened
+}
+
 // rollback ends the transaction's session with ROLLBACK when it holds the transaction (rollback), and sends nothing
 // once the lease it was begun on was released, whose pool's reset rolled it back.
 func (tx *Tx) rollback() (refused bool, err error) {
 	if tx.givenBack() {
 		return false, nil
 	}
-	if refused, err = rollback(tx.c, tx.lease, SessionTransaction); errors.Is(err, ErrLeaseReleased) {
+	if refused, err = rollback(tx.c, tx.lease, tx.began()); errors.Is(err, ErrLeaseReleased) {
 		return false, nil
 	}
 	return refused, err
@@ -421,7 +433,7 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		return ErrTxDone
 	}
 	_ = tx.settle()
-	r, err := rollbackWith(ctx, tx.c, tx.lease, SessionTransaction)
+	r, err := rollbackWith(ctx, tx.c, tx.lease, tx.began())
 	if !errors.Is(err, ErrLeaseReleased) {
 		switch {
 		case r.refused():
@@ -439,14 +451,14 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 	return ErrTxDone
 }
 
-// rollback sends ROLLBACK when the session holds one of what; a ROLLBACK that fails or does not answer within the
-// connection's grace closes the connection, whose end rolls the session back. It reports refused when the server answered
-// with an error. Made through the lease via, it is refused unsent with ErrLeaseReleased once via was released, whose
+// rollback sends ROLLBACK when the session holds what the request opened began; a ROLLBACK that fails or does not answer
+// within the connection's grace closes the connection, whose end rolls the session back. It reports refused when the server
+// answered with an error. Made through the lease via, it is refused unsent with ErrLeaseReleased once via was released, whose
 // pool's reset rolled the session back.
-func rollback(c *Conn, via *Lease, what SessionState) (refused bool, err error) {
+func rollback(c *Conn, via *Lease, opened uint32) (refused bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*c.cfg.cancelGrace())
 	defer cancel()
-	r, err := rollbackWith(ctx, c, via, what)
+	r, err := rollbackWith(ctx, c, via, opened)
 	return r.refused(), err
 }
 
@@ -460,16 +472,27 @@ func (r *request) refused() bool {
 	return r.serverErr != nil
 }
 
-// rollbackWith is rollback within ctx (conventions.md#retrying-transactions). It sends ROLLBACK only while the session
-// holds one of what, as the answer read last reports: a refused COMMIT ended it already, and a session that ended
-// before the ROLLBACK was written, its connection faulted, closed or terminated, rolled it back with it, so nothing is
-// sent and nothing failed; a ROLLBACK the client could not write for another reason closes the connection, whose end
-// rolls the session back. A ROLLBACK written and failed is returned, and the connection closed: after one answered with an
-// error the session may still hold the transaction, and one lost with its connection left no such session. Made through the lease via, a ROLLBACK the lease refused
-// once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased and touches
-// the connection no further.
-func rollbackWith(ctx context.Context, c *Conn, via *Lease, what SessionState) (*request, error) {
-	if c.ended() || c.SessionState()&what == 0 {
+// rollbackWith is rollback within ctx (conventions.md#retrying-transactions). It sends ROLLBACK only while the
+// session holds the transaction or the migration that the request opened began, as the answers read report. Another
+// caller of the connection may have begun the one it holds, behind the end of this one, and nothing is sent into
+// that; where one may begin before the ROLLBACK would run, the connection closes instead, so that every caller is
+// told. A refused COMMIT ended it already, and a session that ended before the ROLLBACK was written, its connection
+// faulted, closed or terminated, rolled it back with it, so nothing is sent and nothing failed; a ROLLBACK the client
+// could not write for another reason closes the connection, whose end rolls the session back. A ROLLBACK written and
+// failed is returned, and the connection closed: after one answered with an error the session may still hold the
+// transaction, and one lost with its connection left no such session. Made through the lease via, a ROLLBACK the
+// lease refused once it was released, since the connection may already be the next holder's, returns ErrLeaseReleased
+// and touches the connection no further.
+func rollbackWith(ctx context.Context, c *Conn, via *Lease, opened uint32) (*request, error) {
+	c.mu.Lock()
+	holds := c.core.Phase() == protocol.PhaseReady && c.opened == opened
+	unsure := holds && c.admitLocked(via) == nil && c.mayBeginAnotherLocked()
+	c.mu.Unlock()
+	if !holds {
+		return nil, nil
+	}
+	if unsure {
+		_ = c.closeWith(&ConnectionError{Message: "a ROLLBACK could have ended the transaction of another call on the connection, so the connection is closed"})
 		return nil, nil
 	}
 	_, r, err := c.exec(ctx, "ROLLBACK", nil, via, true)
@@ -939,8 +962,10 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		failure error
 		tried   group.Attempt
 		// saved is set once something of the batch is saved for good, and over once its last statement to change what the
-		// session holds ended that.
+		// session holds ended that: what the session holds after it is another caller's.
 		saved, over bool
+		// began is the request that began the batch's transaction or migration.
+		began = beginning.id
 	)
 	reported := func(index int, err, rollbackErr error) error {
 		if saved {
@@ -950,7 +975,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 	}
 	for failure == nil && len(results) < len(statements) {
 		piece := statements[len(results):]
-		piece = piece[:pieceOf(piece, whole || state&SessionTransaction != 0)]
+		piece = piece[:pieceOf(piece, whole || !over && state&SessionTransaction != 0)]
 		var requests []*request
 		switch {
 		case released():
@@ -975,7 +1000,10 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 			results = append(results, result)
 			if !whole {
 				if word := boundary(r.mql); word != "" {
-					saved, over = saved || word == "COMMIT", word != "BEGIN" && word != "JOIN"
+					saved, over = saved || word == "COMMIT", result.SessionState&insideTransaction == 0
+					if word == "BEGIN" {
+						began = r.id
+					}
 				} else {
 					saved = saved || state&insideTransaction == 0
 				}
@@ -994,7 +1022,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		}
 		var rollbackErr error
 		if !released() {
-			if refused, err := rollback(c, lease, batchHolds); refused {
+			if refused, err := rollback(c, lease, began); refused {
 				// The session may still hold the transaction, so nothing runs again.
 				tried, rollbackErr = fails, err
 			}
@@ -1004,7 +1032,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		}
 		return nil, tried, reported(len(results), failure, rollbackErr)
 	}
-	if over && state&insideTransaction == 0 {
+	if over {
 		// The statements ended the transaction themselves, and there is none left to commit.
 		return results, group.Attempt{}, nil
 	}
@@ -1019,7 +1047,7 @@ func (c *Conn) batch(ctx context.Context, begin string, statements []protocol.Ex
 		var rollbackErr error
 		if !released() {
 			refused := false
-			if refused, rollbackErr = rollback(c, lease, batchHolds); refused {
+			if refused, rollbackErr = rollback(c, lease, began); refused {
 				tried = fails
 			} else {
 				rollbackErr = nil
@@ -1067,9 +1095,9 @@ func (c *Conn) queue(ctx context.Context, piece []protocol.ExecuteMql, lease *Le
 	return requests, failure
 }
 
-// batchHolds is what the ROLLBACK of a stopped batch ends: its transaction, or a migration its statements began, which
-// nothing else ends when its caller stopped the batch.
-const batchHolds = SessionTransaction | SessionMigration
+// ownWork is what a session holds that a ROLLBACK ends: a transaction it began, or a migration, which nothing else ends
+// when the caller stopped the batch that began it.
+const ownWork = SessionTransaction | SessionMigration
 
 // boundary is the first word of a statement that changes which transaction or migration the session holds, in capitals, or
 // empty for any other statement.

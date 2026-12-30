@@ -519,7 +519,9 @@ class Session:
         if word in ("BEGIN", "JOIN"):
             before = [earlier for earlier in self.answers.values() if earlier is not answer]
             words = [first_word(earlier.mql or "ROLLBACK") for earlier in before]
-            answer.refused = held and ENDS.isdisjoint(words)
+            # Any statement that fails ends a migration, one that ends a transaction only that.
+            stays = not (awaits and self.protocol.session_state & SessionState.MIGRATION)
+            answer.refused = held and stays and ENDS.isdisjoint(words)
             answer.meets_others = not answer.refused and (
                 not all(earlier.abandoned for earlier in before) or (held and "ROLLBACK" not in words)
             )

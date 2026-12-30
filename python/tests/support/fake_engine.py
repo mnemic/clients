@@ -226,9 +226,15 @@ class _Session:
                 if not self.statement(request_id, text):
                     return
 
-    def _ok(self, request_id: int, count: int | None = None, tx_id: bytes | None = None) -> None:
+    def _ok(
+        self, request_id: int, count: int | None = None, tx_id: bytes | None = None, *, waits: bool = False
+    ) -> None:
         kind, value = (2, 0) if count is None else (1, count)
-        self.send(harness.mql_ok(request_id, state=self.state, kind=kind, count=value, tx_id=tx_id))
+        answer = harness.mql_ok(request_id, state=self.state, kind=kind, count=value, tx_id=tx_id)
+        if waits:
+            self.held_back = answer
+        else:
+            self.send(answer)
 
     def _error(self, request_id: int, error_class: ErrorClass, code: str, message: str = "Refused.") -> None:
         self.send(harness.error(request_id, code, error_class=error_class, state=self.state, message=message))
@@ -292,6 +298,8 @@ class _Session:
         if words[1:2] == ["MIGRATION"]:
             self.state = self.state & ~0x04 | (0x04 if command == "BEGIN" else 0)
             self._ok(request_id)
+        elif command == "BEGIN" and self.state & 0x05:
+            self._error(request_id, ErrorClass.USER, "INVALID_TRANSACTION_STATE", "A transaction is in progress.")
         elif command == "BEGIN":
             self.state |= 0x01
             self.aborted = False
@@ -346,7 +354,9 @@ class _Session:
                 self.aborted = aborted
                 self._error(request_id, ErrorClass.INTERNAL, self.engine.fail_rollbacks, "The rollback failed.")
             else:
-                self._ok(request_id)
+                waits = command == "COMMIT" and self.engine.commits_wait
+                self.engine.commits_wait = self.engine.commits_wait and not waits
+                self._ok(request_id, waits=waits)
         elif command == "JOIN":
             self.state |= 0x02
             self._ok(request_id, tx_id=begun_id(200).bytes)
@@ -507,6 +517,8 @@ class FakeEngine:
         """When set, a COMMIT is answered `Conflict / TX_CONFLICT_SERIALIZABLE`."""
         self.refusals_wait = False
         """When set, that refusal goes out in one write with the answer to the statement behind the COMMIT."""
+        self.commits_wait = False
+        """When set, the answer of the next COMMIT that succeeds does."""
         self.delay_commits = 0.0
         """Seconds a COMMIT that began takes, whether cancelled meanwhile or not."""
         self.doubt_commits = False

@@ -892,6 +892,122 @@ def test_what_fails_behind_its_commit_leaves_alone_what_another_task_began(engin
     asyncio.run(run())
 
 
+ENDS_ITSELF: Final = {
+    "a COMMIT": ["INSERT A", "COMMIT"],
+    "a COMMIT and a statement behind it": ["INSERT A", "COMMIT", "INSERT A"],
+}
+"""Batches whose last boundary ends their transaction."""
+
+
+@pytest.mark.parametrize("last", ENDS_ITSELF)
+def test_a_batch_that_ended_itself_sends_no_commit_into_what_another_thread_began(
+    engine: FakeEngine, last: str
+) -> None:
+    """The answers of its COMMIT and of the other's BEGIN come in one read, so the session holds a transaction as the
+    batch goes on: the other caller's, of which a COMMIT would save half."""
+    engine.delays["COMMIT"] = 0.3
+    engine.commits_wait = True
+    with _connect(engine) as connection:
+        other = connection.transaction()
+        thread = _other_begins(engine, other.begin)
+        assert len(connection.batch(ENDS_ITSELF[last])) == len(ENDS_ITSELF[last])
+        thread.join()
+        assert engine.log.texts().count("COMMIT") == 1
+        assert other.execute("INSERT B").session_state == mnemic.SessionState.TRANSACTION
+        other.commit()
+    assert "ROLLBACK" not in engine.log.texts()
+
+
+@pytest.mark.parametrize("last", ENDS_ITSELF)
+def test_a_batch_that_ended_itself_sends_no_commit_into_what_another_task_began(engine: FakeEngine, last: str) -> None:
+    engine.delays["COMMIT"] = 0.3
+    engine.commits_wait = True
+
+    async def run() -> None:
+        async with _session_of(engine, "connection") as connection:
+            task = asyncio.ensure_future(connection.batch(ENDS_ITSELF[last]))
+            await _runs(engine, "COMMIT")
+            other = connection.transaction()
+            await other.begin()
+            assert len(await task) == len(ENDS_ITSELF[last])
+            assert engine.log.texts().count("COMMIT") == 1
+            assert (await other.execute("INSERT B")).session_state == mnemic.SessionState.TRANSACTION
+            await other.commit()
+
+    asyncio.run(run())
+    assert "ROLLBACK" not in engine.log.texts()
+
+
+BEGINS_AGAIN: Final = ["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT A"]
+
+
+def _begins(engine: FakeEngine) -> int:
+    return engine.log.texts().count("BEGIN TRANSACTION")
+
+
+def test_a_batch_interrupted_at_a_begin_that_is_refused_leaves_alone_what_another_thread_began(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other's transaction is in the way of the batch's second one, and the batch holds nothing to roll back."""
+    engine.delays["COMMIT"] = engine.delays["BEGIN"] = 0.3
+    engine.commits_wait = True
+    answers = mnemic.Connection._batch_answers
+
+    def interrupted(self: mnemic.Connection, run: Any) -> None:
+        if len(run.answers) == 3:
+            assert eventually(lambda: _begins(engine) == 3)
+            raise KeyboardInterrupt
+        answers(self, run)
+
+    monkeypatch.setattr(mnemic.Connection, "_batch_answers", interrupted)
+    with _connect(engine) as connection:
+        other = connection.transaction()
+        thread = _other_begins(engine, other.begin)
+        with pytest.raises(KeyboardInterrupt):
+            connection.batch(BEGINS_AGAIN)
+        thread.join()
+        assert other.execute("INSERT B").session_state == mnemic.SessionState.TRANSACTION
+        other.commit()
+    assert "ROLLBACK" not in engine.log.texts()
+
+
+def test_a_batch_cancelled_at_a_begin_that_is_refused_leaves_alone_what_another_task_began(engine: FakeEngine) -> None:
+    engine.delays["COMMIT"] = engine.delays["BEGIN"] = 0.3
+    engine.commits_wait = True
+
+    async def run() -> None:
+        async with _session_of(engine, "connection") as connection:
+            task = asyncio.ensure_future(connection.batch(BEGINS_AGAIN))
+            await _runs(engine, "COMMIT")
+            other = connection.transaction()
+            await other.begin()
+            assert await asyncio.to_thread(eventually, lambda: _begins(engine) == 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert (await other.execute("INSERT B")).session_state == mnemic.SessionState.TRANSACTION
+            await other.commit()
+
+    asyncio.run(run())
+    assert "ROLLBACK" not in engine.log.texts()
+
+
+def test_a_begin_behind_a_statement_of_a_migration_is_not_surely_refused() -> None:
+    """That statement may fail, which ends the migration, and then the BEGIN begins a transaction."""
+    session = Session()
+    opened = session.connect("shop", "app", Secret("secret"))
+    session.protocol.data_to_send()
+    session.receive(session.protocol.receive_data(harness.connect_ok(opened.request_id)))
+    began = session.execute("BEGIN MIGRATION 1", None, None)
+    session.protocol.data_to_send()
+    session.receive(session.protocol.receive_data(harness.mql_ok(began.request_id, state=4)))
+    assert session.execute("BEGIN TRANSACTION", None, None, own=True).refused
+    session.execute("CREATE COLLECTION A", None, None)
+    begin = session.execute("BEGIN TRANSACTION", None, None, own=True)
+    assert not begin.refused
+    assert not session.left_alone(begin)
+
+
 def test_a_pool_gives_no_connection_on_whose_cancelled_begin_met_another_tasks(engine: FakeEngine) -> None:
     engine.delays["BEGIN"] = 0.3
 

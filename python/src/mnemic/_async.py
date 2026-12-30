@@ -1119,14 +1119,14 @@ class AsyncConnection:
         begun = await self._execute(
             begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True
         )
-        run.begun = begun.tx_id
+        run.begun, run.opened = begun.tx_id, begun.session_state
         if lease is not None:
             lease._begun = True
         unregister = nothing
         try:
             while True:
-                piece = run.next(self.session_state)
-                if not piece and run.over(self.session_state):
+                piece = run.next(run.state)
+                if not piece and run.over():
                     unregister()
                     return run.outcomes
                 if run.answers:
@@ -1222,7 +1222,7 @@ class AsyncConnection:
             if self._session.abandon(answer):
                 self._arm_grace(answer)
         boundary = run.boundary
-        if (boundary is not None and not boundary.done) or run.owns(self._session.transaction):
+        if run.may_open(boundary) or run.owns(self._session.transaction):
             self._roll_back_behind(boundary)
         for answer in run.answers:
             self._statement_ended(answer)

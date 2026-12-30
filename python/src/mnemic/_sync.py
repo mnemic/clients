@@ -1412,14 +1412,14 @@ class Connection:
         begun = self._execute(
             begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease
         )
-        run.begun = begun.tx_id
+        run.begun, run.opened = begun.tx_id, begun.session_state
         if lease is not None:
             lease._begun = True
         unregister = nothing
         try:
             while True:
-                piece = run.next(self.session_state)
-                if not piece and run.over(self.session_state):
+                piece = run.next(run.state)
+                if not piece and run.over():
                     unregister()
                     return run.outcomes
                 if run.answers:
@@ -1518,7 +1518,7 @@ class Connection:
         with self._cond:
             cancelled = [answer for answer in run.answers if self._session.abandon(answer)]
             boundary = run.boundary
-            open_yet = (boundary is not None and not boundary.done) or run.owns(self._session.transaction)
+            open_yet = run.may_open(boundary) or run.owns(self._session.transaction)
             if open_yet and self._session.usable and self._admits(lease):
                 shared = boundary is not None and not self._session.left_alone(boundary)
                 if not shared:

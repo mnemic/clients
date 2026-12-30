@@ -40,7 +40,7 @@ from mnemic.errors import (
     outcome_unknown,
 )
 from mnemic.protocol.events import RequestFailed
-from mnemic.protocol.frames import MqlOk, ResultEnd, encode_execute_mql
+from mnemic.protocol.frames import ErrorFrame, MqlOk, ResultEnd, encode_execute_mql
 from mnemic.protocol.framing import MAX_FRAME_LENGTH
 from mnemic.types import SessionState
 
@@ -429,7 +429,18 @@ class BatchRun:
     failed read, which leaves its transaction to be committed. A batch without a boundary goes out in one piece.
     """
 
-    __slots__ = ("_alone", "_boundaries", "_count", "answers", "begun", "commits_itself", "held", "outcomes", "saved")
+    __slots__ = (
+        "_alone",
+        "_boundaries",
+        "_count",
+        "answers",
+        "begun",
+        "commits_itself",
+        "held",
+        "opened",
+        "outcomes",
+        "saved",
+    )
 
     def __init__(self, texts: Sequence[str]) -> None:
         self.commits_itself = may_commit_itself(texts)
@@ -447,6 +458,8 @@ class BatchRun:
         statement outside a transaction."""
         self.begun: uuid.UUID | None = None
         """The transaction of the batch's own `BEGIN TRANSACTION`."""
+        self.opened = SessionState.NONE
+        """What the session held by the answer to that `BEGIN TRANSACTION`."""
         self.held: uuid.UUID | None = None
         """The transaction the last `COMMIT` is sent into, when an answer named one."""
 
@@ -460,18 +473,34 @@ class BatchRun:
         """The answer of the boundary sent last."""
         return next((self.answers[index] for index in reversed(self._boundaries) if index < len(self.answers)), None)
 
+    @property
+    def state(self) -> SessionState:
+        """What the session held by the last answer to a statement of the batch itself. The answer the session read last
+        may be another caller's, who began a transaction behind a `COMMIT` of the batch."""
+        for answer in reversed(self.answers):
+            if isinstance(terminal := answer.terminal, (MqlOk, ResultEnd, ErrorFrame)):
+                return terminal.session_state
+        return self.opened
+
+    def may_open(self, boundary: PendingAnswer | None) -> bool:
+        """Whether the batch, given up now, may leave open what its unanswered `boundary` begins or was to end. A
+        `BEGIN` the server surely refuses begins nothing, and `owns` tells whose is what stands in its way."""
+        return boundary is not None and not boundary.done and not boundary.refused
+
     def owns(self, held: uuid.UUID | None) -> bool:
         """Whether what the session holds by the last answer, the transaction `held` or else a migration, is the batch's
         own to roll back, by the answers to its own statements. Behind a `COMMIT` of the batch another caller of the
         connection may have begun one."""
+        if not self.state & HOLDS:
+            return False
         for index in reversed(self._boundaries):
             if index < len(self.answers) and isinstance(answer := self.answers[index].terminal, MqlOk):
                 return self._boundaries[index] not in ENDS and held in (None, answer.tx_id)
         return held in (None, self.begun)
 
     def next(self, state: SessionState) -> range:
-        """The statements that go out now, by their positions, on a session whose last answer reported `state`; empty
-        once each was sent."""
+        """The statements that go out now, by their positions, on a session that held `state` by the batch's last
+        answer; empty once each was sent."""
         start = len(self.answers)
         if not self._boundaries or start == self._count:
             return range(start, self._count)
@@ -489,12 +518,14 @@ class BatchRun:
         if boundary == COMMIT or (boundary is None and self._alone):
             self.saved = True
 
-    def over(self, state: SessionState) -> bool:
+    def over(self) -> bool:
         """Whether a batch whose statements all succeeded ends without a `COMMIT` of the client's: the last of its
-        boundaries ended a transaction or a migration, and the session, by its last answer, holds neither."""
-        if not self._boundaries or state & HOLDS:
+        boundaries ended a transaction or a migration, and by the answer to it the session held neither. What a
+        statement behind it reports is another caller's, whose transaction it ran in, and no `COMMIT` may end that."""
+        if not self._boundaries:
             return False
-        return self._boundaries[max(self._boundaries)] in ENDS
+        last = max(self._boundaries)
+        return self._boundaries[last] in ENDS and not self.outcomes[last].session_state & HOLDS
 
     def nothing_saved(self) -> str:
         """What the error of a batch says of what it saved before its own `COMMIT`."""

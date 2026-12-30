@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, Final
 
 import pytest
 
@@ -28,6 +28,9 @@ both = pytest.mark.parametrize("kind", KINDS)
 def engine() -> Iterator[FakeEngine]:
     with FakeEngine() as running:
         yield running
+
+
+ENDINGS: Final = ("COMMIT", "ROLLBACK", "ABORT")
 
 
 def _outcome(state: SessionState) -> mnemic.Outcome:
@@ -76,7 +79,7 @@ def test_a_batch_goes_out_in_pieces_that_end_where_a_statement_may_change_what_t
         (["COMMIT", "BEGIN TRANSACTION"], NONE, False),
         (["COMMIT", "JOIN TRANSACTION"], NONE, False),
         (["COMMIT", "BEGIN TRANSACTION", "INSERT"], OPEN, False),
-        (["COMMIT", "CREATE"], MIGRATES, False),
+        (["COMMIT", "ROLLBACK"], JOINED, False),
         # The last COMMIT tells what became of a transaction no statement ended.
         (["INSERT", "INSERT"], NONE, False),
         (["GRANT"], NONE, False),
@@ -85,7 +88,12 @@ def test_a_batch_goes_out_in_pieces_that_end_where_a_statement_may_change_what_t
 def test_a_batch_needs_no_last_commit_once_its_statements_ended_what_the_session_held(
     texts: list[str], state: SessionState, ended: bool
 ) -> None:
-    assert _transaction.BatchRun(texts).over(state) is ended
+    """By the answer to that statement, not to one behind it, which another caller's transaction may have run."""
+    run = _transaction.BatchRun(texts)
+    ends = max((index for index, text in enumerate(texts) if text.upper().startswith(ENDINGS)), default=-1)
+    for index in range(len(texts)):
+        run.succeeded(_outcome(OPEN if index > ends >= 0 else state))
+    assert run.over() is ended
 
 
 @both

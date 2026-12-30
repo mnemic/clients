@@ -1211,6 +1211,93 @@ describe('batch', () => {
     await db.close();
   });
 
+  it('sends nothing behind a BEGIN that succeeds although its signal aborted meanwhile', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'BEGIN TRANSACTION' ? { kind: 'hold' } : undefined);
+    const controller = new AbortController();
+    const running = db.batch(['INSERT INTO [Kit].[Ids] ([Id]: 1)'], { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort(new Error('stop the batch'));
+    engine.release(engine.statements[0]!.requestId, { kind: 'ok' });
+    await expect(running).rejects.toThrow('stop the batch');
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await db.close();
+  });
+
+  it('cancels the statement that runs when its signal aborts, however many answers it waited for before', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'DELETE 3' || text === 'INSERT 4' ? { kind: 'hold' } : undefined);
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' });
+    };
+    const controller = new AbortController();
+    const reason = new Error('stop the batch');
+    const running = db.batch(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT 2', 'DELETE 3', 'INSERT 4'], {
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort(reason);
+    const failure = await running.catch((error: unknown) => error);
+    // Its COMMIT saved row 1, so the abort does not stand alone.
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({ index: 4 });
+    expect((failure as MnemicBatchError).cause).toBe(reason);
+    expect((failure as MnemicBatchError).results).toHaveLength(4);
+    expect(isRetryableError(failure)).toBe(false);
+    expect(engine.texts.at(-1)).toBe('ROLLBACK');
+    await db.close();
+  });
+
+  it('is never run again by a function whose work ran it on another connection, once a COMMIT of its own succeeded', async () => {
+    const { db, engine } = await open();
+    const other = await open();
+    other.engine.script = (text) => (text === 'INSERT 2' ? { kind: 'error', errorClass: 'Transient', code: 'BUSY' } : undefined);
+    let runs = 0;
+    const failure = await db
+      .transaction(
+        async () => {
+          runs++;
+          await other.db.batch(['INSERT 1', 'COMMIT', 'INSERT 2']);
+        },
+        { retry: FAST },
+      )
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'MnemicBatchError', index: 2, cause: { code: 'BUSY' } });
+    expect(isRetryableError(failure)).toBe(false);
+    expect(runs).toBe(1);
+    expect(other.engine.texts).toEqual(['BEGIN TRANSACTION', 'INSERT 1', 'COMMIT', 'INSERT 2']);
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await other.db.close();
+    await db.close();
+  });
+
+  it('knows a COMMIT, a ROLLBACK or a BEGIN of its own in any case and behind comments, and no other word for one', async () => {
+    const { db, engine } = await open();
+    engine.script = (mql) => (mql === 'BEGIN TRANSACTION' || mql === 'ROLLBACK' ? undefined : { kind: 'hold' });
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' });
+    };
+    for (const [text, waits] of [
+      ['commit', true],
+      ['/* a /* b */ */ -- c\n Rollback', true],
+      ['begin transaction', true],
+      ['JOIN TRANSACTION @id', true],
+      ['abort migration', true],
+      ['COMMITTED', false],
+      ['MERGE MIGRATION 0 TO 1', false],
+      ["INSERT INTO [Kit].[Ids] ([Name]: 'COMMIT')", false],
+    ] as const) {
+      const before = engine.statements.length;
+      const running = db.batch(['INSERT 1', text]);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(engine.texts.slice(before), text).toEqual(['BEGIN TRANSACTION', 'INSERT 1', ...(waits ? [] : [text])]);
+      engine.release(engine.statements[before + 1]!.requestId, { kind: 'error', errorClass: 'User', code: 'UNKNOWN_FIELD' });
+      await expect(running).rejects.toMatchObject({ index: 0 });
+      expect(engine.texts.slice(before).filter((mql) => mql === text)).toHaveLength(waits ? 0 : 1);
+    }
+    await db.close();
+  });
+
   it('sends nothing for an empty batch', async () => {
     const { db, engine } = await open();
     expect(await db.batch([])).toEqual([]);

@@ -158,6 +158,80 @@ describe('batches against a live server', () => {
   });
 });
 
+describe('batches that end their transaction themselves, against a live server', () => {
+  const insert = (id: number): string => `INSERT INTO [Kit].[Counters] ([Id]: ${id}, [N]: 1)`;
+  /** Parses, runs and fails, which leaves the transaction committable, as a failed write does not. */
+  const FAILED_READ = "FROM [Kit].[Counters] SELECT CAST('x' AS INT32) AS [N]";
+  const LONG = 'FROM SERIES 0 TO 2000000000 [s] WHERE [Value] < 0 SELECT COUNT(*) AS [N]';
+  const failed = (running: Promise<unknown>): Promise<unknown> =>
+    running.then(
+      () => null,
+      (error: unknown) => error,
+    );
+
+  it('save nothing when a read in front of their COMMIT fails', async () => {
+    for (let round = 0; round < 20; round++) {
+      const failure = await failed(client.batch([insert(400), FAILED_READ, 'COMMIT']));
+      expect(failure).toBeInstanceOf(MnemicBatchError);
+      expect(failure).toMatchObject({ index: 1 });
+      expect(await count(400), `round ${round}`).toBeNull();
+    }
+  });
+
+  it('run nothing behind a statement that fails outside a transaction', async () => {
+    const failure = await failed(client.batch([insert(410), 'COMMIT', insert(410), insert(411)]));
+    expect(failure).toMatchObject({ index: 2, cause: { code: 'UNIQUE_VIOLATION' } });
+    expect((failure as MnemicBatchError).results).toHaveLength(2);
+    expect(await count(410)).toBe(1n);
+    expect(await count(411)).toBeNull();
+  });
+
+  it('say what they saved when their caller cancels them behind a COMMIT, and roll the rest back', async () => {
+    await using lease = await client.acquire();
+    const controller = new AbortController();
+    const reason = new Error('enough');
+    const running = failed(
+      lease.batch([insert(420), 'COMMIT', 'BEGIN TRANSACTION', insert(421), LONG, 'COMMIT'], { signal: controller.signal }),
+    );
+    setTimeout(() => {
+      controller.abort(reason);
+    }, 200);
+    const failure = await running;
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({ index: 4 });
+    expect((failure as MnemicBatchError).cause).toBe(reason);
+    expect((failure as MnemicBatchError).results).toHaveLength(4);
+    expect(lease.sessionState).toBe(0);
+    expect(await count(420)).toBe(1n);
+    expect(await count(421)).toBeNull();
+  });
+
+  it('are a success when they end with a COMMIT of their own, and with a statement behind it', async () => {
+    expect(await client.batch([insert(430), 'COMMIT'])).toHaveLength(2);
+    expect(await client.batch([insert(431), 'COMMIT', insert(432)])).toHaveLength(3);
+    expect(await client.batch([insert(433), 'ROLLBACK', 'BEGIN TRANSACTION', insert(434)])).toHaveLength(4);
+    expect(await Promise.all([430, 431, 432, 433, 434].map(count))).toEqual([1n, 1n, 1n, null, 1n]);
+  });
+
+  it('may hold a migration, whose end leaves nothing to commit', async () => {
+    const table = 'CREATE COLLECTION [Kit].[InABatch] WITH SCHEMA ([Id] INT32 PRIMARY KEY)';
+    expect(await client.batch(['COMMIT', 'BEGIN MIGRATION 1', table, 'ABORT MIGRATION'])).toHaveLength(4);
+    expect(await client.batch(['COMMIT', 'BEGIN MIGRATION 1', table, 'COMMIT MIGRATION'])).toHaveLength(4);
+    expect(await client.query('FROM [Kit].[InABatch] SELECT [Id]').all()).toEqual([]);
+  });
+
+  it('that joined a transaction leave it to the session that began it', async () => {
+    await using creator = await client.acquire();
+    await using joiner = await client.acquire();
+    const { txId } = await creator.execute('BEGIN TRANSACTION');
+    // The last COMMIT is the joiner's, which only the creator may send.
+    const failure = await failed(joiner.batch(['COMMIT', `JOIN TRANSACTION '${String(txId)}'`, insert(440)]));
+    expect(failure).toMatchObject({ index: 3, cause: { code: 'INVALID_TRANSACTION_STATE' } });
+    await creator.execute('COMMIT');
+    expect(await count(440)).toBe(1n);
+  });
+});
+
 describe('cancellation against a live server', () => {
   it('stops a long statement with the signal’s reason and leaves the connection serving', async () => {
     const lease = await client.acquire();

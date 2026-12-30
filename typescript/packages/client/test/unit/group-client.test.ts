@@ -663,10 +663,7 @@ describe('a batch of a client that follows a group', () => {
       const outcome = await client.batch(statements).catch((error: unknown) => error);
       expect(sent(network, 'BEGIN'), JSON.stringify(statements)).toHaveLength(begun);
       const last = statements.indexOf('DELETE FROM [Last]');
-      if (last === 0 && /commit;?$/iu.test(statements[1])) {
-        // The server may have run the COMMIT written behind the statement it was lost at.
-        expect(outcome).toMatchObject({ name: 'MnemicConnectionError', outcome: 'unknown' });
-      } else if (begun === 1) {
+      if (begun === 1) {
         expect(outcome).toMatchObject({ name: 'MnemicBatchError', index: last });
       } else {
         expect(outcome).toHaveLength(2);
@@ -1567,13 +1564,13 @@ describe('positions', () => {
     [
       'a write of a batch behind a ROLLBACK of its own',
       all,
-      { ROLLBACK: { kind: 'close' }, UPDATE: { kind: 'close' } },
+      { UPDATE: { kind: 'close' } },
       (client) => client.batch(['ROLLBACK', 'UPDATE']),
     ],
     [
       'a write of a batch behind a ROLLBACK of its own on a lease',
       all,
-      { ROLLBACK: { kind: 'close' }, UPDATE: { kind: 'close' } },
+      { UPDATE: { kind: 'close' } },
       async (client) => {
         await using lease = await client.acquire();
         await lease.batch(['ROLLBACK', 'UPDATE']);
@@ -1660,7 +1657,6 @@ describe('positions', () => {
     [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, own], POSITION],
     [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, passes], POSITION],
     [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, later, own], POSITION + 2n],
-    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, later], POSITION + 2n],
     [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, ok, own], null],
     [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [ok, ok, own], null],
     [['INSERT 1', 'COMMIT'], [ok, inDoubt], null],
@@ -1668,10 +1664,10 @@ describe('positions', () => {
     [['INSERT 1', 'COMMIT'], [ok, { ...inDoubt, position: POSITION }], null],
     [['INSERT 1', 'COMMIT'], [ok, { kind: 'close', position: POSITION }], null],
     [['INSERT 1', 'COMMIT', 'INSERT 2'], [ok, told, inDoubt], null],
-    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, inDoubt], null],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, later, inDoubt], null],
     [['INSERT 1', 'COMMIT'], [ok, { kind: 'close' }], null],
     [['INSERT 1', 'GRANT'], [ok, { kind: 'close' }], null],
-    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, own, { kind: 'close' }], null],
+    [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [told, later, { kind: 'close' }], null],
   ])('of what a failed batch saved by itself are not missed by the next read: %j', async (statements, answers, position) => {
     for (const on of ['client', 'lease'] as const) {
       const read = await readAfterBatch(on, statements, answers);
@@ -1689,6 +1685,8 @@ describe('positions', () => {
         expect(read).toMatchObject({ maxStalenessMs: 100, minPosition: on === 'client' && answer.kind === 'close' ? POSITION : -1n });
       }
     }
+    // What stands behind a failed statement is not written, also outside a transaction, where it would commit by itself.
+    expect(await readAfterBatch('client', ['ROLLBACK', 'INSERT 1', 'INSERT 2'], [ok, own])).toMatchObject({ maxStalenessMs: 100 });
   });
 
   it.each([

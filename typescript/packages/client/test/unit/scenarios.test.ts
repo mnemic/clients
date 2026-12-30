@@ -55,6 +55,8 @@ const SCENARIOS = readdirSync(FOLDER)
   .filter((name) => name !== 'server.json')
   .flatMap((name) => (read(name) as { scenarios: Scenario[] }).scenarios);
 const TIMEOUT = 300;
+/** How long nothing arrives before an answer that waits goes on. */
+const QUIET = 100;
 
 /** Plays one scenario's server on loopback. */
 class ScriptedServer {
@@ -90,8 +92,55 @@ class ScriptedServer {
     this.received.push(received);
     const connects = this.#scenario.then.received[0]?.[0]?.startsWith('Connect') === true;
     const unanswered = new Map<number, string>();
+    // The requests read and not answered yet: more than one only while an answer waits.
+    const requests: { readonly id: number; readonly key: string }[] = [];
     let buffer = Buffer.alloc(0);
     let closed = false;
+    let waiting: { readonly quiet: () => void; timer: NodeJS.Timeout } | null = null;
+    const send = (id: number, actions: readonly string[]): void => {
+      for (const action of actions) {
+        if (action === '(close)') {
+          closed = true;
+          socket.end();
+          this.#end();
+          return;
+        }
+        const frame = Buffer.from(SCRIPT.frames[action] ?? '', 'hex');
+        if (frame.readUInt8(4) >= 0x80) {
+          frame.writeUInt32LE(id, 5);
+        }
+        socket.write(frame);
+      }
+    };
+    const answer = (): void => {
+      while (!closed && waiting === null) {
+        const request = requests.shift();
+        if (request === undefined) {
+          return;
+        }
+        const { id } = request;
+        let { key } = request;
+        if (key === '(cancel)') {
+          key = `(cancel) ${unanswered.get(id) ?? ''}`;
+          unanswered.delete(id);
+        }
+        const actions = this.#actions(key, answers[key] ?? []);
+        if (actions.length === 0 || actions.at(-1) === 'row') {
+          unanswered.set(id, key);
+        }
+        if (actions[0] !== '(wait)') {
+          send(id, actions);
+          continue;
+        }
+        const quiet = (): void => {
+          waiting = null;
+          received.push('(answer)');
+          send(id, actions.slice(1));
+          answer();
+        };
+        waiting = { quiet, timer: setTimeout(quiet, QUIET) };
+      }
+    };
     socket.on('error', () => undefined);
     socket.on('data', (data: Buffer) => {
       buffer = Buffer.concat([buffer, data]);
@@ -107,7 +156,6 @@ class ScriptedServer {
           socket.write(pong);
           continue;
         }
-        const id = body.readUInt32LE(0);
         let key: string;
         if (opcode === 0x60 || opcode === 0x63) {
           key = opcode === 0x60 ? 'Connect' : 'ConnectWithSessionParameters';
@@ -117,9 +165,8 @@ class ScriptedServer {
         } else if (opcode === 0x61) {
           key = 'ResetSession';
         } else if (opcode === 0x62) {
-          received.push('(cancel)');
-          key = `(cancel) ${unanswered.get(id) ?? ''}`;
-          unanswered.delete(id);
+          key = '(cancel)';
+          received.push(key);
         } else {
           const flags = body.readUInt8(4);
           const at = 5 + ((flags & 0x04) === 0 ? 0 : 8) + ((flags & 0x10) === 0 ? 0 : 16);
@@ -127,23 +174,12 @@ class ScriptedServer {
           key = text in answers ? text : (text.split(' ')[0] ?? text);
           received.push(key);
         }
-        const actions = this.#actions(key, answers[key] ?? []);
-        if (actions.length === 0 || actions.at(-1) === 'row') {
-          unanswered.set(id, key);
-        }
-        for (const action of actions) {
-          if (action === '(close)') {
-            closed = true;
-            socket.end();
-            this.#end();
-            return;
-          }
-          const frame = Buffer.from(SCRIPT.frames[action] ?? '', 'hex');
-          if (frame.readUInt8(4) >= 0x80) {
-            frame.writeUInt32LE(id, 5);
-          }
-          socket.write(frame);
-        }
+        requests.push({ id: body.readUInt32LE(0), key });
+        answer();
+      }
+      if (waiting !== null) {
+        clearTimeout(waiting.timer);
+        waiting.timer = setTimeout(waiting.quiet, QUIET);
       }
     });
   }

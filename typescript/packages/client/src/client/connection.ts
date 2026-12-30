@@ -704,6 +704,10 @@ export class Connection implements AsyncDisposable {
    * Runs statements as one atomic batch in about three round trips: `BEGIN TRANSACTION` and its answer, the statements
    * pipelined, and `COMMIT` once every one of them succeeded. The first failure cancels the statements still unanswered, rolls
    * the transaction back and throws a `MnemicBatchError` naming its position.
+   *
+   * The statements may end the transaction with a `COMMIT` or a `ROLLBACK` of their own and begin another. Each of these waits for every
+   * answer before it and is waited for, and a statement outside a transaction commits by itself and goes alone, so nothing runs behind
+   * a failure. When they leave no transaction open, the client sends no `COMMIT`.
    */
   batch(statements: readonly BatchStatement[], options?: BatchOptions): Promise<ExecuteResult[]> {
     return runBatch(

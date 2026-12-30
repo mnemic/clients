@@ -14,11 +14,13 @@ use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\ProtocolException;
+use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
 use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\BatchProgress;
+use Mnemic\Internal\BatchSteps;
 use Mnemic\Internal\ConnectPlan;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\Group\GroupCall;
@@ -34,9 +36,7 @@ use Mnemic\Internal\Pending;
 use Mnemic\Internal\Socket;
 use Mnemic\Internal\StreamWait;
 use Mnemic\Internal\TransactionRunner;
-use Mnemic\Mql\Scanner;
 use Mnemic\Protocol\ConnectOk;
-use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\Text;
 use Mnemic\Telemetry\Operation;
@@ -515,13 +515,15 @@ final class Connection implements Session
 
     /**
      * End a failed attempt with `ROLLBACK` while the session holds its transaction, as the answer read last reports;
-     * the failure of a `ROLLBACK` that was written and failed, after which the connection is closed, or null.
+     * the failure of a `ROLLBACK` that was written and failed, after which the connection is closed, or null. With
+     * `$migration` it ends a migration too, which `ROLLBACK` aborts.
      *
      * @internal
      */
-    public function rollbackIfHeld(?Pending &$pending = null): ?\Throwable
+    public function rollbackIfHeld(?Pending &$pending = null, bool $migration = false): ?\Throwable
     {
-        if ($this->isEnded() || !$this->link->core->sessionState()->holdsTransaction()) {
+        $ended = SessionState::TRANSACTION | ($migration ? SessionState::MIGRATION : 0);
+        if ($this->isEnded() || ($this->link->core->sessionState()->bits & $ended) === 0) {
             return null;
         }
         $pending = null;
@@ -797,7 +799,7 @@ final class Connection implements Session
         }
         $begin = null;
         try {
-            $transaction = $this->run(Isolation::beginText($isolation), [], null, $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now()), $cancel, false, $begin, own: true)->transactionId;
+            $begun = $this->run(Isolation::beginText($isolation), [], null, $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now()), $cancel, false, $begin, own: true);
         } catch (CancelledException $error) {
             throw $error;
         } catch (\Throwable $error) {
@@ -805,32 +807,35 @@ final class Connection implements Session
         } finally {
             $progress->begun = $begin?->wasSent() === true;
         }
-        // Every statement is queued at once: the core writes each as the pending-request window has room.
+        $steps = new BatchSteps(array_column($statements, 0), $begun->sessionState);
+        $total = \count($statements);
+        /** @var list<Pending> $requests */
         $requests = [];
         $failedAt = null;
         $failure = null;
-        if ($released()) {
-            [$failedAt, $failure, $statements] = [0, Lease::releasedError(), []];
-        }
-        foreach ($statements as $index => [$text, $parameters]) {
-            try {
-                $requests[] = $this->link->execute($text, $parameters, null, true, own: true);
-            } catch (\Throwable $error) {
-                [$failedAt, $failure] = [$index, $error];
-                break;
+        while ($failure === null && \count($steps->outcomes) < $total) {
+            // Nothing is on its way here: what may go now is queued at once, and the core writes it as the window has room.
+            $failure = $released() ? Lease::releasedError() : ($requests === [] ? null : $this->stoppedBetween($deadline, $cancel));
+            for ($next = \count($requests); $failure === null && $next < $total && $steps->mayGo($next); $next++) {
+                try {
+                    $requests[] = $this->link->execute($statements[$next][0], $statements[$next][1], null, true, own: true, listed: true);
+                } catch (\Throwable $error) {
+                    $failure = $error;
+                }
+            }
+            $failedAt = $failure === null ? null : \count($requests);
+            // One that fails stops the batch, rather than one behind it that could not be sent any more.
+            for ($index = \count($steps->outcomes); $index < \count($requests); $index++) {
+                try {
+                    $this->settleInBatch($requests, $index, $deadline, $cancel);
+                    $steps->answered($requests[$index]->outcome());
+                } catch (\Throwable $error) {
+                    [$failedAt, $failure] = [$index, $error];
+                    break;
+                }
             }
         }
-        // One that fails stops the batch, rather than one behind it that could not be sent any more.
-        $outcomes = [];
-        foreach ($requests as $index => $request) {
-            try {
-                $this->settleInBatch($requests, $index, $deadline, $cancel);
-                $outcomes[] = $request->outcome();
-            } catch (\Throwable $error) {
-                [$failedAt, $failure] = [$index, $error];
-                break;
-            }
-        }
+        $outcomes = $steps->outcomes;
         if ($failure !== null && $failedAt !== null) {
             // The statements not written are withdrawn, the written ones each get a CancelRequest, their answers are
             // read, and the transaction is rolled back.
@@ -842,80 +847,56 @@ final class Connection implements Session
                 $this->link->await(static fn(): bool => $request->isSettled(), $request->graceDeadline);
             }
             if (!$released()) {
-                $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld());
+                $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld(migration: true));
             }
             // Neither a batch's error nor a cancellation, which says that nothing took effect.
-            $lost = self::commitInDoubt($requests, $failedAt);
-            if ($lost !== null) {
-                throw self::batchInDoubt($lost);
+            if (isset($requests[$failedAt]) && $steps->isCommit($failedAt)) {
+                $request = $requests[$failedAt];
+                if ($request->written && $request->failure !== null && !$request->failure instanceof ServerException) {
+                    throw self::batchInDoubt($request->failure);
+                }
             }
-            if ($failure instanceof CancelledException) {
+            if ($failure instanceof CancelledException && !$steps->saved) {
                 throw $failure;
             }
-            throw new BatchException($failedAt, $outcomes, $failure);
+            throw new BatchException($failedAt, $outcomes, $failure, $steps->saved);
+        }
+        if ($steps->endedItself()) {
+            return $outcomes;
         }
         if ($released()) {
-            throw new BatchException(\count($statements), $outcomes, Lease::releasedError());
+            throw new BatchException($total, $outcomes, Lease::releasedError(), $steps->saved);
         }
         $pending = null;
         try {
             $left = $deadline === null ? null : max(0.001, $deadline - $this->link->waiter->now());
-            $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: self::heldAfter($transaction, $outcomes));
+            $this->run('COMMIT', [], null, $left, $cancel, false, $pending, own: true, commits: $this->link->heldTransaction());
         } catch (\Throwable $error) {
             $progress->committed = $pending !== null && $pending->wasSent();
             if (!$released()) {
                 $progress->mayHold = Failures::answeredRollback($this->rollbackIfHeld());
             }
             // A batch's error says that nothing of it committed, which nobody can tell here.
-            if ($error instanceof TransactionOutcomeUnknownException || $error instanceof CancelledException
+            if ($error instanceof TransactionOutcomeUnknownException || ($error instanceof CancelledException && !$steps->saved)
                 || ($error instanceof ServerException && $error->errorCode === ServerException::COMMIT_OUTCOME_UNKNOWN)) {
                 throw $error;
             }
             if (Failures::mayHaveCommitted($error, $progress->committed)) {
                 throw self::batchInDoubt($error);
             }
-            throw new BatchException(\count($statements), $outcomes, $error);
+            throw new BatchException($total, $outcomes, $error, $steps->saved);
         }
         return $outcomes;
     }
 
-    /**
-     * The transaction the session holds after the statements of a batch were answered so, into which the batch's last `COMMIT`
-     * is sent: the one the batch began, `$begun`, unless statements of the batch ended it and began another, whose answer
-     * names it. Null when the session holds none of its own, so that none ended before is named.
-     *
-     * @param list<Outcome> $outcomes
-     */
-    private static function heldAfter(?Uuid $begun, array $outcomes): ?Uuid
+    /** What a batch its caller stopped while none of its statements was on its way throws, which the next would throw. */
+    private function stoppedBetween(?float $deadline, ?CancelHandle $cancel): ?CancelledException
     {
-        $held = $begun;
-        foreach ($outcomes as $outcome) {
-            $held = $outcome->sessionState->holdsTransaction() ? $outcome->transactionId ?? $held : null;
-        }
-        return $held;
-    }
-
-    /**
-     * The failure of the connection under the first `COMMIT` among a batch's statements that was written and never answered,
-     * from the one the batch stopped at on, null without one. An Error the server answered that one with aborted the transaction,
-     * so the `COMMIT` behind it is in no doubt, unlike one behind a query whose rows a cancellation ended early, which aborts
-     * nothing. The notice that ends a session fails only requests that never ran.
-     *
-     * @param list<Pending> $requests
-     */
-    private static function commitInDoubt(array $requests, int $stoppedAt): ?MnemicException
-    {
-        $behind = \array_slice($requests, $stoppedAt);
-        if ($behind === [] || $behind[0]->terminal instanceof ErrorFrame) {
-            return null;
-        }
-        foreach ($behind as $request) {
-            if ($request->written && $request->failure !== null && !$request->failure instanceof ServerException
-                && strtoupper(Scanner::leadingWord($request->text ?? '') ?? '') === 'COMMIT') {
-                return $request->failure;
-            }
-        }
-        return null;
+        return match (true) {
+            $cancel?->isCancelled() === true => new CancelledException('The batch was cancelled between two of its statements, so the next was not sent.', false),
+            $deadline !== null && $this->link->waiter->now() >= $deadline => new RequestTimeoutException('The batch timed out between two of its statements, so the next was not sent.', false),
+            default => null,
+        };
     }
 
     /**

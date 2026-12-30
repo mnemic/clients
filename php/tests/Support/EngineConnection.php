@@ -31,6 +31,7 @@ final class EngineConnection
     private bool $open = true;
     private bool $handshaking;
     private bool $inTransaction = false;
+    private bool $inMigration = false;
     /** How many transactions the session began. */
     private int $begun = 0;
     private bool $settings = false;
@@ -197,7 +198,7 @@ final class EngineConnection
 
     private function state(): int
     {
-        return ($this->inTransaction ? 0x01 : 0) | ($this->settings ? 0x08 : 0) | ($this->subscriptions > 0 ? 0x10 : 0) | $this->engine->extraState;
+        return ($this->inTransaction ? 0x01 : 0) | ($this->inMigration ? 0x04 : 0) | ($this->settings ? 0x08 : 0) | ($this->subscriptions > 0 ? 0x10 : 0) | $this->engine->extraState;
     }
 
     /** Answer requests from the head of the queue until one holds or the queue is empty. */
@@ -302,6 +303,11 @@ final class EngineConnection
                     $this->close();
                     return 'closed';
                 }
+                if (preg_match('/^\\s*BEGIN\\s+MIGRATION\\b/i', $text) === 1) {
+                    $this->inMigration = true;
+                    $this->send(Harness::mqlOk($id, $this->state()));
+                    return null;
+                }
                 $this->inTransaction = true;
                 $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat(\chr(0x11 + $this->begun++ % 0x11), 16)));
                 return null;
@@ -310,6 +316,7 @@ final class EngineConnection
                 $this->send(Harness::mqlOk($id, $this->state(), txId: str_repeat("\x33", 16)));
                 return null;
             case 'COMMIT':
+                $this->inMigration = false;
                 if ($engine->commitsBefore > 0) {
                     $engine->commitsBefore--;
                     $this->inTransaction = false;
@@ -344,7 +351,12 @@ final class EngineConnection
                 }
                 $this->send(Harness::mqlOk($id, $this->state()));
                 return null;
+            case 'ABORT':
+                $this->inMigration = false;
+                $this->send(Harness::mqlOk($id, $this->state()));
+                return null;
             case 'ROLLBACK':
+                $this->inMigration = false;
                 if ($engine->rollbackDrops > 0) {
                     $engine->rollbackDrops--;
                     $this->close();

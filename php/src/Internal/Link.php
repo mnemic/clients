@@ -88,6 +88,8 @@ final class Link
     private ?MnemicException $end = null;
     private float $lastSend;
     private float $lastReceive;
+    /** The transaction of the session's own that the answers read so far named last. */
+    private ?Uuid $ownTransaction = null;
     /** Whether a statement that awaits its answer may have ended the transaction the session held, as a `ROLLBACK` does. */
     private bool $mayHaveEnded = false;
     /** How often something was read. */
@@ -195,24 +197,25 @@ final class Link
      * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read. `$own` marks
      * a statement a transaction or a batch sends in or around its transaction, and `$commits` is the transaction its
      * `COMMIT` ends: on a connection that reports unknown commit outcomes, any other names a fresh transaction when it
-     * commits in one of its own. `$followedUp` marks one whose lost answer the caller asks about.
+     * commits in one of its own. `$followedUp` marks one whose lost answer the caller asks about, and `$listed` one of a
+     * batch's list, which saves something by itself while the session holds nothing.
      *
      * @param array<array-key, mixed> $parameters
      */
-    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true, bool $own = false, ?Uuid $commits = null, bool $followedUp = false): Pending
+    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true, bool $own = false, ?Uuid $commits = null, bool $followedUp = false, bool $listed = false): Pending
     {
         $this->refuseHandler();
         $reports = $this->reports;
         $this->mayHaveEnded = $this->mayHaveEnded && $this->core->pendingRequests() > 0;
-        $alone = !$own && $options?->maxStalenessMs === null && $this->commitsAlone();
+        $alone = $options?->maxStalenessMs === null && $this->commitsAlone();
         if ($reports) {
-            $options = ($options ?? new RequestOptions())->reporting($alone ? self::freshTransaction() : null);
+            $options = ($options ?? new RequestOptions())->reporting($alone && !$own ? self::freshTransaction() : null);
         }
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
         $pending->declared = $options?->maxStalenessMs !== null;
         $pending->text = $mql;
-        $byItself = $this->observer !== null && $this->core->sessionState()->holdsTransaction() && SentAgain::maySave([$mql]);
-        $pending->lasts = $alone || $commits !== null || $this->mayHaveEnded || ($byItself && !SentAgain::isRollback($mql));
+        $byItself = $this->observer !== null && !$this->holdsNothing() && SentAgain::maySave([$mql]);
+        $pending->lasts = ($alone && (!$own || $listed)) || $commits !== null || $this->mayHaveEnded || ($byItself && !SentAgain::isRollback($mql));
         $this->mayHaveEnded = $this->mayHaveEnded || $byItself;
         $pending->followedUp = $followedUp;
         $pending->group = $this->core->serverGroup()?->groupId;
@@ -544,8 +547,22 @@ final class Link
      */
     private function commitsAlone(): bool
     {
-        return $this->core->pendingRequests() === 0
-            && ($this->core->sessionState()->bits & (SessionState::TRANSACTION | SessionState::JOINED_TRANSACTION | SessionState::MIGRATION)) === 0;
+        return $this->core->pendingRequests() === 0 && $this->holdsNothing();
+    }
+
+    /** Whether the session holds no transaction, joined transaction or migration, as the last answer reports it. */
+    private function holdsNothing(): bool
+    {
+        return ($this->core->sessionState()->bits & (SessionState::TRANSACTION | SessionState::JOINED_TRANSACTION | SessionState::MIGRATION)) === 0;
+    }
+
+    /**
+     * The transaction the session holds, one it began, as the answers read so far name it, or null when it holds none, also
+     * when it only joined one. A `COMMIT` sent now, with no request unanswered, ends that one.
+     */
+    public function heldTransaction(): ?Uuid
+    {
+        return $this->core->sessionState()->holdsTransaction() ? $this->ownTransaction : null;
     }
 
     /** A random identifier, a UUID of version 4. */
@@ -897,6 +914,11 @@ final class Link
                 }
                 unset($this->pending[$event->requestId]);
                 $pending->terminal = $event;
+                if (($event instanceof MqlOk || $event instanceof ResultEnd) && !$event->sessionState->holdsTransaction()) {
+                    $this->ownTransaction = null;
+                } elseif ($event instanceof MqlOk && $event->txId !== null) {
+                    $this->ownTransaction = $event->txId;
+                }
                 $this->answered($pending);
                 $this->settled($pending);
                 if ($event instanceof ErrorFrame && $pending->closesOnError !== null) {

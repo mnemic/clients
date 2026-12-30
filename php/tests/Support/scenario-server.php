@@ -37,6 +37,46 @@ $received = [];
 $unanswered = [];
 /** @var array<string, int> $answered */
 $answered = [];
+/**
+ * Take the next whole request of a connection, which is noted, and answer the pings before it: its id and its key among
+ * the answers, or null when none has arrived.
+ */
+$next = static function (int $index) use (&$streams, &$buffers, &$received, &$unanswered, $integer, $scenario, $script, $connects): ?array {
+    while (strlen($buffers[$index]) >= 4) {
+        $length = $integer($buffers[$index]);
+        if (strlen($buffers[$index]) < 4 + $length) {
+            return null;
+        }
+        $opcode = ord($buffers[$index][4]);
+        $body = substr($buffers[$index], 5, $length - 1);
+        $buffers[$index] = substr($buffers[$index], 4 + $length);
+        if ($opcode === 0x70) {
+            fwrite($streams[$index], pack('VC', $length, 0x71) . $body);
+            continue;
+        }
+        $id = $integer($body);
+        if ($opcode === 0x60 || $opcode === 0x63) {
+            $key = $opcode === 0x60 ? 'Connect' : 'ConnectWithSessionParameters';
+            if ($connects) {
+                $received[$index][] = $key;
+            }
+        } elseif ($opcode === 0x61) {
+            $key = 'ResetSession';
+        } elseif ($opcode === 0x62) {
+            $received[$index][] = '(cancel)';
+            $key = '(cancel) ' . ($unanswered[$index][$id] ?? '');
+            unset($unanswered[$index][$id]);
+        } else {
+            $flags = ord($body[4]);
+            $at = 5 + (($flags & 0x04) !== 0 ? 8 : 0) + (($flags & 0x10) !== 0 ? 16 : 0);
+            $text = substr($body, $at + 4, $integer($body, $at));
+            $key = isset($scenario['connections'][$index][$text]) || isset($script['server'][$text]) ? $text : explode(' ', $text)[0];
+            $received[$index][] = $key;
+        }
+        return [$id, $key];
+    }
+    return null;
+};
 
 while (true) {
     $read = [STDIN, $listener, ...$streams];
@@ -69,38 +109,10 @@ while (true) {
             continue;
         }
         $buffers[$index] .= $data;
-        while (isset($streams[$index]) && strlen($buffers[$index]) >= 4) {
-            $length = $integer($buffers[$index]);
-            if (strlen($buffers[$index]) < 4 + $length) {
-                break;
-            }
-            $opcode = ord($buffers[$index][4]);
-            $body = substr($buffers[$index], 5, $length - 1);
-            $buffers[$index] = substr($buffers[$index], 4 + $length);
-            if ($opcode === 0x70) {
-                fwrite($stream, pack('VC', $length, 0x71) . $body);
-                continue;
-            }
-            $id = $integer($body);
+        $behind = [];
+        while (isset($streams[$index]) && ($request = array_shift($behind) ?? $next($index)) !== null) {
+            [$id, $key] = $request;
             $answers = ($scenario['connections'][$index] ?? []) + $script['server'];
-            if ($opcode === 0x60 || $opcode === 0x63) {
-                $key = $opcode === 0x60 ? 'Connect' : 'ConnectWithSessionParameters';
-                if ($connects) {
-                    $received[$index][] = $key;
-                }
-            } elseif ($opcode === 0x61) {
-                $key = 'ResetSession';
-            } elseif ($opcode === 0x62) {
-                $received[$index][] = '(cancel)';
-                $key = '(cancel) ' . ($unanswered[$index][$id] ?? '');
-                unset($unanswered[$index][$id]);
-            } else {
-                $flags = ord($body[4]);
-                $at = 5 + (($flags & 0x04) !== 0 ? 8 : 0) + (($flags & 0x10) !== 0 ? 16 : 0);
-                $text = substr($body, $at + 4, $integer($body, $at));
-                $key = isset($answers[$text]) ? $text : explode(' ', $text)[0];
-                $received[$index][] = $key;
-            }
             $answer = $answers[$key] ?? [];
             if (is_array($answer[0] ?? null)) {
                 $time = $answered[$key] = ($answered[$key] ?? 0) + 1;
@@ -112,6 +124,19 @@ while (true) {
                 $unanswered[$index][$id] = $key;
             }
             foreach ($actions as $action) {
+                if ($action === '(wait)') {
+                    // What arrives until 100 milliseconds pass without anything is noted now and answered behind this answer.
+                    do {
+                        while (($request = $next($index)) !== null) {
+                            $behind[] = $request;
+                        }
+                        [$read, $write, $except] = [[$stream], [], []];
+                        $data = stream_select($read, $write, $except, 0, 100_000) === 0 ? '' : (string) fread($stream, 65536);
+                        $buffers[$index] .= $data;
+                    } while ($data !== '');
+                    $received[$index][] = '(answer)';
+                    continue;
+                }
                 if ($action === '(close)') {
                     stream_socket_shutdown($stream, STREAM_SHUT_RDWR);
                     fclose($stream);

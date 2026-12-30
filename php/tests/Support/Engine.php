@@ -16,6 +16,7 @@ use Revolt\EventLoop;
  *     SET …           MqlOk, session state Settings
  *     BEGIN …         MqlOk with a transaction identity, 16 times 0x11 for the connection's first, 0x12 for its second
  *                     and so on, over again behind 0x21, session state Transaction
+ *     BEGIN MIGRATION …, ABORT …  MqlOk; session state Migration from the one until the other, a COMMIT or a ROLLBACK
  *     JOIN …          MqlOk with a transaction identity of threes, session state JoinedTransaction
  *     COMMIT          MqlOk; a Conflict error while conflicts remain; SessionTerminated and the end while
  *                     terminations remain; the end, without an answer, while commit drops remain

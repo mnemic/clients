@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic\Internal;
 
 use Mnemic\ErrorClass;
+use Mnemic\Exception\BatchException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\CertificateException;
 use Mnemic\Exception\ConnectionException;
@@ -52,12 +53,13 @@ final class Failures
 
     /**
      * Whether a retry may cure the failure: an error of the class `Transient`, `Conflict` or `ResourcePressure`, and never
-     * a commit of unknown outcome nor the caller's cancellation, whatever answered it.
+     * a commit of unknown outcome nor the caller's cancellation, whatever answered it, nor that of a batch of which a
+     * statement saved something, which would save it twice.
      */
     public static function retryable(\Throwable $error): bool
     {
         for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
-            if ($cause instanceof CancelledException) {
+            if ($cause instanceof CancelledException || ($cause instanceof BatchException && $cause->saved)) {
                 return false;
             }
             if ($cause instanceof ServerException) {

@@ -10,6 +10,7 @@ use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
 use Mnemic\Exception\BatchException;
 use Mnemic\Exception\CancelledException;
+use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Isolation;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
@@ -120,6 +121,61 @@ final class WorkloadTest extends IntegrationTestCase
         }
         self::assertSame(150, $connection->execute('FROM [App].[Items]')->rowCount);
         self::assertSame([], $connection->batch([]));
+    }
+
+    /** A failed read leaves the transaction to commit, unlike a failed write, so the `COMMIT` behind it must not be sent. */
+    public function testABatchWhoseReadFailsInFrontOfItsOwnCommitSavesNothing(): void
+    {
+        $connection = $this->prepared('php_batch_read', self::ITEMS);
+        $connection->execute(self::item(1));
+        for ($round = 0; $round < 20; $round++) {
+            $stopped = self::stopped(static fn(): array => $connection->batch([self::item(2), "FROM [App].[Items] SELECT CAST('x' AS INT32) AS [N]", 'COMMIT']));
+            self::assertSame(1, $stopped->index);
+            self::assertSame(1, $connection->execute('FROM [App].[Items]')->rowCount, 'round ' . $round);
+        }
+    }
+
+    public function testABatchThatTimesOutBehindItsOwnCommitSaysWhatItSaved(): void
+    {
+        $connection = $this->prepared('php_batch_timeout', self::ITEMS);
+        $slow = 'FROM SERIES 0 TO 2000000000 [s] WHERE [Value] < 0 SELECT COUNT(*) AS [N]';
+        $stopped = self::stopped(static fn(): array => $connection->batch([self::item(1), 'COMMIT', 'BEGIN TRANSACTION', self::item(2), $slow], timeout: 0.5));
+        self::assertSame(4, $stopped->index);
+        self::assertCount(4, $stopped->outcomes);
+        self::assertInstanceOf(RequestTimeoutException::class, $stopped->getPrevious());
+        self::assertTrue($connection->sessionState()->isEmpty());
+        self::assertSame(1, $connection->execute('FROM [App].[Items]')->rowCount);
+    }
+
+    public function testABatchMayEndItsTransactionItself(): void
+    {
+        $connection = $this->prepared('php_batch_ends', self::ITEMS);
+        $connection->batch([self::item(1), 'COMMIT']);
+        $connection->batch([self::item(2), 'COMMIT', self::item(3)]);
+        $connection->batch([self::item(4), 'ROLLBACK', 'BEGIN TRANSACTION', self::item(5)]);
+        self::assertSame(4, $connection->execute('FROM [App].[Items]')->rowCount);
+        $create = 'CREATE COLLECTION [App].[InABatch] WITH SCHEMA ([Id] INT32 PRIMARY KEY)';
+        $connection->batch(['COMMIT', 'BEGIN MIGRATION 1', $create, 'ABORT MIGRATION']);
+        $connection->batch(['COMMIT', 'BEGIN MIGRATION 1', $create, 'COMMIT MIGRATION']);
+        self::assertSame(0, $connection->execute('FROM [App].[InABatch]')->rowCount);
+    }
+
+    private static function item(int $id): string
+    {
+        return "INSERT INTO [App].[Items] ([Id]: {$id}, [Text]: 'batch')";
+    }
+
+    /**
+     * @param \Closure(): mixed $batch
+     */
+    private static function stopped(\Closure $batch): BatchException
+    {
+        try {
+            $batch();
+        } catch (BatchException $error) {
+            return $error;
+        }
+        self::fail('The batch succeeded.');
     }
 
     public function testATransactionFunctionRunsAgainAfterARealConflict(): void

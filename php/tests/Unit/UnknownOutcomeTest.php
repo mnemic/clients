@@ -221,36 +221,23 @@ final class UnknownOutcomeTest extends EngineTestCase
     }
 
     /**
-     * @return iterable<string, array{list<string>}>
+     * Not the transaction a statement of the batch ended before, whose end was answered: its fate is not what is unknown. The
+     * one the session joined is somebody else's.
      */
-    public static function nothingOpen(): iterable
-    {
-        yield 'behind its COMMIT' => [['INSERT', 'COMMIT']];
-        yield 'behind a statement that committed alone' => [['INSERT', 'COMMIT', 'INSERT']];
-        yield 'behind a ROLLBACK of the second' => [['COMMIT', 'BEGIN TRANSACTION', 'ROLLBACK']];
-        yield 'in a transaction the session joined' => [['COMMIT', 'JOIN TRANSACTION']];
-    }
-
-    /**
-     * Not the transaction a statement of the batch ended before, whose end was answered: its fate is not what is unknown.
-     *
-     * @param list<string> $batch
-     */
-    #[DataProvider('nothingOpen')]
-    public function testTheLastCommitOfABatchSentIntoNoTransactionNamesNone(array $batch): void
+    public function testTheLastCommitOfABatchInATransactionItJoinedNamesNone(): void
     {
         [$this->engine->commitDrops, $this->engine->commitsBefore] = [1, 1];
         $connection = $this->reporting();
-        self::doubtful(self::failure(static fn(): array => $connection->batch($batch)), ConnectionException::class);
-        self::assertCount(\count($batch) + 2, $this->engine->commands());
+        self::doubtful(self::failure(static fn(): array => $connection->batch(['COMMIT', 'JOIN TRANSACTION'])), ConnectionException::class);
+        self::assertSame(['BEGIN', 'COMMIT', 'JOIN', 'COMMIT'], $this->engine->commands());
         $connection->close();
     }
 
-    public function testTheLastCommitOfABatchSentIntoNoTransactionAndAnsweredInDoubtIsNoErrorOfTheBatch(): void
+    public function testTheLastCommitOfABatchInATransactionItJoinedAnsweredInDoubtIsNoErrorOfTheBatch(): void
     {
         [$this->engine->doubts, $this->engine->commitsBefore] = [1, 1];
         $connection = $this->reporting();
-        $failure = self::failure(static fn(): array => $connection->batch(['INSERT', 'COMMIT']));
+        $failure = self::failure(static fn(): array => $connection->batch(['COMMIT', 'JOIN TRANSACTION']));
         self::assertInstanceOf(ServerException::class, $failure);
         self::assertNotInstanceOf(TransactionOutcomeUnknownException::class, $failure);
         self::assertSame('COMMIT_OUTCOME_UNKNOWN', $failure->errorCode);
@@ -264,13 +251,10 @@ final class UnknownOutcomeTest extends EngineTestCase
     {
         yield 'the COMMIT' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT'], 0, ConnectionException::class];
         yield 'the second COMMIT' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'commit'], 1, ConnectionException::class];
-        yield 'a statement in front of it' => [['INSERT', 'DROP', 'COMMIT', 'BEGIN TRANSACTION'], 0, ConnectionException::class];
-        yield 'a statement in front of it, past the timeout' => [['INSERT', 'DEAF', 'COMMIT', 'BEGIN TRANSACTION'], 0, ConnectionException::class];
     }
 
     /**
-     * The server would say that the first transaction committed, and nobody that what stands behind it did not. A `COMMIT`
-     * is in doubt too when the connection ended before the answer of a statement in front of it.
+     * The server would say that the first transaction committed, and nobody that what stands behind it did not.
      *
      * @param list<string> $batch
      * @param class-string<MnemicException> $kind
@@ -282,8 +266,7 @@ final class UnknownOutcomeTest extends EngineTestCase
             $this->engine->reset();
             [$this->engine->commitDrops, $this->engine->commitsBefore] = [1, $before];
             $connection = $this->connect($this->options(cancelGrace: 0.1, reportUnknownCommitOutcomes: $asked));
-            $timeout = \in_array('DEAF', $batch, true) ? 0.1 : null;
-            self::doubtful(self::failure(static fn(): array => $connection->batch($batch, timeout: $timeout)), $kind);
+            self::doubtful(self::failure(static fn(): array => $connection->batch($batch)), $kind);
             $connection->close();
         }
     }
@@ -296,13 +279,11 @@ final class UnknownOutcomeTest extends EngineTestCase
         foreach (['timeout' => false, 'handle' => true] as $means => $handle) {
             yield 'its last COMMIT, by the ' . $means => [['INSERT'], 'COMMIT', $handle];
             yield 'a COMMIT of its own, by the ' . $means => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT'], 'COMMIT', $handle];
-            yield 'a COMMIT behind a query, by the ' . $means => [['INSERT', 'PREFIX', 'COMMIT', 'BEGIN TRANSACTION'], 'PREFIX', $handle];
         }
     }
 
     /**
-     * A cancellation would say that nothing took effect, and nobody knows that. A query whose rows end early for the
-     * cancel aborts nothing, so the `COMMIT` behind it may have run too.
+     * A cancellation would say that nothing took effect, and nobody knows that.
      *
      * @param list<string> $batch
      */
@@ -321,14 +302,18 @@ final class UnknownOutcomeTest extends EngineTestCase
     }
 
     /**
-     * The cancellation the server answered aborted the transaction, so the `COMMIT` behind it saved nothing, answered or not.
+     * The `COMMIT` behind the statement was never written, also behind a query whose rows end early for the cancel, which aborts
+     * nothing.
      */
     public function testABatchStoppedAtAStatementInFrontOfACommitIsTheCancellation(): void
     {
-        foreach ([true, false] as $handle) {
-            $failure = $this->stopped(['INSERT', 'HANG', 'COMMIT', 'BEGIN TRANSACTION'], 'HANG', $handle, false);
-            self::assertInstanceOf(CancelledException::class, $failure);
-            self::assertSame('CANCELLED', $failure->server?->errorCode);
+        foreach (['HANG' => 'CANCELLED', 'PREFIX' => null] as $statement => $code) {
+            foreach ([true, false] as $handle) {
+                $failure = $this->stopped(['INSERT', $statement, 'COMMIT', 'BEGIN TRANSACTION'], $statement, $handle, false);
+                self::assertInstanceOf(CancelledException::class, $failure);
+                self::assertSame($code, $failure->server?->errorCode);
+                self::assertSame(['BEGIN', 'INSERT', $statement, 'ROLLBACK'], $this->engine->commands());
+            }
         }
     }
 
@@ -363,6 +348,7 @@ final class UnknownOutcomeTest extends EngineTestCase
         yield 'the BEGIN was answered too' => [['INSERT', 'COMMIT', 'BEGIN TRANSACTION', 'DROP', 'INSERT'], 3, ConnectionException::class];
         yield 'the session was terminated' => [['INSERT', 'TERMINATE', 'COMMIT', 'BEGIN TRANSACTION'], 1, ServerException::class];
         yield 'an error was answered' => [['FAIL', 'COMMIT', 'BEGIN TRANSACTION'], 0, ServerException::class];
+        yield 'a statement in front of the COMMIT was not answered' => [['INSERT', 'DROP', 'COMMIT', 'BEGIN TRANSACTION'], 1, ConnectionException::class];
         yield 'the COMMIT was not written' => [['DROP', ...array_fill(0, 2000, 'INSERT'), 'COMMIT'], 0, ConnectionException::class];
     }
 

@@ -9,12 +9,14 @@ namespace Mnemic\Tests\Unit;
 use Mnemic\CancelHandle;
 use Mnemic\Connection;
 use Mnemic\ConnectionOptions;
+use Mnemic\Exception\BatchException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionLostException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\RequestTimeoutException;
+use Mnemic\Lease;
 use Mnemic\Pool;
 use Mnemic\PoolOptions;
 use Mnemic\Protocol\ChangeNotification;
@@ -243,6 +245,45 @@ final class RevoltTest extends TestCase
             );
             self::assertInstanceOf(ConnectionLostException::class, $error);
             self::assertStringContainsString('may apply it twice', $error->getMessage());
+        }
+    }
+
+    /** Its statements go one by one behind its own `COMMIT`, so none is written behind the one another fiber stopped. */
+    public function testABatchAnotherFiberStopsBehindItsOwnCommitSaysHowFarItCame(): void
+    {
+        foreach (['cancelled' => CancelledException::class, 'given back' => null] as $stop => $kind) {
+            $this->engine->texts = [];
+            $pool = new Pool($this->engine->url(), new PoolOptions($this->options()));
+            $cancel = new CancelHandle();
+            /** @var ?Lease $lease */
+            $lease = null;
+            [$error] = self::concurrently(
+                static function () use ($pool, $cancel, &$lease): ?\Throwable {
+                    $lease = $pool->acquire();
+                    try {
+                        $lease->batch(['INSERT', 'COMMIT', 'HANG', 'INSERT'], cancel: $cancel);
+                    } catch (MnemicException $error) {
+                        return $error;
+                    } finally {
+                        $lease->release();
+                    }
+                    return null;
+                },
+                function () use ($stop, $cancel, &$lease): void {
+                    while (!\in_array('HANG', $this->engine->commands(), true)) {
+                        self::sleep(0.01);
+                    }
+                    $stop === 'cancelled' ? $cancel->cancel() : $lease?->release();
+                },
+            );
+            self::assertInstanceOf(BatchException::class, $error, $stop);
+            self::assertSame(2, $error->index);
+            self::assertCount(2, $error->outcomes);
+            if ($kind !== null) {
+                self::assertInstanceOf($kind, $error->getPrevious());
+            }
+            self::assertSame(['BEGIN', 'INSERT', 'COMMIT', 'HANG'], $this->engine->commands());
+            $pool->close();
         }
     }
 

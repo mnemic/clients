@@ -120,13 +120,13 @@ final class ServerGroupAttemptsTest extends TestCase
     #[DataProvider('waiters')]
     public function testABatchThatCommittedItselfNamesNoTransactionWhenACommitOfItIsInDoubt(bool $loop): void
     {
-        foreach ([[[['(close)']], ['BEGIN', 'INSERT', 'COMMIT']], [[['done, no transaction'], ['(close)']], ['BEGIN', 'INSERT', 'COMMIT', 'COMMIT']]] as [$commits, $sent]) {
-            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['COMMIT' => $commits]], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($sent): void {
+        foreach ([[[['(close)']], ['BEGIN', 'INSERT', 'COMMIT']], [[['done, no transaction'], ['(close)']], ['BEGIN', 'INSERT', 'COMMIT', 'JOIN', 'COMMIT']]] as [$commits, $sent]) {
+            self::play(['a' => ['tells' => self::WRITES, 'answers' => ['COMMIT' => $commits, 'JOIN' => [Harness::mqlOk(0, SessionState::JOINED_TRANSACTION)]]], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($sent): void {
                 $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
-                $error = self::failure(static fn() => $pool->batch(['INSERT 1', 'COMMIT']));
+                $error = self::failure(static fn() => $pool->batch(['INSERT 1', 'COMMIT', 'JOIN TRANSACTION']));
                 self::assertInstanceOf(ConnectionLostException::class, $error);
                 self::assertStringContainsString('may apply it twice', $error->getMessage());
-                self::assertSame($sent, array_values(array_intersect($group->servers['a']->received, ['BEGIN', 'INSERT', 'COMMIT', 'ROLLBACK'])));
+                self::assertSame($sent, array_values(array_intersect($group->servers['a']->received, ['BEGIN', 'INSERT', 'COMMIT', 'JOIN', 'ROLLBACK'])));
                 self::assertNotContains('BEGIN', $group->servers['b']->received);
                 $pool->close();
             });

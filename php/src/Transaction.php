@@ -160,7 +160,8 @@ final class Transaction
 
     /**
      * Send `COMMIT` once every statement answered successfully; after a failed statement roll back instead and throw
-     * that failure. An Error answering `COMMIT` committed nothing, but a `TransactionOutcomeUnknownException`, which
+     * that failure. When statements of the transaction ended it and began another, the `COMMIT` is that one's, and an outcome
+     * that is unknown names it. An Error answering `COMMIT` committed nothing, but a `TransactionOutcomeUnknownException`, which
      * says that nobody can tell. A `ROLLBACK` written after either failure that
      * fails too closes the connection, whose end rolls the session back, and the failure is thrown in a
      * `RollbackFailedException` with the rollback's, which answers with the failure's class and code.
@@ -179,7 +180,7 @@ final class Transaction
         }
         $pending = null;
         try {
-            $outcome = $this->connection->run('COMMIT', [], null, $timeout, null, true, $pending, own: true, commits: $this->id);
+            $outcome = $this->connection->run('COMMIT', [], null, $timeout, null, true, $pending, own: true, commits: $this->connection->link()->heldTransaction());
             $this->succeeded($pending);
             return $outcome;
         } catch (\Throwable $error) {

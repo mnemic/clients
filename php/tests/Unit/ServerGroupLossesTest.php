@@ -17,6 +17,7 @@ use Mnemic\Protocol\RequestOptions;
 use Mnemic\RetryPolicy;
 use Mnemic\Rows;
 use Mnemic\ServerState;
+use Mnemic\SessionState;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
 use Mnemic\Tests\Support\PlaysServers;
@@ -215,8 +216,6 @@ final class ServerGroupLossesTest extends TestCase
         [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], 7],
         [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['Transient/BUSY, nothing in doubt']], 7],
         [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['position 9, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], 9],
-        // The last was sent before the client knew of the refusal, and is saved behind it.
-        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['position 9, current', 'done, no transaction']], 9],
         [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], null],
         [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['done, no transaction'], ['done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt']], null],
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['Transient/BUSY, in doubt']], null],
@@ -224,22 +223,23 @@ final class ServerGroupLossesTest extends TestCase
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['position 9, current', 'Transient/BUSY, in doubt']], null],
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['position 9, current', '(close)']], null],
         [['INSERT 1', 'COMMIT', 'INSERT 2'], [['done, in the transaction'], ['position 7, current', 'done, no transaction'], ['Transient/BUSY, in doubt']], null],
-        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['Transient/BUSY, in doubt']], null],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['position 9, current', 'done, no transaction'], ['Transient/BUSY, in doubt']], null],
         [['INSERT 1', 'COMMIT'], [['done, in the transaction'], ['(close)']], null],
         [['INSERT 1', 'GRANT'], [['done, in the transaction'], ['(close)']], null],
-        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['User/INVALID_STATEMENT, nothing in doubt'], ['(close)']], null],
+        [['ROLLBACK', 'INSERT 1', 'INSERT 2'], [['position 7, current', 'done, no transaction'], ['position 9, current', 'done, no transaction'], ['(close)']], null],
     ];
 
     #[DataProvider('waiters')]
     public function testWhatAFailedBatchSavedByItselfIsNotMissedByTheNextRead(bool $loop): void
     {
         $missed = [];
-        foreach (self::SAVED_BY_ITSELF as [$statements, $answers, $position]) {
+        $migration = [['COMMIT', 'BEGIN MIGRATION 0', 'COMMIT MIGRATION'], [['position 7, current', 'done, no transaction'], [Harness::mqlOk(0, SessionState::MIGRATION)], ['(close)']], null];
+        foreach ([...self::SAVED_BY_ITSELF, $migration] as [$statements, $answers, $position]) {
             foreach (['pool', 'lease'] as $how) {
                 $read = self::readAfterBatch($loop, $how, $statements, $answers);
                 // A current read has every write, and needs no position.
                 if ($read['maxStalenessMs'] !== 0 && ($position === null || $read['minPosition'] < $position)) {
-                    $missed[] = $how . ': ' . json_encode([$statements, $answers, $read], \JSON_THROW_ON_ERROR);
+                    $missed[] = $how . ': ' . json_encode([$statements, $answers, $read], \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
                 }
             }
         }

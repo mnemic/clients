@@ -32,7 +32,10 @@ final class BatchSteps
     public bool $saved = false;
     /** @var list<Outcome> the answers of the statements that succeeded, up to the first that did not */
     public array $outcomes = [];
-    /** Whether the batch began a transaction or a migration that no statement of it ended. */
+    /**
+     * Whether the batch began a transaction or a migration that no statement of it ended, by the answer to the last of its
+     * boundaries. What a later answer reports may be what another caller of the connection began behind that one.
+     */
     private bool $open = true;
     /** @var list<?string> each statement's first word when it is a boundary */
     private readonly array $boundaries;
@@ -55,7 +58,7 @@ final class BatchSteps
     public function mayGo(int $next): bool
     {
         return $this->whole || $next === \count($this->outcomes)
-            || ($this->holds->holdsTransaction() && $this->boundaries[$next] === null && $this->boundaries[$next - 1] === null);
+            || ($this->open && $this->holds->holdsTransaction() && $this->boundaries[$next] === null && $this->boundaries[$next - 1] === null);
     }
 
     /** Take the answer of the next statement, which succeeded. */
@@ -67,7 +70,7 @@ final class BatchSteps
         $this->outcomes[] = $outcome;
         $this->holds = $outcome->sessionState;
         if ($boundary !== null) {
-            $this->open = !\in_array($boundary, self::ENDS, true);
+            $this->open = !\in_array($boundary, self::ENDS, true) || !$this->holdsNothing();
             $this->own = $outcome->transactionId;
         }
     }
@@ -81,11 +84,13 @@ final class BatchSteps
         return $this->open && ($held === null || ($this->own !== null && $held->equals($this->own)));
     }
 
-    /** Whether the list itself ended the last that it opened, so that the client has nothing left to commit. */
+    /**
+     * Whether the list itself ended the last that it opened, so that the client has nothing left to commit, also when a
+     * statement behind that ran in a transaction another caller began.
+     */
     public function endedItself(): bool
     {
-        $boundaries = array_filter($this->boundaries, is_string(...));
-        return \in_array(end($boundaries), self::ENDS, true) && $this->holdsNothing();
+        return !$this->open;
     }
 
     public function isCommit(int $index): bool

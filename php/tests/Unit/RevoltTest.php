@@ -191,6 +191,89 @@ final class RevoltTest extends TestCase
         $connection->close();
     }
 
+    /**
+     * Run a batch behind whose first COMMIT another fiber begins, the two answers coming in one read; that fiber's
+     * transaction, and what the batch threw.
+     *
+     * @param list<string> $batch
+     *
+     * @return array{Transaction, ?BatchException}
+     */
+    private function batchWithAnotherBehindItsCommit(Connection $connection, array $batch, bool $cancelled = false): array
+    {
+        $this->engine->commitsWait = 1;
+        $other = null;
+        $handle = new CancelHandle();
+        $begins = 0;
+        $this->engine->onStatement = static function (string $ran) use ($connection, $cancelled, $handle, &$begins, &$other): void {
+            if ($ran === 'COMMIT' && $other === null) {
+                EventLoop::queue(static function () use ($connection, &$other): void {
+                    $other = $connection->begin();
+                });
+            } elseif ($ran === 'BEGIN' && ++$begins === 3 && $cancelled) {
+                $handle->cancel();
+            }
+        };
+        $stopped = null;
+        self::concurrently(static function () use ($connection, $batch, $handle, &$stopped): void {
+            try {
+                self::assertCount(\count($batch), $connection->batch($batch, cancel: $handle));
+            } catch (BatchException $failure) {
+                $stopped = $failure;
+            }
+        });
+        $this->engine->onStatement = null;
+        self::assertInstanceOf(Transaction::class, $other);
+        self::assertNotContains('ROLLBACK', $this->engine->texts);
+        self::assertCount(1, array_keys($this->engine->texts, 'COMMIT', true));
+        self::assertTrue($connection->sessionState()->holdsTransaction());
+        return [$other, $stopped];
+    }
+
+    /**
+     * A list that ended its transaction itself is done with its last statement, also when that ran in a transaction another
+     * fiber began behind the COMMIT: the state in its answer speaks of the other's, which no COMMIT of the batch may end.
+     *
+     * @param list<string> $batch
+     */
+    #[TestWith([['INSERT A', 'INSERT B', 'COMMIT']])]
+    #[TestWith([['INSERT A', 'COMMIT', 'INSERT B']])]
+    #[TestWith([['INSERT A', 'COMMIT', 'OK', 'INSERT B']])]
+    public function testABatchThatEndedItselfNeverCommitsWhatAnotherFiberBeganBehindIt(array $batch): void
+    {
+        $connection = Connection::connect($this->engine->url(), $this->options());
+        [$other, $failure] = $this->batchWithAnotherBehindItsCommit($connection, $batch);
+        self::assertNull($failure);
+        $other->execute('INSERT C');
+        $other->commit();
+        $connection->close();
+    }
+
+    /** The list's own BEGIN is refused while another fiber's transaction is open, so nothing is ended for it. */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testABatchWhoseBeginIsRefusedLeavesTheTransactionInItsWay(bool $cancelled): void
+    {
+        $connection = Connection::connect($this->engine->url(), $this->options());
+        [$other, $failure] = $this->batchWithAnotherBehindItsCommit($connection, ['INSERT A', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT B'], $cancelled);
+        self::assertSame(2, $failure?->index);
+        self::assertNotContains('INSERT B', $this->engine->texts);
+        $other->execute('INSERT C');
+        $other->commit();
+        $connection->close();
+    }
+
+    /** In a transaction another fiber began, which may end it at any time, the batch's statements go one by one. */
+    public function testInTheTransactionOfAnotherFiberNothingRunsBehindAStatementThatFails(): void
+    {
+        $connection = Connection::connect($this->engine->url(), $this->options());
+        [$other, $failure] = $this->batchWithAnotherBehindItsCommit($connection, ['INSERT A', 'COMMIT', 'INSERT B', 'FAIL', 'INSERT C']);
+        self::assertSame(3, $failure?->index);
+        self::assertNotContains('INSERT C', $this->engine->texts);
+        $other->rollback();
+        $connection->close();
+    }
+
     public function testTwoFibersRunSideBySideOnTwoConnectionsOfOneLoop(): void
     {
         $order = [];

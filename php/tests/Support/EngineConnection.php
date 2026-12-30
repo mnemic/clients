@@ -303,6 +303,10 @@ final class EngineConnection
                     $this->close();
                     return 'closed';
                 }
+                if ($this->inTransaction || $this->inMigration) {
+                    $this->send(Harness::error($id, 'INVALID_TRANSACTION_STATE', ErrorClass::User, $this->state()));
+                    return null;
+                }
                 if (preg_match('/^\\s*BEGIN\\s+MIGRATION\\b/i', $text) === 1) {
                     $this->inMigration = true;
                     $this->send(Harness::mqlOk($id, $this->state()));

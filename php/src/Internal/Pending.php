@@ -98,8 +98,9 @@ final class Pending
     /** Whether the statement is a declared read. */
     public bool $declared = false;
     /**
-     * Whether its effect may last once it is answered: it commits alone, it is the `COMMIT` of a transaction or another
-     * statement that may commit by itself, or it was sent behind one that may have ended the transaction.
+     * Whether its effect may last once it is answered: the session held nothing by the answers read when it was sent,
+     * whatever was still unanswered, it is the `COMMIT` of a transaction or another statement that may commit by itself, or
+     * it was sent behind one that may have ended the transaction.
      */
     public bool $lasts = false;
     /** Whether whoever sent it finds out what became of it, and notes the position of what it wrote. */

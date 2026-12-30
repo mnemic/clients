@@ -310,6 +310,102 @@ final class ServerGroupLossesTest extends TestCase
         return $bounds;
     }
 
+    /**
+     * What a statement saves does not hang on what else the session still has to answer: it runs once that is done, outside a
+     * transaction as far as anyone knows.
+     */
+    #[DataProvider('statementsBehindOthers')]
+    public function testAWriteLostBehindAnotherStatementOfItsSessionIsNotMissedByTheNextRead(bool $loop, string $behind, int $staleness): void
+    {
+        $read = null;
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter) use ($behind, &$read): void {
+            $group->decides = static fn(ScriptedServer $server, ScriptedConnection $connection, string $text): array => match ($text) {
+                'ROWS' => ['schema', 'row', 'end of rows'],
+                'LATE' => ['schema', 'row', ['waitMs' => 60], 'position 7, current', 'end of rows'],
+                'BEGIN' => [['waitMs' => 30], 'began'],
+                'COMMIT' => [['waitMs' => 60], 'position 7, current', 'done, no transaction'],
+                'INSERT 1' => [['waitMs' => 30], 'position 7, current', 'done, no transaction'],
+                'UPDATE 1' => [['waitMs' => 30], 'done, in the transaction'],
+                default => ['(close)'],
+            };
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $lease = $pool->acquire();
+            $rows = $behind === 'rows' ? $lease->query('LATE') : null;
+            if ($behind === 'a write in a transaction') {
+                $lease->execute('BEGIN');
+            }
+            $texts = match ($behind) {
+                'rows' => [['INSERT 2']],
+                'a write' => [['INSERT 1'], ['INSERT 2']],
+                'a COMMIT sent before its BEGIN was answered' => [['BEGIN', 'INSERT 2'], ['COMMIT']],
+                default => [['UPDATE 1'], ['INSERT 2']],
+            };
+            $send = static function (string ...$each) use ($lease): void {
+                foreach ($each as $mql) {
+                    self::failureOrNull(static fn() => $lease->execute($mql));
+                }
+            };
+            if (\count($texts) === 1) {
+                $send(...$texts[0]);
+            } else {
+                $done = 0;
+                foreach ($texts as $each) {
+                    EventLoop::queue(static function () use ($send, $each, &$done): void {
+                        $send(...$each);
+                        $done++;
+                    });
+                }
+                self::until($waiter, static function () use (&$done): bool {
+                    return $done === 2;
+                }, 'both ended');
+            }
+            unset($rows);
+            $lease->release();
+            self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 60.0))->toList());
+            $read = Kit::object(self::lastOrder($group)[2]);
+            $pool->close();
+        });
+        self::assertIsArray($read);
+        self::assertSame($staleness, $read['maxStalenessMs']);
+    }
+
+    /** @return \Generator<string, array{bool, string, int}> */
+    public static function statementsBehindOthers(): \Generator
+    {
+        yield 'rows, blocking' => [false, 'rows', 0];
+        yield 'rows, on an event loop' => [true, 'rows', 0];
+        yield 'a write' => [true, 'a write', 0];
+        yield 'a COMMIT sent before its BEGIN was answered' => [true, 'a COMMIT sent before its BEGIN was answered', 0];
+        yield 'a write in a transaction, which saves nothing' => [true, 'a write in a transaction', 60_000];
+    }
+
+    /** A `BEGIN MIGRATION` leaves a doubt of its own, which a current answer ends, so that only the `COMMIT MIGRATION` counts. */
+    #[DataProvider('waiters')]
+    public function testALostCommitMigrationIsNotMissedByTheNextRead(bool $loop): void
+    {
+        self::play(['a' => ['tells' => self::WRITES], 'b' => ['tells' => self::READS]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+            $group->decides = static fn(ScriptedServer $server, ScriptedConnection $connection, string $text): array => match ($text) {
+                'ROWS' => ['schema', 'row', 'end of rows'],
+                'BEGIN MIGRATION 0' => [Harness::mqlOk(0, SessionState::MIGRATION)],
+                'COMMIT MIGRATION' => ['(close)'],
+                default => ['position 7, current', 'done, no transaction'],
+            };
+            $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
+            $staleness = static function () use ($pool, $group): mixed {
+                self::assertCount(1, $pool->query('ROWS', options: new RequestOptions(reads: 'read-only', staleness: 60.0))->toList());
+                return Kit::object(self::lastOrder($group)[2])['maxStalenessMs'];
+            };
+            $lease = $pool->acquire();
+            $lease->execute('BEGIN MIGRATION 0');
+            $pool->execute('OTHER');
+            self::assertSame(60_000, $staleness());
+            self::assertInstanceOf(\Throwable::class, self::failureOrNull(static fn() => $lease->execute('COMMIT MIGRATION')));
+            $lease->release();
+            self::assertSame(0, $staleness());
+            $pool->close();
+        });
+    }
+
     /** A read whose connection is there already leaves within the same millisecond as the client learned of the loss. */
     #[DataProvider('waiters')]
     public function testACurrentAnswerRightAfterALostWriteEndsTheDoubt(bool $loop): void

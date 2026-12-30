@@ -90,7 +90,7 @@ final class Link
     private float $lastReceive;
     /** The transaction of the session's own that the answers read so far named last. */
     private ?Uuid $ownTransaction = null;
-    /** Whether a statement that awaits its answer may have ended the transaction the session held, as a `ROLLBACK` does. */
+    /** Whether a statement that awaits its answer may have ended a transaction of the session, as a `ROLLBACK` does. */
     private bool $mayHaveEnded = false;
     /** How often something was read. */
     private int $heard = 0;
@@ -206,16 +206,22 @@ final class Link
     {
         $this->refuseHandler();
         $reports = $this->reports;
-        $this->mayHaveEnded = $this->mayHaveEnded && $this->core->pendingRequests() > 0;
-        $alone = $options?->maxStalenessMs === null && $this->commitsAlone();
+        // A statement that finds no transaction, joined transaction or migration commits by itself. One names a transaction of
+        // its own only when no request awaits its answer, which could change what the session holds before the statement
+        // runs: the server refuses a named statement inside a transaction, which it ends. Its text never decides.
+        $holds = !$this->holdsNothing();
+        $busy = $this->core->pendingRequests() > 0;
+        $outside = $options?->maxStalenessMs === null && !$holds;
+        $this->mayHaveEnded = $this->mayHaveEnded && $busy;
+        $alone = $outside && !$busy;
         if ($reports) {
             $options = ($options ?? new RequestOptions())->reporting($alone && !$own ? self::freshTransaction() : null);
         }
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
         $pending->declared = $options?->maxStalenessMs !== null;
         $pending->text = $mql;
-        $byItself = $this->observer !== null && !$this->holdsNothing() && SentAgain::maySave([$mql]);
-        $pending->lasts = ($alone && (!$own || $listed)) || $commits !== null || $this->mayHaveEnded || ($byItself && !SentAgain::isRollback($mql));
+        $byItself = $this->observer !== null && ($holds || $busy) && SentAgain::maySave([$mql]);
+        $pending->lasts = ($outside && (!$own || $listed)) || $commits !== null || $this->mayHaveEnded || ($holds && $byItself && !SentAgain::isRollback($mql));
         $this->mayHaveEnded = $this->mayHaveEnded || $byItself;
         $pending->followedUp = $followedUp;
         $pending->group = $this->core->serverGroup()?->groupId;
@@ -537,17 +543,6 @@ final class Link
     private static function holds(\Closure $done): bool
     {
         return $done();
-    }
-
-    /**
-     * Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined
-     * transaction or migration, as the answer read last reports it, and no request awaits its answer, which could change
-     * what the session holds before the statement runs. A named statement the session runs inside a transaction is
-     * refused and ends it, and a statement's text never decides.
-     */
-    private function commitsAlone(): bool
-    {
-        return $this->core->pendingRequests() === 0 && $this->holdsNothing();
     }
 
     /** Whether the session holds no transaction, joined transaction or migration, as the last answer reports it. */

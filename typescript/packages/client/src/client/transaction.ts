@@ -258,34 +258,28 @@ function control(
   }
 }
 
-/** What the session held behind the statement the server answered with `error`, `null` for any other failure. */
-function leftBy(error: unknown): number | null {
-  return error instanceof MnemicError ? error.sessionState : null;
-}
-
 /** Whether the session holds what a `ROLLBACK` of its own ends: a transaction it began, or a migration. */
 function holdsOwn(state: number): boolean {
   return (state & (SessionState.Transaction | SessionState.Migration)) !== 0;
 }
 
 /**
- * Rolls back what the session holds, only while it holds the transaction, or a migration a batch began, as the answer read last
- * reports: a refused `COMMIT` already ended it, and a session that ended before the `ROLLBACK` was written rolled it back, so neither sends one, and a
+ * Rolls back what the session holds, only while it holds the transaction, or a migration a batch began, that the statement of
+ * `begun` began, as the answers read report: a refused `COMMIT` already ended it, and a session that ended before the `ROLLBACK` was written rolled it back, so neither sends one, and a
  * `ROLLBACK` the client never sent is no failed one. Nor does the transaction of a lease given back, whose pool's reset rolled it
  * back and whose connection may already be the next holder's. Nor is one lost with its connection, cut short by its end or failed by
  * the notice of the session's: that end rolls the transaction back, whether the `ROLLBACK` ran or not. One answered with an error may
  * leave the session its transaction, so it closes the connection, whose end rolls the session back, and is returned.
  *
- * `left` is what the answer to the call's own last statement says the session held behind it, where that is known: the answer read last
- * may be of a transaction another call on the connection began since, which the `ROLLBACK` would end.
+ * Nor is one sent into a transaction another call on the connection began since. Where one may begin before the `ROLLBACK` would run,
+ * the connection closes instead, so that every caller is told.
  */
-async function rollback(
-  connection: Connection,
-  traced = true,
-  lease: LeaseGuard | null = null,
-  left: number | null = null,
-): Promise<Error | null> {
-  if (lease?.released === true || connection.closed || !holdsOwn(left ?? connection.sessionState)) {
+async function rollback(connection: Connection, traced: boolean, lease: LeaseGuard | null, begun: Delivery): Promise<Error | null> {
+  if (lease?.released === true || connection.closed || !connection.holdsWorkOf(begun)) {
+    return null;
+  }
+  if (connection.mayBeginAnother()) {
+    await connection.close();
     return null;
   }
   const sent = delivery();
@@ -393,7 +387,8 @@ export class Transaction {
    * nothing when the work catches it. `stopped` tells that nothing follows that first failure: its statement's caller had cancelled
    * it, whatever answered it, or nothing at all, or it is a `COMMIT` of the work's own, written and never answered, which may have
    * committed. `endedByWork` tells that the work ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent before any
-   * statement failed: what it did is done, so nothing is committed or run again. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
+   * statement failed: what it did is done, so nothing is committed or run again. `begun` is its statement that began the transaction the
+   * session holds, `null` where none did. `cleanupFailed` tells whether any statement failed with `ROLLBACK_CLEANUP_FAILED`.
    */
   async settle(): Promise<{
     readonly failure: unknown;
@@ -401,6 +396,7 @@ export class Transaction {
     readonly failedAs: Delivery | null;
     readonly stopped: boolean;
     readonly endedByWork: boolean;
+    readonly begun: Delivery | null;
     readonly ended: ReadonlySet<unknown>;
     readonly refused: ReadonlySet<unknown>;
     readonly cleanupFailed: boolean;
@@ -413,12 +409,14 @@ export class Transaction {
     let failedAs: Delivery | null = null;
     let stopped = false;
     let endedByWork = false;
+    let begun: Delivery | null = null;
     const ended = new Set<unknown>();
     const refused = new Set<unknown>();
     let cleanupFailed = false;
     for (const started of this.#started) {
       try {
         await started.settled;
+        begun = this.#connection.holdsWorkOf(started.delivery) ? started.delivery : begun;
         endedByWork ||= failure === null && started.delivery.leftNoTransaction === true;
       } catch (error) {
         // Why the client did not send a statement says what its failure is, never whether the connection had ended by then.
@@ -443,7 +441,7 @@ export class Transaction {
         cleanupFailed ||= isCleanupFailure(error);
       }
     }
-    return { failure, failedAs, stopped, endedByWork, ended, refused, cleanupFailed };
+    return { failure, failedAs, stopped, endedByWork, begun, ended, refused, cleanupFailed };
   }
 
   /** @internal */
@@ -592,7 +590,7 @@ export async function attempt<T>(
       // The first failure of a statement the client sent decides, whatever the work threw after it; without one, the failure that
       // ended the attempt does: the work's own, a refusal it let through among them, or its signal's.
       const deciding = settled.failure ?? reported.error;
-      const rollbackFailure = await rollback(connection, true, lease);
+      const rollbackFailure = await rollback(connection, true, lease, settled.begun ?? opened);
       const final = settled.stopped || rollbackFailure !== null || settled.cleanupFailed || isCleanupFailure(deciding);
       const next = settled.failure === null ? nextAfterWork(reported.error, settled.ended, settled.refused) : nextAfter(settled.failure);
       const ending = settled.failedAs === null ? endingOfWork(reported.error, next) : endingOf(settled.failure, settled.failedAs);
@@ -611,7 +609,7 @@ export async function attempt<T>(
       const error = commitFailure(answered, begin.txId);
       // A COMMIT the server answered with an error, or one never written, committed nothing; one written and not answered may have.
       const committedNothing = !commitMayHaveCommitted(error, sent, connection, signal);
-      const rollbackFailure = await rollback(connection, true, lease, leftBy(answered));
+      const rollbackFailure = await rollback(connection, true, lease, opened);
       const broken = rollbackFailure !== null || isCleanupFailure(error);
       const next = !committedNothing || broken ? 'stop' : sent.state === 'ended' ? 'ended' : nextAfter(error);
       // One never written left its transaction to the end of the connection, which rolls it back.
@@ -830,7 +828,7 @@ function boundaryOf(text: string): Boundary {
 
 /** What a batch's session holds, as the answers read so far tell. */
 interface Held {
-  /** The session state of the last answer. */
+  /** The session state of the last answer, or nothing once `over`. */
   readonly state: number;
   /** The transaction the session holds, `null` when it holds none it began, or none the client can name. */
   readonly txId: string | null;
@@ -839,17 +837,19 @@ interface Held {
    * So counts a statement in a transaction another session began, which that session may commit.
    */
   readonly saved: boolean;
-  /** What the last boundary among its statements did. */
-  readonly boundary: Boundary;
+  /** Whether the last boundary among its statements ended what the session held: what it holds since, another call began. */
+  readonly over: boolean;
 }
 
 /** What the session holds behind `answer`, the success of a statement that is a `boundary` or none, when it `held` that before. */
 function heldAfter(held: Held, boundary: Boundary, answer: ExecuteResult): Held {
+  const over = boundary === null ? held.over : !holdsAny(answer.sessionState);
+  const state = over ? 0 : answer.sessionState;
   return {
-    state: answer.sessionState,
-    txId: (answer.sessionState & SessionState.Transaction) === 0 ? null : (answer.txId ?? held.txId),
+    state,
+    txId: (state & SessionState.Transaction) === 0 ? null : (answer.txId ?? held.txId),
     saved: held.saved || boundary === 'commits' || (boundary === null && !holdsOwn(held.state)),
-    boundary: boundary ?? held.boundary,
+    over,
   };
 }
 
@@ -921,7 +921,9 @@ async function batchOn(
   }
   const boundaries = statements.map(({ mql }) => boundaryOf(mql));
   const results: ExecuteResult[] = [];
-  let held: Held = { state: begin.sessionState, txId: begin.txId, saved: false, boundary: null };
+  let held: Held = { state: begin.sessionState, txId: begin.txId, saved: false, over: false };
+  // The statement that began what the batch holds.
+  let begun = opened;
   // An abort stands alone only while nothing of the batch is saved, since alone it says so. Where the statement it stopped may be saved,
   // that statement's own failure is told in its place.
   const stopped = (index: number, error: unknown): unknown => (held.saved ? new MnemicBatchError(index, results, error) : error);
@@ -957,6 +959,7 @@ async function batchOn(
         try {
           const result = await sink.result;
           held = heldAfter(held, boundaries[index] ?? null, result);
+          begun = boundaries[index] === 'begins' ? (deliveries[index - start] ?? begun) : begun;
           results.push(result);
         } catch (error) {
           failure = { index, error };
@@ -974,8 +977,7 @@ async function batchOn(
     const at = index - start;
     connection.cancelRequests(ids.slice(at + 1), new Error('The batch stopped at an earlier statement.'));
     await Promise.allSettled(sinks.slice(at + 1).map((sink) => sink.result));
-    const left = at + 1 < ids.length ? null : at < ids.length ? leftBy(error) : held.state;
-    const rolledBack = (await rollback(connection, false, lease, left)) === null;
+    const rolledBack = (await rollback(connection, false, lease, begun)) === null;
     const sent = deliveries[at] ?? delivery();
     failed(error, rolledBack ? sent : delivery());
     const unknown = error instanceof MnemicTransactionOutcomeUnknownError;
@@ -988,7 +990,7 @@ async function batchOn(
     }
     throw new MnemicBatchError(index, results, error);
   }
-  if ((held.boundary === 'commits' || held.boundary === 'discards') && !holdsAny(held.state)) {
+  if (held.over) {
     // The statements ended the last transaction themselves: a COMMIT would be refused, as if something had failed.
     return results;
   }
@@ -1003,7 +1005,7 @@ async function batchOn(
     await control(connection, 'COMMIT', signal, false, sent, held.txId);
   } catch (answered) {
     const error = commitFailure(answered, held.txId);
-    await rollback(connection, false, lease, leftBy(answered));
+    await rollback(connection, false, lease, begun);
     tell(sent.state === 'ended' ? { end: 'notRun' } : endingOf(error, sent));
     // A batch's error says that nothing committed, which an unknown outcome does not.
     if (error instanceof MnemicTransactionOutcomeUnknownError) {

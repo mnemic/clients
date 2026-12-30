@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The public connection: the protocol core driven over a transport, with the heartbeat, backpressure and cancellation.
+import { leadingWord } from './brackets.ts';
 import {
   COMMIT_OUTCOME_UNKNOWN,
   MnemicConnectionError,
@@ -479,6 +480,8 @@ export class Connection implements AsyncDisposable {
   #holding = false;
   /** Whether a statement that awaits its answer may have ended the transaction the session held, as a `ROLLBACK` does. */
   #mayHaveEnded = false;
+  /** The statement that began the transaction or the migration the session holds, by the answers read: its delivery, or an object for one without. */
+  #begunBy: object | null = null;
   /** How often a connection that awaits an answer asks whether its server lives, and how long it waits for that; `null` for never. */
   #liveness: { readonly everyMs: number; readonly withinMs: number } | null = null;
   #livenessTimer: Timer | null = null;
@@ -1282,12 +1285,48 @@ export class Connection implements AsyncDisposable {
     }
   }
 
+  /**
+   * Notes which statement began what the session holds, by an answer that reported `state`: the first to succeed since it held nothing.
+   */
+  #noteBegun(pending: Pending | undefined, state: number, succeeded: boolean): void {
+    if ((state & (SessionState.Transaction | SessionState.Migration)) === 0) {
+      this.#begunBy = null;
+    } else if (succeeded) {
+      this.#begunBy ??= pending?.delivery ?? {};
+    }
+  }
+
+  /**
+   * @internal Whether the session holds the transaction or the migration that the statement of `begun` began, as the answers read tell,
+   * and not one that another call on the connection began since.
+   */
+  holdsWorkOf(begun: Delivery): boolean {
+    return this.#begunBy === begun;
+  }
+
+  /**
+   * @internal Whether the session may hold another call's transaction once it ran what was sent: a `BEGIN` or `JOIN` stands behind an
+   * unanswered statement that may end the one it holds. One that no such statement stands before is surely refused.
+   */
+  mayBeginAnother(): boolean {
+    let ends = false;
+    for (const { mql } of this.#requests.values()) {
+      const word = mql === null ? null : leadingWord(mql)?.toUpperCase();
+      if (ends && (word === 'BEGIN' || word === 'JOIN')) {
+        return true;
+      }
+      ends ||= word === 'COMMIT' || word === 'ROLLBACK' || word === 'ABORT';
+    }
+    return false;
+  }
+
   #dispatch(events: readonly ProtocolEvent[]): void {
     for (const event of events) {
       switch (event.type) {
         case 'connected':
         case 'reset':
           this.#holding = false;
+          this.#begunBy = null;
           // A reset, or a rebinding Connect, ends the session's subscriptions without a SubscriptionEnded frame.
           this.#endSubscriptions(null);
           this.#settle(event.requestId)?.control?.();
@@ -1323,6 +1362,7 @@ export class Connection implements AsyncDisposable {
             break;
           }
           noteState(pending, event.frame.sessionState);
+          this.#noteBegun(pending, event.frame.sessionState, false);
           this.#hear(pending, event.frame.sessionState, true);
           this.#report(pending, true);
           // The core decides by the cancellation table whether the answer is the cancellation; rows a statement that completed
@@ -1345,6 +1385,7 @@ export class Connection implements AsyncDisposable {
           // An MqlOk is the statement's result, a cancel or not: a write that completed is never reported cancelled.
           const pending = this.#settle(event.requestId);
           noteState(pending, event.frame.sessionState);
+          this.#noteBegun(pending, event.frame.sessionState, true);
           this.#hear(pending, event.frame.sessionState, true);
           this.#report(pending, true);
           pending?.operation?.end(null);
@@ -1358,6 +1399,7 @@ export class Connection implements AsyncDisposable {
           if (pending?.delivery !== undefined) {
             pending.delivery.answered = { errorClass: frame.errorClass, outcome: outcomeUnknown === null ? null : outcomeUnknown ? 1 : 0 };
           }
+          this.#noteBegun(pending, frame.sessionState, false);
           this.#hear(pending, frame.sessionState, false, outcomeUnknown === true || frame.code === COMMIT_OUTCOME_UNKNOWN);
           this.#report(pending, false);
           const error =

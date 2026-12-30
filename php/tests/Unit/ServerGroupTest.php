@@ -130,15 +130,10 @@ final class ServerGroupTest extends TestCase
         });
     }
 
-    #[DataProvider('waiters')]
-    public function testACallThatWaitsForAServerFailsWhenThePoolCloses(bool $loop): void
+    /** On the event loop alone: without one, nothing else runs while a call waits. */
+    public function testACallThatWaitsForAServerFailsWhenThePoolCloses(): void
     {
-        if (!$loop) {
-            // Nothing else runs while a call waits.
-            $this->expectNotToPerformAssertions();
-            return;
-        }
-        self::play(['a' => ['tells' => self::NOBODY]], $loop, static function (ScriptedGroup $group, Waiter $waiter): void {
+        self::play(['a' => ['tells' => self::NOBODY]], true, static function (ScriptedGroup $group, Waiter $waiter): void {
             $pool = new Pool(self::url($group, 'a'), self::poolOptions($waiter));
             EventLoop::delay(0.1, $pool->close(...));
             $began = $waiter->now();

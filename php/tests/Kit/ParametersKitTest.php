@@ -32,6 +32,16 @@ final class ParametersKitTest extends TestCase
     }
 
     /**
+     * The vectors whose type a PHP value has without `Typed`.
+     *
+     * @return array<string, array{array<string, mixed>}>
+     */
+    public static function plainVectors(): array
+    {
+        return array_filter(self::vectors(), static fn(array $case): bool => \in_array($case[0]['type'], self::PLAIN, true));
+    }
+
+    /**
      * @param array<string, mixed> $vector
      */
     #[DataProvider('vectors')]
@@ -46,14 +56,10 @@ final class ParametersKitTest extends TestCase
     /**
      * @param array<string, mixed> $vector
      */
-    #[DataProvider('vectors')]
+    #[DataProvider('plainVectors')]
     public function testEncodesAValueItsPhpTypeNames(array $vector): void
     {
         $type = Kit::string($vector['type']);
-        if (!\in_array($type, self::PLAIN, true)) {
-            $this->expectNotToPerformAssertions();
-            return;
-        }
         $this->assertEncodes($vector, Parameters::encode(Kit::value($type, $vector['value'])));
     }
 

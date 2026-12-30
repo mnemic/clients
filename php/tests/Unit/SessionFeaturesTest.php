@@ -122,9 +122,13 @@ final class SessionFeaturesTest extends EngineTestCase
         self::assertSame(1, $connection->execute('INSERT')->affectedCount);
         $connection->close();
 
-        $this->expectException(UserException::class);
-        $this->expectExceptionMessage('Refused.');
-        $this->connect($this->options(sessionParameters: [new SessionParameter('kit.p', 'x')]));
+        // Caught rather than expected: PHPUnit 13 deprecates expectExceptionMessage(), whose replacement PHPUnit 12 lacks.
+        try {
+            $this->connect($this->options(sessionParameters: [new SessionParameter('kit.p', 'x')]));
+            self::fail('The session started.');
+        } catch (UserException $refused) {
+            self::assertStringContainsString('Refused.', $refused->getMessage());
+        }
     }
 
     public function testAConnectionAsksForEveryFeatureTheClientReadsAndForNoneWhereAnOldServerRefusesThem(): void

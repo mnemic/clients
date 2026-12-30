@@ -1216,12 +1216,11 @@ def test_a_batch_on_a_lease_given_back_while_it_runs_sends_nothing_more(engine: 
             connection = lease._connection
             answers = connection._batch_answers
 
-            def answered_then_given_back(pending: Any) -> Any:
-                outcomes = answers(pending)
+            def answered_then_given_back(run: Any) -> None:
+                answers(run)
                 lease.release()
-                return outcomes
 
-            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign,assignment]
+            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign]
             with pytest.raises(mnemic.InterfaceError, match="lease was released"):
                 lease.batch(["INSERT A", "INSERT B"])
             del connection._batch_answers
@@ -1233,12 +1232,11 @@ def test_a_batch_on_a_lease_given_back_while_it_runs_sends_nothing_more(engine: 
             connection = lease._connection
             answers = connection._batch_answers
 
-            async def answered_then_given_back(pending: Any) -> Any:
-                outcomes = await answers(pending)
+            async def answered_then_given_back(run: Any) -> None:
+                await answers(run)
                 await lease.release()
-                return outcomes
 
-            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign,assignment]
+            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign]
             with pytest.raises(mnemic.InterfaceError, match="lease was released"):
                 await lease.batch(["INSERT A", "INSERT B"])
             del connection._batch_answers

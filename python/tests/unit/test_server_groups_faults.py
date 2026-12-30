@@ -719,17 +719,17 @@ def _next_read(group: ScriptedGroup, pool: Any) -> tuple[int, int | None] | None
         ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, REFUSED], (30_000, 9)),
         ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, BUSY], (30_000, 9)),
         ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, SAVED, REFUSED], (30_000, 9)),
-        # Sent before the client knew of the refusal, and saved behind it.
-        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, SAVED], (30_000, 9)),
+        # Nothing is sent behind the refusal, so nothing is saved there.
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, SAVED], (30_000, 7)),
         ("INSERT 1|COMMIT|INSERT 2", [["done"], OVER, REFUSED], (0, None)),
         ("INSERT 1|COMMIT", [["done"], DOUBT], (0, None)),
         ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, DOUBT], (0, None)),
         # An error tells a position too, which says nothing of a write that is in doubt.
         ("INSERT 1|COMMIT", [["done"], ["position 9, current", *DOUBT]], (0, None)),
-        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, DOUBT], (0, None)),
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, SAVED, DOUBT], (0, None)),
         ("INSERT 1|COMMIT", [["done"], ["(close)"]], (0, None)),
         ("INSERT 1|COMMIT|INSERT 2", [["done"], SAVED, ["(close)"]], (0, None)),
-        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, REFUSED, ["(close)"]], (0, None)),
+        ("ROLLBACK|INSERT 1|INSERT 2", [ENDED, SAVED, ["(close)"]], (0, None)),
         # One that commits by itself beside the open transaction.
         ("GRANT 1", [DOUBT], (0, None)),
         ("INSERT 1|GRANT 1", [["done"], ["(close)"]], (0, None)),
@@ -848,7 +848,12 @@ def test_the_next_read_does_not_miss_what_an_interrupted_batch_saved(
 ) -> None:
     """Ctrl-C while a blocking batch waits for its answers."""
 
-    def interrupted(self: mnemic.Connection, answers: Any) -> Any:
+    answered = mnemic.Connection._batch_answers
+
+    def interrupted(self: mnemic.Connection, run: Any) -> None:
+        if len(run.answers) < len(batch):
+            answered(self, run)
+            return
         assert eventually(lambda: word in _words(group, "a"))
         raise KeyboardInterrupt
 

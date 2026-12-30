@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
-from mnemic._client import COMMITS_NOTHING_ITSELF, PendingAnswer, sent_failure
+from mnemic._client import COMMITS_NOTHING_ITSELF, HOLDS, Outcome, PendingAnswer, sent_failure
 from mnemic._lexer import leading_word
 from mnemic._statement import Statement, compile_statement, statement_text
 from mnemic.errors import (
@@ -38,6 +38,7 @@ from mnemic.types import SessionState
 
 __all__ = [
     "Attempt",
+    "BatchRun",
     "BatchStatement",
     "Isolation",
     "Rerun",
@@ -74,10 +75,24 @@ DEFAULT_UNSUBSCRIBE_TIMEOUT: Final = 10.0
 """Seconds a subscription's `UNSUBSCRIBE` may take when it is closed."""
 
 
+ENDS: Final = frozenset({COMMIT, ROLLBACK, "ABORT"})
+"""The first words of the statements that end the transaction or the migration a session holds."""
+BOUNDARIES: Final = ENDS | {"BEGIN", "JOIN"}
+"""The first words of the statements that change which transaction or migration a session holds."""
+
+
+def _first_word(mql: str) -> str:
+    """A statement's first word in capitals, empty for one that begins with none."""
+    return (leading_word(mql) or "").upper()
+
+
 def is_commit(answer: PendingAnswer) -> bool:
     """Whether a statement is a `COMMIT` by its first word, whose letters are of either case."""
-    word = leading_word(answer.mql or "")
-    return word is not None and word.isascii() and word.upper() == COMMIT
+    return _first_word(answer.mql or "") == COMMIT
+
+
+ROLLED_BACK: Final = SessionState.TRANSACTION | SessionState.MIGRATION
+"""What a session holds that a `ROLLBACK` ends."""
 
 
 def holds_transaction(state: SessionState) -> bool:
@@ -168,86 +183,29 @@ def commit_failure(error: ServerError, tx_id: uuid.UUID | None) -> ServerError:
     return outcome_unknown(error.message, error.error_class, error.code, tx_id, error.session_state)
 
 
-def batch_in_doubt(error: ConnectionLostError | ProtocolError) -> MnemicError:
+def _batch_in_doubt(error: MnemicError) -> MnemicError:
     """The failure of the connection under a batch's `COMMIT`, written and never answered, that names no transaction:
     the last one on a connection that does not report unknown commit outcomes, or sent into no transaction, and any of
     the batch's own statements. An error of the same kind, never a `BatchError`, whose message says what running the
     batch again may do."""
-    return type(error)(
+    doubt = type(error)(
         "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown, and "
         f"running the batch again may apply it twice: {error}"
     )
+    # A `ConnectionClosedError` is caused by the connection's end, and by nothing when the application closed it.
+    doubt.__cause__ = error.__cause__ if isinstance(error, ConnectionClosedError) else error
+    return doubt
 
 
-def open_transaction(begun: uuid.UUID | None, answers: Iterable[PendingAnswer]) -> uuid.UUID | None:
-    """The transaction the session holds after these answers to a batch's statements, into which the batch's last
-    `COMMIT` is sent: the one the batch began, `begun`, unless statements of the batch ended it and began another,
-    whose answer names it. `None` when the session holds none of its own, so that none ended before is named."""
-    held = begun
-    for answer in answers:
-        terminal = answer.terminal
-        if isinstance(terminal, (MqlOk, ResultEnd)) and not holds_transaction(terminal.session_state):
-            held = None
-        elif isinstance(terminal, MqlOk) and terminal.tx_id is not None:
-            held = terminal.tx_id
-    return held
-
-
-def _commit_in_doubt(answers: Iterable[PendingAnswer]) -> MnemicError | None:
-    """The failure of the connection under the first `COMMIT` among these statements of a batch that was written and
-    never answered, `None` without one. The notice that ends a session fails only requests that never ran."""
-    for answer in answers:
-        terminal = answer.terminal
-        if (
-            is_commit(answer)
-            and isinstance(terminal, RequestFailed)
-            and terminal.written
-            and not isinstance(terminal.error, (SessionTerminatedError, SessionEndedError))
-        ):
-            return terminal.error
-    return None
-
-
-def nothing_committed(answers: Iterable[PendingAnswer]) -> str:
-    """What the error of a batch that sent these statements says of what it committed before its own `COMMIT`."""
-    itself = may_commit_itself(answer.mql or "" for answer in answers)
-    return "nothing was committed" + (" but what its statements commit by themselves" if itself else "")
-
-
-def batch_failure(
-    index: int, answers: Sequence[PendingAnswer], outcomes: Sequence[object], error: MnemicError
-) -> MnemicError:
-    """What a batch raises whose statement `index` failed with `error`, once every answer behind it is settled, its
-    cause set: the cancellation itself when the caller stopped the batch, and otherwise a `BatchError`. That one says
-    that nothing was committed unless a statement before it, such as a `COMMIT` of the batch's own, had left the session
-    without the transaction, or one of them may have committed something by itself.
-
-    When the connection ended while a `COMMIT` among the statements was written and unanswered, nobody can say that, nor
-    that nothing took effect, so the failure is the connection's, as it is under the batch's last `COMMIT`:
-    `batch_in_doubt`, or its `ConnectionClosedError` when it was closed here. It names no transaction, since the server
-    would say of the one that `COMMIT` ends that it committed, and the application would take what stands behind it for
-    saved too. An Error the server answered in front of that `COMMIT` leaves nothing in doubt, unlike a query that a
-    cancellation ended early, which aborts nothing.
-    """
-    lost = None if isinstance(error, ServerError) and error.answered else _commit_in_doubt(answers[index:])
-    if isinstance(lost, (ConnectionLostError, ProtocolError)):
-        doubt = batch_in_doubt(lost)
-        doubt.__cause__ = lost
-        return doubt
-    if lost is not None:
-        return lost
-    if answers[index].reason is not None and isinstance(error, CancellationError):
-        return error
-    ended = any(
-        isinstance(answer.terminal, (MqlOk, ResultEnd)) and not holds_transaction(answer.terminal.session_state)
-        for answer in answers[:index]
+def never_answered(answer: PendingAnswer) -> bool:
+    """Whether a request was written and its answer lost with the connection, so that it may have run. The notice that
+    ends a session fails only requests that never ran."""
+    terminal = answer.terminal
+    return (
+        isinstance(terminal, RequestFailed)
+        and terminal.written
+        and not isinstance(terminal.error, (SessionTerminatedError, SessionEndedError))
     )
-    known = ", after a statement before it had ended the transaction" if ended else f", so {nothing_committed(answers)}"
-    failure = BatchError(
-        f"Statement {index} of the batch failed{known}: {error}", index=index, outcomes=tuple(outcomes), error=error
-    )
-    failure.__cause__ = error
-    return failure
 
 
 class Rerun(enum.Enum):
@@ -461,7 +419,117 @@ def may_commit_itself(texts: Iterable[str]) -> bool:
     one that commits beside the open transaction, such as `GRANT`. No list of those stays complete, so every statement
     counts whose first word is none of the few known to be safe. What it committed outlives the session, so such a
     batch is never sent a second time."""
-    return any((leading_word(text) or "").upper() not in COMMITS_NOTHING_ITSELF for text in texts)
+    return any(_first_word(text) not in COMMITS_NOTHING_ITSELF for text in texts)
+
+
+class BatchRun:
+    """How far a batch came, without I/O: which statements go out next, whether it needs the client's `COMMIT` at its
+    end, and what it raises when it stops.
+
+    A statement that changes which transaction or migration the session holds, a boundary, goes out alone, once every
+    one before it succeeded, and nothing behind it before it succeeded too. While the session holds no transaction it
+    began, every statement does, since each commits by itself. So nothing runs behind a failure, not even behind a
+    failed read, which leaves its transaction to be committed. A batch without a boundary goes out in one piece.
+    """
+
+    __slots__ = ("_alone", "_boundaries", "_count", "answers", "commits_itself", "held", "outcomes", "saved")
+
+    def __init__(self, texts: Sequence[str]) -> None:
+        self.commits_itself = may_commit_itself(texts)
+        words = [_first_word(text) for text in texts] if self.commits_itself else []
+        self._boundaries = {index: word for index, word in enumerate(words) if word in BOUNDARIES}
+        self._count = len(texts)
+        self._alone = False
+        """Whether the statement sent last was sent outside a transaction, joined transaction and migration."""
+        self.answers: list[PendingAnswer] = []
+        """The answers of the statements sent, and behind all of them the last `COMMIT`'s."""
+        self.outcomes: list[Outcome] = []
+        """How the statements ended that succeeded, all of them in front of every other."""
+        self.saved = False
+        """Whether something of the batch is saved for certain: a `COMMIT` among its statements succeeded, or a
+        statement outside a transaction."""
+        self.held: uuid.UUID | None = None
+        """The transaction the last `COMMIT` is sent into, when an answer named one."""
+
+    @property
+    def parted(self) -> bool:
+        """Whether the batch holds a boundary."""
+        return bool(self._boundaries)
+
+    def next(self, state: SessionState) -> range:
+        """The statements that go out now, by their positions, on a session whose last answer reported `state`; empty
+        once each was sent."""
+        start = len(self.answers)
+        if not self._boundaries or start == self._count:
+            return range(start, self._count)
+        self._alone = not state & HOLDS
+        end = start + 1
+        if holds_transaction(state) and start not in self._boundaries:
+            while end < self._count and end not in self._boundaries:
+                end += 1
+        return range(start, end)
+
+    def succeeded(self, outcome: Outcome) -> None:
+        """The next statement succeeded."""
+        boundary = self._boundaries.get(len(self.outcomes))
+        self.outcomes.append(outcome)
+        if boundary == COMMIT or (boundary is None and self._alone):
+            self.saved = True
+
+    def over(self, state: SessionState) -> bool:
+        """Whether a batch whose statements all succeeded ends without a `COMMIT` of the client's: the last of its
+        boundaries ended a transaction or a migration, and the session, by its last answer, holds neither."""
+        if not self._boundaries or state & HOLDS:
+            return False
+        return self._boundaries[max(self._boundaries)] in ENDS
+
+    def nothing_saved(self) -> str:
+        """What the error of a batch says of what it saved before its own `COMMIT`."""
+        itself = may_commit_itself(answer.mql or "" for answer in self.answers)
+        return "nothing was committed" + (" but what its statements commit by themselves" if itself else "")
+
+    def failure(self, error: MnemicError) -> MnemicError:
+        """What the batch raises that stopped with `error` at its first statement without a success, or, once all of
+        them succeeded, at the client's last `COMMIT`, its cause set. Every request sent is settled by then.
+
+        A `COMMIT` written and never answered, wherever it stands, is in doubt: the failure is the connection's, or the
+        unknown outcome of the transaction the last one was sent into. One among the statements names none, since a
+        server that says it committed would be taken to speak of the statements behind it too. Once something of the
+        batch is saved, any other failure is a `BatchError`, which holds the answers and which nothing retries. Before
+        that, the failure of the last `COMMIT` is raised as it is, and so is the cancellation of a batch its caller
+        stopped and the refusal of a lease given back.
+        """
+        index = len(self.outcomes)
+        last = index == self._count
+        answer = self.answers[index] if index < len(self.answers) else None
+        if last and isinstance(error, ServerError):
+            error = commit_failure(error, self.held)
+            if isinstance(error, TransactionOutcomeUnknownError):
+                return error
+        if answer is not None and never_answered(answer) and is_commit(answer):
+            if isinstance(error, ConnectionClosedError) and not self._boundaries:
+                return error
+            return _batch_in_doubt(error)
+        if not self.saved:
+            if last or (answer is None and (index == 0 or not reports_the_end(error))):
+                return error
+            if answer is not None and answer.reason is not None and isinstance(error, CancellationError):
+                return error
+        failure = BatchError(self._says(index, answer, error), index=index, outcomes=tuple(self.outcomes), error=error)
+        failure.__cause__ = error
+        return failure
+
+    def _says(self, index: int, answer: PendingAnswer | None, error: MnemicError) -> str:
+        if self.saved:
+            known = ", after statements before it had been committed"
+        elif any(not holds_transaction(outcome.session_state) for outcome in self.outcomes):
+            known = ", after a statement before it had ended the transaction"
+        else:
+            known = f", so {self.nothing_saved()}"
+        if self._alone and answer is not None and never_answered(answer):
+            known += ", and it ran outside a transaction, so it may have been saved though its answer was lost"
+        what = f"Statement {index}" if index < self._count else "The COMMIT behind the statements"
+        return f"{what} of the batch failed{known}: {error}"
 
 
 def batch_texts(statements: Sequence[BatchStatement]) -> list[str]:

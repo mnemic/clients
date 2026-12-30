@@ -11,6 +11,7 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,33 @@ SCENARIOS = {
 TIMEOUT = 0.3
 GRACE = 1.0
 BOUND = 10.0
+QUIET = 0.1
+"""Seconds without a frame that end a `(wait)`."""
+
+
+class Frames:
+    """Reads whole frames from a socket, as long as one may take."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._read = bytearray()
+
+    def next(self, within: float = BOUND) -> bytes | None:
+        """The next frame behind its length, `None` at the end of the stream; `TimeoutError` when `within` seconds bring
+        nothing, so that a script whose server waits for what the client never writes fails and does not hang."""
+        self._sock.settimeout(within)
+        try:
+            while len(self._read) < 4 or len(self._read) < 4 + int.from_bytes(self._read[:4], "little"):
+                data = self._sock.recv(65536)
+                if not data:
+                    return None
+                self._read += data
+        finally:
+            self._sock.settimeout(None)
+        end = 4 + int.from_bytes(self._read[:4], "little")
+        frame_read = bytes(self._read[4:end])
+        del self._read[:end]
+        return frame_read
 
 
 class Server:
@@ -68,33 +96,51 @@ class Server:
 
     def _serve(self, sock: socket.socket, received: list[str], answers: dict[str, Any]) -> None:
         unanswered: dict[int, str] = {}
-        with contextlib.suppress(OSError), sock, sock.makefile("rb") as stream:
-            while len(head := stream.read(4)) == 4:
-                data = stream.read(int.from_bytes(head, "little"))
-                opcode, body = data[0], data[1:]
-                (request_id,) = struct.unpack_from("<I", body)
-                if opcode == Opcode.PING:
-                    sock.sendall(frame(Opcode.PONG, body))
-                    continue
-                if opcode == Opcode.CANCEL_REQUEST:
-                    received.append("(cancel)")
-                    key = f"(cancel) {unanswered.pop(request_id, '')}"
-                elif opcode in (Opcode.CONNECT, Opcode.CONNECT_WITH_SESSION_PARAMETERS):
-                    key = "Connect" if opcode == Opcode.CONNECT else "ConnectWithSessionParameters"
-                    if self.connects:
-                        received.append(key)
-                elif opcode == Opcode.RESET_SESSION:
-                    key = "ResetSession"
-                else:
-                    start = 5 + (8 if body[4] & 0x04 else 0) + (16 if body[4] & 0x10 else 0)
-                    (length,) = struct.unpack_from("<i", body, start)
-                    text = body[start + 4 : start + 4 + length].decode()
-                    key = text if text in answers else text.split(" ")[0]
+        waiting: deque[tuple[int, str]] = deque()
+        frames = Frames(sock)
+
+        def note(data: bytes) -> None:
+            """Note what was received, to be answered in its turn."""
+            opcode, body = data[0], data[1:]
+            (request_id,) = struct.unpack_from("<I", body)
+            if opcode == Opcode.PING:
+                sock.sendall(frame(Opcode.PONG, body))
+                return
+            if opcode == Opcode.CANCEL_REQUEST:
+                received.append("(cancel)")
+                key = f"(cancel) {unanswered.pop(request_id, '')}"
+            elif opcode in (Opcode.CONNECT, Opcode.CONNECT_WITH_SESSION_PARAMETERS):
+                key = "Connect" if opcode == Opcode.CONNECT else "ConnectWithSessionParameters"
+                if self.connects:
                     received.append(key)
+            elif opcode == Opcode.RESET_SESSION:
+                key = "ResetSession"
+            else:
+                start = 5 + (8 if body[4] & 0x04 else 0) + (16 if body[4] & 0x10 else 0)
+                (length,) = struct.unpack_from("<i", body, start)
+                text = body[start + 4 : start + 4 + length].decode()
+                key = text if text in answers else text.split(" ")[0]
+                received.append(key)
+            waiting.append((request_id, key))
+
+        with contextlib.suppress(OSError), sock:
+            while True:
+                if not waiting:
+                    if (data := frames.next()) is None:
+                        return
+                    note(data)
+                    continue
+                request_id, key = waiting.popleft()
                 actions = self._answer(key, answers.get(key, []))
                 if not actions or actions[-1] == "row":
                     unanswered[request_id] = key
                 for action in actions:
+                    if action == "(wait)":
+                        with contextlib.suppress(TimeoutError):
+                            while (data := frames.next(QUIET)) is not None:
+                                note(data)
+                        received.append("(answer)")
+                        continue
                     if action == "(close)":
                         sock.shutdown(socket.SHUT_RDWR)
                         self.ended.set()

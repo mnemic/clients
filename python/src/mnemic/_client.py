@@ -362,9 +362,11 @@ def nothing() -> None:
     return None
 
 
-def batch_cancelled(nothing_committed: str) -> CancellationError:
-    return CancellationError(
-        f"The batch was cancelled, so {nothing_committed}.",
+def batch_cancelled(nothing_committed: str, *, timeout: bool = False) -> CancellationError:
+    """The cancellation of a batch between two of its statements, or its timeout there."""
+    kind = RequestTimeoutError if timeout else CancellationError
+    return kind(
+        f"The batch {'ran past its timeout' if timeout else 'was cancelled'}, so {nothing_committed}.",
         error_class=ErrorClass.CANCELLATION,
         code="CANCELLED",
         answered=False,
@@ -425,6 +427,9 @@ class Session:
         self.answers: dict[int, PendingAnswer] = {}
         self.closed: ConnectionClosed | None = None
         self.terminated: SessionTerminated | SessionEnded | None = None
+        self.transaction: uuid.UUID | None = None
+        """The transaction the session began and still holds, as the answers read so far name it: a `COMMIT` sent now is
+        sent into it. `None` once an answer reports none, and for one the session only joined."""
         self.abandoned: deque[int] = deque()
         """Answers a garbage-collected result no longer reads; appended from finalizers, so without a lock."""
         self._notify = notify
@@ -696,8 +701,12 @@ class Session:
             answer.done = True
             answer.terminal = event
             del self.answers[request_id]
-            if isinstance(event, RequestFailed) and not event.written:
-                answer.unsent = True
+            if isinstance(event, RequestFailed):
+                answer.unsent = not event.written
+            elif isinstance(event, (ConnectOk, ResetOk)) or not event.session_state & SessionState.TRANSACTION:
+                self.transaction = None
+            elif isinstance(event, MqlOk) and event.tx_id is not None:
+                self.transaction = event.tx_id
         if not answer.abandoned:
             answer.events.append(event)
             if answer.reason is not None and isinstance(event, RowReceived):

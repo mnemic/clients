@@ -216,12 +216,19 @@ def _rebuild_no_server_error(
 
 
 class BatchError(MnemicError):
-    """A statement of a batch failed, so the batch committed nothing but what its statements commit by themselves, as
-    a `COMMIT` or a `GRANT` among them does. A batch whose last `COMMIT`, which the client sends, failed raises that
-    failure instead, and so does one whose connection ended while a `COMMIT` among its statements awaited its answer.
+    """A batch stopped at one of its statements, so it committed nothing but what the statements before that one commit
+    by themselves, as a `COMMIT` or a `GRANT` among them does. A statement whose answer was lost may have been saved too
+    when it ran outside a transaction, as one behind such a `COMMIT` does.
 
-    `index` is the failed statement's position, `outcomes` the answers of the statements before it, and `error` the
-    failure, which is also the exception's cause.
+    `index` is the position of the first statement that did not succeed, `outcomes` the answers of the statements before
+    it, and `error` the failure, which is also the exception's cause.
+
+    A batch that saved nothing raises the failure of its last `COMMIT`, which the client sends, as it is, and so it does
+    the cancellation of a batch its caller stopped. Once a `COMMIT` among its statements succeeded, or a statement
+    outside a transaction, each of these is the `error` of a `BatchError` too, as is a connection closed or a lease
+    given back meanwhile, so that `outcomes` shows what is saved: for the last `COMMIT`, `index` is the number of
+    statements. No `RetryPolicy` retries a `BatchError`. A `COMMIT` whose answer was lost is in doubt, wherever it
+    stands, and is never reported with this class.
     """
 
     def __init__(self, message: str, *, index: int, outcomes: tuple[object, ...], error: MnemicError) -> None:

@@ -292,30 +292,21 @@ def test_a_batch_that_committed_itself_is_not_sent_again_when_its_server_stops(k
     """The notice says that the last statement did not run, and nothing of the ones before it."""
     answers = {"INSERT": [["done"], ["SessionTerminated", "(close)"], ["done"]]}
     with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
-        with pytest.raises(mnemic.BatchError, match="after a statement before it had ended the transaction"):
+        with pytest.raises(mnemic.BatchError, match="after statements before it had been committed"):
             pool.batch(["INSERT 1", "COMMIT", "INSERT 2"])
         assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT", "INSERT"]
 
 
 @both
-@pytest.mark.parametrize(
-    ("answers", "sent"),
-    [
-        ([["(close)"]], ["BEGIN", "INSERT", "COMMIT"]),
-        ([["done, no transaction"], ["(close)"]], ["BEGIN", "INSERT", "COMMIT", "COMMIT"]),
-    ],
-)
-def test_a_batch_that_committed_itself_names_no_transaction_when_a_commit_of_it_is_in_doubt(
-    kind: str, answers: list[list[str]], sent: list[str]
-) -> None:
+def test_a_batch_that_committed_itself_names_no_transaction_when_a_commit_of_it_is_in_doubt(kind: str) -> None:
     """The server would say `committed` of the only one it had, which is not the whole batch."""
     with (
-        _group({"answers": {"COMMIT": answers}}) as group,
+        _group({"answers": {"COMMIT": ["(close)"]}}) as group,
         pool_of(kind, url=_url(group)) as pool,
     ):
         with pytest.raises(mnemic.ConnectionLostError, match="may apply it twice"):
-            pool.batch(["INSERT 1", "COMMIT"])
-        assert _words(group, "a") == sent
+            pool.batch(["INSERT 1", "COMMIT", "INSERT 2"])
+        assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT"]
         assert "BEGIN" not in _words(group, "b")
 
 
@@ -327,30 +318,32 @@ def test_a_batch_whose_connection_ended_before_the_last_commit_was_written(
     """That `COMMIT` has no answer, since it was never sent, which says nothing of what was sent before it."""
     first = [True]
 
-    def answered(self: mnemic.Connection, answers: Any) -> Any:
-        outcomes = blocking(self, answers)
-        if first.pop() if first else False:
+    def all_answered(run: Any) -> bool:
+        return len(run.answers) == len(batch) and bool(first) and first.pop()
+
+    def answered(self: mnemic.Connection, run: Any) -> None:
+        blocking(self, run)
+        if all_answered(run):
             with contextlib.suppress(mnemic.MnemicError):
                 self.ping()
-        return outcomes
 
-    async def answered_async(self: mnemic.AsyncConnection, answers: Any) -> Any:
-        outcomes = await asynchronous(self, answers)
-        if first.pop() if first else False:
+    async def answered_async(self: mnemic.AsyncConnection, run: Any) -> None:
+        await asynchronous(self, run)
+        if all_answered(run):
             with contextlib.suppress(mnemic.MnemicError):
                 await self.ping()
-        return outcomes
 
     blocking, asynchronous = mnemic.Connection._batch_answers, mnemic.AsyncConnection._batch_answers
     monkeypatch.setattr(mnemic.Connection, "_batch_answers", answered)
     monkeypatch.setattr(mnemic.AsyncConnection, "_batch_answers", answered_async)
-    batch = ["INSERT 1", "COMMIT", "INSERT 2"] if itself else ["INSERT 1", "INSERT 2"]
+    batch = ["INSERT 1", "COMMIT", "BEGIN TRANSACTION", "INSERT 2"] if itself else ["INSERT 1", "INSERT 2"]
     answers = {"INSERT": [["done"], ["done", "(close)"], ["done"]]}
     with _group({"answers": answers}) as group, pool_of(kind, url=_url(group)) as pool:
         if itself:
-            with pytest.raises(mnemic.MnemicError):
+            with pytest.raises(mnemic.BatchError) as raised:
                 pool.batch(batch)
-            assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT", "INSERT"]
+            assert (raised.value.index, type(raised.value.error)) == (4, mnemic.ConnectionClosedError)
+            assert _words(group, "a") == ["BEGIN", "INSERT", "COMMIT", "BEGIN", "INSERT"]
         else:
             assert len(pool.batch(batch)) == 2
             assert _words(group, "a") == ["BEGIN", "INSERT", "INSERT", "BEGIN", "INSERT", "INSERT", "COMMIT"]

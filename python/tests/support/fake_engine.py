@@ -10,6 +10,8 @@ does. A statement is a command:
 | `BEGIN TRANSACTION …` | MqlOk with a transaction id, `begun_id` of its number; the session holds a transaction |
 | `JOIN …` | MqlOk with a transaction id, `begun_id(200)`; the session joined a transaction |
 | `COMMIT`, `ROLLBACK` | MqlOk; the transaction ends; `COMMIT` of an aborted one is `User / TX_ABORTED` |
+| `BEGIN MIGRATION` | MqlOk; the session holds a migration, which `ROLLBACK` ends too |
+| `COMMIT MIGRATION`, `ABORT MIGRATION` | MqlOk; the migration ends |
 | `SET …` | MqlOk; the session holds settings |
 | `SLEEP <ms>` | MqlOk after the time, or `Cancellation / CANCELLED` when cancelled first |
 | `WRITE <ms>` | MqlOk with count 1 after the time, whether cancelled or not: a write that completed |
@@ -18,6 +20,7 @@ does. A statement is a command:
 | `ROWS_FAIL <n> <class> <code>` | n INT32 rows, then that Error, which aborts an open transaction |
 | `RETURNING <n> <ms> [<gap>]` | the schema after the time, n rows of outcome 1 `gap` ms later, cancelled or not |
 | `FLOOD <n> <ms per row>` | n INT32 rows whether cancelled or not, then no terminal frame until the connection ends |
+| `READ_FAIL <class> <code>` | that Error, as a read fails, which leaves an open transaction to be committed |
 | `FAIL <class> <code> [<ms>]` | that Error, then a pause before the next request; it aborts an open transaction |
 | `CONFLICT <key> <times>` | `Conflict / TX_CONFLICT_FWW` the first `times` times for `key`, then MqlOk |
 | `HANG` | no answer until the connection ends |
@@ -281,23 +284,30 @@ class _Session:
                 self.engine.lose_begins -= 1
             self.end()
             return False
-        if command == "BEGIN":
+        if words[1:2] == ["MIGRATION"]:
+            self.state = self.state & ~0x04 | (0x04 if command == "BEGIN" else 0)
+            self._ok(request_id)
+        elif command == "BEGIN":
             self.state |= 0x01
             self.aborted = False
             self.begun += 1
             self._ok(request_id, tx_id=begun_id(self.begun).bytes)
         elif command in ("COMMIT", "ROLLBACK"):
+            if command == "COMMIT" and not spared:
+                time.sleep(self.engine.delay_commits)
             aborted = self.aborted
-            self.state &= ~0x01
+            self.state &= ~0x05
             self.aborted = False
             if command == "COMMIT" and aborted:
                 self._error(request_id, ErrorClass.USER, "TX_ABORTED", "COMMIT refused: the transaction was aborted.")
             elif command == "COMMIT" and self.engine.doubt_commits and not spared:
                 self._error(request_id, ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN", "The outcome is not known.")
+            elif command == "COMMIT" and self.engine.refuse_commits and not spared:
+                self._error(request_id, ErrorClass.CONFLICT, "TX_CONFLICT_SERIALIZABLE", "What it read has changed.")
             elif command == "COMMIT" and self.engine.lose_commits and not spared:
                 self.end()
                 return False
-            elif command == "COMMIT" and self.engine.terminate_commits:
+            elif command == "COMMIT" and self.engine.terminate_commits and not spared:
                 with self.engine.lock:
                     self.engine.terminate_commits -= 1
                 return self._terminate()
@@ -408,6 +418,8 @@ class _Session:
             for value in range(1, int(words[1]) + 1):
                 self.send(harness.row(request_id, harness.int32_row(value)))
             self.send(harness.result_end(request_id, state=self.state, outcome=1))
+        elif command == "READ_FAIL":
+            self._error(request_id, ErrorClass[words[1]], words[2])
         elif command == "FAIL":
             if in_transaction:
                 self.aborted = True
@@ -469,8 +481,12 @@ class FakeEngine:
         self.log = Log()
         self.conflicts: dict[str, int] = defaultdict(int)
         self.spare: dict[str, int] = {}
-        """The `BEGIN`s and `COMMIT`s still to answer as usual before `lose_begins`, `lose_commits`, `hang_commits`
-        and `doubt_commits` count, by the word."""
+        """The `BEGIN`s and `COMMIT`s still to answer as usual before `lose_begins` and what is set for a COMMIT count,
+        by the word."""
+        self.refuse_commits = False
+        """When set, a COMMIT is answered `Conflict / TX_CONFLICT_SERIALIZABLE`."""
+        self.delay_commits = 0.0
+        """Seconds a COMMIT that began takes, whether cancelled meanwhile or not."""
         self.doubt_commits = False
         """When set, a COMMIT is answered `COMMIT_OUTCOME_UNKNOWN`."""
         self.lose_begins = 0

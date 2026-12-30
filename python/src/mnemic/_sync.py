@@ -74,23 +74,19 @@ from mnemic._transaction import (
     DEFAULT_UNSUBSCRIBE_TIMEOUT,
     NO_RETRY,
     ROLLBACK,
+    ROLLED_BACK,
     UNSUBSCRIBE,
     Attempt,
+    BatchRun,
     BatchStatement,
     Isolation,
     Rerun,
     RetryPolicy,
-    batch_failure,
-    batch_in_doubt,
     batch_texts,
     begin_statement,
     commit_failure,
     compile_batch,
-    holds_transaction,
-    may_commit_itself,
     note_rollback,
-    nothing_committed,
-    open_transaction,
     transaction_not_active,
     went_with_the_session,
 )
@@ -100,7 +96,6 @@ from mnemic.errors import (
     ConnectionLostError,
     InterfaceError,
     MnemicError,
-    ProtocolError,
     RollbackFailedError,
     ServerError,
 )
@@ -691,6 +686,9 @@ class Transaction:
         server rolled the transaction back with the session, so nothing committed. A COMMIT of a lease given back is
         refused with `InterfaceError`: the pool's reset or close rolled the transaction back. So is the COMMIT of a
         transaction that is not active, an operation that failed all the same.
+
+        An unknown outcome names the transaction the COMMIT was sent into: the one `begin` began, unless statements
+        ended that and began another, and none when they only ended it.
         """
         if not self._open:
             error = transaction_not_active()
@@ -700,14 +698,15 @@ class Transaction:
         if self._given_back:
             raise self._refuse(COMMIT)
         connection = self._connection
+        held = connection._session.transaction
         # A connection that had ended refuses the COMMIT unwritten, as every statement, by the end it reports.
         answer, unregister = connection._send(
-            COMMIT, None, None, None, None, own=True, commits=self.tx_id, via=self._lease, settles=self._settles
+            COMMIT, None, None, None, None, own=True, commits=held, via=self._lease, settles=self._settles
         )
         try:
             return connection._finish(answer, unregister)
         except ServerError as answered:
-            failed = commit_failure(answered, self.tx_id)
+            failed = commit_failure(answered, held)
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
             # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
             # because its answer never came has no connection left to roll back on.
@@ -1337,9 +1336,19 @@ class Connection:
         counted and dropped. A `COMMIT` that was never answered raises the connection's failure, whose message says that
         the batch may have committed, or, with `report_unknown_commit_outcomes`, a `TransactionOutcomeUnknownError`,
         which names the transaction that `COMMIT` was sent into: the last one a `BEGIN TRANSACTION` among the statements
-        began, if one did. A `COMMIT` among the statements that was never answered always raises the connection's
-        failure, since no transaction stands for the whole batch then, also when `timeout` or `cancel` stopped the
-        batch. An interrupt, such as `KeyboardInterrupt`, is raised as it is, though a `COMMIT` may be unanswered.
+        began, if one did.
+
+        The statements may end the transaction with a `COMMIT` or a `ROLLBACK` and begin another, or a migration. Each
+        that does waits for the answers of those before it, and those behind it wait for its own. Outside a transaction
+        the statements go one at a time, since each commits by itself. A batch whose last such statement ended what the
+        session held gets no further `COMMIT`. Once such a `COMMIT` succeeded, or a statement outside a transaction,
+        whatever stops the batch raises a `BatchError`, whose `outcomes` show what is saved: a cancellation, the failure
+        of the last `COMMIT` and a lease given back too. Nothing retries it, and running the batch again would save
+        those statements twice. A `COMMIT` among the statements that was never answered always raises the connection's
+        failure, since no transaction stands for the whole batch then, also when `timeout` or `cancel` stopped it.
+
+        An interrupt, such as `KeyboardInterrupt`, is raised as it is, though a `COMMIT` may have succeeded or may be
+        unanswered.
         """
         return self._batch_on(statements, timeout, cancel, None)
 
@@ -1392,79 +1401,86 @@ class Connection:
         def given_back() -> bool:
             return lease is not None and lease.released
 
-        commits_itself = may_commit_itself(mql for mql, _ in compiled)
+        run = BatchRun([mql for mql, _ in compiled])
         if lease is not None:
-            lease._commits_itself = commits_itself
+            lease._commits_itself = run.commits_itself
         if given_back():
             raise lease_released()
-        begun = self._execute(
-            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease
-        )
+        self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True, via=lease)
         if lease is not None:
             lease._begun = True
-        answers: list[PendingAnswer] = []
         unregister = nothing
         try:
-            if given_back():
-                raise lease_released()
-            with self._cond:
-                self._admit(lease)
-                self._session.check_open()
-                for mql, bound in compiled:
-                    answer = self._session.execute(mql, bound, None, own=True)
-                    answer.own = not commits_itself
-                    answer.sent_at = time.monotonic() * 1000
-                    answer.deadline = deadline
-                    answers.append(answer)
-                    self._latest = answer
-            self._flush()
-            if cancel is not None:
-                unregister = cancel.register(lambda: self._cancel_all(answers))
-            outcomes = self._batch_answers(answers)
-            if cancel is not None and cancel.cancelled:
-                raise batch_cancelled(nothing_committed(answers))
-        except MnemicError:
+            while True:
+                piece = run.next(self.session_state)
+                if not piece and run.over(self.session_state):
+                    unregister()
+                    return run.outcomes
+                if run.answers:
+                    if cancel is not None and cancel.cancelled:
+                        raise batch_cancelled(run.nothing_saved())
+                    if run.parted and deadline is not None and time.monotonic() >= deadline:
+                        raise batch_cancelled(run.nothing_saved(), timeout=True)
+                if given_back():
+                    raise lease_released()
+                if not piece:
+                    break
+                with self._cond:
+                    self._admit(lease)
+                    self._session.check_open()
+                    for index in piece:
+                        answer = self._session.execute(*compiled[index], None, own=True)
+                        answer.own = not run.commits_itself
+                        answer.sent_at = time.monotonic() * 1000
+                        answer.deadline = deadline
+                        run.answers.append(answer)
+                        self._latest = answer
+                self._flush()
+                if cancel is not None:
+                    unregister()
+                    unregister = cancel.register(lambda: self._cancel_all(run.answers))
+                self._batch_answers(run)
+        except MnemicError as error:
             unregister()
             # A lease given back meanwhile ended the transaction: the pool's reset rolled it back.
             if not given_back():
-                self._end_transaction(instrument=False, via=lease)
-            raise
+                self._end_transaction(instrument=False, via=lease, migration=True)
+            failure = run.failure(error)
+            raise failure from failure.__cause__
         except BaseException:
             unregister()
             if not given_back():
-                self._abort_batch(answers, lease)
+                self._abort_batch(run.answers, lease)
             raise
         unregister()
-        if given_back():
-            raise lease_released()
-        held = open_transaction(begun.tx_id, answers)
+        run.held = self._session.transaction
         try:
-            self._execute(COMMIT, timeout=remaining(), instrument=False, own=True, commits=held, via=lease)
-        except (ConnectionLostError, ProtocolError) as lost:
-            raise batch_in_doubt(lost) from lost
-        except ServerError as answered:
-            error = commit_failure(answered, held)
+            answer, unregister = self._send(
+                COMMIT, None, None, remaining(), None, False, own=True, commits=run.held, via=lease
+            )
+            run.answers.append(answer)
+            self._finish(answer, unregister)
+        except MnemicError as error:
+            failure = run.failure(error)
             if not given_back():
-                note_rollback(error, self._end_transaction(instrument=False, via=lease))
-            if error is not answered:
-                raise error from None
-            raise
-        return outcomes
+                note_rollback(failure, self._end_transaction(instrument=False, via=lease, migration=True))
+            raise failure from failure.__cause__
+        return run.outcomes
 
-    def _batch_answers(self, answers: list[PendingAnswer]) -> list[Outcome]:
-        outcomes: list[Outcome] = []
-        for index, answer in enumerate(answers):
+    def _batch_answers(self, run: BatchRun) -> None:
+        """Read the answers of the statements sent last, up to the first failure, which cancels the ones behind it."""
+        sent = len(run.outcomes)
+        for index, answer in enumerate(run.answers[sent:], sent):
             try:
-                outcomes.append(self._outcome(answer))
-            except MnemicError as error:
+                outcome = self._outcome(answer)
+            except MnemicError:
                 # What the client cancels behind it decides nothing.
                 self._latest = answer
                 self._statement_ended(answer)
-                self._stop(answers[index + 1 :])
-                failure = batch_failure(index, answers, outcomes, error)
-                raise failure from failure.__cause__
+                self._stop(run.answers[index + 1 :])
+                raise
+            run.succeeded(outcome)
             self._statement_ended(answer)
-        return outcomes
 
     def _statement_ended(self, answer: PendingAnswer) -> None:
         """A statement of a batch ended, or its caller stopped waiting: a pool hears of one that may have committed by
@@ -1503,10 +1519,16 @@ class Connection:
             self._statement_ended(answer)
 
     def _end_transaction(
-        self, *, instrument: bool = True, via: Lease | None = None, by_hand: bool = False
+        self,
+        *,
+        instrument: bool = True,
+        via: Lease | None = None,
+        by_hand: bool = False,
+        migration: bool = False,
     ) -> Exception | None:
         """After a failure, roll back the transaction the session still holds, as the session state of the answer read
-        last reports it, and return the failure of a ROLLBACK that was written and failed, or `None`.
+        last reports it, and return the failure of a ROLLBACK that was written and failed, or `None`. A batch ends a
+        `migration` one of its statements began the same way.
 
         A session that ended before a ROLLBACK was written, its connection closed or a SessionTerminated notice read,
         rolled the transaction back itself: no ROLLBACK is sent then, and none failed. One lost with its connection is
@@ -1516,7 +1538,7 @@ class Connection:
         A ROLLBACK made through the lease `via` once it was given back is refused unsent, and the connection, which may
         already be the next holder's, is left as it is: the pool's reset rolled the transaction back.
         """
-        if self.closed or not holds_transaction(self.session_state):
+        if self.closed or not self.session_state & (ROLLED_BACK if migration else SessionState.TRANSACTION):
             return None
         try:
             answer, unregister = self._send(ROLLBACK, None, None, None, None, instrument, own=True, via=via)

@@ -830,7 +830,7 @@ class SeveralServersLossTest {
     }
 
     @Test
-    void aBatchWhoseOwnCommitIsLostHasAnUnknownOutcome() throws Exception {
+    void aBatchWhoseOwnCommitIsLostMayHaveCommittedAndNamesNoTransaction() throws Exception {
         try (ScriptedServer.Scenario servers = two("{'COMMIT': [['(close)'], ['done, no transaction']]}", "{}");
                 ConnectionPool pool = pool(servers, URL, options(10_000, 3_000))) {
             List<Statement> batch = List.of(
@@ -839,8 +839,9 @@ class SeveralServersLossTest {
                     Statement.of("BEGIN TRANSACTION"),
                     Statement.of("MORE"));
             MnemicException lost = assertThrows(MnemicException.class, () -> pool.batch(batch));
-            MnemicException decisive = lost instanceof BatchException stopped ? stopped.failure() : lost;
-            assertInstanceOf(TransactionOutcomeUnknownException.class, decisive);
+            assertInstanceOf(ConnectionException.class, lost);
+            assertTrue(
+                    String.valueOf(lost.getMessage()).contains("outcome of the commit is unknown"), lost.getMessage());
             assertEquals(1, Collections.frequency(received(servers, "a"), "INSERT"));
         }
     }

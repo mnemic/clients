@@ -549,10 +549,14 @@ class SessionFeaturesTest {
         }
     }
 
-    /** The statements of a batch may end its transaction and begin another. A COMMIT in doubt names the one it ends. */
+    /**
+     * The statements of a batch may end its transaction and begin another. The last COMMIT in doubt names the one it ends, and
+     * one among the statements none, since what stands behind it is not saved.
+     */
     @ParameterizedTest
     @CsvSource({"1, false", "1, true", "2, false"})
-    void aCommitInDoubtOfABatchWithACommitOfItsOwnNamesTheTransactionItEnds(int lost, boolean late) throws Exception {
+    void aCommitInDoubtOfABatchWithACommitOfItsOwnNamesATransactionOnlyWhenItIsTheLast(int lost, boolean late)
+            throws Exception {
         FakeEngine engine = new FakeEngine();
         AtomicInteger commits = new AtomicInteger();
         AtomicReference<UUID> ends = new AtomicReference<>(TX_ID);
@@ -575,7 +579,13 @@ class SessionFeaturesTest {
                     RuntimeException.class,
                     () -> connection.batch(
                             late ? BatchTest.sentAfterTheEnd(connection, engine, "COMMIT", batch) : batch));
-            unknown(failure, ends.get(), ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN");
+            if (lost == 2) {
+                unknown(failure, ends.get(), ErrorClass.CANCELLATION, "COMMIT_OUTCOME_UNKNOWN");
+                return;
+            }
+            assertInstanceOf(ConnectionException.class, failure);
+            assertTrue(failure.getMessage().contains("outcome of the commit is unknown"), failure.getMessage());
+            assertTrue(failure.getMessage().contains("apply it twice"), failure.getMessage());
         }
     }
 

@@ -141,7 +141,8 @@ public interface Connection extends AutoCloseable {
      *     but what a statement of it commits by itself, such as a {@code COMMIT} or a {@code GRANT}
      * @throws CancelledException when the options stopped the batch, its {@code COMMIT} included; the same is committed
      * @throws ConnectionException when the {@code COMMIT} was written and never answered, so the batch may have committed;
-     *     a {@link TransactionOutcomeUnknownException} on a connection that reports unknown commit outcomes
+     *     a {@link TransactionOutcomeUnknownException} on a connection that reports unknown commit outcomes. Also when a
+     *     {@code COMMIT} among the statements was, on every connection
      */
     List<Outcome> batch(List<Statement> statements, BatchOptions options);
 

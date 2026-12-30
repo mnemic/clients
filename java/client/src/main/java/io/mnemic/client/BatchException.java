@@ -11,9 +11,12 @@ import org.jspecify.annotations.Nullable;
  * {@code BEGIN TRANSACTION} failed and the number of statements when {@code COMMIT} did; {@link #outcomes()} holds the
  * answers of the statements before it. The cause is the failure.
  *
- * <p>A {@code COMMIT} whose outcome the client cannot know is no such exception: the batch then throws a
- * {@link TransactionOutcomeUnknownException} or, for one written and never answered on a connection that does not report
- * unknown commit outcomes, the connection's failure, whose message says that the batch may have committed.
+ * <p>A {@code COMMIT} of the client's whose outcome it cannot know is no such exception: the batch then throws a
+ * {@link TransactionOutcomeUnknownException}, which names the transaction that {@code COMMIT} was sent into, or, for one
+ * written and never answered on a connection that does not report unknown commit outcomes, the connection's failure, whose
+ * message says that the batch may have committed. Nor is a {@code COMMIT} among the statements that was written and never
+ * answered: it is that failure of the connection on every connection, since what stands behind it is not saved and its
+ * transaction says nothing of the batch.
  */
 public final class BatchException extends MnemicException {
     @Serial

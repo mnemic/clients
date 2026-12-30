@@ -131,7 +131,10 @@ class ScenariosTest {
             Map<String, Object> then = map(scenario.get("then"));
             Map<String, Object> played = new HashMap<>();
             boolean any = then.get("outcome").equals("any failure") && failure != null;
-            played.put("outcome", any ? "any failure" : outcome(failure));
+            played.put("outcome", any ? "any failure" : outcome(failure, (String) then.get("outcome")));
+            if (then.containsKey("transaction")) {
+                played.put("transaction", named(failure));
+            }
             played.put("received", server.received());
             if (then.containsKey("runs")) {
                 played.put("runs", (long) runs.get());
@@ -174,6 +177,23 @@ class ScenariosTest {
                 }
             }
         }
+    }
+
+    /** What a failure reports; a batch's is told from the failure it holds only where the script asks. */
+    private static String outcome(@Nullable MnemicException failure, String wanted) {
+        return wanted.startsWith("stopped at ") && failure instanceof BatchException batch
+                ? "stopped at " + batch.index() + ", " + outcome(batch.failure())
+                : outcome(failure);
+    }
+
+    /** The transaction an unknown outcome names, the one a batch's failure holds included. */
+    private static @Nullable String named(@Nullable MnemicException failure) {
+        return switch (failure) {
+            case BatchException batch -> named(batch.failure());
+            case TransactionOutcomeUnknownException unknown ->
+                unknown.transactionId().toString();
+            case null, default -> null;
+        };
     }
 
     /** What a failure reports, in the script's words. */

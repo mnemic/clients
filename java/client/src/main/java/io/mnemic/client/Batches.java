@@ -46,13 +46,6 @@ final class Batches {
                 .allMatch(word -> word != null && TAKEN_BACK.contains(word));
     }
 
-    /** Whether a statement of the batch ends a transaction itself. */
-    private static boolean endsATransaction(List<Statement> statements) {
-        return statements.stream()
-                .anyMatch(statement ->
-                        commits(statement) || "ROLLBACK".equals(MqlLexer.leadingKeyword(statement.text())));
-    }
-
     private static boolean commits(Statement statement) {
         return "COMMIT".equals(MqlLexer.leadingKeyword(statement.text()));
     }
@@ -186,18 +179,16 @@ final class Batches {
             throw unwritten ? failed.withNothingWritten() : failed;
         }
         refuseGivenBack(lease);
-        UUID transaction = begun.transactionId().orElse(null);
-        // The transaction a COMMIT among the statements ends: the batch's own until one of them ended it.
-        UUID open = transaction;
+        List<WireConnection.Delivery> deliveries = new ArrayList<>();
         int failedAt = -1;
         MnemicException failure = null;
         // Every statement is sent behind the successful BEGIN; the core writes each as the pending window has room.
         for (int index = 0; index < statements.size() && stopped.get() == null; index++) {
             Statement statement = statements.get(index);
-            WireConnection.Delivery delivery = new WireConnection.Delivery(commits(statement) ? open : null);
-            open = endsATransaction(List.of(statement)) ? null : open;
+            WireConnection.Delivery delivery = new WireConnection.Delivery();
             try {
                 submitted.add(connection.submitUntraced(statement, delivery, lease));
+                deliveries.add(delivery);
             } catch (MnemicException refused) {
                 failedAt = index;
                 failure = refused;
@@ -227,13 +218,12 @@ final class Batches {
                 connection.awaitSettled(request);
             }
             MnemicException refusal = rollback(connection, lease);
-            if (failure != null && failedAt < submitted.size() && commits(statements.get(failedAt))) {
-                MnemicException unknown = unknown(failure);
-                if (unknown != null) {
-                    throw unknown;
-                }
+            ConnectionException lost = lostCommit(statements, deliveries, failedAt);
+            if (failure != null && lost != null) {
+                throw inDoubt(lost, "a COMMIT among the batch's statements");
             }
-            if (why != null) {
+            // An answer in doubt is told as itself, since a cancellation says that nothing took effect.
+            if (why != null && !(failure instanceof TransactionOutcomeUnknownException)) {
                 throw stoppedFailure(why, failure, leavesNothingBehind(statements));
             }
             if (failure instanceof CancelledException cancelled) {
@@ -247,7 +237,7 @@ final class Batches {
             throw new BatchException(failedAt, outcomes, failure).withRollbackRefused(refusal);
         }
         refuseGivenBack(lease);
-        UUID last = lastBegun(statements, outcomes, transaction);
+        UUID last = heldAfter(begun, outcomes);
         try {
             connection.executeUntraced(
                     COMMIT,
@@ -271,14 +261,41 @@ final class Batches {
         return outcomes;
     }
 
-    /** The transaction the session holds after these statements, which the last {@code COMMIT} ends; none when unknown. */
-    private static @Nullable UUID lastBegun(List<Statement> statements, List<Outcome> outcomes, @Nullable UUID begun) {
-        UUID last = begun;
-        for (int index = 0; index < statements.size(); index++) {
-            UUID held = endsATransaction(List.of(statements.get(index))) ? null : last;
-            last = outcomes.get(index).transactionId().orElse(held);
+    /**
+     * The transaction the session holds once it answered the batch's {@code BEGIN TRANSACTION} and its statements, which the
+     * last {@code COMMIT} ends, as the answers report it; {@code null} when it holds none it began, or none they name.
+     */
+    private static @Nullable UUID heldAfter(Outcome begun, List<Outcome> outcomes) {
+        UUID held = begun.transactionId().orElse(null);
+        for (Outcome outcome : outcomes) {
+            held = outcome.sessionState().holdsTransaction()
+                    ? outcome.transactionId().orElse(held)
+                    : null;
         }
-        return last;
+        return held;
+    }
+
+    /**
+     * The failure of the first {@code COMMIT} from the statement the batch stopped at on that was written and never answered,
+     * or {@code null}. It is {@code null} too when an error the server answered stopped the batch, which aborted its
+     * transaction. The server may have run that {@code COMMIT} also when the batch stopped at a statement in front of it,
+     * whose answer was lost first or whose rows ended early for its caller's cancellation.
+     */
+    private static @Nullable ConnectionException lostCommit(
+            List<Statement> statements, List<WireConnection.Delivery> deliveries, int failedAt) {
+        for (int index = Math.max(failedAt, 0); index < deliveries.size(); index++) {
+            Event.Terminal terminal = deliveries.get(index).terminal();
+            if (index == failedAt && terminal instanceof Event.ErrorFrame) {
+                return null;
+            }
+            if (commits(statements.get(index))
+                    && terminal instanceof Event.RequestFailed failed
+                    && failed.written()
+                    && failed.error() instanceof ConnectionException lost) {
+                return lost;
+            }
+        }
+        return null;
     }
 
     /**
@@ -292,24 +309,24 @@ final class Batches {
     }
 
     /**
-     * What a batch throws when a {@code COMMIT} of it may have committed, since a batch's exception says that nothing did;
+     * What a batch throws when its last {@code COMMIT} may have committed, since a batch's exception says that nothing did;
      * {@code null} when its failure says that it did not.
      */
     private static @Nullable MnemicException unknown(MnemicException failure) {
         if (failure instanceof TransactionOutcomeUnknownException) {
             return failure;
         }
-        return Transactions.mayHaveCommitted(failure) ? inDoubt(failure) : null;
+        return Transactions.mayHaveCommitted(failure) ? inDoubt(failure, "the batch's COMMIT") : null;
     }
 
     /**
-     * The connection's failure under a batch's {@code COMMIT}, written and never answered, on a connection that does not
-     * report unknown commit outcomes: the same kind of exception, whose message says what running the batch again may do.
+     * The connection's failure under a batch's {@code COMMIT} or one among its statements, written and never answered, where
+     * no transaction is named: the same kind of exception, whose message says what running the batch again may do.
      */
-    private static MnemicException inDoubt(MnemicException failure) {
-        String message =
-                "The connection ended before the batch's COMMIT was answered, so the outcome of the commit is unknown,"
-                        + " and running the batch again may apply it twice: " + failure.getMessage();
+    private static MnemicException inDoubt(MnemicException failure, String commit) {
+        String message = "The connection ended before " + commit
+                + " was answered, so the outcome of the commit is unknown, and running the batch again may apply it twice: "
+                + failure.getMessage();
         return failure instanceof ProtocolException fault
                 ? new ProtocolException(message, fault.category(), RequestOutcome.UNKNOWN, fault)
                 : new ConnectionException(message, RequestOutcome.UNKNOWN, failure);

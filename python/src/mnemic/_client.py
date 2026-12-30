@@ -26,6 +26,7 @@ from mnemic.errors import (
     COMMIT_OUTCOME_UNKNOWN,
     CancellationError,
     ConnectionClosedError,
+    ConnectionLostError,
     ErrorClass,
     InterfaceError,
     MnemicError,
@@ -522,11 +523,13 @@ class Session:
     def left_open(self, answer: PendingAnswer) -> bool:
         """Whether a statement its caller stopped waiting for may leave the session in a transaction, a joined one or a
         migration that nobody knows of: a `BEGIN` or a `JOIN`, unless the session held one before it, inside which the
-        server refuses it, and a `COMMIT`, which its cancel may keep from running."""
+        server refuses it, a `COMMIT`, which its cancel may keep from running, and a `ROLLBACK` the server refused."""
         word = first_word(answer.mql or "")
+        terminal = answer.terminal
+        if word == "ROLLBACK":
+            return isinstance(terminal, ErrorFrame) and bool(terminal.session_state & HOLDS)
         if word != "COMMIT" and (word not in ("BEGIN", "JOIN") or answer.inside):
             return False
-        terminal = answer.terminal
         return terminal is None or (isinstance(terminal, (MqlOk, ErrorFrame)) and bool(terminal.session_state & HOLDS))
 
     @property
@@ -660,11 +663,12 @@ class Session:
         """Route events to their answers; returns the ping waiters their Pongs resolve.
 
         A cancelled request whose unread rows pass `cancel_row_bytes` before its terminal frame ends the connection
-        here, so every request on it fails with its outcome unknown (the conventions page's cancellation).
+        here, so every request on it fails with its outcome unknown (the conventions page's cancellation). So does a
+        `ROLLBACK` nobody waits for that the server refused while the session holds what it was to end.
 
         Whoever calls this has reported the events' statement answers first (`answered`, `report`).
         """
-        pongs = self._route(events)
+        pongs = self._route(self._behind_refused_rollback(events))
         crowded, self._past_row_bound = self._past_row_bound, None
         if crowded is not None and not crowded.done and self.usable:
             pongs.extend(
@@ -678,6 +682,34 @@ class Session:
                 )
             )
         return pongs
+
+    def _behind_refused_rollback(self, events: list[Event]) -> list[Event]:
+        """These events, and the connection's end once the server refused a `ROLLBACK` nobody waits for and the session
+        goes on holding what it was to end. Whatever succeeded behind the refusal ran inside that, and the connection's
+        end takes it back, so it fails as every other request does."""
+        for place, refusal in enumerate(events):
+            if not isinstance(refusal, ErrorFrame) or not refusal.session_state & HOLDS:
+                continue
+            answer = self.answers.get(refusal.request_id)
+            if answer is None or not answer.abandoned or first_word(answer.mql or "") != "ROLLBACK":
+                continue
+            cause = ConnectionAbortedError(
+                f"the server refused a ROLLBACK with {refusal.code}, so the connection closed to end the transaction"
+            )
+            ending = self.protocol.connection_lost(cause)
+            lost = ConnectionLostError(f"The connection ended with a transaction the request ran in: {cause}")
+            lost.__cause__ = cause
+            return [
+                *events[: place + 1],
+                *(
+                    RequestFailed(event.request_id, lost, written=True)
+                    if isinstance(event, (MqlOk, ResultEnd, ResetOk))
+                    else event
+                    for event in events[place + 1 :]
+                ),
+                *ending,
+            ]
+        return events
 
     def _route(self, events: list[Event]) -> list[tuple[bytes, object, Pong]]:
         pongs: list[tuple[bytes, object, Pong]] = []

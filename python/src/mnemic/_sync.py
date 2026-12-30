@@ -597,7 +597,8 @@ class Transaction:
     through `transaction.execute` and `transaction.query` or the connection itself, or the lease that made it. A
     lease's transaction ends when the lease is given back, since the pool then resets the session or closes the
     connection: it begins nowhere, refuses its statements and its COMMIT, and sends no ROLLBACK, so nothing of it
-    reaches the connection's next holder.
+    reaches the connection's next holder. An interrupt, such as `KeyboardInterrupt`, while its BEGIN or its COMMIT is
+    unanswered closes the connection.
     """
 
     def __init__(self, connection: Connection, isolation: Isolation | None = None) -> None:
@@ -993,7 +994,7 @@ class Connection:
         try:
             first = first_answer(answer, self._next(answer))
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         return Rows(self, answer, first, unregister)
@@ -1057,7 +1058,7 @@ class Connection:
         try:
             outcome = self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         unregister()
@@ -1111,7 +1112,7 @@ class Connection:
         try:
             outcome = self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, nothing)
+            self._give_up(answer, nothing, error)
             self._end(answer, error)
             raise
         self._settled(answer)
@@ -1679,7 +1680,12 @@ class Connection:
                 self._arm_grace(earlier)
         if instrument and self._telemetry is not None:
             answer.operation = self._telemetry.start(mql)
-        self._flush()
+        try:
+            self._flush()
+        except BaseException as error:
+            # Interrupted once some of it may have left.
+            self._give_up(answer, nothing, error)
+            raise
         if cancel is None:
             return answer, nothing
         return answer, cancel.register(lambda: self._cancel(answer, CancelReason.REQUESTED))
@@ -1695,10 +1701,14 @@ class Connection:
                 return Outcome.of_rows(item, count)
             count += 1
 
-    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None]) -> None:
-        """A caller stopped reading an answer, by an exception: cancel what still runs and drop the rest."""
+    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None], error: BaseException) -> None:
+        """A caller stopped reading an answer, by an exception: cancel what still runs and drop the rest. An interrupt,
+        such as `KeyboardInterrupt`, under a statement that may leave the session holding what nobody was told of closes
+        the connection, whose end rolls it back."""
         unregister()
-        if not answer.done:
+        if not isinstance(error, Exception) and self._session.left_open(answer):
+            self.close()
+        elif not answer.done:
             self._abandon(answer)
         self._settled(answer)
 

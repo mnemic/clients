@@ -10,6 +10,7 @@ does. A statement is a command:
 | `BEGIN TRANSACTION …` | MqlOk with a transaction id, `begun_id` of its number; the session holds a transaction |
 | `JOIN …` | MqlOk with a transaction id, `begun_id(200)`; the session joined a transaction |
 | `COMMIT`, `ROLLBACK` | MqlOk; the transaction ends; `COMMIT` of an aborted one is `User / TX_ABORTED` |
+| `ROLLBACK` | without a transaction or a migration of its own to end, `User / INVALID_TRANSACTION_STATE` |
 | `BEGIN MIGRATION` | MqlOk; the session holds a migration, which `ROLLBACK` ends too |
 | `COMMIT MIGRATION`, `ABORT MIGRATION` | MqlOk; the migration ends |
 | `SET …` | MqlOk; the session holds settings |
@@ -297,6 +298,9 @@ class _Session:
             if command == "COMMIT" and not spared:
                 time.sleep(self.engine.delay_commits)
             aborted = self.aborted
+            if command == "ROLLBACK" and not self.state & 0x05:
+                self._error(request_id, ErrorClass.USER, "INVALID_TRANSACTION_STATE", "There is nothing to roll back.")
+                return True
             self.state &= ~0x05
             self.aborted = False
             if command == "COMMIT" and aborted:

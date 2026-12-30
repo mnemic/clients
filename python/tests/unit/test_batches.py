@@ -45,6 +45,10 @@ def _outcome(state: SessionState) -> mnemic.Outcome:
         (["INSERT", "SHOW", "GRANT"], [NONE], [3]),
         (["INSERT", "INSERT", "COMMIT", "BEGIN", "INSERT", "INSERT"], [OPEN, OPEN, NONE, OPEN], [2, 1, 1, 2]),
         (["INSERT", "/* - */ rollback", "INSERT", "INSERT"], [OPEN, OPEN, NONE, NONE], [1, 1, 1, 1]),
+        # The session holds what another caller began behind the statement that ended the batch's own transaction.
+        (["INSERT", "COMMIT", "INSERT", "INSERT", "INSERT"], [OPEN, OPEN, NONE, OPEN, OPEN], [1, 1, 1, 1, 1]),
+        (["INSERT", "ROLLBACK", "INSERT", "INSERT", "INSERT"], [OPEN, OPEN, NONE, OPEN, OPEN], [1, 1, 1, 1, 1]),
+        (["COMMIT", "INSERT", "BEGIN", "INSERT", "INSERT"], [OPEN, NONE, NONE, OPEN], [1, 1, 1, 2]),
         (["Commit", "JOIN TRANSACTION", "INSERT", "INSERT"], [OPEN, NONE, JOINED, JOINED], [1, 1, 1, 1]),
         (["COMMIT", "BEGIN MIGRATION 1", "CREATE", "CREATE"], [OPEN, NONE, MIGRATES, MIGRATES], [1, 1, 1, 1]),
         (["COMMIT", "BEGIN MIGRATION 1", "-- \nABORT MIGRATION", "FROM"], [OPEN, NONE, MIGRATES, NONE], [1, 1, 1, 1]),
@@ -57,13 +61,13 @@ def test_a_batch_goes_out_in_pieces_that_end_where_a_statement_may_change_what_t
 ) -> None:
     run = _transaction.BatchRun(texts)
     sent: list[int] = []
-    for state in states:
+    for state, after in zip(states, [*states[1:], states[-1]], strict=True):
         piece = run.next(state)
         assert piece.start == sum(sent)
         sent.append(len(piece))
         for _ in piece:
             run.answers.append(mnemic._client.PendingAnswer(0))
-            run.succeeded(_outcome(state))
+            run.succeeded(_outcome(after))
     assert sent == pieces
     assert not run.next(states[-1])
 
@@ -93,7 +97,7 @@ def test_a_batch_needs_no_last_commit_once_its_statements_ended_what_the_session
     ends = max((index for index, text in enumerate(texts) if text.upper().startswith(ENDINGS)), default=-1)
     for index in range(len(texts)):
         run.succeeded(_outcome(OPEN if index > ends >= 0 else state))
-    assert run.over() is ended
+    assert run.over is ended
 
 
 @both

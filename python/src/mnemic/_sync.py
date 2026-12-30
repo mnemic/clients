@@ -1419,7 +1419,7 @@ class Connection:
         try:
             while True:
                 piece = run.next(run.state)
-                if not piece and run.over():
+                if not piece and run.over:
                     unregister()
                     return run.outcomes
                 if run.answers:

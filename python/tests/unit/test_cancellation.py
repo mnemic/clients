@@ -938,6 +938,80 @@ def test_a_batch_that_ended_itself_sends_no_commit_into_what_another_task_began(
     assert "ROLLBACK" not in engine.log.texts()
 
 
+GOES_ON: Final = {
+    "refused": ["INSERT A", "COMMIT", "INSERT B", "READ_FAIL USER NOT_FOUND", "INSERT C"],
+    "never answered": ["INSERT A", "COMMIT", "INSERT B", "HANG", "INSERT C"],
+}
+"""Batches that go on behind their COMMIT and stop at their fourth statement: the server refuses it, or the caller
+cancels it and no answer comes."""
+
+
+def _stopped_in_what_another_began(engine: FakeEngine, stopped: mnemic.BatchError, how: str) -> None:
+    """Nothing went out behind the statement that failed, and one without an answer may be saved."""
+    assert stopped.index == 3
+    before = stopped.outcomes[2]
+    assert isinstance(before, mnemic.Outcome)
+    assert before.session_state == mnemic.SessionState.TRANSACTION, "it ran in the other's transaction"
+    assert "INSERT C" not in engine.log.texts()
+    if how == "refused":
+        assert isinstance(stopped.error, mnemic.ServerError)
+    else:
+        assert type(stopped.error) is mnemic.ConnectionLostError
+        assert "so it may have been saved though its answer was lost" in str(stopped)
+
+
+@pytest.mark.parametrize("how", GOES_ON)
+def test_in_what_another_thread_began_a_batch_sends_nothing_behind_a_statement_that_failed(
+    engine: FakeEngine, how: str
+) -> None:
+    """The other caller may end its transaction at any time, and what stands behind the failure would then be saved."""
+    engine.delays["COMMIT"] = 0.3
+    engine.commits_wait = True
+    handle = mnemic.CancelHandle()
+
+    def cancel() -> None:
+        assert eventually(lambda: "HANG" in engine.log.texts())
+        handle.cancel()
+
+    with _connect(engine, cancel_grace=0.2) as connection:
+        other = connection.transaction()
+        thread = _other_begins(engine, other.begin)
+        if how == "never answered":
+            threading.Thread(target=cancel, daemon=True).start()
+        with pytest.raises(mnemic.BatchError) as raised:
+            connection.batch(GOES_ON[how], cancel=handle)
+        thread.join()
+        _stopped_in_what_another_began(engine, raised.value, how)
+        if how == "refused":
+            other.commit()
+
+
+@pytest.mark.parametrize("how", GOES_ON)
+def test_in_what_another_task_began_a_batch_sends_nothing_behind_a_statement_that_failed(
+    engine: FakeEngine, how: str
+) -> None:
+    engine.delays["COMMIT"] = 0.3
+    engine.commits_wait = True
+    handle = mnemic.CancelHandle()
+
+    async def run() -> None:
+        async with _session_of(engine, "connection", cancel_grace=0.2) as connection:
+            task = asyncio.ensure_future(connection.batch(GOES_ON[how], cancel=handle))
+            await _runs(engine, "COMMIT")
+            other = connection.transaction()
+            await other.begin()
+            if how == "never answered":
+                await _runs(engine, "HANG")
+                handle.cancel()
+            with pytest.raises(mnemic.BatchError) as raised:
+                await task
+            _stopped_in_what_another_began(engine, raised.value, how)
+            if how == "refused":
+                await other.commit()
+
+    asyncio.run(run())
+
+
 BEGINS_AGAIN: Final = ["INSERT A", "COMMIT", "BEGIN TRANSACTION", "INSERT A"]
 
 

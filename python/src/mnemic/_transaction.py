@@ -424,9 +424,10 @@ class BatchRun:
     end, and what it raises when it stops.
 
     A statement that changes which transaction or migration the session holds, a boundary, goes out alone, once every
-    one before it succeeded, and nothing behind it before it succeeded too. While the session holds no transaction it
-    began, every statement does, since each commits by itself. So nothing runs behind a failure, not even behind a
-    failed read, which leaves its transaction to be committed. A batch without a boundary goes out in one piece.
+    one before it succeeded, and nothing behind it before it succeeded too. While the session holds no transaction the
+    batch began, every statement does, since each commits by itself, or with a transaction another caller of the
+    connection began meanwhile. So nothing runs behind a failure, not even behind a failed read, which leaves its
+    transaction to be committed. A batch without a boundary goes out in one piece.
     """
 
     __slots__ = (
@@ -439,6 +440,7 @@ class BatchRun:
         "held",
         "opened",
         "outcomes",
+        "over",
         "saved",
     )
 
@@ -448,11 +450,16 @@ class BatchRun:
         self._boundaries = {index: word for index, word in enumerate(words) if word in BOUNDARIES}
         self._count = len(texts)
         self._alone = False
-        """Whether the statement sent last was sent outside a transaction, joined transaction and migration."""
+        """Whether the statement sent last was sent outside a transaction, joined transaction and migration of the
+        batch."""
         self.answers: list[PendingAnswer] = []
         """The answers of the statements sent, and behind all of them the last `COMMIT`'s."""
         self.outcomes: list[Outcome] = []
         """How the statements ended that succeeded, all of them in front of every other."""
+        self.over = False
+        """Whether the last boundary that succeeded ended a transaction or a migration, and by the answer to it the
+        session held neither. What a statement behind it reports is another caller's, whose transaction it ran in, and
+        no `COMMIT` of the client's may end that."""
         self.saved = False
         """Whether something of the batch is saved for certain: a `COMMIT` among its statements succeeded, or a
         statement outside a transaction."""
@@ -504,6 +511,8 @@ class BatchRun:
         start = len(self.answers)
         if not self._boundaries or start == self._count:
             return range(start, self._count)
+        if self.over:
+            state = SessionState.NONE
         self._alone = not state & HOLDS
         end = start + 1
         if holds_transaction(state) and start not in self._boundaries:
@@ -515,17 +524,10 @@ class BatchRun:
         """The next statement succeeded."""
         boundary = self._boundaries.get(len(self.outcomes))
         self.outcomes.append(outcome)
+        if boundary is not None:
+            self.over = boundary in ENDS and not outcome.session_state & HOLDS
         if boundary == COMMIT or (boundary is None and self._alone):
             self.saved = True
-
-    def over(self) -> bool:
-        """Whether a batch whose statements all succeeded ends without a `COMMIT` of the client's: the last of its
-        boundaries ended a transaction or a migration, and by the answer to it the session held neither. What a
-        statement behind it reports is another caller's, whose transaction it ran in, and no `COMMIT` may end that."""
-        if not self._boundaries:
-            return False
-        last = max(self._boundaries)
-        return self._boundaries[last] in ENDS and not self.outcomes[last].session_state & HOLDS
 
     def nothing_saved(self) -> str:
         """What the error of a batch says of what it saved before its own `COMMIT`."""
@@ -569,7 +571,7 @@ class BatchRun:
         else:
             known = f", so {self.nothing_saved()}"
         if self._alone and answer is not None and never_answered(answer):
-            known += ", and it ran outside a transaction, so it may have been saved though its answer was lost"
+            known += ", and it ran outside its transaction, so it may have been saved though its answer was lost"
         what = f"Statement {index}" if index < self._count else "The COMMIT behind the statements"
         return f"{what} of the batch failed{known}: {error}"
 

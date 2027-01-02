@@ -30,7 +30,7 @@ from mnemic.protocol import frames as f
 from mnemic.protocol.frames import Opcode
 from support.kit import kit_value, same
 from support.server import unique_name, with_database
-from support.sessions import SCENARIOS, SESSIONS
+from support.sessions import SCENARIOS, SESSIONS, session_parameters_of
 
 ONLINE: Final = [scenario for scenario in SCENARIOS if scenario["kind"] == "server" and "gate" not in scenario]
 SETUP: Final[dict[str, Any]] = SESSIONS["setup"]
@@ -93,7 +93,7 @@ def _outgoing(step: dict[str, Any], password: str) -> bytes:
     if "bytes" in send:
         return bytes.fromhex(send["bytes"])
     fields = send.get("fields", {})
-    if send["opcode"] == Opcode.CONNECT and not step.get("raw"):
+    if send["opcode"] in (Opcode.CONNECT, Opcode.CONNECT_WITH_SESSION_PARAMETERS) and not step.get("raw"):
         named = fields["dbName"] == _KIT_DATABASE
         if named or fields["password"] == _KIT_ROOT_PASSWORD:
             body = f.encode_connect(
@@ -101,8 +101,10 @@ def _outgoing(step: dict[str, Any], password: str) -> bytes:
                 DATABASE if named else fields["dbName"],
                 fields["user"],
                 password if fields["password"] == _KIT_ROOT_PASSWORD else fields["password"],
+                fields.get("features", 0),
+                session_parameters_of(fields),
             )
-            return f.frame(Opcode.CONNECT, body)
+            return f.frame(send["opcode"], body)
     named_in = f"[{_KIT_DATABASE}]"
     if send["opcode"] == Opcode.EXECUTE_MQL and named_in in fields.get("mql", ""):
         assert not fields["parameters"], "A statement naming the database is rebuilt without parameters."

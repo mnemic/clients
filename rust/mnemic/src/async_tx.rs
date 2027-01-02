@@ -5,31 +5,34 @@
 //! transaction function that runs again as the failure that decides its attempt says
 //! (`conventions.md#retrying-transactions`), and batches by the recipe.
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures_core::Stream;
-use mnemic_protocol::{ResultSchema, Uuid};
+use mnemic_protocol::{ResultSchema, SessionState, Uuid};
 
 use crate::async_conn::{Connection, Rows};
 use crate::decode::Row;
-use crate::error::{BatchError, BatchStep, Error, RequestOutcome, Result, RollbackFailed};
+use crate::error::{Error, Result};
 use crate::outcome::Outcome;
 use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
-    Backoff, Isolation, Next, ROLLBACK, ROLLBACK_FAILED, Shared as Record, TransactionOptions, after_failure,
-    holds_transaction, plain, rollback_failed,
+    Attempt, Backoff, FailedRun, Finish, Isolation, Progress, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
+    TransactionOptions, holds_of_batch, holds_transaction, is_lost, not_begun, out_of_time, plain, rollback_failed,
+    within,
 };
 
 /// A transaction on one connection, begun by [`Connection::begin`] or a lease's `begin`. Its statements are sent
 /// only behind its successful `BEGIN TRANSACTION`, and [`commit`](Self::commit) sends `COMMIT` only once every one of
 /// them succeeded: after a failed statement, one the caller handled included, it rolls back and returns that failure.
-/// Dropping a transaction that was neither committed nor rolled back rolls it back. A transaction a lease began
+/// Dropping a transaction that was neither committed nor rolled back rolls it back, and so does dropping the future of its
+/// `BEGIN`, its [`commit`](Self::commit) or its [`rollback`](Self::rollback) before the answer came, though a `COMMIT` that was
+/// sent may have committed by then. A transaction a lease began
 /// borrows the lease for `'l`, so the lease cannot be given back while the transaction lives and nothing of it
 /// reaches the connection's next holder (`conventions.md#connection-pools`); a connection's owns what it needs, so
 /// its `'l` is `'static`.
@@ -38,6 +41,10 @@ pub struct Transaction<'l> {
     record: Record,
     id: Option<Uuid>,
     open: bool,
+    /// Whether the client asks what became of the commit when its answer is lost.
+    settles: bool,
+    /// When the call of the transaction function is over that runs it, and the time it was given.
+    until: Option<(Instant, Duration)>,
     lease: PhantomData<&'l ()>,
 }
 
@@ -49,26 +56,45 @@ impl std::fmt::Debug for Transaction<'_> {
 
 impl Connection {
     /// Begins a transaction of the server's default isolation, returning it once the server answered.
+    ///
+    /// Tasks that run transactions on one shared connection can lose it when one of them gives up, by dropping the future of
+    /// its `begin` or its `commit`, so open a connection or a lease for each unit of work.
     pub async fn begin(&self) -> Result<Transaction<'static>> {
         self.begin_with(Isolation::Default).await
     }
 
     /// Begins a transaction of `isolation`, returning it once the server answered.
     pub async fn begin_with(&self, isolation: Isolation) -> Result<Transaction<'static>> {
-        self.begin_recorded(isolation, self.shared().record(isolation.begin())).await
+        self.begin_recorded(isolation, self.shared().record(isolation.begin()), None).await
     }
 
     /// Begins a transaction whose `BEGIN TRANSACTION` is the operation `recording` already records, as a pool's
     /// transaction function's is from before the pool leases it a connection.
-    async fn begin_recorded(&self, isolation: Isolation, recording: Recording) -> Result<Transaction<'static>> {
-        let begun = self.execute_recorded(&Statement::new(isolation.begin()), recording).await?;
+    async fn begin_recorded(
+        &self,
+        isolation: Isolation,
+        recording: Recording,
+        until: Option<(Instant, Duration)>,
+    ) -> Result<Transaction<'static>> {
+        let first = Statement::new(isolation.begin());
+        let record = Record::default();
+        let begun = self.begun(&within(&first, until), recording, &record).await?;
         Ok(Transaction {
             conn: self.clone(),
-            record: Record::default(),
+            record,
             id: begun.transaction_id(),
             open: true,
+            settles: false,
+            until,
             lease: PhantomData,
         })
+    }
+
+    /// Sends a `BEGIN TRANSACTION` and returns its answer. Dropped before it came, it leaves no transaction open.
+    async fn begun(&self, begin: &Statement, mut recording: Recording, record: &Record) -> Result<Outcome> {
+        let id = self.send_recorded(begin, &mut recording, &Sender::Begin(record.clone()))?;
+        let answer = async move { self.rows_of(id, recording, None).await?.into_outcome().await };
+        Begin { conn: self, id, answer: Box::pin(answer), done: false }.await
     }
 
     /// Runs `work` in a transaction and commits it when `work` returns `Ok`, rolling it back when it returns `Err`.
@@ -77,36 +103,58 @@ impl Connection {
     /// caught or never read, the end of the connection under it included, and without one the failure that ended the
     /// attempt, its `BEGIN`'s, the work's own or its `COMMIT`'s. It runs again when that is an error of a retryable
     /// class, `Transient`, `Conflict` or `ResourcePressure`; never after any other failure, a `COMMIT` whose outcome
-    /// is unknown, or a written `ROLLBACK` that failed, which closes the connection. A connection has no other
+    /// is unknown, or a `ROLLBACK` answered with an error, which closes the connection. One lost with its connection is
+    /// no failure, since the end of the session rolled the transaction back. A connection has no other
     /// connection to run it on, so the end of its connection is reported, as is a retryable error after which the
     /// connection ended; a [`Pool`](crate::Pool)'s runs again on a new lease then. The client reads the work's own
     /// error as an [`Error`] or a boxed error holding one along its sources, a retryable one met on another connection
     /// included, and a refusal of the connection's end it returns as that end; an error of another type, which it
     /// cannot read, is the work's own and runs nothing again.
-    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    ///
+    /// Each run is a clone of `work`, so it begins with the values `work` was given. `work` may borrow whatever its caller
+    /// does, also in a task of its own (`tokio::spawn`), but it cannot change a variable of its caller: what a run learns is
+    /// what it returns.
+    ///
+    /// Tasks that run transactions on one shared connection can lose it when one of them drops its future, so open a
+    /// connection or a lease for each unit of work.
+    pub async fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
-        F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
         let mut backoff = Backoff::new(options.retry());
-        let mut attempts = 0;
+        let (mut attempts, until) = (0, options.until());
         loop {
             attempts += 1;
-            match attempt(self, options.isolation(), &mut work, None).await {
+            match attempt(self, options.isolation(), work.clone(), None, (false, until)).await {
                 Attempt::Done(result) => return result,
-                Attempt::Again(failure, next) => {
-                    if !next.here(self.is_open()) || attempts >= options.retry().max_attempts() {
-                        return Err(failure);
+                Attempt::Failed(failed) => {
+                    if !failed.next().here(self.is_open()) || attempts >= options.retry().max_attempts() {
+                        return Err(failed.error);
                     }
                 }
             }
-            tokio::time::sleep(backoff.next_delay()).await;
+            let left = until.map(|(until, _)| until.saturating_duration_since(Instant::now()));
+            let pause = backoff.next_delay();
+            tokio::time::sleep(left.map_or(pause, |left| left.min(pause))).await;
+            if let Some(late) = out_of_time(until, true) {
+                return Err(E::from(late));
+            }
         }
     }
 
     /// Runs `statements` as one transaction in about three round trips, by the batch recipe: `BEGIN TRANSACTION`
     /// and its answer, every statement sent at once within the pending window, and `COMMIT` once every one of them
     /// succeeded. Every statement is checked before anything is sent, and an empty batch sends nothing.
+    ///
+    /// The statements may end the transaction with a `COMMIT` or a `ROLLBACK` of their own and begin another. Such a statement
+    /// is sent once every one before it succeeded, and nothing behind it before it did. Outside a transaction the statements go
+    /// one at a time, each once the one before succeeded, and each commits by itself. When the statements ended their last
+    /// transaction themselves, no `COMMIT` follows them, and the batch is a success.
+    ///
+    /// Dropping the future, at any moment, stops the batch and rolls its open transaction back, and nothing tells what its
+    /// statements had saved by then, such as by a `COMMIT` of their own. It closes a connection on which
+    /// another task may have begun a transaction meanwhile, so open a connection or a lease for each unit of work.
     pub async fn batch<I>(&self, statements: I) -> Result<Vec<Outcome>>
     where
         I: IntoIterator,
@@ -149,130 +197,159 @@ impl Connection {
     }
 
     async fn run_batch(&self, statements: &[Statement], isolation: Isolation) -> Result<Vec<Outcome>> {
-        let stop = |step, outcomes, error| Error::Batch(Box::new(BatchError { step, outcomes, error }));
+        let record = Record::default();
         let requests = batch_requests(statements)?;
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        self.execute_unrecorded(&plain(isolation.begin())).await.map_err(|e| stop(BatchStep::Begin, Vec::new(), e))?;
-        let mut guard = BatchGuard { conn: self.clone(), ids: Vec::new(), next: 0, open: true };
+        let begun = self
+            .begun(&Statement::new(isolation.begin()), Recording::none(), &record)
+            .await
+            .map_err(|e| not_begun(e, record.stops()))?;
+        let mut progress = Progress::new(&begun, statements);
+        let mut guard = BatchGuard {
+            conn: self.clone(),
+            record: record.clone(),
+            ids: Vec::with_capacity(requests.len()),
+            next: 0,
+            open: true,
+        };
         let mut failure = None;
-        for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.shared().with(|s, now| s.execute(request, statement.timeout(), now)) {
-                Ok(id) => guard.ids.push(id),
-                Err(e) => {
-                    failure = Some((i, e));
-                    break;
+        while failure.is_none()
+            && let Some(piece) = progress.piece()
+        {
+            for at in piece {
+                match self.shared().with(|s, now| {
+                    s.execute(&requests[at], statements[at].timeout(), now, &Sender::Batch(record.clone()))
+                        .inspect(|id| record.sent(*id, statements[at].text()))
+                }) {
+                    Ok(id) => guard.ids.push(id),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            while guard.next < guard.ids.len() {
+                let id = guard.ids[guard.next];
+                guard.next += 1;
+                let answer = async { self.rows_of(id, Recording::none(), None).await?.into_outcome().await };
+                let answered = if progress.begins_anew() {
+                    // Dropped on the way, only what this one may have begun is the batch's to take back.
+                    Begin { conn: self, id, answer: Box::pin(answer), done: false }.await
+                } else {
+                    answer.await
+                };
+                match answered {
+                    Ok(outcome) => {
+                        progress.answered(outcome);
+                        guard.open = progress.is_open();
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
                 }
             }
         }
-        let mut outcomes = Vec::with_capacity(guard.ids.len());
-        while guard.next < guard.ids.len() && failure.is_none() {
-            let id = guard.ids[guard.next];
-            guard.next += 1;
-            match self.rows_of(id, Recording::none(), None).await {
-                Ok(rows) => match rows.into_outcome().await {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(e) => failure = Some((guard.next - 1, e)),
-                },
-                Err(e) => failure = Some((guard.next - 1, e)),
+        if let Some(error) = failure {
+            let rolled_back = guard.stop(&error).await;
+            return Err(progress.stopped(error, rolled_back, record.stops()));
+        }
+        if !progress.is_open() {
+            return Ok(progress.into_outcomes());
+        }
+        let commit = Sender::Commit { begun: progress.held(), settles: false };
+        match self.execute_unrecorded(&plain("COMMIT"), &commit).await {
+            Ok(_) => {
+                guard.open = false;
+                Ok(progress.into_outcomes())
             }
-        }
-        if let Some((i, error)) = failure {
-            guard.stop().await;
-            return Err(stop(BatchStep::Statement(i), outcomes, error));
-        }
-        let committed = self.execute_unrecorded(&plain("COMMIT")).await;
-        guard.open = false;
-        match committed {
-            Ok(_) => Ok(outcomes),
             Err(error) => {
-                rollback(self).await.ok();
-                Err(stop(BatchStep::Commit, outcomes, error))
+                let rolled_back = guard.stop(&error).await;
+                Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
     }
 }
 
-/// Whether a failed attempt ends the call or runs again.
-pub(crate) enum Attempt<T, E> {
-    Done(Result<T, E>),
-    Again(E, Next),
-}
-
-/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, with what its deciding failure
-/// says follows.
+/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, and how it failed; `settles` when the
+/// caller asks what became of a `COMMIT` without an answer, and `until` when the call is over.
 pub(crate) async fn attempt<T, E, F>(
     conn: &Connection,
     isolation: Isolation,
-    work: &mut F,
+    work: F,
     begin: Option<Recording>,
+    (settles, until): (bool, Option<(Instant, Duration)>),
 ) -> Attempt<T, E>
 where
-    F: AsyncFnMut(&Transaction<'_>) -> Result<T, E>,
+    F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E> + Clone,
     E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
 {
     let begin = begin.unwrap_or_else(|| conn.shared().record(isolation.begin()));
-    let tx = match conn.begin_recorded(isolation, begin).await {
+    let failed =
+        |error, deciding, commit, stops| Attempt::Failed(Box::new(FailedRun { error, deciding, commit, stops }));
+    let mut tx = match conn.begin_recorded(isolation, begin, until).await {
         Ok(tx) => tx,
-        Err(e) => {
-            let next = after_failure(&e, false, false);
-            return Attempt::Again(E::from(e), next);
-        }
+        Err(e) => return failed(E::from(e.clone()), e, None, false),
     };
+    tx.settles = settles;
+    let transaction = tx.id;
     let worked = work(&tx).await;
     let record = tx.record.clone();
+    if record.ended_by_work() {
+        // No COMMIT follows what the work ended, and nothing runs again, whatever failed after it.
+        return Attempt::Done(worked);
+    }
     match worked {
         Ok(value) => match tx.finish().await {
             Ok(()) => Attempt::Done(Ok(value)),
-            Err(Finish::RolledBack(failure)) => {
-                let next = after_failure(&failure, false, record.cleanup_failed());
-                Attempt::Again(E::from(failure), next)
+            Err(finish) if finish.may_hold_it() => Attempt::Done(Err(E::from(finish.into_error()))),
+            Err(finish) => {
+                let Finish { failure, committing, .. } = *finish;
+                let commit = committing.then_some((value, transaction));
+                failed(E::from(failure.clone()), failure, commit, record.stops())
             }
-            Err(Finish::Commit(failure)) => {
-                let written = failure.outcome() == Some(RequestOutcome::Unknown);
-                let next = after_failure(&failure, written, record.cleanup_failed());
-                Attempt::Again(E::from(failure), next)
-            }
-            Err(Finish::RollbackFailed(error)) => Attempt::Done(Err(E::from(error))),
         },
         Err(failure) => {
-            if let Err(rollback) = tx.abort().await {
+            if let Err(rollback) = tx.abort().await
+                && !is_lost(&rollback)
+            {
                 return Attempt::Done(Err(rollback_failed(failure, rollback)));
             }
             match record.deciding(&failure) {
-                Some(deciding) => {
-                    let next = after_failure(&deciding, false, record.cleanup_failed());
-                    Attempt::Again(failure, next)
-                }
+                Some(deciding) => failed(failure, deciding, None, record.stops()),
                 None => Attempt::Done(Err(failure)),
             }
         }
     }
 }
 
-/// How a transaction's end failed.
-enum Finish {
-    /// A statement had failed, so it rolled back instead of committing.
-    RolledBack(Error),
-    /// The `COMMIT` failed.
-    Commit(Error),
-    /// The `ROLLBACK` after a failed statement failed too.
-    RollbackFailed(Error),
-}
-
 /// Ends a failed transaction with `ROLLBACK`, sent only while the session holds it, as the last answer's session
 /// state reports, and the connection is open: a refused `COMMIT` already ended it, and a session that ended rolled
 /// it back. A `ROLLBACK` the session ended before it was written is no failure; one written that then failed, by an
 /// error, the end of the connection or a `SessionTerminated`, closes the connection, whose end rolls the transaction
-/// back, and is returned (`conventions.md#retrying-transactions`).
-async fn rollback(conn: &Connection) -> Result<()> {
-    if !holds_transaction(conn.session_state()) || !conn.is_open() {
+/// back, and is returned (`conventions.md#retrying-transactions`). `answered` is the failure of the transaction's own `COMMIT`
+/// or of a batch's statement, whose answer tells what it left, whatever another call began since. Where the session may hold
+/// another call's transaction, the connection closes, and no `ROLLBACK` goes out
+/// ([`Session::take_back`](crate::session::Session::take_back)).
+async fn rollback(
+    conn: &Connection,
+    record: &Record,
+    holds: fn(SessionState) -> bool,
+    answered: Option<&Error>,
+) -> Result<()> {
+    let state = answered.and_then(Error::server_error).and_then(mnemic_protocol::ServerError::session_state);
+    if !holds(state.unwrap_or_else(|| conn.session_state())) || !conn.is_open() {
+        return Ok(());
+    }
+    if conn.shared().lock().is_shared(record) {
+        conn.shared().with(|s, now| s.take_back(record, now));
         return Ok(());
     }
     let statement = Statement::new(ROLLBACK);
     let mut recording = conn.shared().record(statement.text());
-    let Ok(id) = conn.send_recorded(&statement, &mut recording, None) else {
+    let Ok(id) = conn.send_recorded(&statement, &mut recording, &Sender::Transaction(None)) else {
         // Never written: the session ended first, or the connection sends nothing more, whose closing ends it.
         conn.abort("the connection could not send the ROLLBACK of a failed transaction");
         return Ok(());
@@ -287,6 +364,33 @@ async fn rollback(conn: &Connection) -> Result<()> {
             Err(e)
         }
         _ => Ok(()),
+    }
+}
+
+/// A `BEGIN TRANSACTION` awaited. Dropped before its answer came, it is given up on with the `ROLLBACK` that takes back what it
+/// may have begun, before the answer it holds drops, which would cancel it alone.
+struct Begin<'a, F> {
+    conn: &'a Connection,
+    id: u32,
+    answer: Pin<Box<F>>,
+    done: bool,
+}
+
+impl<F: Future<Output = Result<Outcome>>> Future for Begin<'_, F> {
+    type Output = Result<Outcome>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let polled = self.answer.as_mut().poll(cx);
+        self.done = polled.is_ready();
+        polled
+    }
+}
+
+impl<F> Drop for Begin<'_, F> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.conn.shared().with(|s, now| s.abandon_begin(self.id, now));
+        }
     }
 }
 
@@ -358,8 +462,12 @@ impl Transaction<'_> {
     /// by why it was refused.
     fn send(&self, statement: &Statement) -> Result<(u32, Recording)> {
         let mut recording = self.conn.shared().record(statement.text());
-        match self.conn.send_recorded(statement, &mut recording, Some(&self.record)) {
-            Ok(id) => Ok((id, recording)),
+        let statement = &*within(statement, self.until);
+        match self.conn.send_recorded(statement, &mut recording, &Sender::Transaction(Some(self.record.clone()))) {
+            Ok(id) => {
+                self.record.sent(id, statement.text());
+                Ok((id, recording))
+            }
             Err(e) => {
                 self.record.refused(&e);
                 Err(e)
@@ -369,54 +477,59 @@ impl Transaction<'_> {
 
     /// Commits the transaction: `COMMIT` once every statement succeeded, or, after a failed statement, `ROLLBACK`
     /// and that statement's failure.
+    ///
+    /// Dropping the future rolls back what the session then may still hold, and closes a connection on which another task may
+    /// have begun a transaction meanwhile, so open a connection or a lease for each unit of work.
     pub async fn commit(self) -> Result<()> {
-        self.finish().await.map_err(|failure| match failure {
-            Finish::RolledBack(e) | Finish::Commit(e) | Finish::RollbackFailed(e) => e,
-        })
+        self.finish().await.map_err(|finish| finish.into_error())
     }
 
-    /// Rolls the transaction back: `ROLLBACK` while the session holds it; a session that ended rolled it back.
-    pub async fn rollback(mut self) -> Result<()> {
-        self.open = false;
-        rollback(&self.conn).await
+    /// Rolls the transaction back: `ROLLBACK` while the session holds it; a session that ended rolled it back. A
+    /// `ROLLBACK` lost with its connection is reported here.
+    pub async fn rollback(self) -> Result<()> {
+        self.abort().await
     }
 
-    async fn finish(mut self) -> std::result::Result<(), Finish> {
+    async fn finish(mut self) -> std::result::Result<(), Box<Finish>> {
+        let finished = self.end().await;
         self.open = false;
-        let failed = |failure: Error, rollback| {
-            Finish::RollbackFailed(Error::RollbackFailed(Box::new(RollbackFailed {
-                failure: Arc::new(failure),
-                rollback,
-            })))
-        };
+        finished
+    }
+
+    /// Commits, or rolls back after a failed statement. The handle stays open until this is over, so that dropping it on the way,
+    /// which cancels the `COMMIT` or the `ROLLBACK` it waits for, rolls back what the session then may still hold.
+    async fn end(&self) -> std::result::Result<(), Box<Finish>> {
         if let Some(failure) = self.record.first_failure() {
-            return match rollback(&self.conn).await {
-                // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
-                Ok(()) => Err(Finish::RolledBack(self.record.first_failure().unwrap_or(failure))),
-                Err(rollback) => Err(failed(failure, rollback)),
-            };
+            let rollback = rollback(&self.conn, &self.record, holds_transaction, None).await.err();
+            // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
+            let failure = self.record.first_failure().unwrap_or(failure);
+            return Err(Box::new(Finish { failure, committing: false, rollback }));
         }
-        match self.conn.execute_plain("COMMIT").await {
+        // Another transaction than the one it was made for, when a statement ended that one and a second began this.
+        let held = self.record.held(self.id);
+        match self.conn.execute_plain("COMMIT", &Sender::Commit { begun: held, settles: self.settles }).await {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
-            Err(failure) => match rollback(&self.conn).await {
-                Ok(()) => Err(Finish::Commit(failure)),
-                Err(rollback) => Err(failed(failure, rollback)),
-            },
+            Err(failure) => {
+                let rollback = rollback(&self.conn, &self.record, holds_transaction, Some(&failure)).await.err();
+                let failure = failure.of_commit(held);
+                Err(Box::new(Finish { failure, committing: true, rollback }))
+            }
         }
     }
 
-    /// Rolls back after the work failed.
+    /// Rolls back, as after the work failed.
     async fn abort(mut self) -> Result<()> {
+        let rolled_back = rollback(&self.conn, &self.record, holds_transaction, None).await;
         self.open = false;
-        rollback(&self.conn).await
+        rolled_back
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open && self.conn.is_open() && holds_transaction(self.conn.session_state()) {
-            self.conn.execute_detached(ROLLBACK);
+            self.conn.shared().with(|s, now| s.take_back(&self.record, now));
         }
     }
 }
@@ -487,21 +600,32 @@ impl Drop for TransactionRows<'_> {
     }
 }
 
-/// The statements of a batch still in flight; dropping the batch's future cancels them and rolls back.
+/// The statements of a batch still in flight; dropping the batch's future cancels them and rolls back what it has open.
 struct BatchGuard {
     conn: Connection,
+    record: Record,
     ids: Vec<u32>,
     next: usize,
+    /// Whether something of the batch may be open; behind a `COMMIT` of its own what the session holds is another call's.
     open: bool,
 }
 
 impl BatchGuard {
     /// Stops the batch at its first failure: the statements not answered yet are cancelled, those not written
     /// withdrawn, and the transaction rolled back behind them, whose answer arrives once theirs did.
-    async fn stop(&mut self) {
+    /// Returns the error the `ROLLBACK` was answered with. `answered` is the failure it stopped with.
+    async fn stop(&mut self, answered: &Error) -> Option<Error> {
         self.abandon();
+        if !self.open {
+            return None;
+        }
+        let rolled_back = rollback(&self.conn, &self.record, holds_of_batch, Some(answered))
+            .await
+            .err()
+            .filter(|rollback| !is_lost(rollback));
+        // Open until then: dropped on the way, the batch cancels this ROLLBACK, and another has to follow it.
         self.open = false;
-        rollback(&self.conn).await.ok();
+        rolled_back
     }
 
     fn abandon(&mut self) {
@@ -519,17 +643,8 @@ impl Drop for BatchGuard {
         if self.open {
             self.abandon();
             if self.conn.is_open() {
-                self.conn.execute_detached(ROLLBACK);
+                self.conn.shared().with(|s, now| s.take_back(&self.record, now));
             }
         }
     }
-}
-
-/// The name of a batch's operation and its text, which a pool's batch records before it has a connection.
-pub(crate) fn batch_operation(statements: &[Statement]) -> (Option<Cow<'_, str>>, Option<usize>, Option<Cow<'_, str>>) {
-    let texts: Vec<&str> = statements.iter().map(Statement::text).collect();
-    let (name, size) = batch_name(&texts);
-    let name = name.map(|n| Cow::Owned(n.into_owned()));
-    let text = batch_text(&texts).map(|t| Cow::Owned(t.into_owned()));
-    (name, size, text)
 }

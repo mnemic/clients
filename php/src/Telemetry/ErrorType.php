@@ -11,11 +11,13 @@ use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\ConnectionException;
 use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\NameException;
+use Mnemic\Exception\NoServerException;
 use Mnemic\Exception\PoolExhaustedException;
 use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
 use Mnemic\Exception\TimeoutException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
 use Mnemic\Exception\UrlException;
 use Mnemic\Exception\ValueException;
 
@@ -25,7 +27,8 @@ use Mnemic\Exception\ValueException;
  * was answered with included; otherwise `Cancelled`, `Timeout`, `ConnectionFailed`, `ProtocolFault`, `PoolExhausted`,
  * `Refused` or `_OTHER`. A statement on a connection that already ended reports how it ended, through the previous
  * exception it is refused with: `Timeout` after a bound of the client's closed it, `ProtocolFault` after a fault, and
- * `ConnectionFailed` after any other end; after a SessionTerminated notice it is refused with the notice's error.
+ * `ConnectionFailed` after any other end; after a SessionTerminated or SessionEnded notice it is refused with the
+ * notice's error. A commit written and never answered is named by the connection's failure too.
  */
 final class ErrorType
 {
@@ -45,10 +48,14 @@ final class ErrorType
             }
             return [$error instanceof RequestTimeoutException ? 'Timeout' : 'Cancelled', null];
         }
+        if ($error instanceof TransactionOutcomeUnknownException && $error->getPrevious() !== null) {
+            // The server answered nothing: the connection's failure names it.
+            return self::of($error->getPrevious());
+        }
         if ($error instanceof ServerException) {
             return [$error->errorClass->name . '/' . $error->errorCode, $error->errorCode];
         }
-        for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
+        for ($cause = $error instanceof NoServerException ? null : $error; $cause !== null; $cause = $cause->getPrevious()) {
             if ($cause instanceof TimeoutException) {
                 return ['Timeout', null];
             }
@@ -60,6 +67,7 @@ final class ErrorType
             $error instanceof ProtocolException => ['ProtocolFault', null],
             $error instanceof ConnectionException => ['ConnectionFailed', null],
             $error instanceof PoolExhaustedException => ['PoolExhausted', null],
+            $error instanceof NoServerException => ['NoServer', null],
             $error instanceof ValueException, $error instanceof NameException, $error instanceof UrlException,
             $error instanceof InvalidOperationException, $error instanceof \InvalidArgumentException => ['Refused', null],
             default => ['_OTHER', null],

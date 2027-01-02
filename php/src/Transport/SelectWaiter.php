@@ -8,13 +8,15 @@ namespace Mnemic\Transport;
 
 use Mnemic\CancelHandle;
 use Mnemic\Exception\InvalidOperationException;
+use Mnemic\Internal\SeveralStreams;
+use Mnemic\Internal\StreamWait;
 
 /**
  * The default waiter: it blocks the process in `stream_select` until the stream is ready or the deadline passes, as a
  * script, an FPM request or a worker between its requests does, and runs no timers. A cancel handle reaches a wait
  * from a signal handler, which interrupts the select.
  */
-final class SelectWaiter implements Waiter
+final class SelectWaiter implements Waiter, SeveralStreams
 {
     public function now(): float
     {
@@ -64,6 +66,12 @@ final class SelectWaiter implements Waiter
             return 0;
         }
         return ($read !== [] ? self::READ : 0) | ($write !== [] || $except !== [] ? self::WRITE : 0);
+    }
+
+    /** @internal */
+    public function waitForAny(array $waits, float $deadline, ?CancelHandle $cancel = null): array
+    {
+        return $cancel?->isCancelled() === true ? [] : StreamWait::select($waits, $deadline - $this->now()) ?? [];
     }
 
     public function notify(object $key): void {}

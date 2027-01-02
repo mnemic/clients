@@ -2,10 +2,9 @@
 // The kit's sessions.json (conformance.md#sessionsjson): its scenarios, the outcomes a client reports in the kit's form, and a
 // replay of a scenario against the protocol core, one ScenarioHarness per connection.
 import { expect } from 'vitest';
-import { MnemicError } from '../../src/errors.ts';
-import { ERROR_CLASSES } from '../../src/errors.ts';
-import { Opcode } from '../../src/protocol/constants.ts';
-import type { ProtocolEvent } from '../../src/protocol/connection.ts';
+import { ERROR_CLASSES, MnemicError } from '../../src/errors.ts';
+import { ExecuteFlag, Opcode } from '../../src/protocol/constants.ts';
+import type { ConnectRequest, ProtocolEvent } from '../../src/protocol/connection.ts';
 import type { ResultField } from '../../src/protocol/schema.ts';
 import { foldCase } from '../../src/protocol/fold.ts';
 import { subscriptionKindByte } from '../../src/protocol/server-frames.ts';
@@ -14,7 +13,7 @@ import type { DateTime } from '../../src/values/date-time.ts';
 import type { Decimal } from '../../src/values/decimal.ts';
 import type { TimeOnly } from '../../src/values/time-only.ts';
 import { PinnedReference, type MqlObject, type MqlValue } from '../../src/values/value.ts';
-import { keyFields } from './frames.ts';
+import { annotationFields, keyFields, reportFields } from './frames.ts';
 import { ScenarioHarness } from './harness.ts';
 import { fromHex, parameterFromCanonical, readKit, toHex } from './kit.ts';
 
@@ -41,6 +40,7 @@ export interface Scenario {
   readonly about: string;
   readonly section: string;
   readonly kind: 'server' | 'client';
+  readonly requires?: readonly string[];
   readonly gate?: string;
   readonly varies?: readonly string[];
   readonly steps: readonly Step[];
@@ -124,13 +124,29 @@ export function canonicalOf(value: MqlValue | undefined, field: ResultField, pin
 
 /** The outcomes one connection's events reach, in the kit's form, collecting each answer's rows until its end. */
 export class OutcomeRecorder {
+  /** The values of a StatementAnnotations, until the answer it came before. */
+  readonly #annotations = new Map<number, unknown>();
+  /** Whether the core sent a Connect on its own in place of a refused one, since the last `takeRepeated()`. */
+  #repeated = false;
   readonly #rows = new Map<number, { readonly fields: readonly ResultField[]; readonly rows: unknown[] }>();
+
+  takeRepeated(): boolean {
+    const repeated = this.#repeated;
+    this.#repeated = false;
+    return repeated;
+  }
 
   outcomes(events: readonly ProtocolEvent[]): Record<string, unknown>[] {
     const out: Record<string, unknown>[] = [];
     for (const event of events) {
       const outcome = this.#outcome(event);
       if (outcome !== null) {
+        const answer = outcome['answer'] as number | undefined;
+        const annotations = answer === undefined ? undefined : this.#annotations.get(answer);
+        if (answer !== undefined && annotations !== undefined && 'sessionState' in outcome) {
+          this.#annotations.delete(answer);
+          outcome['annotations'] = annotations;
+        }
         out.push(outcome);
       }
     }
@@ -145,9 +161,19 @@ export class OutcomeRecorder {
           result: 'connected',
           schemaLevel: event.frame.schemaLevel,
           serverVersion: event.frame.serverVersion,
+          ...(event.frame.serverGroup === null ? {} : { serverGroup: reportFields(event.frame.serverGroup) }),
         };
       case 'reset':
         return { answer: event.requestId, result: 'reset', schemaLevel: event.frame.schemaLevel };
+      case 'connectRepeated':
+        this.#repeated = true;
+        return null;
+      case 'statementAnnotations':
+        this.#annotations.set(
+          event.requestId,
+          Object.fromEntries(annotationFields(event.frame.annotations).map(({ name, type, value }) => [name, { type, value }])),
+        );
+        return null;
       case 'resultSchema':
         this.#rows.set(event.requestId, { fields: event.schema.fields, rows: [] });
         return null;
@@ -242,10 +268,19 @@ export class OutcomeRecorder {
           errorClass: ERROR_CLASSES.indexOf(event.frame.errorClass),
           code: event.frame.code,
         };
+      case 'serverGroup':
+        return { pushed: 'ServerGroup', ...reportFields(event.report) };
       case 'schemaChanged':
         return { pushed: 'SchemaChanged', schemaLevel: event.schemaLevel };
       case 'sessionTerminated':
         return { terminated: true, errorClass: ERROR_CLASSES.indexOf(event.frame.errorClass), code: event.frame.code };
+      case 'sessionEnded':
+        return {
+          terminated: true,
+          errorClass: ERROR_CLASSES.indexOf(event.frame.errorClass),
+          code: event.frame.code,
+          reason: event.frame.reason,
+        };
       case 'fault':
         return { fault: event.error.category };
       case 'end':
@@ -270,13 +305,30 @@ export interface ReplayReport {
   readonly notIssued: readonly { readonly step: number; readonly why: string }[];
 }
 
+/** What a Connect's fields ask for and give, its session parameters in another order, since the frame orders them by name. */
+export function connectFieldsOf(f: Readonly<Record<string, unknown>>): ConnectRequest {
+  const parameters = (f['parameters'] ?? []) as readonly { readonly name: string; readonly value: string; readonly flags: number }[];
+  return {
+    dbName: f['dbName'] as string,
+    user: f['user'] as string,
+    password: f['password'] as string,
+    features: (f['features'] ?? 0) as number,
+    parameters: parameters.map(({ name, value, flags }) => ({ name, value, optional: flags === 1 })).reverse(),
+  };
+}
+
 /** Issues the command a send step's fields describe on a connection's core, and returns whether the core wrote a frame. */
-function issue(harness: ScenarioHarness, frame: StepFrame): boolean {
+function issue(harness: ScenarioHarness, frame: StepFrame, repeated: boolean): boolean {
+  if (repeated) {
+    // The Connect the core sent on its own in place of a refused one is the next send step.
+    return true;
+  }
   const f = frame.fields ?? {};
   const core = harness.connection;
   switch (frame.opcode) {
     case Opcode.Connect:
-      core.connect({ dbName: f['dbName'] as string, user: f['user'] as string, password: f['password'] as string });
+    case Opcode.ConnectWithSessionParameters:
+      core.connect(connectFieldsOf(f));
       return true;
     case Opcode.ResetSession:
       core.reset();
@@ -291,6 +343,11 @@ function issue(harness: ScenarioHarness, frame: StepFrame): boolean {
         parameters,
         includeTotalCount: f['includeTotalCount'] as boolean,
         readSources: f['readSources'] as boolean,
+        reportCommitOutcome: ((f['flags'] as number) & ExecuteFlag.CommitOutcome) !== 0,
+        ...(typeof f['txId'] === 'string' ? { txId: f['txId'] } : {}),
+        ...(f['maxStalenessMs'] === undefined
+          ? {}
+          : { read: { maxStalenessMs: f['maxStalenessMs'] as number, minPosition: BigInt(f['minPosition'] as string) } }),
         ...(page === undefined ? {} : { page }),
       });
       return true;
@@ -341,8 +398,11 @@ export function replayOffline(scenario: Scenario): ReplayReport {
     const entry = connection(number);
     const { harness } = entry;
     if (step.send !== undefined) {
-      harness.clear();
-      if (issue(harness, step.send)) {
+      const repeated = entry.recorder.takeRepeated();
+      if (!repeated) {
+        harness.clear();
+      }
+      if (issue(harness, step.send, repeated)) {
         expect(toHex(harness.written()), `${scenario.name}: the frame step ${index} writes`).toBe(toHex(stepBytes(step.send)));
       } else {
         notIssued.push({ step: index, why: 'a CancelRequest for no request awaiting its answer, which the client never writes' });

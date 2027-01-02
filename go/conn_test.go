@@ -3,6 +3,7 @@
 package mnemic_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -249,6 +250,37 @@ func TestCancellationTable(t *testing.T) {
 				t.Fatalf("%v", a.err)
 			}
 		}},
+		{"a drain of the statement is a cancellation", func(id uint32) [][]byte {
+			return [][]byte{kit.Error(id, 0, protocol.ClassTransient, "STATEMENT_DRAINED", "The statement was drained.")}
+		}, func(t *testing.T, a answer) {
+			var c *mnemic.CanceledError
+			if !errors.As(a.err, &c) || c.Server == nil || c.Server.Code != "STATEMENT_DRAINED" || !errors.Is(a.err, context.Canceled) {
+				t.Fatalf("%v", a.err)
+			}
+		}},
+		{"a catalog publication that stopped the statement is a cancellation", func(id uint32) [][]byte {
+			return [][]byte{kit.Error(id, 0, protocol.ClassTransient, "CATALOG_PUBLICATION_RETRY", "The catalog changed.")}
+		}, func(t *testing.T, a answer) {
+			if !errors.Is(a.err, context.Canceled) {
+				t.Fatalf("%v", a.err)
+			}
+		}},
+		{"the end of the session is a cancellation", func(uint32) [][]byte {
+			return [][]byte{kit.SessionTerminated()}
+		}, func(t *testing.T, a answer) {
+			var c *mnemic.CanceledError
+			if !errors.As(a.err, &c) || c.Server == nil || c.Server.Code != "SESSION_TERMINATED" || !errors.Is(a.err, context.Canceled) {
+				t.Fatalf("%v", a.err)
+			}
+		}},
+		{"the end of the session a plugin asked for is a cancellation", func(uint32) [][]byte {
+			return [][]byte{kit.SessionEnded("MAINTENANCE")}
+		}, func(t *testing.T, a answer) {
+			var c *mnemic.CanceledError
+			if !errors.As(a.err, &c) || c.Server == nil || c.Server.Code != "SESSION_ENDED" || !errors.Is(a.err, context.Canceled) {
+				t.Fatalf("%v", a.err)
+			}
+		}},
 		{"another error is that error", func(id uint32) [][]byte {
 			return [][]byte{kit.Error(id, 0, protocol.ClassConflict, "TX_CONFLICT_FWW", "conflict")}
 		}, func(t *testing.T, a answer) {
@@ -455,6 +487,104 @@ func TestLeavingRowsEarlyCancelsTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	wg.Wait()
+}
+
+// TestTheConnectAsksForTheAnswersTheClientReads asks for every feature the client reads, and connects without them to a
+// server of the 1.0 releases, which refuses the field and leaves the connection open.
+func TestTheConnectAsksForTheAnswersTheClientReads(t *testing.T) {
+	s := newFakeServer(t)
+	type opened struct {
+		conn *mnemic.Conn
+		err  error
+	}
+	done := make(chan opened, 1)
+	go func() {
+		conn, err := mnemic.ConnectConfig(context.Background(), s.config())
+		done <- opened{conn, err}
+	}()
+	p := s.accept()
+	first, body := p.expect(protocol.OpConnect)
+	if asked := protocol.Features(binary.LittleEndian.Uint32(body[len(body)-4:])); asked != protocol.FeaturesRead {
+		t.Fatalf("the Connect asks for %s", asked)
+	}
+	p.send(kit.Error(first, 0, protocol.ClassUser, "MALFORMED_REQUEST", "Connect has trailing bytes."))
+	second, without := p.expect(protocol.OpConnect)
+	if second == first || len(without) != len(body)-4 {
+		t.Fatalf("the Connect went again as request %d, %x", second, without)
+	}
+	p.send(kit.ConnectOk(second, 1, "1.0.1"))
+	c := <-done
+	if c.err != nil {
+		t.Fatal(c.err)
+	}
+	t.Cleanup(func() { _ = c.conn.Close() })
+	answered := execAsync(context.Background(), c.conn, "FROM [A].[B]")
+	id, _ := p.expect(protocol.OpExecuteMql)
+	p.send(kit.MqlOk(id, 0, 1, ""))
+	if a := await(t, answered); a.err != nil {
+		t.Fatal(a.err)
+	}
+}
+
+// TestSessionParametersAreGivenAtConnect gives the Config's session parameters at connect, those of its URL among them,
+// and to every connection of a pool, whose parameters a later change of the Config leaves as they were.
+func TestSessionParametersAreGivenAtConnect(t *testing.T) {
+	s := newFakeServer(t)
+	cfg, err := mnemic.ParsePoolConfig("tcp://app:secret@" + s.ln.Addr().String() + "/shop?set.slow_query_threshold=250ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SessionParameters = append(cfg.SessionParameters, mnemic.SessionParameter{Name: "kit.optional", Value: "x", Optional: true})
+	want, err := protocol.AppendConnectRequest(nil, 1, protocol.ConnectRequest{Database: "shop", User: "app", Password: "secret", Features: protocol.FeaturesRead,
+		Parameters: []protocol.SessionParameter{{Name: "kit.optional", Value: "x", Optional: true}, {Name: "slow_query_threshold", Value: "250ms"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := mnemic.NewPoolConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SessionParameters[0].Value = "changed"
+	for range 2 {
+		acquired := make(chan error, 1)
+		go func() {
+			lease, err := pool.Acquire(context.Background())
+			if err == nil {
+				defer lease.Release()
+			}
+			acquired <- err
+			<-t.Context().Done()
+		}()
+		p := s.accept()
+		id, body := p.expect(protocol.OpConnectWithSessionParameters)
+		if !bytes.Equal(body, want[5:]) {
+			t.Fatalf("the Connect is\n%x, want\n%x", body, want[5:])
+		}
+		p.send(kit.ConnectOk(id, 1, "1.1.0"))
+		if err := <-acquired; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestARequiredSessionParameterFailsOnAnOlderServer fails the connect with the server's code, and says why.
+func TestARequiredSessionParameterFailsOnAnOlderServer(t *testing.T) {
+	s := newFakeServer(t)
+	cfg := s.config()
+	cfg.SessionParameters = []mnemic.SessionParameter{{Name: "kit.p", Value: "x"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mnemic.ConnectConfig(context.Background(), cfg)
+		done <- err
+	}()
+	p := s.accept()
+	id, _ := p.expect(protocol.OpConnectWithSessionParameters)
+	p.send(kit.Error(id, 0, protocol.ClassUser, "UNKNOWN_OPCODE", "Unknown opcode: 0x63"))
+	err := <-done
+	var refused *mnemic.Error
+	if !errors.As(err, &refused) || refused.Code != "UNKNOWN_OPCODE" || !strings.Contains(refused.Message, "session parameters at connect") {
+		t.Fatalf("the connect failed with %v", err)
+	}
 }
 
 func TestConnectRefusedAndUnanswered(t *testing.T) {

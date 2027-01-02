@@ -11,3 +11,8 @@ func LeasedConn(l *Lease) *Conn {
 // CertificateFingerprintOf is the fingerprint of a DER certificate as a connection computes it from the certificate
 // the server presents, for the tests alone, which hold it to the kit's fingerprints.json.
 var CertificateFingerprintOf = certificateFingerprint
+
+// TxConn is the connection a transaction runs on, for the tests alone.
+func TxConn(tx *Tx) *Conn {
+	return tx.c
+}

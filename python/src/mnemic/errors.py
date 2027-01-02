@@ -9,6 +9,7 @@ Every exception the client raises for a database reason derives from `MnemicErro
 - `TransportError` says the network or TLS failed: `ConnectionFailedError` while opening a connection,
   `ConnectionLostError` once it was open, when the outcome of a request still awaiting its answer is unknown.
 - `InterfaceError` says the client was asked for something it cannot do, such as a statement on a closed connection.
+- `NoServerError` says that no server of several was found for a call.
 - `RollbackFailedError` says the `ROLLBACK` after a transaction's failure failed too: an `ExceptionGroup` of both
   failures, which answers with the transaction's failure's class and code.
 
@@ -19,9 +20,13 @@ does for an argument it refuses.
 from __future__ import annotations
 
 import enum
-from typing import Final, Self
+import uuid
+from typing import TYPE_CHECKING, Final, Self
 
 from mnemic.types import SessionState
+
+if TYPE_CHECKING:
+    from mnemic._groups.view import ServerInfo
 
 __all__ = [
     "BatchError",
@@ -35,6 +40,7 @@ __all__ = [
     "InterfaceError",
     "InternalError",
     "MnemicError",
+    "NoServerError",
     "PluginFaultError",
     "PoolExhaustedError",
     "ProtocolError",
@@ -42,8 +48,10 @@ __all__ = [
     "ResourcePressureError",
     "RollbackFailedError",
     "ServerError",
+    "SessionEndedError",
     "SessionTerminatedError",
     "StructuralCorruptionError",
+    "TransactionOutcomeUnknownError",
     "TransientError",
     "TransportError",
     "UserError",
@@ -131,6 +139,9 @@ class TransportError(MnemicError):
 class ConnectionFailedError(TransportError):
     """A connection could not be opened: the server could not be reached, TLS failed, or its certificate was refused."""
 
+    untrusted_certificate = False
+    """Whether the server answered with a certificate the client does not trust."""
+
 
 class ConnectionLostError(TransportError):
     """The connection ended while a request awaited its answer.
@@ -164,11 +175,60 @@ def _rebuild_pool_error(
     return PoolExhaustedError(message, host=host, port=port, db_name=db_name, max_size=max_size, waited=waited)
 
 
-class BatchError(MnemicError):
-    """A statement of a batch failed, so the batch committed nothing.
+class NoServerError(MnemicError):
+    """No server was found for a call: none takes writes, none fits the read, none answered, or the addresses do not
+    lead to one server group.
 
-    `index` is the failed statement's position, `outcomes` the answers of the statements before it, and `error` the
-    failure, which is also the exception's cause.
+    The client makes it itself, so no server's error catalog lists its codes.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_class: ErrorClass,
+        code: str,
+        waited: float,
+        servers: tuple[ServerInfo, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.code = code
+        """`NO_WRITABLE_SERVER`, `NO_READABLE_SERVER`, `NO_SERVER_ANSWERED` or `SERVERS_NOT_ONE_GROUP`."""
+        self.waited = waited
+        """Seconds the call waited for a server."""
+        self.servers = servers
+        """What the client knew of each server then, with its address, its state and its last failure."""
+
+    @property
+    def retryable(self) -> bool:
+        """Whether the same call may succeed later."""
+        return self.error_class is ErrorClass.TRANSIENT
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_no_server_error, (str(self), self.error_class, self.code, self.waited, self.servers))
+
+
+def _rebuild_no_server_error(
+    message: str, error_class: ErrorClass, code: str, waited: float, servers: tuple[ServerInfo, ...]
+) -> NoServerError:
+    return NoServerError(message, error_class=error_class, code=code, waited=waited, servers=servers)
+
+
+class BatchError(MnemicError):
+    """A batch stopped at one of its statements, so it committed nothing but what the statements before that one commit
+    by themselves, as a `COMMIT` or a `GRANT` among them does. A statement whose answer was lost may have been saved too
+    when it ran outside a transaction, as one behind such a `COMMIT` does.
+
+    `index` is the position of the first statement that did not succeed, `outcomes` the answers of the statements before
+    it, and `error` the failure, which is also the exception's cause.
+
+    A batch that saved nothing raises the failure of its last `COMMIT`, which the client sends, as it is, and so it does
+    the cancellation of a batch its caller stopped. Once a `COMMIT` among its statements succeeded, or a statement
+    outside a transaction, each of these is the `error` of a `BatchError` too, as is a connection closed or a lease
+    given back meanwhile, so that `outcomes` shows what is saved: for the last `COMMIT`, `index` is the number of
+    statements. No `RetryPolicy` retries a `BatchError`. A `COMMIT` whose answer was lost is in doubt, wherever it
+    stands, and is never reported with this class.
     """
 
     def __init__(self, message: str, *, index: int, outcomes: tuple[object, ...], error: MnemicError) -> None:
@@ -313,6 +373,65 @@ class SessionTerminatedError(CancellationError):
     """
 
 
+class SessionEndedError(TransientError):
+    """A server plugin ended the session for a reason of its own, `reason`, once it ran no request and held no
+    transaction.
+
+    Every request on the connection fails with it, and so does every later request; none of them ran, so they may be
+    sent again on a new connection, which `run_transaction` on a pool does.
+    """
+
+    reason: str
+    """Why the plugin ended the session, a stable code such as `MAINTENANCE`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        error_class: ErrorClass = ErrorClass.TRANSIENT,
+        code: str = "SESSION_ENDED",
+    ) -> None:
+        super().__init__(message, error_class=error_class, code=code)
+        self.reason = reason
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_session_ended, (self.message, self.reason))
+
+
+def _rebuild_session_ended(message: str, reason: str) -> SessionEndedError:
+    return SessionEndedError(message, reason=reason)
+
+
+class TransactionOutcomeUnknownError(ServerError):
+    """Whether a commit took effect cannot be known: running the work again may apply it twice, and dropping it may lose
+    it.
+
+    `tx_id` names the transaction that may have committed. The error is still the one the server answered, with its
+    class and code, and an exception of that class, so an `except` that caught it goes on catching it. It is raised for
+    an error the server marked with the transaction it left in doubt, and for a `COMMIT` answered
+    `COMMIT_OUTCOME_UNKNOWN`; and, on a connection opened with `report_unknown_commit_outcomes`, for a `COMMIT` or a
+    statement sent on its own that was written and never answered, a `CancellationError` with the code
+    `COMMIT_OUTCOME_UNKNOWN` whose `__cause__` is the connection's failure. No transaction function runs its work again
+    after one.
+    """
+
+    tx_id: uuid.UUID
+    """The transaction that may have committed."""
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (
+            _rebuild_outcome_unknown,
+            (self.message, int(self.error_class), self.code, self.tx_id, self.session_state, self.answered),
+        )
+
+
+def _rebuild_outcome_unknown(
+    message: str, error_class: int, code: str, tx_id: uuid.UUID, session_state: SessionState | None, answered: bool
+) -> ServerError:
+    return outcome_unknown(message, ErrorClass(error_class), code, tx_id, session_state, answered=answered)
+
+
 class ValidationError(ServerError):
     """A schema or constraint validation failure."""
 
@@ -363,3 +482,47 @@ def server_error(
     else:
         cls = _BY_CLASS[error_class]
     return cls(message, error_class=error_class, code=code, session_state=session_state)
+
+
+_UNKNOWN_BY_CLASS: dict[ErrorClass, type[TransactionOutcomeUnknownError]] = {
+    error_class: type(
+        TransactionOutcomeUnknownError.__name__,
+        (TransactionOutcomeUnknownError, cls),
+        {"__module__": __name__, "__doc__": TransactionOutcomeUnknownError.__doc__},
+    )
+    for error_class, cls in _BY_CLASS.items()
+}
+"""The unknown outcome of each error class, which is an exception of that class too."""
+
+
+def outcome_unknown(
+    message: str,
+    error_class: ErrorClass,
+    code: str,
+    tx_id: uuid.UUID,
+    session_state: SessionState | None = None,
+    *,
+    answered: bool = True,
+) -> TransactionOutcomeUnknownError:
+    """The unknown outcome of `tx_id`'s commit, an exception of the class `error_class` names too."""
+    error = _UNKNOWN_BY_CLASS[error_class](
+        message, error_class=error_class, code=code, session_state=session_state, answered=answered
+    )
+    error.tx_id = tx_id
+    return error
+
+
+COMMIT_OUTCOME_UNKNOWN: Final = "COMMIT_OUTCOME_UNKNOWN"
+"""The server's code for a commit whose outcome it cannot know, which the client gives one it never heard answered."""
+
+_STOPPED_WITHOUT_OUTCOME: Final = frozenset({"STATEMENT_DRAINED", "CATALOG_PUBLICATION_RETRY", "SESSION_ENDED"})
+
+
+def answers_cancellation(error: ServerError) -> bool:
+    """Whether an error, answering a request its caller cancelled, is that cancellation: one of class `Cancellation`,
+    and the retryable answer of a drain or a catalog publication that stopped the statement as its caller cancelled it,
+    or of the end of a session a server plugin ended, which left no outcome of its own either. One that leaves a commit
+    in doubt never is, since a cancellation says that nothing took effect."""
+    if isinstance(error, TransactionOutcomeUnknownError) or error.code == COMMIT_OUTCOME_UNKNOWN:
+        return False
+    return error.error_class is ErrorClass.CANCELLATION or error.code in _STOPPED_WITHOUT_OUTCOME

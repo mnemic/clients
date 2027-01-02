@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import re
+import tomllib
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -74,3 +77,14 @@ def test_every_blocking_member_has_an_asyncio_twin_that_takes_the_same_arguments
     twin_names = {names.get(name, name) for name in members}
     differences.extend(f"{twin.__name__}.{name} has no blocking twin" for name in twins if name not in twin_names)
     assert differences == []
+
+
+def test_the_build_backend_is_pinned_by_version_and_by_the_hash_of_each_of_its_files() -> None:
+    root = Path(__file__).parents[2]
+    (required,) = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["build-system"]["requires"]
+    lines = (root / "build-constraints.txt").read_text("utf-8").splitlines()
+    pinned, *hashes = [line.rstrip(" \\").strip() for line in lines if not line.startswith("#")]
+    assert re.fullmatch(r"uv_build==\d+\.\d+\.\d+", required)
+    assert pinned == required
+    assert hashes
+    assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", line) for line in hashes)

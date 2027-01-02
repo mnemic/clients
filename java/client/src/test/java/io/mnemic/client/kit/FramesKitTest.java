@@ -37,12 +37,14 @@ class FramesKitTest {
 
     private static Stream<Arguments> frames(String direction) {
         return Kit.objects(FRAMES, "frames").stream()
-                .filter(frame -> direction.equals(frame.get("direction")))
+                .filter(frame -> direction.equals(frame.get("direction")) && KitFrames.askedFor(frame))
                 .map(frame -> Arguments.of(Kit.string(frame, "name"), frame));
     }
 
     static Stream<Arguments> malformed() {
-        return Kit.objects(FRAMES, "malformed").stream().map(frame -> Arguments.of(Kit.string(frame, "name"), frame));
+        return Kit.objects(FRAMES, "malformed").stream()
+                .filter(KitFrames::askedFor)
+                .map(frame -> Arguments.of(Kit.string(frame, "name"), frame));
     }
 
     @ParameterizedTest(name = "{0}")
@@ -88,8 +90,6 @@ class FramesKitTest {
     void refusesTheMalformedPayload(String name, Map<String, Object> frame) {
         int opcode = Kit.integer(frame, "opcode");
         byte[] payload = Kit.hex(Kit.string(frame, "payload"));
-        // An Ok's layout is decided by the request it answers, which the entry names.
-        Map<String, Object> layout = "Connect".equals(frame.get("answers")) ? Map.of("protocolVersion", 1) : Map.of();
-        assertThrows(Malformed.class, () -> KitFrames.fieldsOf(opcode, payload, layout));
+        assertThrows(Malformed.class, () -> KitFrames.fieldsOf(opcode, payload, KitFrames.layout(frame)));
     }
 }

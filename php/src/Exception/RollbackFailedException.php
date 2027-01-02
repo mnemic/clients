@@ -10,9 +10,9 @@ use Mnemic\ErrorClass;
 use Mnemic\Internal\Failures;
 
 /**
- * A transaction's failure, and the `ROLLBACK` written after it, which failed too: answered with an error, cut short by
- * the connection's end or failed by a SessionTerminated notice. The session may still have held the transaction, so
- * the client closed the connection, whose end rolls it back, and ran nothing again. It answers as the transaction's
+ * A transaction's failure, and the `ROLLBACK` written after it, which failed too: answered with an error or, for a
+ * transaction begun by hand, also lost with its connection. The session may still have held the transaction, so the
+ * client closed the connection, whose end rolls it back, and ran nothing again. It answers as the transaction's
  * failure would: `$errorClass` and `$errorCode` are those of the server's error that failure holds, read through its
  * previous exceptions as a retry reads them, `null` when it holds none, so `$errorClass?->isRetryable()` tells whether
  * a retry could cure it. `$failure`, also `getPrevious()`, is that failure, which the message names first, and

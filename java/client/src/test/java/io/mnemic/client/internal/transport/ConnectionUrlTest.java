@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.mnemic.client.internal.protocol.Ipv6;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -95,6 +96,30 @@ class ConnectionUrlTest {
             })
     void aUrlTheGrammarDoesNotDefineIsRefused(String url) {
         assertThrows(IllegalArgumentException.class, () -> ConnectionUrl.parse(url));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "tcp://app:s3/cret@h/db",
+                "tcp://app:s3?cret@h/db",
+                "tcp://app:s3#cret@h/db",
+                "tcp://app:s3@cret@h/db",
+                "tcp://app:s3%cret@h/db",
+                "tcp://app:12/s3cret@h/db",
+                "tcp://app:x[s3cret/y@h/db"
+            })
+    void aRefusalQuotesNothingOfAPasswordThatWasNotEncoded(String url) {
+        String message = assertThrows(ConnectionUrl.Refused.class, () -> ConnectionUrl.parse(url))
+                .toString();
+        assertFalse(message.contains("s3") || message.contains("cret"), message);
+    }
+
+    @Test
+    void theTextOfAUrlShowsNoPassword() {
+        ConnectionUrl url = ConnectionUrl.parse("tcp://app:s3cret@a,b:6000/shop?set.x=hidden");
+        assertEquals("tcp://app@a:5150,b:6000/shop", url.toString());
+        assertEquals("tcp://app@b:6000/shop", url.at(url.addresses().getLast()).toString());
     }
 
     @ParameterizedTest

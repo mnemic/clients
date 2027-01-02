@@ -35,6 +35,8 @@ type (
 	SessionState = protocol.SessionState
 	// SubscriptionKind is what a subscription receives.
 	SubscriptionKind = protocol.SubscriptionKind
+	// SessionParameter is a session parameter a session starts with, which a Config's SessionParameters give.
+	SessionParameter = protocol.SessionParameter
 )
 
 // The errors a connection reports.

@@ -9,6 +9,8 @@ namespace Mnemic\Tests\Unit;
 use Mnemic\ConnectionOptions;
 use Mnemic\ConnectionUrl;
 use Mnemic\Internal\Socket;
+use Mnemic\Internal\StreamWait;
+use Mnemic\Transport\SelectWaiter;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -40,12 +42,27 @@ final class AddressRacingTest extends TestCase
         Socket::$resolveForTests = static fn(string $host): array => [self::SILENT, '127.0.0.1'];
 
         $started = microtime(true);
-        $socket = Socket::open(ConnectionUrl::parse('tcp://app:secret@db.example:' . $port . '/shop'), new ConnectionOptions(connectTimeout: 5.0));
+        $socket = StreamWait::run(Socket::opening(ConnectionUrl::parse('tcp://app:secret@db.example:' . $port . '/shop'), new ConnectionOptions(connectTimeout: 5.0)), new SelectWaiter(), null);
         $took = microtime(true) - $started;
         $socket->close();
         fclose($listener);
 
         self::assertLessThan(2.0, $took, \sprintf('the answering address waited %.2F s', $took));
+    }
+
+    public function testANameWithoutTheSocketsExtensionIsTriedAtItsFirstAddressAndAtEachIpv4One(): void
+    {
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        self::assertIsResource($listener);
+        $name = (string) stream_socket_get_name($listener, false);
+        $port = (int) substr($name, (int) strrpos($name, ':') + 1);
+        Socket::$resolveForTests = static fn(string $host): ?array => null;
+
+        $steps = Socket::opening(ConnectionUrl::parse('tcp://app:secret@localhost:' . $port . '/shop'), new ConnectionOptions(connectTimeout: 5.0));
+        $socket = StreamWait::run($steps, new SelectWaiter(), null);
+        self::assertSame('localhost:' . $port, $socket->address);
+        $socket->close();
+        fclose($listener);
     }
 
     public function testTheFamiliesAreInterleavedInTheFirstFamilysOrder(): void

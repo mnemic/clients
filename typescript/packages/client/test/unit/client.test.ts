@@ -171,6 +171,28 @@ describe('query', () => {
     await db.close();
   });
 
+  it('gives each of two calls that wait for a row its own', async () => {
+    const { db, server } = await open();
+    let requestId = 0;
+    const fallback = server.onFrame;
+    server.onFrame = (f: Frame, s: FakeServer) => {
+      if (f.opcode === Opcode.ExecuteMql) {
+        requestId = requestIdOf(f.payload);
+      } else {
+        fallback(f, s);
+      }
+    };
+    const rows = db.query('FROM [Kit].[Ids]')[Symbol.asyncIterator]();
+    const waiting = Promise.all([rows.next(), rows.next(), rows.next()]);
+    await vi.waitUntil(() => requestId !== 0);
+    server.send(Opcode.ResultSchema, resultSchema(requestId, ID_SCHEMA));
+    server.send(Opcode.Row, row(requestId, idRow(1)));
+    server.send(Opcode.Row, row(requestId, idRow(2)));
+    server.send(Opcode.ResultEnd, resultEnd(requestId));
+    expect(await waiting).toMatchObject([{ value: { Id: 1 } }, { value: { Id: 2 } }, { done: true }]);
+    await db.close();
+  });
+
   it('refuses a second iteration of one result', async () => {
     const { db, server } = await open();
     answerWithRows(server, () => [1]);

@@ -3,9 +3,10 @@
 // the protocol pages.
 import { ERROR_CLASSES, type ErrorClass } from '../errors.ts';
 import { ByteReader, malformed } from './bytes.ts';
-import { isDefinedSessionState, MAX_TICKS, PROTOCOL_VERSION } from './constants.ts';
+import { isDefinedSessionState, MAX_TICKS, PROTOCOL_VERSION, Tag } from './constants.ts';
 import { isBlank } from './fold.ts';
-import { guidFromBytes } from './guid.ts';
+import { readServerReport, type ServerReport } from './server-group.ts';
+import { guidFromBytes, isZeroGuid } from './guid.ts';
 import { readTaggedValue, type TaggedValue } from './parameters.ts';
 import { decodeResultSchema, type ResultSchema } from './schema.ts';
 
@@ -79,6 +80,8 @@ export interface ConnectOkFrame {
   readonly schemaLevel: number;
   readonly protocolVersion: number;
   readonly serverVersion: string;
+  /** What the server told of its server group, `null` when it told of none. */
+  readonly serverGroup: ServerReport | null;
 }
 
 function schemaLevel(reader: ByteReader, what: string): number {
@@ -89,7 +92,8 @@ function schemaLevel(reader: ByteReader, what: string): number {
   return level;
 }
 
-export function parseConnectOk(payload: Uint8Array): ConnectOkFrame {
+/** Connect-Ok, whose `Connect` asked for the report of the server's group unless `asked` is `false`. */
+export function parseConnectOk(payload: Uint8Array, asked = true): ConnectOkFrame {
   const what = 'Connect-Ok';
   const reader = new ByteReader(payload, what);
   const requestId = reader.u32('requestId');
@@ -102,8 +106,10 @@ export function parseConnectOk(payload: Uint8Array): ConnectOkFrame {
   if (isBlank(serverVersion)) {
     malformed(`${what}: the server version is blank.`);
   }
+  // A report ends the body of a session that asked for one, on a server that has one; every other body ends here.
+  const serverGroup = asked && reader.remaining > 0 ? readServerReport(reader, what) : null;
   reader.end();
-  return { requestId, schemaLevel: level, protocolVersion, serverVersion };
+  return { requestId, schemaLevel: level, protocolVersion, serverVersion, serverGroup };
 }
 
 /** Reset-Ok: the answer to a successful `ResetSession`. */
@@ -128,9 +134,17 @@ export interface ErrorFrame {
   readonly message: string;
   readonly errorClass: ErrorClass;
   readonly code: string;
+  /**
+   * For a request that asked for its commit's outcome, whether the commit of `txId` may have taken effect; `null` for any other
+   * request, and for an Error that ends after its code, the answer of a server that does not know the flag or had not read the request.
+   */
+  readonly outcomeUnknown: boolean | null;
+  /** The transaction whose commit may have taken effect, or `null`. */
+  readonly txId: string | null;
 }
 
-export function parseError(payload: Uint8Array): ErrorFrame {
+/** Parses an `Error`, whose layout `withOutcome`, whether the request it answers asked for its commit's outcome, decides. */
+export function parseError(payload: Uint8Array, withOutcome = false): ErrorFrame {
   const what = 'Error';
   const reader = new ByteReader(payload, what);
   const requestId = reader.u32('requestId');
@@ -138,8 +152,20 @@ export function parseError(payload: Uint8Array): ErrorFrame {
   const message = reader.text16('message');
   const cls = errorClass(reader, what);
   const errorCode = code(reader, what);
+  let outcomeUnknown: boolean | null = null;
+  let txId: string | null = null;
+  if (withOutcome && reader.remaining > 0) {
+    outcomeUnknown = reader.marker('outcome');
+    if (outcomeUnknown) {
+      const transaction = reader.view(16, 'txId');
+      if (isZeroGuid(transaction)) {
+        malformed(`${what}: the transaction in doubt is the all-zero GUID.`);
+      }
+      txId = guidFromBytes(transaction);
+    }
+  }
   reader.end();
-  return { requestId, sessionState: state, message, errorClass: cls, code: errorCode };
+  return { requestId, sessionState: state, message, errorClass: cls, code: errorCode, outcomeUnknown, txId };
 }
 
 /** A `ResultEnd`, which ends an answer with rows. A total count the request did not ask for is refused by its connection. */
@@ -369,6 +395,98 @@ export function parseSessionTerminated(payload: Uint8Array): SessionTerminatedFr
   fixedClassAndCode(reader, what, 'Cancellation', 'SESSION_TERMINATED');
   reader.end();
   return { message, errorClass: 'Cancellation', code: 'SESSION_TERMINATED' };
+}
+
+/**
+ * A `SessionEnded` push, the last frame of a session a server plugin ended for a reason of its own, once it ran no request and held
+ * no transaction or migration: always `Transient / SESSION_ENDED`. A server sends it only to a session that asked for it.
+ */
+export interface SessionEndedFrame {
+  /** The plugin's reason, a stable code such as `MAINTENANCE`. */
+  readonly reason: string;
+  readonly message: string;
+  readonly errorClass: 'Transient';
+  readonly code: 'SESSION_ENDED';
+}
+
+export function parseSessionEnded(payload: Uint8Array): SessionEndedFrame {
+  const what = 'SessionEnded';
+  const reader = new ByteReader(payload, what);
+  const reason = reader.text8('reason');
+  if (!/^[A-Z][A-Z0-9_]{0,63}$/u.test(reason)) {
+    malformed(`${what}: the reason is not 1 to 64 of the letters A to Z, digits and _ behind a letter.`);
+  }
+  const message = reader.text16('message');
+  fixedClassAndCode(reader, what, 'Transient', 'SESSION_ENDED');
+  reader.end();
+  return { reason, message, errorClass: 'Transient', code: 'SESSION_ENDED' };
+}
+
+/** A value a server plugin set on the answer to a statement; the protocol gives no name a meaning. */
+export interface Annotation {
+  /** The plugin's namespace, a dot and a name of the plugin's own. */
+  readonly name: string;
+  /** Text, an `INT64` or a flag. */
+  readonly value: string | bigint | boolean;
+}
+
+/**
+ * A `StatementAnnotations` frame: the values server plugins set on a statement's answer, right before the answer's terminal frame,
+ * at most once for a statement. A server sends it only to a session that asked for it.
+ */
+export interface StatementAnnotationsFrame {
+  readonly requestId: number;
+  readonly annotations: readonly Annotation[];
+}
+
+const MAX_ANNOTATIONS = 16;
+const MAX_ANNOTATIONS_BODY = 4_096;
+const MAX_ANNOTATION_TEXT_BYTES = 256;
+const ANNOTATION_NAME = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/u;
+
+function annotationValue(reader: ByteReader, what: string): string | bigint | boolean {
+  const tag = reader.u8('valueTag');
+  switch (tag) {
+    case Tag.String: {
+      const length = reader.i32('value length');
+      if (length < 0 || length > MAX_ANNOTATION_TEXT_BYTES) {
+        malformed(`${what}: a value's text of ${length} bytes is not 0 to ${MAX_ANNOTATION_TEXT_BYTES} bytes long.`);
+      }
+      return reader.utf8(length, 'value');
+    }
+    case Tag.Int64:
+      return reader.i64('value');
+    case Tag.Bool:
+      return reader.marker('value');
+    default:
+      return malformed(`${what}: a value has the tag ${tag}, which is no text, INT64 or flag.`);
+  }
+}
+
+export function parseStatementAnnotations(payload: Uint8Array): StatementAnnotationsFrame {
+  const what = 'StatementAnnotations';
+  if (payload.length > MAX_ANNOTATIONS_BODY) {
+    malformed(`${what}: the body of ${payload.length} bytes is longer than ${MAX_ANNOTATIONS_BODY}.`);
+  }
+  const reader = new ByteReader(payload, what);
+  const requestId = reader.u32('requestId');
+  const count = reader.u8('count');
+  if (count < 1 || count > MAX_ANNOTATIONS) {
+    malformed(`${what}: ${count} values are not 1 to ${MAX_ANNOTATIONS}.`);
+  }
+  const annotations: Annotation[] = [];
+  for (let i = 0; i < count; i++) {
+    const name = reader.text8('name');
+    if (!ANNOTATION_NAME.test(name)) {
+      malformed(`${what}: a value's name is not a namespace, a dot and a name.`);
+    }
+    if (annotations.some((annotation) => annotation.name === name)) {
+      malformed(`${what}: the value '${name}' is named twice.`);
+    }
+    annotations.push({ name, value: annotationValue(reader, what) });
+  }
+  reader.end();
+  return { requestId, annotations };
 }
 
 /**

@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -24,7 +26,8 @@ type Page struct {
 	Limit int32
 }
 
-// RequestOptions say how a statement's result is delivered (requests.md#flags); none changes what it computes.
+// RequestOptions say how a statement is answered and which transaction it commits in (requests.md#flags); none changes
+// what it computes.
 type RequestOptions struct {
 	// IncludeTotalCount asks the ResultEnd to carry the number of rows the statement returns.
 	IncludeTotalCount bool
@@ -32,6 +35,34 @@ type RequestOptions struct {
 	ReadSources bool
 	// Page asks for one page of the result.
 	Page *Page
+	// ReportCommitOutcome asks an Error answering the statement to say whether its failure left a commit of the
+	// statement in doubt, and to name that commit's transaction (requests.md#unknown-commit-outcomes), which the error's
+	// OutcomeUnknown and TxID then hold. A server of the 1.0 releases refuses the statement as malformed, so set it only
+	// for a server known to take it.
+	ReportCommitOutcome bool
+	// TxID names the transaction the statement commits in on its own, so the program knows it before the commit
+	// (requests.md#named-transactions); nil names none. The server refuses it, and ends what the session holds, inside a
+	// transaction or a migration, and a server of the 1.0 releases refuses it as malformed. It identifies the commit and
+	// deduplicates nothing.
+	TxID *UUID
+	// Read declares that the statement only reads, and says how old its data may be; nil declares nothing. The server
+	// refuses a statement that writes, one inside a transaction or a migration, and one that also names a transaction. A
+	// server that told of no group may refuse it as malformed, so set it only for one that did.
+	Read *DeclaredRead
+}
+
+// NoPosition is the MinPosition of a declared read that asks for none.
+const NoPosition int64 = -1
+
+// MaxStalenessMs is the largest MaxStalenessMs of a declared read, one hour.
+const MaxStalenessMs = 3_600_000
+
+// DeclaredRead is how old the data of a statement that only reads may be (server-groups.md#declared-reads).
+type DeclaredRead struct {
+	// MaxStalenessMs is how many milliseconds the data may be behind, 0 to MaxStalenessMs; 0 asks for current data.
+	MaxStalenessMs uint32
+	// MinPosition is the position the data must have reached, 0 or more, or NoPosition.
+	MinPosition int64
 }
 
 // Flags is the flags byte of an ExecuteMql carrying these options.
@@ -45,6 +76,15 @@ func (o RequestOptions) Flags() uint8 {
 	}
 	if o.Page != nil {
 		flags |= 0x04
+	}
+	if o.ReportCommitOutcome {
+		flags |= 0x08
+	}
+	if o.TxID != nil {
+		flags |= 0x10
+	}
+	if o.Read != nil {
+		flags |= 0x20
 	}
 	return flags
 }
@@ -71,21 +111,8 @@ func appendText16(b []byte, text, what string) ([]byte, error) {
 	return append(b, text...), nil
 }
 
-// connectBody is a Connect's body: protocol version 1, then the database name, the user name and the password.
-func connectBody(id uint32, database, user, password string) ([]byte, error) {
-	b := appendRequestID(make([]byte, 0, 16+len(database)+len(user)+len(password)), id)
-	b = binary.LittleEndian.AppendUint16(b, ProtocolVersion)
-	var err error
-	if b, err = appendText16(b, database, "the database name"); err != nil {
-		return nil, err
-	}
-	if b, err = appendText16(b, user, "the user name"); err != nil {
-		return nil, err
-	}
-	return appendText16(b, password, "the password")
-}
-
-// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the text and the parameters.
+// executeBody is an ExecuteMql's body: the identifier, the flags, the page, the transaction, the bounds of a declared
+// read, the text and the parameters.
 func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 	if !utf8.ValidString(req.MQL) {
 		return nil, fmt.Errorf("mnemic: the statement's text is not strict UTF-8")
@@ -105,18 +132,28 @@ func executeBody(id uint32, req ExecuteMql) ([]byte, error) {
 		b = binary.LittleEndian.AppendUint32(b, uint32(page.Offset))
 		b = binary.LittleEndian.AppendUint32(b, uint32(page.Limit))
 	}
+	if tx := req.Options.TxID; tx != nil {
+		if *tx == (UUID{}) {
+			return nil, fmt.Errorf("mnemic: the transaction a statement names is not the all-zero identifier")
+		}
+		b = append(b, tx[:]...)
+	}
+	if read := req.Options.Read; read != nil {
+		if req.Options.TxID != nil {
+			return nil, fmt.Errorf("mnemic: a statement declared as a read commits nothing, so it names no transaction")
+		}
+		if read.MaxStalenessMs > MaxStalenessMs {
+			return nil, fmt.Errorf("mnemic: a declared read's staleness lies from 0 to %d milliseconds, not %d", MaxStalenessMs, read.MaxStalenessMs)
+		}
+		if read.MinPosition < NoPosition {
+			return nil, fmt.Errorf("mnemic: a declared read's position is 0 or more, or -1 for none, not %d", read.MinPosition)
+		}
+		b = binary.LittleEndian.AppendUint32(b, read.MaxStalenessMs)
+		b = binary.LittleEndian.AppendUint64(b, uint64(read.MinPosition))
+	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(req.MQL)))
 	b = append(b, req.MQL...)
 	return appendParameters(b, req.Params)
-}
-
-// AppendConnect appends a whole Connect frame.
-func AppendConnect(dst []byte, id uint32, database, user, password string) ([]byte, error) {
-	body, err := connectBody(id, database, user, password)
-	if err != nil {
-		return nil, err
-	}
-	return AppendFrame(dst, OpConnect, body), nil
 }
 
 // AppendExecuteMql appends a whole ExecuteMql frame.
@@ -149,6 +186,8 @@ type ConnectOk struct {
 	SchemaLevel     int32
 	ProtocolVersion uint16
 	ServerVersion   string
+	// ServerGroup is the report of the server's group, or nil when the server told of none.
+	ServerGroup *GroupReport
 }
 
 // ResetOk is the Ok frame answering a successful ResetSession.
@@ -164,11 +203,17 @@ type ErrorFrame struct {
 	Message      string
 	Class        ErrorClass
 	Code         string
+	// HasOutcome is set when the Error says whether a commit is in doubt, as one answering a request with
+	// ReportCommitOutcome does; OutcomeUnknown then says that the commit of the transaction TxID may have taken effect.
+	HasOutcome     bool
+	OutcomeUnknown bool
+	TxID           UUID
 }
 
 // Err is the frame as a *ServerError.
 func (f ErrorFrame) Err() *ServerError {
-	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, SessionState: f.SessionState, HasSessionState: true}
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, SessionState: f.SessionState, HasSessionState: true,
+		OutcomeUnknown: f.OutcomeUnknown, TxID: f.TxID}
 }
 
 // ResultEnd ends an answer with rows.
@@ -324,6 +369,43 @@ func (f SessionTerminated) Err() *ServerError {
 	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message}
 }
 
+// Annotation is a value a server plugin set on the answer to a statement: its name, the plugin's namespace, a dot and a
+// name of the plugin's own, and its value, a string, an int64 or a bool. The protocol gives no name a meaning.
+type Annotation struct {
+	Name  string
+	Value any
+}
+
+// The limits of a StatementAnnotations (requests.md#statementannotations).
+const (
+	maxAnnotations          = 16
+	maxAnnotationsBody      = 4096
+	maxAnnotationNamePart   = 63
+	maxAnnotationTextLength = 256
+)
+
+// StatementAnnotations carries the values server plugins set on the answer to a statement, in the order each name was
+// first set; it comes at most once for a statement, right before its answer's terminal frame, and ends nothing.
+type StatementAnnotations struct {
+	RequestID uint32
+	Values    []Annotation
+}
+
+// SessionEnded is the last frame of a connection whose session a server plugin ended for a reason of its own, once the
+// session ran no request and held no transaction or migration (push.md#sessionended). None of the requests it fails ran.
+type SessionEnded struct {
+	// Reason is the plugin's reason, a stable code such as MAINTENANCE.
+	Reason  string
+	Message string
+	Class   ErrorClass
+	Code    string
+}
+
+// Err is the frame as a *ServerError.
+func (f SessionEnded) Err() *ServerError {
+	return &ServerError{Class: f.Class, Code: f.Code, Message: f.Message, Reason: f.Reason}
+}
+
 func parseSessionState(r *reader) SessionState {
 	v := r.u8("the session state")
 	if v&^0x1F != 0 || bitsSet(v&0x07) > 1 {
@@ -366,7 +448,7 @@ func errorCode(r *reader) string {
 	return r.text(int(n), "the error code")
 }
 
-// ParseConnectOk parses the body of an Ok frame answering a Connect.
+// ParseConnectOk parses the body of an Ok frame answering a Connect, with the report behind it when it carries one.
 func ParseConnectOk(body []byte) (ConnectOk, error) {
 	r := newReader(body, "a Connect-Ok")
 	f := ConnectOk{RequestID: r.u32("the request identifier"), SchemaLevel: r.i32("the schema level")}
@@ -378,6 +460,10 @@ func ParseConnectOk(body []byte) (ConnectOk, error) {
 		r.failf("it reports protocol version %d; this client speaks only version 1", f.ProtocolVersion)
 	}
 	f.ServerVersion = r.textU16("the server version")
+	if r.ok() && r.remaining() > 0 {
+		report := groupReport(r)
+		f.ServerGroup = &report
+	}
 	r.finish()
 	if r.ok() && IsBlank(f.ServerVersion) {
 		r.failf("its server version is empty or white space")
@@ -396,14 +482,31 @@ func ParseResetOk(body []byte) (ResetOk, error) {
 	return f, r.result()
 }
 
-// ParseError parses the body of an Error frame.
+// ParseError parses the body of an Error frame answering a request that did not ask for its commit outcome.
 func ParseError(body []byte) (ErrorFrame, error) {
+	return parseError(body, false)
+}
+
+// ParseErrorWithOutcome parses the body of an Error frame answering a request that asked for its commit outcome, which
+// ends with that outcome (requests.md#unknown-commit-outcomes). One that ends after its code, whatever the code, is the
+// answer of a server that does not know the flag or had not read the request, and names no transaction.
+func ParseErrorWithOutcome(body []byte) (ErrorFrame, error) {
+	return parseError(body, true)
+}
+
+func parseError(body []byte, asked bool) (ErrorFrame, error) {
 	r := newReader(body, "an Error")
 	f := ErrorFrame{RequestID: r.u32("the request identifier")}
 	f.SessionState = parseSessionState(r)
 	f.Message = r.textU16("the message")
 	f.Class = errorClass(r)
 	f.Code = errorCode(r)
+	if asked && r.ok() && r.remaining() > 0 {
+		f.HasOutcome = true
+		if f.OutcomeUnknown = r.marker("the commit outcome"); f.OutcomeUnknown {
+			f.TxID = r.nonzeroGUID("the transaction identifier")
+		}
+	}
 	r.finish()
 	return f, r.result()
 }
@@ -555,4 +658,90 @@ func ParseSessionTerminated(body []byte) (SessionTerminated, error) {
 		r.failf("it carries %s/%s, not Cancellation/SESSION_TERMINATED", f.Class, f.Code)
 	}
 	return f, r.result()
+}
+
+// ParseSessionEnded parses the body of a SessionEnded frame, which only ever carries Transient/SESSION_ENDED, and whose
+// reason is 1 to 64 of the letters A to Z, the digits and _, starting with a letter.
+func ParseSessionEnded(body []byte) (SessionEnded, error) {
+	r := newReader(body, "a SessionEnded")
+	n := r.u8("the reason's length")
+	if n < 1 || n > 64 {
+		r.failf("its reason is %d bytes, outside 1 to 64", n)
+	}
+	f := SessionEnded{Reason: reasonCode(r, int(n)), Message: r.textU16("the message")}
+	f.Class = errorClass(r)
+	f.Code = errorCode(r)
+	r.finish()
+	if r.ok() && (f.Class != ClassTransient || f.Code != "SESSION_ENDED") {
+		r.failf("it carries %s/%s, not Transient/SESSION_ENDED", f.Class, f.Code)
+	}
+	return f, r.result()
+}
+
+// ParseStatementAnnotations parses the body of a StatementAnnotations frame.
+func ParseStatementAnnotations(body []byte) (StatementAnnotations, error) {
+	r := newReader(body, "a StatementAnnotations")
+	if len(body) > maxAnnotationsBody {
+		r.failf("its body is %d bytes, more than %d", len(body), maxAnnotationsBody)
+	}
+	f := StatementAnnotations{RequestID: r.u32("the request identifier")}
+	count := int(r.u8("the number of values"))
+	if r.ok() && (count < 1 || count > maxAnnotations) {
+		r.failf("it carries %d values, outside 1 to %d", count, maxAnnotations)
+	}
+	for i := 0; i < count && r.ok(); i++ {
+		a := Annotation{Name: annotationName(r), Value: annotationValue(r)}
+		if r.ok() && slices.ContainsFunc(f.Values, func(other Annotation) bool { return other.Name == a.Name }) {
+			r.failf("it names the value %q twice", a.Name)
+		}
+		f.Values = append(f.Values, a)
+	}
+	r.finish()
+	return f, r.result()
+}
+
+// annotationName reads a value's name: two parts joined by one dot, each a lower-case ASCII letter or _ and then such
+// letters, digits and _, at most 63 characters.
+func annotationName(r *reader) string {
+	name := string(r.take(int(r.u8("a value's name length")), "a value's name"))
+	if !r.ok() {
+		return ""
+	}
+	parts := strings.Split(name, ".")
+	if len(parts) != 2 || !isAnnotationNamePart(parts[0]) || !isAnnotationNamePart(parts[1]) {
+		r.failf("the value name %q is not a namespace, a dot and a name", name)
+		return ""
+	}
+	return name
+}
+
+func isAnnotationNamePart(part string) bool {
+	if part == "" || len(part) > maxAnnotationNamePart {
+		return false
+	}
+	for i := range len(part) {
+		c := part[i]
+		if letter := c == '_' || ('a' <= c && c <= 'z'); !letter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func annotationValue(r *reader) any {
+	switch tag := Tag(r.u8("a value's tag")); tag {
+	case TagString:
+		n := r.lengthI32("a value's text length")
+		if n > maxAnnotationTextLength {
+			r.failf("a value's text is %d bytes, more than %d", n, maxAnnotationTextLength)
+		}
+		return r.text(n, "a value's text")
+	case TagInt64:
+		return r.i64("a value's integer")
+	case TagBool:
+		return r.marker("a value's flag")
+	default:
+		r.failf("a value has the tag %d, which is none of text, integer and flag", tag)
+		return nil
+	}
 }

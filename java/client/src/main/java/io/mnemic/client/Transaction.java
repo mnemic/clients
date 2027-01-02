@@ -66,7 +66,8 @@ public interface Transaction extends AutoCloseable {
 
     /**
      * Commits: waits for the answer of every statement started, then sends {@code COMMIT} when all of them succeeded,
-     * and otherwise rolls back and throws the first failure.
+     * and otherwise rolls back and throws the first failure. When statements of the transaction ended it and began another,
+     * the {@code COMMIT} is that one's, and an outcome that is unknown names it.
      *
      * @throws ServerException when the server refused the {@code COMMIT}, which then committed nothing
      * @throws ConnectionException when the connection failed; with {@link RequestOutcome#UNKNOWN} the {@code COMMIT} was

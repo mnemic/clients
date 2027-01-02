@@ -5,12 +5,14 @@ import io.mnemic.client.BatchException;
 import io.mnemic.client.CancelledException;
 import io.mnemic.client.ConnectionException;
 import io.mnemic.client.Instrumentation;
+import io.mnemic.client.NoServerException;
 import io.mnemic.client.PoolExhaustedException;
 import io.mnemic.client.PoolStatistics;
 import io.mnemic.client.ProtocolException;
 import io.mnemic.client.RequestTimeoutException;
 import io.mnemic.client.ServerException;
 import io.mnemic.client.ShapeException;
+import io.mnemic.client.TransactionOutcomeUnknownException;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -39,7 +41,8 @@ import org.jspecify.annotations.Nullable;
  * Reports what the client does to OpenTelemetry, by the database-client semantic conventions with the values the
  * conventions page lists: each operation (a statement, or a batch of two or more as one) is a span of kind
  * {@code CLIENT}, a child of the span active where it started, and a {@code db.client.operation.duration} measurement;
- * each pool reports the {@code db.client.connection.*} metrics under its name. Give it to a connection or pool through
+ * each pool reports the {@code db.client.connection.*} metrics under its name, and one that follows several servers the
+ * {@code mnemic.client.*} metrics of its choices, which name no server. Give it to a connection or pool through
  * {@link io.mnemic.client.ConnectionOptions.Builder#instrumentation}.
  *
  * <p>A span is named {@code {db.operation.name} {target}}, or {@code {target}} for text that starts with no keyword,
@@ -71,10 +74,17 @@ public final class MnemicTelemetry implements Instrumentation {
     private static final AttributeKey<Long> SERVER_PORT = AttributeKey.longKey("server.port");
     private static final AttributeKey<String> POOL_NAME = AttributeKey.stringKey("db.client.connection.pool.name");
     private static final AttributeKey<String> CONNECTION_STATE = AttributeKey.stringKey("db.client.connection.state");
+    private static final AttributeKey<String> ACCESS = AttributeKey.stringKey("mnemic.client.access");
+
+    private static final Attributes GROUP = Attributes.of(SYSTEM, "mnemic");
+    private static final Attributes READ = GROUP.toBuilder().put(ACCESS, "read").build();
+    private static final Attributes WRITE =
+            GROUP.toBuilder().put(ACCESS, "write").build();
 
     private final Tracer tracer;
     private final Meter meter;
     private final DoubleHistogram duration;
+    private final ServerGroup serverGroup;
     private final boolean recordQueryText;
 
     private MnemicTelemetry(OpenTelemetry openTelemetry, boolean recordQueryText) {
@@ -89,6 +99,7 @@ public final class MnemicTelemetry implements Instrumentation {
         this.meter = meters.build();
         this.recordQueryText = recordQueryText;
         this.duration = seconds(meter, "db.client.operation.duration", "Duration of database client operations.");
+        this.serverGroup = new ServerGroup(meter);
     }
 
     /** Reports to the OpenTelemetry given, without recording statements' texts. */
@@ -126,7 +137,8 @@ public final class MnemicTelemetry implements Instrumentation {
     /**
      * The conventions' {@code error.type}: for an error the server answered, a cancellation it answered included, its
      * class and code, such as {@code Conflict/TX_CONFLICT_FWW}, as for the SessionTerminated notice's
-     * {@code SessionTerminatedException}, which fails every later statement too; otherwise {@code Timeout} for a
+     * {@code SessionTerminatedException} and the SessionEnded notice's {@code SessionEndedException}, which fail every
+     * later statement too; for a commit written and never answered, the connection's failure; otherwise {@code Timeout} for a
      * request's or batch's own timeout the client settled without a server error and for a connection that ended
      * because a bound of the client's passed, {@code Cancelled} for the application's own cancellation,
      * {@code ProtocolFault}, {@code ConnectionFailed}, {@code PoolExhausted}, and {@code Refused} for a statement the
@@ -136,7 +148,7 @@ public final class MnemicTelemetry implements Instrumentation {
      * end.
      */
     static String errorType(Throwable failure) {
-        Throwable reported = failure instanceof BatchException stopped ? stopped.failure() : failure;
+        Throwable reported = reported(failure);
         ServerException server = answered(reported);
         if (server != null) {
             return server.errorClass().mqlName() + "/" + server.code();
@@ -147,11 +159,24 @@ public final class MnemicTelemetry implements Instrumentation {
             case ProtocolException fault -> "ProtocolFault";
             case ConnectionException lost -> timedOut(lost) ? "Timeout" : "ConnectionFailed";
             case PoolExhaustedException exhausted -> "PoolExhausted";
+            case NoServerException none -> "NoServer";
             case ShapeException shape -> "_OTHER";
             case IllegalArgumentException refused -> "Refused";
             case IllegalStateException finished -> "Refused";
             default -> "_OTHER";
         };
+    }
+
+    /**
+     * The failure telemetry names: a batch's own, and the connection's for a commit written and never answered, to which
+     * the server answered nothing.
+     */
+    private static Throwable reported(Throwable failure) {
+        if (failure instanceof BatchException stopped) {
+            return stopped.failure();
+        }
+        Throwable lost = failure instanceof TransactionOutcomeUnknownException ? failure.getCause() : null;
+        return lost == null ? failure : lost;
     }
 
     /**
@@ -219,6 +244,71 @@ public final class MnemicTelemetry implements Instrumentation {
         return new Pool(pool);
     }
 
+    @Override
+    public ServerGroupInstruments startServerGroup() {
+        return serverGroup;
+    }
+
+    /** The choices of every pool that follows several servers. */
+    private static final class ServerGroup implements ServerGroupInstruments {
+        private final DoubleHistogram waitTime;
+        private final LongCounter moves;
+        private final LongCounter changes;
+        private final LongCounter unknown;
+
+        ServerGroup(Meter meter) {
+            this.waitTime = seconds(
+                    meter, "mnemic.client.server.wait_time", "The time a call waited until a server fitted it.");
+            this.moves = counter(
+                    meter,
+                    "mnemic.client.server.moves",
+                    "{move}",
+                    "The number of times a call went on at another server than its attempt before.");
+            this.changes = counter(
+                    meter,
+                    "mnemic.client.server.writable_changes",
+                    "{change}",
+                    "The number of times a pool saw another server take over the writes.");
+            this.unknown = counter(
+                    meter,
+                    "mnemic.client.unknown_outcomes",
+                    "{call}",
+                    "The number of calls that failed without anybody knowing whether their work took effect.");
+        }
+
+        private static LongCounter counter(Meter meter, String name, String unit, String description) {
+            return meter.counterBuilder(name)
+                    .setDescription(description)
+                    .setUnit(unit)
+                    .build();
+        }
+
+        @Override
+        public void serverWaited(Duration time, boolean read, boolean found) {
+            Attributes access = read ? READ : WRITE;
+            waitTime.record(
+                    time.toNanos() / 1e9,
+                    found
+                            ? access
+                            : access.toBuilder().put(ERROR_TYPE, "NoServer").build());
+        }
+
+        @Override
+        public void callMoved() {
+            moves.add(1, GROUP);
+        }
+
+        @Override
+        public void writableServerChanged() {
+            changes.add(1, GROUP);
+        }
+
+        @Override
+        public void outcomeUnknown() {
+            unknown.add(1, GROUP);
+        }
+    }
+
     /** One operation in flight: its span, and its duration when it ends. */
     private final class Measured implements Instrumentation.Operation {
         private final Span span;
@@ -243,8 +333,7 @@ public final class MnemicTelemetry implements Instrumentation {
                 String type = errorType(failure);
                 AttributesBuilder failed = attributes.toBuilder().put(ERROR_TYPE, type);
                 span.setAttribute(ERROR_TYPE, type);
-                ServerException server =
-                        answered(failure instanceof BatchException stopped ? stopped.failure() : failure);
+                ServerException server = answered(reported(failure));
                 if (server != null) {
                     failed.put(STATUS_CODE, server.code());
                     span.setAttribute(STATUS_CODE, server.code());

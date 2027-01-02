@@ -8,6 +8,7 @@ namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\CertificateFingerprint;
+use Mnemic\Internal\HoldsSecret;
 
 /**
  * How a `tcps://` connection trusts its server and proves itself: TLS 1.2 or 1.3 always, and by default the server's
@@ -19,18 +20,31 @@ use Mnemic\Internal\CertificateFingerprint;
  * without one take the URL's, and options whose fingerprint names another key, or that name authorities, are refused
  * beside it before a socket opens. Authorities in a PEM file or a directory replace the system's. A client certificate
  * and its key, PEM files, serve mutual TLS.
+ *
+ * @property-read ?string $passphrase the passphrase of the private key; no dump, export or serialization of the options
+ *                                    shows it
  */
 final readonly class TlsOptions
 {
-    /** The fingerprint's 32 bytes, when one is given. */
-    public ?string $fingerprintBytes;
+    use HoldsSecret;
 
+    private const string SECRET = 'passphrase';
+
+    /** The server certificate's fingerprint, the first where several are given. */
+    public ?string $fingerprint;
+    /** That fingerprint's 32 bytes, when one is given. */
+    public ?string $fingerprintBytes;
+    /** @var list<string> the 32 bytes of each fingerprint given; a server's certificate matches one of them */
+    public array $trusted;
+
+    /**
+     * @param string|list<string>|null $fingerprint the server certificate's fingerprint, the SHA-256 of its
+     *                                              `subjectPublicKeyInfo`: 64 hexadecimal digits in either case, with an
+     *                                              optional `:` between two pairs; or, for several servers, a list of them,
+     *                                              of which each server's certificate matches one
+     */
     public function __construct(
-        /**
-         * The server certificate's fingerprint, the SHA-256 of its `subjectPublicKeyInfo`: 64 hexadecimal digits in
-         * either case, with an optional `:` between two pairs.
-         */
-        public ?string $fingerprint = null,
+        string|array|null $fingerprint = null,
         /** A PEM file of the authorities to trust in place of the system's. */
         public ?string $caFile = null,
         /** A directory of hashed PEM authorities to trust in place of the system's. */
@@ -39,13 +53,19 @@ final readonly class TlsOptions
         public ?string $certificate = null,
         /** A PEM file of the client certificate's private key. */
         public ?string $privateKey = null,
-        /** The passphrase of the private key. */
         #[\SensitiveParameter]
-        public ?string $passphrase = null,
+        ?string $passphrase = null,
         /** The name to send and to verify the certificate for, in place of the URL's host. */
         public ?string $serverName = null,
     ) {
-        $this->fingerprintBytes = $fingerprint === null ? null : self::parseFingerprint($fingerprint);
+        $this->secret = self::hidden($passphrase);
+        $fingerprints = $fingerprint === null ? [] : (array) $fingerprint;
+        $this->fingerprint = $fingerprints[0] ?? null;
+        $this->trusted = array_map(self::parseFingerprint(...), $fingerprints);
+        $this->fingerprintBytes = $this->trusted[0] ?? null;
+        if ($fingerprint === []) {
+            throw new ValueException('A list of fingerprints names one at least; without any, authorities decide.');
+        }
         if ($fingerprint !== null && ($caFile !== null || $caPath !== null)) {
             throw new ValueException('A fingerprint replaces the authorities, so it is given without a CA file or directory.');
         }
@@ -73,6 +93,7 @@ final readonly class TlsOptions
     /** @return array<string, mixed> */
     public function __debugInfo(): array
     {
-        return ['fingerprint' => $this->fingerprint, 'caFile' => $this->caFile, 'caPath' => $this->caPath, 'certificate' => $this->certificate, 'privateKey' => $this->privateKey, 'serverName' => $this->serverName];
+        $fingerprints = array_map(CertificateFingerprint::canonical(...), $this->trusted);
+        return ['fingerprint' => \count($fingerprints) > 1 ? $fingerprints : $this->fingerprint, 'caFile' => $this->caFile, 'caPath' => $this->caPath, 'certificate' => $this->certificate, 'privateKey' => $this->privateKey, 'serverName' => $this->serverName];
     }
 }

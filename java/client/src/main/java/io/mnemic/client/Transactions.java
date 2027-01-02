@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
+import io.mnemic.client.internal.groups.SentAgain;
+import io.mnemic.client.internal.protocol.Event;
 import java.io.Serial;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -13,8 +16,11 @@ import org.jspecify.annotations.Nullable;
  * {@code BEGIN}'s, the work's own or its {@code COMMIT}'s. An error of a retryable class runs the attempt again on the
  * same connection, or on another where the connection ended after it; the end of the session before {@code COMMIT} was
  * written runs it again on another connection; nothing else runs it again, nor a {@code COMMIT} whose outcome is
- * unknown, a written {@code ROLLBACK} that failed, or {@code ROLLBACK_CLEANUP_FAILED} from any statement of the attempt.
+ * unknown, a {@code ROLLBACK} the server refused, or {@code ROLLBACK_CLEANUP_FAILED} from any statement of the attempt.
  * A source without another connection reports the failure where the attempt would need one.
+ *
+ * <p>On a pool that works with several servers each attempt chooses its server anew, the table of {@link SentAgain} says
+ * what follows, and a {@code COMMIT} whose outcome is unknown is asked about.
  */
 final class Transactions {
     private Transactions() {}
@@ -103,6 +109,31 @@ final class Transactions {
         }
     }
 
+    /** What an attempt noted for the table of several servers. */
+    private static final class Tried<T extends @Nullable Object> {
+        /** When it began, before its {@code BEGIN} was sent. */
+        final PoolCall.Began began = PoolCall.Began.now();
+
+        final WireConnection.Delivery begin = new WireConnection.Delivery();
+
+        /** The request of its {@code COMMIT}, once the work returned. */
+        WireConnection.@Nullable Delivery commit;
+
+        @Nullable
+        UUID transaction;
+
+        /** What the work returned, once it did. */
+        @Nullable
+        T value;
+
+        /** The failure that decided the attempt: a statement's, or without one the work's own. */
+        @Nullable
+        Throwable decisive;
+
+        /** Whether that was the work's own, which says nothing about the server. */
+        boolean byItself;
+    }
+
     /**
      * Where an attempt runs again after its deciding failure: nowhere when it may have committed or was stopped, on
      * another connection after the end of its session, on the same one after an error of a class the policy retries.
@@ -119,22 +150,44 @@ final class Transactions {
     }
 
     static <T extends @Nullable Object> T run(Source source, TransactionOptions options, TransactionWork<T> work) {
+        return run(source, options, work, null);
+    }
+
+    /**
+     * Runs the work, on a pool as the call says once it works with several servers.
+     *
+     * @param call the call on the pool whose leases the source gives; none for a connection or a lease
+     */
+    static <T extends @Nullable Object> T run(
+            Source source, TransactionOptions options, TransactionWork<T> work, @Nullable PoolCall call) {
         Objects.requireNonNull(work, "work");
         RetryPolicy policy = options.retry();
         @Nullable Lease lease = source.lease();
         // The connection the attempts run on, kept while it lives; none between a connection that ended and the next.
         @Nullable Held held = source.acquire();
         try {
-            for (int attempt = 1; ; attempt++) {
+            int attempt = 1;
+            while (true) {
                 if (held == null) {
                     held = source.acquire();
                 }
                 Held current = held;
                 Failed failed;
+                Tried<T> tried = new Tried<>();
+                boolean several = call != null && call.following();
                 try {
-                    return attempt(current.connection(), lease, options, policy, work);
+                    return attempt(current.connection(), lease, options, policy, work, tried, several);
                 } catch (Failed failure) {
                     failed = failure;
+                }
+                if (several && call != null && current instanceof Lease leased) {
+                    held = null;
+                    PoolCall.noteEnd(leased.member());
+                    current.release();
+                    if (committed(call, failed, tried, policy, leased.member())) {
+                        return returned(tried);
+                    }
+                    continue;
                 }
                 if (lease != null && lease.released()) {
                     // The lease was given back while the work ran: no connection is left to run an attempt on.
@@ -151,12 +204,96 @@ final class Transactions {
                     current.release();
                 }
                 backoff(policy.delay(attempt), failed.reported);
+                attempt++;
             }
         } finally {
             if (held != null) {
                 held.release();
             }
         }
+    }
+
+    @SuppressWarnings("NullAway") // The work's own value, null where it returned null.
+    private static <T extends @Nullable Object> T returned(Tried<T> tried) {
+        return tried.value;
+    }
+
+    /**
+     * Whether the transaction of an attempt that failed on one of several servers committed after all, so that the work's
+     * value is returned. When not, another attempt follows; any other end is thrown.
+     */
+    private static boolean committed(
+            PoolCall call, Failed failed, Tried<?> tried, RetryPolicy policy, ServerConnections.Member member) {
+        SentAgain.Attempt ended = ended(failed, tried);
+        SentAgain.Next next = ended == null ? SentAgain.Next.FAIL : SentAgain.after(SentAgain.Work.TRANSACTION, ended);
+        RuntimeException reported = failed.reported;
+        UUID transaction = tried.transaction;
+        if (next == SentAgain.Next.SETTLE && transaction != null && reported instanceof MnemicException lost) {
+            next = call.settle(transaction, tried.began);
+            if (next == SentAgain.Next.RETURN) {
+                return true;
+            }
+            if (next != SentAgain.Next.CHANGED) {
+                throw call.unsettled(lost, transaction);
+            }
+            reported = TransactionOutcomeUnknownException.notCommitted(lost);
+        } else if (next != SentAgain.Next.UNCOUNTED && failed.next == Next.NONE) {
+            // The policy retries less than the table, or the attempt was stopped.
+            throw reported;
+        }
+        boolean keeps = ended != null && (tried.byItself || SentAgain.keepsServer(ended.errorClass()));
+        call.goOn(next, reported, member, keeps, policy);
+        return false;
+    }
+
+    /** How an attempt ended, for the table; {@code null} when it speaks of no such end. */
+    private static SentAgain.@Nullable Attempt ended(Failed failed, Tried<?> tried) {
+        WireConnection.Delivery commit = tried.commit;
+        if (commit != null && commit.terminal() != null) {
+            return ended(commit.terminal(), true);
+        }
+        if (commit != null && commit.refusedOnEnd()) {
+            // The session ended before the COMMIT was written, and rolled the transaction back.
+            return ended(SentAgain.End.NOT_RUN, null, false);
+        }
+        if (tried.transaction == null) {
+            return tried.begin.refusedOnEnd()
+                    ? ended(SentAgain.End.NOT_WRITTEN, null, false)
+                    : ended(tried.begin.terminal(), false);
+        }
+        if (failed.next == Next.ANOTHER) {
+            return ended(SentAgain.End.NOT_RUN, null, false);
+        }
+        return tried.decisive instanceof ServerException answered
+                ? ended(SentAgain.End.ANSWERED, answered.errorClass(), false)
+                : null;
+    }
+
+    private static SentAgain.@Nullable Attempt ended(Event.@Nullable Terminal terminal, boolean commit) {
+        return switch (terminal) {
+            case Event.RequestFailed lost
+            when !lost.written() ->
+                // A transaction was written once its BEGIN was.
+                ended(commit ? SentAgain.End.NOT_RUN : SentAgain.End.NOT_WRITTEN, null, false);
+            case Event.RequestFailed lost ->
+                ended(
+                        lost.error() instanceof ConnectionException ? SentAgain.End.LOST : SentAgain.End.NOT_RUN,
+                        null,
+                        commit);
+            case Event.ErrorFrame error ->
+                new SentAgain.Attempt(
+                        SentAgain.End.ANSWERED,
+                        error.errorClass(),
+                        commit ? error.outcomeUnknown() : Boolean.FALSE,
+                        false,
+                        false,
+                        commit);
+            case null, default -> null;
+        };
+    }
+
+    private static SentAgain.Attempt ended(SentAgain.End how, @Nullable ErrorClass errorClass, boolean commit) {
+        return new SentAgain.Attempt(how, errorClass, errorClass == null ? null : false, false, false, commit);
     }
 
     /**
@@ -168,11 +305,14 @@ final class Transactions {
             @Nullable Lease lease,
             TransactionOptions options,
             RetryPolicy policy,
-            TransactionWork<T> work)
+            TransactionWork<T> work,
+            Tried<T> tried,
+            boolean several)
             throws Failed {
         TransactionHandle transaction;
         try {
-            transaction = TransactionHandle.begin(connection, options.beginText(), true, lease);
+            transaction = TransactionHandle.begin(connection, options.beginText(), true, lease, tried.begin);
+            tried.transaction = transaction.id();
         } catch (MnemicException refused) {
             boolean stopped = TransactionHandle.requiresRecovery(refused);
             throw new Failed(refused, next(refused, WireConnection.endsSession(refused), true, stopped, policy));
@@ -181,22 +321,39 @@ final class Transactions {
         try {
             result = work.run(transaction);
         } catch (RuntimeException thrown) {
-            throw rolledBack(transaction, thrown, transaction.settle(), policy);
-        } catch (Error fatal) {
-            MnemicException failed = transaction.rollbackNow();
+            MnemicException failure = transaction.settle();
+            if (transaction.endedByWork()) {
+                // What the work ended is done, so nothing runs again, whatever failed after it.
+                throw new Failed(thrown, Next.NONE);
+            }
+            // The attempt is rolled back first, so the work's own failure decides wherever it came from.
+            tried.decisive = failure != null ? failure : thrown;
+            tried.byItself = failure == null && !transaction.reportsEnd(thrown);
+            throw rolledBack(transaction, thrown, failure, policy);
+        } catch (Throwable fatal) {
+            MnemicException failed = refusedRollback(transaction);
             if (failed != null) {
                 fatal.addSuppressed(failed);
             }
             throw fatal;
         }
         MnemicException statementFailure = transaction.settle();
+        if (transaction.endedByWork()) {
+            return result;
+        }
         if (statementFailure != null) {
+            tried.decisive = statementFailure;
             throw rolledBack(transaction, null, statementFailure, policy);
         }
+        tried.value = result;
+        WireConnection.Delivery commit = several
+                ? WireConnection.Delivery.settled(transaction.id())
+                : new WireConnection.Delivery(transaction.id());
+        tried.commit = commit;
         try {
-            transaction.commitNow();
+            transaction.commitNow(commit);
         } catch (MnemicException refused) {
-            boolean stopped = transaction.rollbackNow() != null || transaction.recoveryRequired();
+            boolean stopped = refusedRollback(transaction) != null || transaction.recoveryRequired();
             throw new Failed(
                     refused, next(refused, endedBeforeCommit(refused), !mayHaveCommitted(refused), stopped, policy));
         }
@@ -210,7 +367,7 @@ final class Transactions {
      * of the session when it is the very refusal the connection made because the session had already ended, and
      * otherwise by its class, so a refusal of the client's own the work catches decides nothing. The application
      * receives what the work threw, or the statement's failure when the work threw nothing, with the failure of a
-     * written {@code ROLLBACK} that failed, which stops the retries whatever decided. {@code ROLLBACK_CLEANUP_FAILED}
+     * {@code ROLLBACK} the server refused, which stops the retries whatever decided. {@code ROLLBACK_CLEANUP_FAILED}
      * from any statement stops them too: the database refuses ordinary statements until it is reopened.
      */
     private static Failed rolledBack(
@@ -218,7 +375,7 @@ final class Transactions {
             @Nullable RuntimeException thrown,
             @Nullable MnemicException statementFailure,
             RetryPolicy policy) {
-        MnemicException rollbackFailure = transaction.rollbackNow();
+        MnemicException rollbackFailure = refusedRollback(transaction);
         RuntimeException reported = thrown != null ? thrown : Objects.requireNonNull(statementFailure);
         Throwable decisive = statementFailure != null ? statementFailure : reported;
         boolean endedSession = statementFailure != null
@@ -230,8 +387,18 @@ final class Transactions {
         if (rollbackFailure != null && !causes(reported, rollbackFailure)) {
             reported.addSuppressed(rollbackFailure);
         }
-        boolean stopped = rollbackFailure != null || transaction.recoveryRequired();
+        boolean stopped = rollbackFailure != null || transaction.recoveryRequired() || transaction.stopped();
         return new Failed(reported, next(decisive, endedSession, true, stopped, policy));
+    }
+
+    /**
+     * Rolls back when the session holds the transaction, and gives the error a {@code ROLLBACK} was answered with, after
+     * which the session may still hold it. One lost with its connection is no failure: the end of the session rolled the
+     * transaction back, whether the {@code ROLLBACK} ran or not.
+     */
+    private static @Nullable MnemicException refusedRollback(TransactionHandle transaction) {
+        MnemicException failure = transaction.rollbackNow();
+        return failure == null || WireConnection.endsSession(failure) ? null : failure;
     }
 
     @SuppressWarnings("ReferenceEquality") // The very failure, not an equal one, is looked for in the chain.
@@ -245,13 +412,14 @@ final class Transactions {
     }
 
     /**
-     * Whether a failed {@code COMMIT} may have committed: it was written and the connection ended before its answer
-     * came. An Error answering it committed nothing, and so did one the client never wrote, and one a SessionTerminated
+     * Whether a failed {@code COMMIT} may have committed: its outcome is unknown, or it was written and the connection
+     * ended before its answer came. Any other Error answering it committed nothing, and so did one the client never wrote, and one a SessionTerminated
      * notice failed: the notice fails only requests the session never started, and a session that ends rolls its
      * transaction back.
      */
-    private static boolean mayHaveCommitted(MnemicException failure) {
-        return failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.UNKNOWN;
+    static boolean mayHaveCommitted(MnemicException failure) {
+        return failure instanceof TransactionOutcomeUnknownException
+                || (failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.UNKNOWN);
     }
 
     /**
@@ -260,11 +428,12 @@ final class Transactions {
      */
     private static boolean endedBeforeCommit(MnemicException failure) {
         return failure instanceof SessionTerminatedException
+                || failure instanceof SessionEndedException
                 || (failure instanceof ConnectionException lost && lost.outcome() == RequestOutcome.NOT_SENT);
     }
 
     private static void backoff(Duration delay, @Nullable RuntimeException last) {
-        if (delay.isZero()) {
+        if (delay.isZero() && !Thread.currentThread().isInterrupted()) {
             return;
         }
         try {

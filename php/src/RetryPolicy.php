@@ -11,7 +11,9 @@ use Mnemic\Exception\ValueException;
 /**
  * How often, and how patiently, a transaction function runs its work again after a failure a retry can cure: at most
  * `$maxAttempts` runs, the first included, and between them a full-jitter wait, a random time from zero up to a
- * ceiling that starts at `$initialDelay` and doubles after each attempt up to `$maxDelay`.
+ * ceiling that starts at `$initialDelay` and doubles after each attempt up to `$maxDelay`. A pool of several servers
+ * holds to these after a `Conflict` or a `ResourcePressure` alone: while the servers change it runs the work again for
+ * up to `selectTimeout`. With 1 for `$maxAttempts`, work that ran never runs again, whatever ended it.
  */
 final readonly class RetryPolicy
 {

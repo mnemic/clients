@@ -13,8 +13,8 @@ use Mnemic\Exception\MnemicException;
  *
  * `$error` says how: a `ProtocolException` when the server broke the protocol, a `ConnectionLostException` when the
  * stream ended after the request was written, so its outcome is unknown, the `SessionTerminatedException` of a
- * terminated session, which the session never ran, and a `ConnectionClosedException` when the request was never
- * written or the connection was closed here.
+ * terminated session or the `SessionEndedException` of one a server plugin ended, which the session never ran, and a
+ * `ConnectionClosedException` when the request was never written or the connection was closed here.
  */
 final readonly class RequestFailed implements Answer
 {

@@ -31,7 +31,7 @@ import kotlinx.coroutines.withContext
  * not, and without one what the block threw or the `COMMIT`'s failure. An error of a class the policy retries runs the
  * block again on the same session; a statement refused because the session had already ended decides only when the
  * block throws that refusal, and one refused for what it holds is the block's own failure; nothing runs it again after
- * a `COMMIT` whose outcome is unknown or a written `ROLLBACK` that failed, and a connection that ended fails it. The
+ * a `COMMIT` whose outcome is unknown or a `ROLLBACK` the server refused, and a connection that ended fails it. The
  * block runs in the calling coroutine's context, once per attempt, and runs its statements through the transaction's
  * [awaitExecute] and [queryFlow]; it must not commit or roll back, which the builder does.
  *

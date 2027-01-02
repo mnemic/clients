@@ -43,6 +43,8 @@ final class Rows implements \IteratorAggregate
     /** Whether a generator's cleanup or the destructor left the answer, and whether the waiter's loop took it. */
     private bool $left = false;
     private bool $deferred = false;
+    /** What the cancel handle tells the connection while the answer is awaited. */
+    private ?int $listener = null;
 
     /**
      * @internal
@@ -62,11 +64,14 @@ final class Rows implements \IteratorAggregate
         if ($pending->schema === null && $pending->isSettled()) {
             $this->finished = true;
             $this->settle();
+        } elseif (!$pending->isSettled()) {
+            $this->listener = $cancel?->subscribe(static fn() => $link->givenUp($pending));
         }
     }
 
     public function __destruct()
     {
+        $this->listenNoMore();
         $report = $this->settled;
         if ($report === null) {
             return;
@@ -302,6 +307,14 @@ final class Rows implements \IteratorAggregate
         $this->settleQuietly();
     }
 
+    private function listenNoMore(): void
+    {
+        if ($this->listener !== null) {
+            $this->cancel?->unsubscribe($this->listener);
+            $this->listener = null;
+        }
+    }
+
     /** Settle where nobody can take a failure, which `outcome` reports. */
     private function settleQuietly(): void
     {
@@ -337,6 +350,7 @@ final class Rows implements \IteratorAggregate
 
     private function report(?\Throwable $error): void
     {
+        $this->listenNoMore();
         $settled = $this->settled;
         $this->settled = null;
         if ($settled !== null) {

@@ -3,6 +3,7 @@ package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,8 +11,10 @@ import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.testing.FakeEngine;
 import io.mnemic.client.testing.FakeServer;
 import java.time.Duration;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /** Batches by the requests page's recipe, against the scripted engine. */
@@ -22,6 +25,37 @@ class BatchTest {
             statements.add(Statement.of("INSERT INTO [S].[T] ([Id]: " + index + ")"));
         }
         return statements;
+    }
+
+    /** The end of the session takes back what these did. Of any other statement a client cannot know. */
+    @Test
+    void aBatchLeavesNothingBehindWhenEachOfItsStatementsIsKnownToBeTakenBack() {
+        List<Statement> known = Stream.of(
+                        "FROM",
+                        "WITH",
+                        "INSERT",
+                        "UPDATE",
+                        "REPLACE",
+                        "DELETE",
+                        "SEAL",
+                        "UNSEAL",
+                        "\r\n\t/*a/*b*/*/-- c\ninsert")
+                .map(word -> Statement.of(word + " [S].[T]"))
+                .toList();
+        assertTrue(Batches.leavesNothingBehind(known));
+        for (String other : List.of(
+                "COMMIT",
+                "/*half*/commit;",
+                "ROLLBACK",
+                "BEGIN TRANSACTION",
+                "GRANT [R] TO [u]",
+                "INSERT1",
+                "WORK",
+                "")) {
+            List<Statement> batch = new ArrayList<>(known);
+            batch.add(Statement.of(other));
+            assertFalse(Batches.leavesNothingBehind(batch), other);
+        }
     }
 
     @Test
@@ -64,6 +98,59 @@ class BatchTest {
             assertTrue(connection.isOpen());
             assertEquals(1, connection.execute("INSERT INTO [S].[T] ([Id]: 9)").affectedCount());
         }
+    }
+
+    /** The connection ends at the second statement, before the fourth is sent. */
+    @Test
+    void aConnectionThatEndsWhileABatchIsSentFailsItsFirstStatementWithoutAnAnswer() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        engine.script = (session, request, mql) -> {
+            if (!mql.equals("LAST")) {
+                return false;
+            }
+            session.endStream();
+            return true;
+        };
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            BatchException stopped = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(sentAfterTheEnd(
+                            connection,
+                            engine,
+                            "LAST",
+                            List.of("INSERT 1", "LAST", "INSERT 2", "INSERT 3", "INSERT 4").stream()
+                                    .map(Statement::of)
+                                    .toList())));
+            assertEquals(1, stopped.index());
+            assertEquals(1, stopped.outcomes().size());
+            assertInstanceOf(ConnectionException.class, stopped.failure());
+        }
+    }
+
+    /** These statements, of which none behind the second is given out once the server read this one, until its end came. */
+    static List<Statement> sentAfterTheEnd(
+            Connection connection, FakeEngine engine, String ends, List<Statement> statements) {
+        return new AbstractList<>() {
+            @Override
+            public Statement get(int index) {
+                if (index > 1 && engine.statements.contains("BEGIN TRANSACTION")) {
+                    try {
+                        SeveralServersTest.eventually(
+                                "the server read " + ends, () -> engine.statements.contains(ends));
+                        SeveralServersTest.eventually("the connection ended", () -> !connection.isOpen());
+                    } catch (InterruptedException over) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return statements.get(index);
+            }
+
+            @Override
+            public int size() {
+                return statements.size();
+            }
+        };
     }
 
     @Test

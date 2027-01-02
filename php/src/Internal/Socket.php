@@ -47,17 +47,22 @@ final class Socket
 
     /**
      * The addresses a host resolves to in place of the resolver's, which a test sets to race an address that never
-     * answers, and restores.
+     * answers, and restores; null for those of a PHP without ext-sockets.
      *
-     * @var ?\Closure(string): list<string>
+     * @var ?\Closure(string): ?list<string>
      */
     public static ?\Closure $resolveForTests = null;
 
+    /**
+     * The TLS streams this process inherited from the one it was forked from, which nothing uses any more. They are kept,
+     * since PHP ends the TLS session of each stream it frees, which is its parent's.
+     *
+     * @var array<int, resource>
+     */
+    private static array $inherited = [];
+
     /** How long an attempt that has neither connected nor failed holds the next one back (RFC 8305, section 5). */
     private const ATTEMPT_DELAY = 0.25;
-
-    /** How long one wait lasts while several attempts are under way, so each of them is checked this often. */
-    private const RACE_SLICE = 0.02;
 
     /**
      * @param resource $stream
@@ -66,16 +71,28 @@ final class Socket
         private mixed $stream,
         /** The server as a URL's authority writes it. */
         public readonly string $address,
+        /** The process that opened it. */
+        private readonly int $process,
+        private readonly bool $secure,
     ) {}
+
+    public function __destruct()
+    {
+        if ($this->isInherited()) {
+            $this->close();
+        }
+    }
 
     /**
      * Open the TCP connection the URL names within the connect timeout, and run TLS over it within the handshake
      * timeout for `tcps://`, checking a fingerprint, from the options or the URL, the validity period and an IP address
      * host's certificate before anything is sent.
+     *
+     * @return \Generator<int, StreamWait, void, self>
      */
-    public static function open(ConnectionUrl $url, ConnectionOptions $options): self
+    public static function opening(ConnectionUrl $url, ConnectionOptions $options, OpenTerms $terms = new OpenTerms()): \Generator
     {
-        $tls = TlsTrust::resolve($url, $options->tls);
+        $tls = TlsTrust::resolve($url, $terms->tls ?? $options->tls, $terms->fingerprint);
         if ($tls !== null && !\extension_loaded('openssl')) {
             throw new ConnectionFailedException('A tcps:// connection needs the openssl extension, which this PHP lacks.');
         }
@@ -84,11 +101,13 @@ final class Socket
             'socket' => ['tcp_nodelay' => true],
             'ssl' => $tls !== null ? self::sslOptions($url->host, $tls) : [],
         ]);
-        $stream = self::connect($url->host, $url->port, $context, $waiter, $waiter->now() + $options->connectTimeout, $options->connectTimeout);
-        $socket = new self($stream, self::authority($url->host, $url->port));
+        $terms->check();
+        $process = self::process();
+        $stream = yield from self::connect($url->host, $url->port, $context, $waiter, $terms->until($waiter->now(), $options->connectTimeout, false), $terms);
+        $socket = new self($stream, self::authority($url->host, $url->port), $process, $tls !== null);
         if ($tls !== null) {
             try {
-                $socket->handshake($url->host, $tls, $waiter, $options->tlsHandshakeTimeout);
+                yield from $socket->handshake($url->host, $tls, $waiter, $terms->until($waiter->now(), $options->tlsHandshakeTimeout, false), $terms);
             } catch (\Throwable $error) {
                 $socket->close();
                 throw $error;
@@ -193,10 +212,24 @@ final class Socket
         return $written;
     }
 
-    /** Close the stream, after a TLS close_notify on a TLS connection. */
+    /** Whether another process opened it, which this one was forked from and which goes on with it. */
+    public function isInherited(): bool
+    {
+        return self::process() !== $this->process;
+    }
+
+    /** The number of this process, or 0 on a PHP whose settings disable the function that tells it. */
+    private static function process(): int
+    {
+        return \function_exists('getmypid') ? (int) getmypid() : 0;
+    }
+
+    /** Close the stream, after a TLS close_notify on a TLS connection; one that another process opened stays open there. */
     public function close(): void
     {
-        if (\is_resource($this->stream)) {
+        if ($this->secure && $this->isInherited()) {
+            self::$inherited[get_resource_id($this->stream)] ??= $this->stream;
+        } elseif (\is_resource($this->stream)) {
             Io::call(fn(): bool => fclose($this->stream));
         }
     }
@@ -221,7 +254,7 @@ final class Socket
             'disable_compression' => true,
             'capture_peer_cert' => true,
         ];
-        if ($tls->fingerprintBytes !== null) {
+        if ($tls->trusted !== []) {
             // The fingerprint replaces the chain and the host name; its own two checks run once the handshake is done.
             $ssl += ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true];
         } else {
@@ -292,29 +325,13 @@ final class Socket
     /**
      * @param resource $context
      *
-     * @return resource
+     * @return \Generator<int, StreamWait, void, resource>
      */
-    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, float $timeout): mixed
+    private static function connect(string $host, int $port, mixed $context, Waiter $waiter, float $deadline, OpenTerms $terms): \Generator
     {
+        $timeout = max(0.001, $deadline - $waiter->now());
         $addresses = self::addresses($host);
         $failures = [];
-        if ($addresses === null) {
-            // Without ext-sockets PHP resolves the name itself and tries each of its addresses in turn, blocking.
-            [$stream, $message] = Io::call(static function () use ($host, $port, $timeout, $context): mixed {
-                $errorCode = 0;
-                $errorText = '';
-                return stream_socket_client('tcp://' . $host . ':' . $port, $errorCode, $errorText, $timeout, \STREAM_CLIENT_CONNECT, $context);
-            });
-            if (\is_resource($stream)) {
-                return self::prepare($stream);
-            }
-            $timedOut = $waiter->now() >= $deadline;
-            throw new ConnectionFailedException(
-                \sprintf('The connection to %s failed: %s', self::authority($host, $port), $message ?? 'it was refused.'),
-                0,
-                $timedOut ? new TimeoutException(\sprintf('Opening the TCP connection took longer than %.3F s.', $timeout)) : null,
-            );
-        }
         if ($addresses === []) {
             throw new ConnectionFailedException(\sprintf('The host %s resolves to no address.', $host));
         }
@@ -348,7 +365,7 @@ final class Socket
                 if ($pending === []) {
                     break;
                 }
-                // Every attempt under way is checked at once; the newest is waited on for the slice that is left.
+                // Every attempt under way is checked at once.
                 foreach ($pending as $at => [$address, $stream]) {
                     $read = [];
                     $write = [$stream];
@@ -367,11 +384,8 @@ final class Socket
                     $nextStart = $waiter->now();
                     continue 2;
                 }
-                $until = $next < $count ? min($deadline, $nextStart) : $deadline;
-                if (\count($pending) > 1) {
-                    $until = min($until, $now + self::RACE_SLICE);
-                }
-                $waiter->wait($pending[\count($pending) - 1][1], Waiter::WRITE, $until);
+                yield new StreamWait(array_column($pending, 1), Waiter::WRITE, $next < $count ? min($deadline, $nextStart) : $deadline);
+                $terms->check();
             }
         } finally {
             foreach ($pending as [, $stream]) {
@@ -390,21 +404,26 @@ final class Socket
     }
 
     /**
-     * The addresses a host names, in the resolver's order: the host itself when it is an address, every IPv6 and IPv4
-     * address of a name through ext-sockets' `getaddrinfo`, or null when only PHP's own connect can resolve it.
+     * The addresses a host names, in the resolver's order: the host itself when it is an address, and otherwise every IPv6
+     * and IPv4 address of the name through ext-sockets' `getaddrinfo`. Without that extension it is the name, whose first
+     * address PHP's own connect takes, and then its IPv4 addresses, all that PHP itself lists.
      *
-     * @return list<string>|null
+     * PHP resolves a name only by calls that block the process.
+     *
+     * @return list<string>
      */
-    private static function addresses(string $host): ?array
+    private static function addresses(string $host): array
     {
-        if (self::$resolveForTests !== null) {
-            return (self::$resolveForTests)($host);
+        $given = self::$resolveForTests === null ? null : (self::$resolveForTests)($host);
+        if ($given !== null) {
+            return $given;
         }
         if (self::isAddress($host)) {
             return [$host];
         }
-        if (!\function_exists('socket_addrinfo_lookup')) {
-            return null;
+        if (self::$resolveForTests !== null || !\function_exists('socket_addrinfo_lookup')) {
+            [$listed] = Io::call(static fn(): array|false => gethostbynamel($host));
+            return [$host, ...array_values(array_filter($listed === false ? [] : $listed, \is_string(...)))];
         }
         [$infos] = Io::call(static fn(): array|false => socket_addrinfo_lookup($host, null, ['ai_socktype' => \SOCK_STREAM]));
         if ($infos === false) {
@@ -436,11 +455,15 @@ final class Socket
         return $stream;
     }
 
-    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $timeout): void
+    /** @return \Generator<int, StreamWait, void, void> */
+    private function handshake(string $host, TlsOptions $tls, Waiter $waiter, float $deadline, OpenTerms $terms): \Generator
     {
-        $deadline = $waiter->now() + $timeout;
+        $timeout = max(0.001, $deadline - $waiter->now());
         $method = \STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | \STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
         while (true) {
+            if ($this->isInherited()) {
+                throw new ConnectionFailedException('The connection to ' . $this->address . ' was being opened as this process was forked.');
+            }
             [$done, $message] = Io::call(fn(): bool|int => stream_socket_enable_crypto($this->stream, true, $method));
             if ($done === true) {
                 break;
@@ -448,13 +471,15 @@ final class Socket
             if ($done === false) {
                 throw new ConnectionFailedException('The TLS handshake with ' . $this->address . ' failed: ' . self::opensslMessage($message));
             }
-            if ($waiter->wait($this->stream, Waiter::READ, $deadline) === 0) {
+            if ($waiter->now() >= $deadline) {
                 throw new ConnectionFailedException(
                     'The TLS handshake with ' . $this->address . ' did not complete in time.',
                     0,
                     new TimeoutException(\sprintf('The TLS handshake took longer than %.3F s.', $timeout)),
                 );
             }
+            yield new StreamWait([$this->stream], Waiter::READ, $deadline);
+            $terms->check();
         }
         $meta = stream_get_meta_data($this->stream);
         $protocol = $meta['crypto']['protocol'] ?? null;
@@ -466,8 +491,8 @@ final class Socket
         if (!$certificate instanceof \OpenSSLCertificate) {
             throw new CertificateException('The server presented no certificate.');
         }
-        if ($tls->fingerprintBytes !== null) {
-            self::checkFingerprint($certificate, $tls->fingerprintBytes);
+        if ($tls->trusted !== []) {
+            self::checkFingerprint($certificate, $tls->trusted);
         } elseif (self::isAddress($tls->serverName ?? $host)) {
             self::checkAddress($certificate, $tls->serverName ?? $host);
         }
@@ -479,15 +504,23 @@ final class Socket
         return trim(preg_replace('/[\t\n\x0B\f\r ]+/', ' ', $text) ?? $text);
     }
 
-    /** The fingerprint's two checks: the certificate's fingerprint is the one given, and now lies in its validity. */
-    private static function checkFingerprint(\OpenSSLCertificate $certificate, string $fingerprint): void
+    /**
+     * The fingerprint's two checks: the certificate's fingerprint is one given, and now lies in its validity.
+     *
+     * @param list<string> $trusted
+     */
+    private static function checkFingerprint(\OpenSSLCertificate $certificate, array $trusted): void
     {
         $presented = CertificateFingerprint::ofCertificate($certificate);
         if ($presented === null) {
             throw new CertificateException('The server certificate is no X.509 certificate a fingerprint can be taken of.');
         }
-        if (!hash_equals($fingerprint, $presented)) {
-            throw new CertificateException(\sprintf("The server certificate's fingerprint is %s, not the %s the connection trusts.", strtoupper(bin2hex($presented)), strtoupper(bin2hex($fingerprint))));
+        if (!\in_array($presented, $trusted, true)) {
+            throw new CertificateException(\sprintf(
+                "The server certificate's fingerprint is %s, not the %s the connection trusts.",
+                CertificateFingerprint::canonical($presented),
+                implode(' or the ', array_map(CertificateFingerprint::canonical(...), $trusted)),
+            ));
         }
         self::checkValidity($certificate);
     }

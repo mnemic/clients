@@ -135,7 +135,7 @@ func TestARefusalNamesAValueByItsMQLType(t *testing.T) {
 			"mnemic: ScanStruct takes a pointer to a struct, not a Go value of type *int"},
 		{"ScanObject into a pointer to no struct", ScanObject(Object{}, new(int)),
 			"mnemic: ScanObject takes a pointer to a struct, not a Go value of type *int"},
-		{"an argument that is no parameter", func() error { _, err := compile("FROM [A].[B]", []any{7}); return err }(),
+		{"an argument that is no parameter", func() error { _, _, err := compile("FROM [A].[B]", []any{7}); return err }(),
 			`mnemic: argument 0 is a Go value of type int; a statement's values are named parameters, passed as mnemic.Named("name", value) or mnemic.NamedArgs, and @name in its text`},
 	} {
 		if c.err == nil || c.err.Error() != c.want {

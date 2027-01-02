@@ -14,6 +14,7 @@ use std::time::Duration;
 pub const CONNECT: u8 = 0x60;
 pub const RESET: u8 = 0x61;
 pub const CANCEL: u8 = 0x62;
+pub const CONNECT_WITH_SESSION_PARAMETERS: u8 = 0x63;
 pub const PING: u8 = 0x70;
 pub const EXECUTE: u8 = 0xA0;
 
@@ -109,6 +110,15 @@ pub fn order_row(id: i32, item: &str, qty: i32) -> Vec<u8> {
     doc
 }
 
+/// The identifier and the text of an `ExecuteMql`'s body.
+pub fn statement_of(body: &[u8]) -> (u32, String) {
+    let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+    let flags = body[4];
+    let at = 5 + if flags & 0x04 != 0 { 8 } else { 0 } + if flags & 0x10 != 0 { 16 } else { 0 };
+    let len = usize::try_from(u32::from_le_bytes(body[at..at + 4].try_into().unwrap())).unwrap();
+    (id, String::from_utf8(body[at + 4..at + 4 + len].to_vec()).unwrap())
+}
+
 impl Peer {
     /// The next frame's opcode and body, `None` at the end of the client's stream.
     pub fn read(&mut self) -> Option<(u8, Vec<u8>)> {
@@ -149,22 +159,22 @@ impl Peer {
     pub fn accept_connect(&mut self) -> u32 {
         let body = self.expect(CONNECT);
         let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        self.connect_ok(id);
+        id
+    }
+
+    /// The Connect-Ok of schema level 1.
+    pub fn connect_ok(&mut self, id: u32) {
         let mut ok = id.to_le_bytes().to_vec();
         ok.extend_from_slice(&1i32.to_le_bytes());
         ok.extend_from_slice(&1u16.to_le_bytes());
         text16(&mut ok, "0.0.0-test");
         self.send(0x80, &ok);
-        id
     }
 
     /// Reads a statement, returning its identifier and text.
     pub fn statement(&mut self) -> (u32, String) {
-        let body = self.expect(EXECUTE);
-        let id = u32::from_le_bytes(body[..4].try_into().unwrap());
-        let flags = body[4];
-        let at = if flags & 0x04 != 0 { 13 } else { 5 };
-        let len = usize::try_from(u32::from_le_bytes(body[at..at + 4].try_into().unwrap())).unwrap();
-        (id, String::from_utf8(body[at + 4..at + 4 + len].to_vec()).unwrap())
+        statement_of(&self.expect(EXECUTE))
     }
 
     pub fn mql_ok(&mut self, id: u32, affected: Option<i64>) {
@@ -200,8 +210,13 @@ impl Peer {
     }
 
     pub fn end(&mut self, id: u32, statement_outcome: bool) {
+        self.end_state(id, 0, statement_outcome);
+    }
+
+    /// A `ResultEnd` that reports the session's `state`, such as the transaction the statement ran in.
+    pub fn end_state(&mut self, id: u32, state: u8, statement_outcome: bool) {
         let mut body = id.to_le_bytes().to_vec();
-        body.push(0);
+        body.push(state);
         body.push(u8::from(statement_outcome));
         body.extend_from_slice(&(-1i64).to_le_bytes());
         self.send(0xA2, &body);
@@ -209,6 +224,40 @@ impl Peer {
 
     pub fn terminate(&mut self) {
         self.send_raw(&terminated());
+    }
+
+    /// An `Error` the server marked with the transaction it left in doubt, to a request that asked for it.
+    pub fn error_in_doubt(&mut self, id: u32, class: u8, code: &str, transaction: mnemic::Uuid) {
+        let mut body = id.to_le_bytes().to_vec();
+        body.push(0);
+        text16(&mut body, "in doubt");
+        body.push(class);
+        body.push(u8::try_from(code.len()).unwrap());
+        body.extend_from_slice(code.as_bytes());
+        body.push(1);
+        body.extend_from_slice(transaction.as_bytes());
+        self.send(0x81, &body);
+    }
+
+    /// A `StatementAnnotations` of one text value, `kit.note`.
+    pub fn annotated(&mut self, id: u32, note: &str) {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&[1, 8]);
+        body.extend_from_slice(b"kit.note");
+        body.push(1);
+        body.extend_from_slice(&u32::try_from(note.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(note.as_bytes());
+        self.send(0xA6, &body);
+    }
+
+    /// The server's `SessionEnded`, for the reason `MAINTENANCE`.
+    pub fn end_session(&mut self) {
+        let mut body = vec![11];
+        body.extend_from_slice(b"MAINTENANCE");
+        text16(&mut body, "The session was ended by the server.");
+        body.extend_from_slice(&[1, 13]);
+        body.extend_from_slice(b"SESSION_ENDED");
+        self.send(0x77, &body);
     }
 
     /// The server's `SessionTerminated`, and a frame after it in the same write, which no server sends after its last
@@ -249,6 +298,14 @@ impl Peer {
         body.extend_from_slice(&affected.unwrap_or(0).to_le_bytes());
         text16(&mut body, "");
         body.extend_from_slice(&[0, 0]);
+        self.send(0xA3, &body);
+    }
+
+    /// The `MqlOk` of a `BEGIN TRANSACTION` that began `transaction`.
+    pub fn begun_as(&mut self, id: u32, transaction: mnemic::Uuid) {
+        let mut body = begun_body(id);
+        let at = body.len() - 17;
+        body[at..at + 16].copy_from_slice(transaction.as_bytes());
         self.send(0xA3, &body);
     }
 
@@ -310,10 +367,15 @@ impl Peer {
     pub fn accept_reset(&mut self) -> u32 {
         let body = self.expect(RESET);
         let id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        self.reset_ok(id);
+        id
+    }
+
+    /// The Reset-Ok of schema level 1.
+    pub fn reset_ok(&mut self, id: u32) {
         let mut ok = id.to_le_bytes().to_vec();
         ok.extend_from_slice(&1i32.to_le_bytes());
         self.send(0x80, &ok);
-        id
     }
 
     /// Answers rows of the orders schema and their end.

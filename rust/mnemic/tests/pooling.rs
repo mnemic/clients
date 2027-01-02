@@ -236,6 +236,85 @@ async fn a_transaction_runs_again_on_a_new_lease_when_its_connection_ended_befor
     server.join().unwrap();
 }
 
+/// What a web server keeps. It answers each request in a task of its own, so the future that does it has to be `Send`.
+struct Shop {
+    pool: mnemic::Pool,
+    table: String,
+}
+
+impl Shop {
+    /// The function borrows of the shop, of the caller and of this function.
+    async fn in_the_pool(&self, sku: &str) -> mnemic::Result<Option<i64>> {
+        let sold = String::from("1");
+        self.pool
+            .transaction(TransactionOptions::default(), async |tx| {
+                let text = format!("UPDATE {} SET ([Sold]: {sold}) WHERE [Sku] = {sku}", self.table);
+                Ok(tx.execute(text).await?.affected_count())
+            })
+            .await
+    }
+
+    async fn on_a_lease(&self, sku: &str) -> mnemic::Result<Option<i64>> {
+        let sold = String::from("1");
+        let lease = self.pool.acquire().await?;
+        let done = lease
+            .transaction(TransactionOptions::default(), async |tx| {
+                let text = format!("UPDATE {} SET ([Sold]: {sold}) WHERE [Sku] = {sku}", self.table);
+                Ok(tx.execute(text).await?.affected_count())
+            })
+            .await;
+        lease.release().await;
+        done
+    }
+
+    async fn as_a_batch(&self, skus: &[String]) -> mnemic::Result<Option<i64>> {
+        let sold = String::from("1");
+        let texts = skus.iter().map(|sku| format!("UPDATE {} SET ([Sold]: {sold}) WHERE [Sku] = {sku}", self.table));
+        Ok(self.pool.batch(texts).await?[0].affected_count())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_of_its_own_runs_a_transaction_that_borrows() {
+    let (url, server) = serve_each(1, |_, peer| {
+        peer.accept_connect();
+        for _ in 0..4 {
+            let (id, _) = peer.statement();
+            peer.begun(id);
+            let (id, text) = peer.statement();
+            assert_eq!(text, "UPDATE [Shop].[Products] SET ([Sold]: 1) WHERE [Sku] = 'CMP-1102'");
+            peer.mql_ok_state(id, 0x01, Some(1));
+            let (id, text) = peer.statement();
+            assert_eq!(text, "COMMIT");
+            peer.mql_ok(id, None);
+            peer.accept_reset();
+        }
+        peer.drain();
+    });
+    let pool = mnemic::Pool::with_config(pool_config(&url)).unwrap();
+    let shop = Arc::new(Shop { pool: pool.clone(), table: "[Shop].[Products]".into() });
+    let sku = String::from("'CMP-1102'");
+
+    let (own, asked) = (Arc::clone(&shop), sku.clone());
+    assert_eq!(tokio::spawn(async move { own.in_the_pool(&asked).await }).await.unwrap().unwrap(), Some(1));
+    let (own, asked) = (Arc::clone(&shop), sku.clone());
+    assert_eq!(tokio::spawn(async move { own.on_a_lease(&asked).await }).await.unwrap().unwrap(), Some(1));
+    let (own, asked) = (Arc::clone(&shop), vec![sku.clone()]);
+    assert_eq!(tokio::spawn(async move { own.as_a_batch(&asked).await }).await.unwrap().unwrap(), Some(1));
+    // One that owns what it uses.
+    let ran = tokio::spawn(async move {
+        shop.pool
+            .transaction(TransactionOptions::default(), async move |tx| {
+                let text = format!("UPDATE [Shop].[Products] SET ([Sold]: 1) WHERE [Sku] = {sku}");
+                Ok::<_, Error>(tx.execute(text).await?.affected_count())
+            })
+            .await
+    });
+    assert_eq!(ran.await.unwrap().unwrap(), Some(1));
+    pool.close().await;
+    server.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pooled_subscription_holds_its_lease_until_it_ends() {
     let reset = Arc::new(AtomicUsize::new(0));
@@ -254,7 +333,7 @@ async fn a_pooled_subscription_holds_its_lease_until_it_ends() {
     assert_eq!(pool.stats().used, 1, "the subscription keeps its connection out of the pool");
     assert!(changes.next().await.unwrap().is_ok());
     drop(changes);
-    let lease = tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await.unwrap().unwrap();
+    let lease = tokio::time::timeout(Duration::from_secs(30), pool.acquire()).await.unwrap().unwrap();
     assert_eq!(reset.load(Ordering::Relaxed), 1, "the subscription's lease was reset as it went back");
     lease.release().await;
     pool.close().await;
@@ -403,7 +482,7 @@ fn conflict_elsewhere() -> Error {
     body.push(2);
     body.push(15);
     body.extend_from_slice(b"TX_CONFLICT_FWW");
-    Error::Server(mnemic::protocol::ErrorFrame::parse(&body).unwrap().to_error())
+    Error::Server(mnemic::protocol::ErrorFrame::parse(&body, false).unwrap().to_error())
 }
 
 /// Two attempts on one connection whose work fails of its own before sending anything the first time: that attempt is

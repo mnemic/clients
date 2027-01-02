@@ -13,8 +13,10 @@ use Mnemic\Protocol\ClientProtocol;
 use Mnemic\Protocol\Event\ConnectionClosed;
 use Mnemic\Protocol\Event\Event;
 use Mnemic\Protocol\Event\RequestFailed;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\FrameReader;
 use Mnemic\Protocol\Opcode;
+use Mnemic\Protocol\RequestOptions;
 
 /**
  * One connection's sans-I/O core with everything it wrote and every event it raised, and the server frames a test
@@ -35,23 +37,23 @@ final class Harness
         $this->core = new ClientProtocol();
     }
 
-    public function connect(string $dbName = 'shop', string $user = 'app', string $password = 's3cret'): int
+    public function connect(string $dbName = 'shop', string $user = 'app', string $password = 's3cret', int $features = 0): int
     {
-        return $this->core->connect($dbName, $user, $password);
+        return $this->core->connect($dbName, $user, $password, $features);
     }
 
     /**
      * @param array<array-key, mixed> $parameters
      */
-    public function execute(string $mql = 'FROM [Kit].[Scalars]', array $parameters = []): int
+    public function execute(string $mql = 'FROM [Kit].[Scalars]', array $parameters = [], ?RequestOptions $options = null): int
     {
-        return $this->core->execute($mql, $parameters);
+        return $this->core->execute($mql, $parameters, $options);
     }
 
-    /** Connect and answer with a Connect-Ok; returns the Connect's identifier. */
-    public function connected(string $dbName = 'shop', int $schemaLevel = 0): int
+    /** Connect, asking for every feature the core reads, and answer with a Connect-Ok; returns the Connect's identifier. */
+    public function connected(string $dbName = 'shop', int $schemaLevel = 0, int $features = Feature::READ): int
     {
-        $requestId = $this->connect($dbName);
+        $requestId = $this->connect($dbName, features: $features);
         $this->written();
         $this->server(self::connectOk($requestId, $schemaLevel));
         return $requestId;
@@ -182,10 +184,11 @@ final class Harness
         ErrorClass $class = ErrorClass::User,
         int $state = 0,
         string $message = 'Refused.',
+        string $outcome = '',
     ): string {
         return ClientFrames::frame(
             Opcode::Error->value,
-            pack('VCv', $requestId, $state, \strlen($message)) . $message . \chr($class->value) . \chr(\strlen($code)) . $code,
+            pack('VCv', $requestId, $state, \strlen($message)) . $message . \chr($class->value) . \chr(\strlen($code)) . $code . $outcome,
         );
     }
 
@@ -224,6 +227,24 @@ final class Harness
         return ClientFrames::frame(
             Opcode::SessionTerminated->value,
             pack('v', \strlen($message)) . $message . \chr(ErrorClass::Cancellation->value) . \chr(\strlen($code)) . $code,
+        );
+    }
+
+    public static function sessionEnded(string $reason = 'MAINTENANCE'): string
+    {
+        $message = 'The session was ended by the server: ' . $reason . '.';
+        return ClientFrames::frame(
+            Opcode::SessionEnded->value,
+            \chr(\strlen($reason)) . $reason . pack('v', \strlen($message)) . $message . "\x01\x0DSESSION_ENDED",
+        );
+    }
+
+    /** A StatementAnnotations of one text. */
+    public static function statementAnnotations(int $requestId, string $name = 'kit.note', string $text = 'annotated'): string
+    {
+        return ClientFrames::frame(
+            Opcode::StatementAnnotations->value,
+            pack('V', $requestId) . "\x01" . \chr(\strlen($name)) . $name . "\x01" . Binary::packI32(\strlen($text)) . $text,
         );
     }
 

@@ -18,6 +18,9 @@ final class Text
      */
     private const string BLANK = '/\A[\x{09}-\x{0D}\x{20}\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]*\z/u';
 
+    /** A character of the same set, or a control character, U+0000 to U+001F and U+007F to U+009F. */
+    private const string SPACE_OR_CONTROL = '/[\\x{00}-\\x{20}\\x{7F}-\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}]/u';
+
     private function __construct() {}
 
     /**
@@ -36,6 +39,12 @@ final class Text
     public static function isBlank(string $text): bool
     {
         return preg_match(self::BLANK, $text) === 1;
+    }
+
+    /** Whether strict UTF-8 text holds white space or a control character, which no host name does. */
+    public static function holdsSpaceOrControl(string $text): bool
+    {
+        return preg_match(self::SPACE_OR_CONTROL, $text) === 1;
     }
 
     /**

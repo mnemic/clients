@@ -176,16 +176,15 @@ fn outgoing(frame: &Json, raw: bool, rewrite: &Rewrite<'_>) -> Vec<u8> {
     let id = || u32::try_from(int_of(&fields["requestId"])).unwrap();
     let mut out = Vec::new();
     match frame.get("opcode").map(int_of) {
-        Some(0x60) => {
-            let database = match str_of(&fields["dbName"]) {
-                name if name == rewrite.kit_database => rewrite.database,
-                name => name,
-            };
-            let password = match str_of(&fields["password"]) {
-                password if password == rewrite.kit_root => rewrite.password,
-                password => password,
-            };
-            mnemic_protocol::encode_connect(&mut out, id(), database, str_of(&fields["user"]), password).unwrap();
+        Some(0x60 | 0x63) => {
+            let mut connect = mnemic_kit::connect_of(fields);
+            if connect.database == rewrite.kit_database {
+                rewrite.database.clone_into(&mut connect.database);
+            }
+            if connect.password == rewrite.kit_root {
+                rewrite.password.clone_into(&mut connect.password);
+            }
+            mnemic_protocol::encode_connect(&mut out, id(), &connect).unwrap();
         }
         Some(0xA0) if str_of(&fields["mql"]).contains(&format!("[{}]", rewrite.kit_database)) => {
             let mut request = mnemic_kit::execute_of(fields);
@@ -260,8 +259,9 @@ fn sessions_online() {
                         let opcode = live[4];
                         assert_eq!(i64::from(opcode), int_of(&frame["opcode"]), "{context}: the opcode");
                         let connect_ok = frame["fields"].get("protocolVersion").is_some();
-                        let fields =
-                            server_fields(opcode, &live[5..], connect_ok).unwrap_or_else(|e| panic!("{context}: {e}"));
+                        let asked_outcome = frame["fields"].get("outcome").is_some();
+                        let fields = server_fields(opcode, &live[5..], connect_ok, asked_outcome)
+                            .unwrap_or_else(|e| panic!("{context}: {e}"));
                         for (name, kit_value) in frame["fields"].as_object().unwrap() {
                             bindings.check(&format!("{pointer}/fields/{name}"), kit_value, &fields[name]);
                         }

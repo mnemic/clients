@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from mnemic._async import AsyncConnection, AsyncRows, AsyncSubscription, AsyncTransaction
 from mnemic._async_pool import AsyncConnectionPool, AsyncLease
-from mnemic._client import CancelHandle, Outcome, OutcomeKind
+from mnemic._client import CancelHandle, Outcome, OutcomeKind, StatementAnswer
+from mnemic._groups.again import TransactionOutcome
+from mnemic._groups.servers import ServerState
+from mnemic._groups.view import ServerInfo
 from mnemic._pool import ConnectionPool, Lease, PoolOptions
 from mnemic._sync import Connection, Rows, Subscription, Transaction, connect
 from mnemic._tls import TlsOptions
@@ -36,6 +39,7 @@ from mnemic.errors import (
     InterfaceError,
     InternalError,
     MnemicError,
+    NoServerError,
     PluginFaultError,
     PoolExhaustedError,
     ProtocolError,
@@ -43,13 +47,16 @@ from mnemic.errors import (
     ResourcePressureError,
     RollbackFailedError,
     ServerError,
+    SessionEndedError,
     SessionTerminatedError,
     StructuralCorruptionError,
+    TransactionOutcomeUnknownError,
     TransientError,
     TransportError,
     UserError,
     ValidationError,
 )
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.frames import (
     ChangeNotification,
     ChangeType,
@@ -90,6 +97,7 @@ __all__ = [
     "Lease",
     "MnemicError",
     "MqlType",
+    "NoServerError",
     "Outcome",
     "OutcomeKind",
     "PinnedReference",
@@ -108,14 +116,21 @@ __all__ = [
     "Row",
     "Rows",
     "ServerError",
+    "ServerInfo",
+    "ServerState",
+    "SessionEndedError",
+    "SessionParameter",
     "SessionState",
     "SessionTerminatedError",
+    "StatementAnswer",
     "StructuralCorruptionError",
     "Subscription",
     "SubscriptionKind",
     "TimeOnly",
     "TlsOptions",
     "Transaction",
+    "TransactionOutcome",
+    "TransactionOutcomeUnknownError",
     "TransientError",
     "TransportError",
     "Typed",

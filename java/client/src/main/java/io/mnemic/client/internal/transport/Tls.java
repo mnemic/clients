@@ -8,14 +8,13 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.TrustAnchor;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -65,7 +64,7 @@ public final class Tls {
     }
 
     /**
-     * The combination rule of the conventions, which {@link TlsOptions}, {@link #fingerprint(ConnectionUrl, TlsOptions)}
+     * The combination rule of the conventions, which {@link TlsOptions}, {@link #fingerprints(ConnectionUrl, TlsOptions)}
      * and the code generator each refuse by in their own words: a fingerprint, the URL's or the options', beside a trust
      * store or authorities contradicts them, and then two fingerprints that name different bytes, whatever their
      * spelling, contradict each other. A fingerprint alone, the same one in both, and authorities alone do not.
@@ -77,36 +76,41 @@ public final class Tls {
      */
     public static @Nullable Contradiction contradiction(
             @Nullable ConnectionUrl url, byte @Nullable [] option, boolean authorities) {
-        byte[] named = url == null ? null : named(url);
-        if (authorities && (named != null || option != null)) {
+        return contradictionOf(url, option == null ? List.of() : List.of(Fingerprint.text(option)), authorities);
+    }
+
+    /**
+     * The same rule for a client of several servers, whose URL and options may each name several fingerprints: the same
+     * ones, in any order, do not contradict each other.
+     *
+     * @param options the canonical texts of the options' fingerprints
+     */
+    public static @Nullable Contradiction contradictionOf(
+            @Nullable ConnectionUrl url, List<String> options, boolean authorities) {
+        List<String> named = url == null ? List.of() : url.fingerprints();
+        if (authorities && !(named.isEmpty() && options.isEmpty())) {
             return Contradiction.BESIDE_AUTHORITIES;
         }
-        if (named != null && option != null && !Arrays.equals(named, option)) {
+        if (!named.isEmpty() && !options.isEmpty() && !new HashSet<>(named).equals(new HashSet<>(options))) {
             return Contradiction.ANOTHER_KEY;
         }
         return null;
     }
 
-    /** The bytes of a URL's {@code fingerprint}, or {@code null} when it names none. */
-    private static byte @Nullable [] named(ConnectionUrl url) {
-        String text = url.fingerprint();
-        return text == null ? null : Objects.requireNonNull(Fingerprint.parse(text), "the URL's canonical fingerprint");
-    }
-
     /**
-     * The fingerprint a {@code tcps://} connection to a URL trusts its server by, or {@code null} when it trusts an
-     * authority: the URL's {@code fingerprint}, the options', or the one both name, whatever their spelling, decided
-     * by {@link #contradiction(ConnectionUrl, byte[], boolean)} before any socket opens.
+     * The fingerprints a {@code tcps://} connection to a URL trusts its server by, one of which the server's must be, or
+     * none when it trusts an authority: the URL's, the options', or those both name, whatever their spelling, decided by
+     * {@link #contradictionOf(ConnectionUrl, List, boolean)} before any socket opens.
      *
      * @throws IllegalArgumentException when the URL's fingerprint and the options' name different bytes, or the URL's
      *     stands beside a trust store or authorities of the options: each would decide alone which certificate to
      *     trust
      */
-    public static byte @Nullable [] fingerprint(ConnectionUrl url, TlsOptions options) {
-        byte[] option = options.fingerprint().orElse(null);
+    public static List<String> fingerprints(ConnectionUrl url, TlsOptions options) {
+        List<String> option = options.fingerprints();
         boolean authorities = options.trustStore().isPresent()
                 || !options.trustedCertificates().isEmpty();
-        Contradiction contradiction = contradiction(url, option, authorities);
+        Contradiction contradiction = contradictionOf(url, option, authorities);
         if (contradiction != null) {
             throw new IllegalArgumentException(
                     switch (contradiction) {
@@ -118,19 +122,24 @@ public final class Tls {
                                     + " name different keys; give the fingerprint once, or the same one in both.";
                     });
         }
-        byte[] named = named(url);
-        return named != null ? named : option;
+        return url.fingerprints().isEmpty() ? option : url.fingerprints();
     }
 
     /**
-     * How a {@code tcps://} connection to a URL with a set of options trusts its server: by the fingerprint
-     * {@link #fingerprint(ConnectionUrl, TlsOptions)} finds, or else by the server's chain and host name.
+     * How a {@code tcps://} connection to a URL with a set of options trusts its server: by the fingerprints
+     * {@link #fingerprints(ConnectionUrl, TlsOptions)} finds, or else by the server's chain and host name.
      *
+     * @param told the fingerprint another server of the group told for this one, trusted beside the application's own and
+     *     never without them; none
      * @throws IllegalArgumentException when the URL's fingerprint and the options contradict each other
      * @throws GeneralSecurityException when a key or trust store cannot be used
      */
-    public static Trust trust(ConnectionUrl url, TlsOptions options) throws GeneralSecurityException {
-        byte[] fingerprint = fingerprint(url, options);
+    public static Trust trust(ConnectionUrl url, TlsOptions options, @Nullable String told)
+            throws GeneralSecurityException {
+        Set<String> fingerprints = new LinkedHashSet<>(fingerprints(url, options));
+        if (told != null && !fingerprints.isEmpty()) {
+            fingerprints.add(told);
+        }
         KeyManager[] keys = null;
         Optional<KeyStore> keyStore = options.keyStore();
         if (keyStore.isPresent()) {
@@ -139,8 +148,8 @@ public final class Tls {
             keys = factory.getKeyManagers();
         }
         TrustManager[] trust;
-        if (fingerprint != null) {
-            trust = new TrustManager[] {new FingerprintTrustManager(fingerprint, options.checksRevocation())};
+        if (!fingerprints.isEmpty()) {
+            trust = new TrustManager[] {new FingerprintTrustManager(fingerprints, options.checksRevocation())};
         } else {
             KeyStore store = options.trustStore().orElse(null);
             if (store == null && !options.trustedCertificates().isEmpty()) {
@@ -171,7 +180,7 @@ public final class Tls {
         }
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(keys, trust, null);
-        return new Trust(context, fingerprint != null);
+        return new Trust(context, !fingerprints.isEmpty());
     }
 
     /**
@@ -378,11 +387,11 @@ public final class Tls {
      * host-name checks, so it extends {@link X509ExtendedTrustManager} for JSSE to apply no others.
      */
     static final class FingerprintTrustManager extends X509ExtendedTrustManager {
-        private final byte[] fingerprint;
+        private final Set<String> fingerprints;
         private final boolean checkRevocation;
 
-        FingerprintTrustManager(byte[] fingerprint, boolean checkRevocation) {
-            this.fingerprint = fingerprint.clone();
+        FingerprintTrustManager(Set<String> fingerprints, boolean checkRevocation) {
+            this.fingerprints = fingerprints;
             this.checkRevocation = checkRevocation;
         }
 
@@ -391,10 +400,10 @@ public final class Tls {
                 throw new CertificateException("The server presented no certificate.");
             }
             X509Certificate leaf = chain[0];
-            byte[] actual = Fingerprint.of(leaf.getEncoded());
-            if (!MessageDigest.isEqual(fingerprint, actual)) {
-                throw new CertificateException("The server's certificate has the fingerprint "
-                        + Fingerprint.text(actual) + ", not the trusted " + Fingerprint.text(fingerprint) + ".");
+            String actual = Fingerprint.text(Fingerprint.of(leaf.getEncoded()));
+            if (!fingerprints.contains(actual)) {
+                throw new CertificateException("The server's certificate has the fingerprint " + actual
+                        + ", not the trusted " + String.join(" or ", fingerprints) + ".");
             }
             leaf.checkValidity();
             if (checkRevocation && chain.length >= 2) {

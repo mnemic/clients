@@ -49,7 +49,7 @@ class ClientProtocolTest {
 
     private static ClientProtocol connected() {
         ClientProtocol core = new ClientProtocol();
-        long id = core.connect("shop", "app", "pw");
+        long id = core.connect(new ConnectRequest("shop", "app", "pw", List.of()));
         core.dataToSend();
         core.receiveData(connectOk(id));
         assertTrue(core.authenticated());
@@ -94,8 +94,10 @@ class ClientProtocolTest {
     @Test
     void beforeAConnectSucceededAFrameHoldsAtMost16384Bytes() {
         ClientProtocol core = new ClientProtocol();
-        assertThrows(IllegalArgumentException.class, () -> core.connect("shop", "app", "x".repeat(16_400)));
-        core.connect("shop", "app", "pw");
+        ConnectRequest large = new ConnectRequest("shop", "app", "x".repeat(16_400), List.of());
+        assertThrows(IllegalArgumentException.class, () -> core.connect(large));
+        assertThrows(IllegalArgumentException.class, () -> ClientProtocol.check(large));
+        core.connect(new ConnectRequest("shop", "app", "pw", List.of()));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> core.execute("x".repeat(16_384), Map.of(), Frames.ExecuteOptions.NONE));

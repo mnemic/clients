@@ -24,6 +24,9 @@ use OpenTelemetry\API\Metrics\ObserverInterface;
  */
 final class OpenTelemetryPool implements PoolTelemetry
 {
+    /** What each metric of a pool's servers carries: a group's servers come and go, and each address would be a series of its own. */
+    private const array SYSTEM = ['db.system.name' => 'mnemic'];
+
     /** @var array<string, string|int> */
     private readonly array $attributes;
     /** @var list<ObservableCallbackInterface> */
@@ -32,6 +35,10 @@ final class OpenTelemetryPool implements PoolTelemetry
     private readonly HistogramInterface $waitTime;
     private readonly HistogramInterface $useTime;
     private readonly CounterInterface $timeouts;
+    private readonly HistogramInterface $choiceTime;
+    private readonly CounterInterface $moves;
+    private readonly CounterInterface $changes;
+    private readonly CounterInterface $unknown;
 
     /**
      * @param \Closure(): PoolStats $stats
@@ -67,6 +74,10 @@ final class OpenTelemetryPool implements PoolTelemetry
         $this->waitTime = $meter->createHistogram('db.client.connection.wait_time', 's', 'The time it took to obtain an open connection from the pool.', $advice);
         $this->useTime = $meter->createHistogram('db.client.connection.use_time', 's', 'The time between borrowing a connection and returning it to the pool.', $advice);
         $this->timeouts = $meter->createCounter('db.client.connection.timeouts', '{timeout}', 'The number of connection timeouts that have occurred trying to obtain a connection from the pool.');
+        $this->choiceTime = $meter->createHistogram('mnemic.client.server.wait_time', 's', 'The time a call waited until a server fitted it.', $advice);
+        $this->moves = $meter->createCounter('mnemic.client.server.moves', '{move}', 'The number of times a call went on at another server than its attempt before.');
+        $this->changes = $meter->createCounter('mnemic.client.server.writable_changes', '{change}', 'The number of times a pool saw another server take over the writes.');
+        $this->unknown = $meter->createCounter('mnemic.client.unknown_outcomes', '{call}', 'The number of calls that failed without anybody knowing whether their work took effect.');
     }
 
     public function created(float $seconds): void
@@ -87,6 +98,26 @@ final class OpenTelemetryPool implements PoolTelemetry
     public function timedOut(): void
     {
         $this->timeouts->add(1, $this->attributes);
+    }
+
+    public function choseServer(float $seconds, bool $reads, bool $found): void
+    {
+        $this->choiceTime->record($seconds, self::SYSTEM + ['mnemic.client.access' => $reads ? 'read' : 'write'] + ($found ? [] : ['error.type' => 'NoServer']));
+    }
+
+    public function movedServer(): void
+    {
+        $this->moves->add(1, self::SYSTEM);
+    }
+
+    public function changedWritable(): void
+    {
+        $this->changes->add(1, self::SYSTEM);
+    }
+
+    public function outcomeUnknown(): void
+    {
+        $this->unknown->add(1, self::SYSTEM);
     }
 
     public function close(): void

@@ -81,8 +81,8 @@ func (s SessionState) String() string {
 	return strings.Join(parts, "|")
 }
 
-// ServerError is a failure the server reported: an Error frame answering a request, or the SessionTerminated notice
-// that failed it. A client decides what to do from Class and Code, never from Message.
+// ServerError is a failure the server reported: an Error frame answering a request, or the SessionTerminated or
+// SessionEnded notice that failed it. A client decides what to do from Class and Code, never from Message.
 type ServerError struct {
 	// Class is the error's class.
 	Class ErrorClass
@@ -90,10 +90,24 @@ type ServerError struct {
 	Code string
 	// Message is for people.
 	Message string
-	// SessionState is what the session held once the request settled, when HasSessionState is set; a SessionTerminated
-	// or SubscriptionEnded notice carries none.
+	// Reason is why a server plugin ended the session, a stable code such as MAINTENANCE, on the error of a SessionEnded
+	// notice, and empty on any other.
+	Reason string
+	// SessionState is what the session held once the request settled, when HasSessionState is set; a SessionTerminated,
+	// SessionEnded or SubscriptionEnded notice carries none.
 	SessionState    SessionState
 	HasSessionState bool
+	// OutcomeUnknown is set when the failure left a commit in doubt: the commit of the transaction TxID may have taken
+	// effect (requests.md#unknown-commit-outcomes), so nothing runs the work again.
+	OutcomeUnknown bool
+	// TxID is the transaction whose commit is in doubt, when OutcomeUnknown is set.
+	TxID UUID
+	// Cancelled is set on the error a cancelled statement's *mnemic.CanceledError holds: it is what stopped the statement
+	// its caller had cancelled, so nothing runs the work again, whatever its class.
+	Cancelled bool
+	// BatchSaved is set on the error a *mnemic.BatchError holds when something of the batch was saved before it, by a COMMIT
+	// among its statements or by a statement that committed by itself, so nothing runs the batch again, whatever its class.
+	BatchSaved bool
 }
 
 // Error renders the class, the code and the message.
@@ -107,9 +121,26 @@ func (e *ServerError) Is(target error) bool {
 	return ok && class == e.Class
 }
 
-// Retryable reports whether the error's class is one a retried transaction runs again on.
+// Retryable reports whether a transaction that failed with the error may run again: when its class is one a retry may
+// cure, and never when the error left a commit in doubt, whatever its class, since running the work again could apply it
+// twice, nor when it answered a statement its caller had cancelled or stopped a batch of which something is saved.
 func (e *ServerError) Retryable() bool {
-	return e.Class.Retryable()
+	return !e.OutcomeUnknown && !e.Cancelled && !e.BatchSaved && e.Class.Retryable()
+}
+
+// AnswersCancellation reports whether the error, answering a statement its caller cancelled, is that cancellation
+// (requests.md#cancellation, conventions.md#cancellation): one of class Cancellation, and the retryable answer of a
+// drain or a catalog publication that stopped the statement as its caller cancelled it, or of the end of a session a
+// server plugin ended, which left no outcome of its own either. An error that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
+func (e *ServerError) AnswersCancellation() bool {
+	if e.OutcomeUnknown || e.Code == "COMMIT_OUTCOME_UNKNOWN" {
+		return false
+	}
+	switch e.Code {
+	case "STATEMENT_DRAINED", "CATALOG_PUBLICATION_RETRY", "SESSION_ENDED":
+		return true
+	}
+	return e.Class == ClassCancellation
 }
 
 // FaultCategory names the rule a server frame broke, in the conformance kit's terms (conformance.md#outcomes).
@@ -219,7 +250,7 @@ func (e *ConnectionError) Unwrap() error {
 // than the limit in force, a statement before any Connect succeeded, or a request once the connection used every
 // request identifier. Nothing of it reached the server, and the connection is as it was, taking the next request
 // unless it used every identifier; a request refused because the connection had ended fails with that end instead, a
-// *ConnectionError, a *ProtocolError or the SessionTerminated *ServerError (conventions.md#retrying-transactions).
+// *ConnectionError, a *ProtocolError or the SessionTerminated or SessionEnded *ServerError (conventions.md#retrying-transactions).
 type RefusedError struct {
 	// Message says why the request was refused.
 	Message string

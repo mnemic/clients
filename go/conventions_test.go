@@ -581,20 +581,22 @@ func TestRetryFollowsTheConventions(t *testing.T) {
 		}) {
 			t.Fatalf("%d runs, %v", runs, err)
 		}
-		// A ROLLBACK written and failed by the end of the session failed all the same, so a pool, which would run the
-		// transaction again on a new lease, stops too.
+	})
+	t.Run("a ROLLBACK lost with its connection stops nothing", func(t *testing.T) {
+		// The end of the session rolled the transaction back, so the pool runs it again on a new lease, as the conflict says,
+		// and reports the conflict alone.
 		pooled := newEngine(t)
 		p := newPool(t, pooled, nil)
 		pooled.conflicts.Store(5)
 		pooled.rollbackDrops.Store(1)
-		runs = 0
-		err = p.RunTx(t.Context(), fastRetry, func(tx *mnemic.Tx) error {
+		runs := 0
+		err := p.RunTx(t.Context(), fastRetry, func(tx *mnemic.Tx) error {
 			runs++
 			_, err := tx.Exec(t.Context(), "CONFLICT")
 			return err
 		})
 		var lost *mnemic.ConnectionError
-		if runs != 1 || !errors.Is(err, mnemic.ClassConflict) || !errors.As(err, &lost) || pooled.connects.Load() != 1 {
+		if runs != 5 || !errors.Is(err, mnemic.ClassConflict) || errors.As(err, &lost) || pooled.connects.Load() != 2 {
 			t.Fatalf("a ROLLBACK the end of the session failed: %d runs, %d Connects, %v", runs, pooled.connects.Load(), err)
 		}
 	})
@@ -956,6 +958,7 @@ func TestAStatementAfterTheEndReportsTheEnd(t *testing.T) {
 		{"the transport failing", nil, exec("ABORT"), "ConnectionFailed", ""},
 		{"a protocol fault", nil, exec("FAULT"), "ProtocolFault", ""},
 		{"a SessionTerminated notice and the stream's end behind it", nil, exec("TERMINATE"), "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
+		{"a SessionEnded notice and the stream's end behind it", nil, exec("END"), "Transient/SESSION_ENDED", "SESSION_ENDED"},
 		{"a SessionTerminated notice and then the application's close", nil, terminated, "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
 		{"a SessionTerminated notice and a frame it puts out of place", nil, exec("OVERRUN"), "Cancellation/SESSION_TERMINATED", "SESSION_TERMINATED"},
 		{"the cancellation grace passing", func(c *mnemic.Config) { c.CancelGrace = 50 * time.Millisecond }, func(t *testing.T, _ *engine, conn *mnemic.Conn) {
@@ -1031,7 +1034,7 @@ func TestAStatementAfterTheEndReportsTheEnd(t *testing.T) {
 					t.Errorf("%s after %s: %q %q, not %q %q: %v", s.what, c.name, errorType, code, s.errorType, s.code, s.err)
 				}
 			}
-			if _, notice := ended.(*mnemic.Error); notice != (c.code == "SESSION_TERMINATED") {
+			if _, notice := ended.(*mnemic.Error); notice != strings.HasPrefix(c.code, "SESSION_") {
 				t.Errorf("a statement after %s failed with a %T: %v", c.name, ended, ended)
 			}
 			if got := e.statements()[sent:]; len(got) != 0 {

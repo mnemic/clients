@@ -8,9 +8,10 @@ from typing import Any
 
 import pytest
 
+from support.kit import asked_for
 from support.sessions import SCENARIOS, has_raw_step, replay
 
-REPLAYED = [scenario for scenario in SCENARIOS if not has_raw_step(scenario)]
+REPLAYED = [scenario for scenario in SCENARIOS if not has_raw_step(scenario) and asked_for(scenario)]
 
 
 def _ids(scenario: dict[str, Any]) -> str:

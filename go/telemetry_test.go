@@ -59,6 +59,12 @@ func (p *poolRecorder) Used(time.Duration)    { p.event("used") }
 func (p *poolRecorder) TimedOut()             { p.event("timeout") }
 func (p *poolRecorder) Close()                { p.event("closed") }
 
+// What a pool measures of its servers is held by TestWhatAPoolMeasuresOfItsServers.
+func (p *poolRecorder) ServerWaited(time.Duration, bool, bool) {}
+func (p *poolRecorder) ServerMoved()                           {}
+func (p *poolRecorder) WritableServerChanged()                 {}
+func (p *poolRecorder) OutcomeUnknown()                        {}
+
 func (r *recorder) names() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

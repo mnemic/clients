@@ -20,11 +20,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -339,6 +342,50 @@ class ConnectionTest {
             server.next(Frames.PING);
             server.next(Frames.PING);
             assertTrue(connection.isOpen());
+        }
+    }
+
+    @Test
+    void aPauseOfTheProcessIsNoSilenceOfTheServer() throws Exception {
+        try (FakeServer server = new FakeServer((session, opcode, body) -> {})) {
+            server.answerPings = false;
+            try (Connection connection = Mnemic.connect(server.url("shop"))) {
+                AtomicInteger readings = new AtomicInteger();
+                // The process stands still for a minute while the Pong comes: the probe holds the connection's lock as
+                // it
+                // reads the clock, so the reader cannot have handed the Pong over yet.
+                LongSupplier clock = () -> {
+                    if (readings.incrementAndGet() == 3) {
+                        try {
+                            FakeServer.Received ping = server.next(Frames.PING);
+                            server.sessions().getFirst().send(Frames.frame(Frames.PONG, ping.body()));
+                        } catch (IOException | InterruptedException failure) {
+                            throw new AssertionError(failure);
+                        }
+                    }
+                    return System.nanoTime() + (readings.get() < 3 ? 0 : TimeUnit.MINUTES.toNanos(1));
+                };
+                assertTrue(((WireConnection) connection).probe(Duration.ofMillis(500), clock) >= 0);
+                assertTrue(connection.isOpen());
+            }
+        }
+    }
+
+    /** The time of a Ping that already waits becomes the shorter one from now on, and no second Ping is sent. */
+    @Test
+    void aPingThatWaitsCanBeGivenLessTime() throws Exception {
+        try (FakeServer server = new FakeServer((session, opcode, body) -> {});
+                Connection connection = Mnemic.connect(server.url("kit"))) {
+            server.answerPings = false;
+            WireConnection wire = (WireConnection) connection;
+            assertFalse(wire.hurry(Duration.ofMillis(100)), "nothing waits yet");
+            long began = System.nanoTime();
+            CompletableFuture<Long> probe = CompletableFuture.supplyAsync(() -> wire.probe(Duration.ofMinutes(1)));
+            server.next(Frames.PING);
+            assertTrue(wire.hurry(Duration.ofMillis(100)));
+            assertEquals(-1, probe.get(20, TimeUnit.SECONDS));
+            assertTrue(System.nanoTime() - began >= TimeUnit.MILLISECONDS.toNanos(100));
+            assertEquals(List.of(), server.readSoFar(Frames.PING), "no second Ping");
         }
     }
 

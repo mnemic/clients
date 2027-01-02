@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.mnemic.client;
 
+import io.mnemic.client.internal.groups.Position;
 import io.mnemic.client.internal.protocol.ClientProtocol;
+import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.Frames;
+import io.mnemic.client.internal.protocol.ServerReport;
 import io.mnemic.client.internal.protocol.Values;
 import io.mnemic.client.internal.transport.ConnectionUrl;
 import io.mnemic.client.internal.transport.Sockets;
@@ -14,6 +17,7 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
@@ -24,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -33,6 +38,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
@@ -63,20 +70,54 @@ final class WireConnection implements Connection {
     private final OutputStream out;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition readable = lock.newCondition();
+
+    /**
+     * What the reader read last while the handler of statement answers runs, which no caller sees before it returned, unless
+     * its caller stops waiting or the connection ends; guarded by {@link #lock}.
+     */
+    private List<Event> held = List.of();
+
     private final ReentrantLock writeLock = new ReentrantLock();
     private final ClientProtocol core = new ClientProtocol();
     private final Map<Long, Pending> pending = new HashMap<>();
+    /** How much is written at once, so that what leaves of a long statement is seen to. */
+    private static final int PART = 64 * 1024;
+
+    /** The most the system is asked to hold of what is written, once the silence of the server counts. */
+    private static final int SEND_BUFFER = 128 * 1024;
+
     private final ArrayDeque<PingWaiter> pings = new ArrayDeque<>();
     private final ScheduledThreadPoolExecutor timers;
     private final AtomicBoolean socketClosed = new AtomicBoolean();
     private @Nullable Thread reader;
     private volatile long lastWrite = System.nanoTime();
+
+    /** When the socket last took a part of what is written, which may be long before all of it is. */
+    private volatile long lastLeft = System.nanoTime();
+
     private volatile @Nullable ScheduledFuture<?> heartbeatTask;
     private boolean closed;
     private int maxBufferedRows;
     private final @Nullable Instrumentation instrumentation;
+    private final @Nullable Consumer<? super StatementAnswer> onStatementAnswered;
     private final Map<String, Feed> feeds = new HashMap<>();
     private volatile long lastRead = System.nanoTime();
+
+    /** Whether the reader waits for the application to take rows or notifications, so that nothing it is sent is read. */
+    private volatile boolean paused;
+
+    /** Whether each statement asks what a failure left of its commit, and a lone one names its transaction. */
+    private volatile boolean asks;
+
+    /** Whether the pool that opened the connection works with several servers. */
+    private volatile boolean severalServers;
+
+    /** What a query is sent with that says nothing of its own, where the connection was opened to read; none otherwise. */
+    private volatile Frames.@Nullable ReadBounds declared;
+
+    private volatile @Nullable Listener listener;
+    private final AtomicBoolean endTold = new AtomicBoolean();
+
     /**
      * The lease the connection is leased to, none while it is not leased; guarded by {@link #lock}. A request made
      * through a lease is handed to the core only while that lease holds the connection, which {@link #admit} decides
@@ -86,6 +127,9 @@ final class WireConnection implements Connection {
      */
     private @Nullable Lease holder;
 
+    /** The transaction of the session's own that the answers read so far named last. */
+    private @Nullable UUID ownTransaction;
+
     private WireConnection(ConnectionUrl url, ConnectionOptions options, Socket socket) throws IOException {
         this.url = url;
         this.options = options;
@@ -93,6 +137,8 @@ final class WireConnection implements Connection {
         this.in = socket.getInputStream();
         this.out = socket.getOutputStream();
         this.instrumentation = options.instrumentation().orElse(null);
+        this.onStatementAnswered = options.onStatementAnswered().orElse(null);
+        this.asks = options.reportUnknownCommitOutcomes();
         this.timers = new ScheduledThreadPoolExecutor(
                 1, Thread.ofVirtual().name("mnemic-timers-" + url.authority()).factory());
         this.timers.setRemoveOnCancelPolicy(true);
@@ -102,17 +148,42 @@ final class WireConnection implements Connection {
     /**
      * Opens a connection: the TCP connection to the first address that accepts within the connect timeout, TLS for
      * {@code tcps://} within the handshake timeout, the server certificate's revocation check included, and the Connect
-     * within the Connect answer timeout. A fingerprint the URL and the options give is checked before any socket opens.
+     * within the Connect answer timeout. What the URL and the options give together, a fingerprint, session parameters and
+     * a Connect that fits its frame, is checked before any socket opens.
      */
     static WireConnection open(ConnectionUrl url, ConnectionOptions options) {
-        String user = options.user().orElse(url.user());
-        String password = options.password().orElse(url.password());
-        long deadline = System.nanoTime() + options.connectTimeout().toNanos();
+        return open(url, options, Opening.PLAIN);
+    }
+
+    /**
+     * What a pool opens a connection with beside its options.
+     *
+     * @param features the features it asks for beside those every connection does
+     * @param fingerprint the fingerprint its group tells for the server, trusted beside the application's own where that
+     *     trusts by fingerprints; none
+     * @param writtenWithin how long it has until its Connect is written, all together, where the options' times do not hold
+     */
+    record Opening(
+            int features,
+            @Nullable String fingerprint,
+            @Nullable Duration writtenWithin) {
+        static final Opening PLAIN = new Opening(0, null, null);
+    }
+
+    /** Opens a connection as {@link #open(ConnectionUrl, ConnectionOptions)} does, as a pool asks. */
+    static WireConnection open(ConnectionUrl url, ConnectionOptions options, Opening opening) {
+        ConnectRequest connect = options.connectRequest(url);
+        if (opening.features() != 0) {
+            connect = connect.withFeatures(connect.features() | opening.features());
+        }
+        long started = System.nanoTime();
+        Duration within = opening.writtenWithin();
+        long deadline = started + (within == null ? options.connectTimeout() : within).toNanos();
         options.refuseTlsOptionsWithoutTls(url);
         Tls.Trust trust = null;
         if (url.tls()) {
             try {
-                trust = Tls.trust(url, options.tls());
+                trust = Tls.trust(url, options.tls(), opening.fingerprint());
             } catch (GeneralSecurityException failure) {
                 throw new IllegalArgumentException("The TLS options cannot be used: " + failure.getMessage(), failure);
             }
@@ -131,7 +202,9 @@ final class WireConnection implements Connection {
             }
             throw new ConnectionException(
                     "Could not connect to " + url.authority()
-                            + (failure instanceof SocketTimeoutException ? " within " + options.connectTimeout() : "")
+                            + (failure instanceof SocketTimeoutException
+                                    ? " within " + (within == null ? options.connectTimeout() : within)
+                                    : "")
                             + ": " + failure.getMessage(),
                     RequestOutcome.NOT_SENT,
                     failure);
@@ -142,13 +215,16 @@ final class WireConnection implements Connection {
                         socket,
                         url,
                         trust,
-                        System.nanoTime() + options.handshakeTimeout().toNanos());
+                        within == null
+                                ? System.nanoTime() + options.handshakeTimeout().toNanos()
+                                : deadline);
             } catch (IOException failure) {
                 Sockets.closeQuietly(socket);
                 if (failure instanceof SocketTimeoutException late) {
                     throw new ConnectionException(
                             "The TLS handshake with " + url.authority() + " did not end within "
-                                    + options.handshakeTimeout() + ", so the connection is closed.",
+                                    + (within == null ? options.handshakeTimeout() : within)
+                                    + ", so the connection is closed.",
                             RequestOutcome.NOT_SENT,
                             late);
                 }
@@ -179,14 +255,293 @@ final class WireConnection implements Connection {
         connection.start();
         try {
             connection.authenticate(
-                    user,
-                    password,
-                    System.nanoTime() + options.connectAnswerTimeout().toNanos());
+                    connect, System.nanoTime() + options.connectAnswerTimeout().toNanos());
         } catch (RuntimeException failure) {
             connection.close();
             throw failure;
         }
         return connection;
+    }
+
+    // Heard by a pool
+
+    /**
+     * A pool that hears of what its connection reads. Every call but {@link #answered} comes without a lock held, on the
+     * thread that found it out.
+     */
+    interface Listener {
+        /** The server pushed a report, told before the answers that arrived with it are delivered. */
+        void told(ServerReport report);
+
+        /** The connection ended, whatever ended it; told once. */
+        void ended();
+
+        /** What an answer says of positions; called under the connection's lock, so it only notes it. */
+        void answered(Answered answered);
+    }
+
+    /**
+     * What the answer to a statement says of the writes the database holds.
+     *
+     * @param position the position it names, or -1 when that of a write is unknown
+     * @param current whether the position covers every write acknowledged before the answer
+     * @param sentAt when the statement was sent, as {@link System#nanoTime()}, exactly
+     * @param at when that was found out
+     */
+    record Answered(long position, boolean current, long sentAt, long at) {}
+
+    /** Tells a pool of the connection's reports, end and positions from now on, and returns the report read last. */
+    @Nullable
+    ServerReport listen(Listener pool) {
+        lock.lock();
+        try {
+            listener = pool;
+            return core.serverReport();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * From now on each statement asks what a failure left of its commit and a lone one names its transaction, since the
+     * pool works with several servers, and the system holds little of what is written, since the pool counts the silence of
+     * its servers from the Ping behind it.
+     */
+    void followServers() {
+        asks = true;
+        severalServers = true;
+        try {
+            socket.setSendBufferSize(SEND_BUFFER);
+        } catch (SocketException ended) {
+            // The reader finds that out.
+        }
+    }
+
+    /** Leaves the pool that opened it: the connection stands for itself from now on. */
+    void leavePool() {
+        listener = null;
+        asks = options.reportUnknownCommitOutcomes();
+        severalServers = false;
+    }
+
+    /** What the server told of its group last, or {@code null}. */
+    @Nullable
+    ServerReport report() {
+        lock.lock();
+        try {
+            return core.serverReport();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Sends queries as declared reads with these bounds from now on, where their options say nothing of it. */
+    void declare(Frames.ReadBounds bounds) {
+        declared = bounds;
+    }
+
+    /** What a statement made on the connection itself is sent with, or {@code null} for one that is no declared read. */
+    private @Nullable Delivery delivery(RequestOptions requestOptions, boolean query) {
+        Reads reads = requestOptions.reads().orElse(null);
+        if (requestOptions.transactionId().isPresent() || reads == Reads.WRITABLE) {
+            return null;
+        }
+        if (reads == null) {
+            Frames.ReadBounds bounds = declared;
+            return query && bounds != null && !sessionState().holdsTransaction() ? Delivery.ofStatement(bounds) : null;
+        }
+        ServerReport report = report();
+        Position after = requestOptions.after().map(Position::ofText).orElse(null);
+        if (after != null
+                && (report == null
+                        || !after.group().equals(report.groupId())
+                        || !Position.key(after.database()).equals(Position.key(url.boundDatabase())))) {
+            throw new IllegalArgumentException("The position to read after belongs to another server group or database"
+                    + " than this connection, or its server belongs to no group; nothing was sent.");
+        }
+        if (report == null) {
+            return null;
+        }
+        long stalenessMs = requestOptions.staleness().map(Duration::toMillis).orElse(0L);
+        return Delivery.ofStatement(
+                stalenessMs == 0
+                        ? Frames.ReadBounds.CURRENT
+                        : new Frames.ReadBounds(stalenessMs, after == null ? -1 : after.value()));
+    }
+
+    /** Whether the server ended the session with a word of its own. */
+    boolean endedByServer() {
+        lock.lock();
+        try {
+            return core.error() instanceof SessionTerminatedException || core.error() instanceof SessionEndedException;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** What ended the connection, or {@code null} while it lives and after the client's own close. */
+    @Nullable
+    MnemicException endedBy() {
+        lock.lock();
+        try {
+            return core.error();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Ends the connection because the pool found out that its server is gone. */
+    void giveUp(Throwable cause) {
+        abort(cause);
+    }
+
+    /** The position an answer names, as the text another process reads after, or {@code null}. */
+    private @Nullable String position(Pending request) {
+        ServerReport report = core.serverReport();
+        return report != null
+                        && !url.serverLevel()
+                        && request.annotations.get("mnemic.position") instanceof Long position
+                        && position >= 0
+                ? new Position(report.groupId(), position, url.boundDatabase()).toString()
+                : null;
+    }
+
+    /** Tells the pool that the connection ended, once, and never under the connection's lock. */
+    private void tellEnd() {
+        Listener pool = listener;
+        if (pool != null && !lock.isHeldByCurrentThread() && endTold.compareAndSet(false, true)) {
+            pool.ended();
+        }
+    }
+
+    /**
+     * The round trip of a Ping in nanoseconds; -1 when the connection ended first, or the server sent nothing at all for the
+     * time given while the connection read ({@link Silence}). The Ping waits behind what is being sent, so the time begins
+     * when it was written, and until then what leaves is a sign of life too.
+     */
+    long probe(Duration timeout) {
+        return probe(timeout, System::nanoTime);
+    }
+
+    /** Gives each {@link #probe} that waits this time from now on in place of its own. Whether any does. */
+    boolean hurry(Duration timeout) {
+        lock.lock();
+        try {
+            boolean any = false;
+            for (PingWaiter waiter : pings) {
+                if (waiter.probes) {
+                    waiter.hurried = timeout;
+                    Objects.requireNonNull(waiter.changed).signal();
+                    any = true;
+                }
+            }
+            return any;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** {@link #probe(Duration)} by a clock that a test may let jump. */
+    long probe(Duration timeout, LongSupplier clock) {
+        long started = clock.getAsLong();
+        PingWaiter waiter;
+        lock.lock();
+        try {
+            if (closed || core.state() != ClientProtocol.State.OPEN) {
+                return -1;
+            }
+            core.ping(payload(started));
+            waiter = new PingWaiter(lock.newCondition());
+            waiter.probes = true;
+            pings.addLast(waiter);
+        } finally {
+            lock.unlock();
+        }
+        // The peer may take nothing any more, and then the write would not return.
+        flushLater();
+        Silence silence = new Silence(timeout.toNanos(), started);
+        lock.lock();
+        try {
+            while (waiter.answeredAt < 0 && !waiter.failed) {
+                Duration hurried = waiter.hurried;
+                if (hurried != null) {
+                    waiter.hurried = null;
+                    silence = new Silence(hurried.toNanos(), clock.getAsLong());
+                }
+                long left = waiter.written ? waiter.writtenAt : lastLeft;
+                long alive = lastRead - left > 0 ? lastRead : left;
+                if (silence.lasted(clock.getAsLong(), alive, !paused)) {
+                    return -1;
+                }
+                try {
+                    Objects.requireNonNull(waiter.changed).awaitNanos(silence.next());
+                } catch (InterruptedException interruption) {
+                    Thread.currentThread().interrupt();
+                    return -1;
+                }
+            }
+            return waiter.failed ? -1 : Math.max(0, waiter.answeredAt - started);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Notes what an answer says of positions, for the pool. Inside a transaction only the answer to its {@code COMMIT}
+     * counts, and a lost one or one in doubt to what may commit beside it. A declared read and the client's own question
+     * write nothing. A position in an answer that is in doubt or broke off is not the write's. Called under {@link #lock}.
+     */
+    private void notePosition(Pending request, Event.Terminal terminal) {
+        Listener pool = listener;
+        String mql = request.mql;
+        if (pool == null || mql == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        boolean told = false;
+        if (request.annotations.get("mnemic.position") instanceof Long position && position >= 0) {
+            boolean current = Boolean.TRUE.equals(request.annotations.get("mnemic.current"));
+            pool.answered(new Answered(position, current, request.sentAt, now));
+            told = true;
+        }
+        Delivery delivery = request.delivery;
+        if (request.read != null) {
+            return;
+        }
+        if (delivery != null && delivery.settled && (delivery.commits == null || !(terminal instanceof Event.MqlOk))) {
+            return;
+        }
+        boolean lost = switch (terminal) {
+            case Event.MqlOk ok -> !told && !ok.sessionState().holdsTransaction() && !isRollback(mql);
+            case Event.ResultEnd end -> !told && !end.sessionState().holdsTransaction();
+            case Event.ErrorFrame error ->
+                error.txId() != null
+                        || error.code().equals(Event.ErrorFrame.COMMIT_OUTCOME_UNKNOWN)
+                        || Boolean.TRUE.equals(error.outcomeUnknown())
+                        || (request.reason != null && error.outcomeUnknown() == null && !request.inside);
+            case Event.RequestFailed failed ->
+                failed.written() && failed.error() instanceof ConnectionException && !request.inside;
+            default -> false;
+        };
+        if (lost) {
+            pool.answered(new Answered(-1, false, request.sentAt, now));
+        }
+    }
+
+    /**
+     * Notes for the pool that the caller stopped waiting for a statement that may write, whose answer comes later or never.
+     * Called under {@link #lock}.
+     */
+    private void noteUnheard(Pending request) {
+        Listener pool = listener;
+        Delivery delivery = request.delivery;
+        if (pool != null
+                && request.mql != null
+                && request.read == null
+                && !request.inside
+                && (delivery == null || !delivery.settled)) {
+            pool.answered(new Answered(-1, false, request.sentAt, System.nanoTime()));
+        }
     }
 
     private void start() {
@@ -197,11 +552,11 @@ final class WireConnection implements Connection {
         }
     }
 
-    private void authenticate(String user, String password, long deadline) {
+    private void authenticate(ConnectRequest connect, long deadline) {
         Pending request;
         lock.lock();
         try {
-            request = register(core.connect(url.database(), user, password), true);
+            request = register(core.connect(connect), true);
         } finally {
             lock.unlock();
         }
@@ -307,22 +662,79 @@ final class WireConnection implements Connection {
     // Requests
 
     /**
-     * What became of a request a transaction sent, which decides how its failure counts: whether the connection refused
-     * it, or dropped it before writing it, because the session had already ended, with the SessionTerminated notice's
-     * error or as a closed connection. Such a request never reached the session; its failure only reports the end.
+     * A request a transaction or a batch sends of its own, which so names no transaction to commit in, and what became
+     * of it, which decides how its failure counts: whether the connection refused it, or dropped it before writing it,
+     * because the session had already ended, with the error of the notice that ended it or as a closed connection. Such
+     * a request never reached the session; its failure only reports the end.
      */
     static final class Delivery {
+        /** The transaction a {@code COMMIT} commits, which its {@code BEGIN TRANSACTION} named; none for any other. */
+        final @Nullable UUID commits;
+
+        /** Whether the request commits on its own, so that it names a transaction as one without a delivery does. */
+        private boolean alone;
+
+        /** Whether its sender finds out what became of its writes, so that the pool notes no position as lost. */
+        private boolean settled;
+
+        /** The bounds it is sent with as a declared read; none for any other statement. */
+        private Frames.@Nullable ReadBounds read;
+
+        private volatile Event.@Nullable Terminal terminal;
+
         private volatile boolean refusedOnEnd;
+        private volatile boolean cancelled;
+        private volatile boolean leftNoTransaction;
+
+        Delivery() {
+            this(null);
+        }
+
+        Delivery(@Nullable UUID commits) {
+            this.commits = commits;
+        }
+
+        /** A statement of its own, or one of a lease: a declared read with these bounds, or none. */
+        static Delivery ofStatement(Frames.@Nullable ReadBounds read) {
+            Delivery delivery = new Delivery();
+            delivery.alone = true;
+            delivery.read = read;
+            return delivery;
+        }
+
+        /** What its sender settles itself: a question of the client's own, or a {@code COMMIT} it asks about when lost. */
+        static Delivery settled(@Nullable UUID commits) {
+            Delivery delivery = new Delivery(commits);
+            delivery.settled = true;
+            return delivery;
+        }
+
+        /** What ended the request; none while it runs, and for one that was refused before it was sent. */
+        Event.@Nullable Terminal terminal() {
+            return terminal;
+        }
 
         /** Whether the connection refused or dropped the request unwritten because its session had already ended. */
         boolean refusedOnEnd() {
             return refusedOnEnd;
         }
+
+        /** Whether its caller had cancelled the request, by its timeout, its handle, an interrupt or closing its rows. */
+        boolean cancelled() {
+            return cancelled;
+        }
+
+        /** Whether the request succeeded and its answer reported a session that holds no transaction. */
+        boolean leftNoTransaction() {
+            return leftNoTransaction;
+        }
     }
 
     /** Whether a failure is the end of the session: the connection's, or the server's SessionTerminated notice. */
     static boolean endsSession(Throwable failure) {
-        return failure instanceof ConnectionException || failure instanceof SessionTerminatedException;
+        return failure instanceof ConnectionException
+                || failure instanceof SessionTerminatedException
+                || failure instanceof SessionEndedException;
     }
 
     /** Makes a lease the connection's holder, as the pool leases it. */
@@ -356,6 +768,11 @@ final class WireConnection implements Connection {
      * to the core under.
      */
     private void admit(@Nullable Lease via) {
+        if (Thread.currentThread() == reader) {
+            throw new IllegalStateException(
+                    "The handler of statement answers cannot use the connection that calls it: note"
+                            + " what the answer says, return, and use the connection afterwards.");
+        }
         if (via != null && holder != via) {
             throw Lease.givenBack();
         }
@@ -372,6 +789,41 @@ final class WireConnection implements Connection {
         // A reader paused on a full subscription reads on while a request awaits its answer.
         readable.signalAll();
         return request;
+    }
+
+    /**
+     * Whether a statement sent now commits in a transaction of its own: the session holds no transaction, joined
+     * transaction or migration, as the answer read last reports it, and no request awaits its answer, which could change
+     * what the session holds before the statement runs. A named statement the session runs inside a transaction is
+     * refused and ends it, and a statement's text never decides. Called under {@link #lock}.
+     */
+    private boolean commitsAlone() {
+        SessionState held = core.sessionState();
+        return pending.isEmpty()
+                && !held.holdsTransaction()
+                && !held.holdsJoinedTransaction()
+                && !held.holdsMigration();
+    }
+
+    private static boolean isRollback(String mql) {
+        return "ROLLBACK".equalsIgnoreCase(MqlLexer.leadingKeyword(mql));
+    }
+
+    /**
+     * Whether a statement sent now surely runs inside a transaction: the session holds one, and nothing that may end it is on
+     * its way. Called under {@link #lock}.
+     */
+    private boolean staysInside(SessionState held) {
+        if (!held.holdsTransaction() && !held.holdsJoinedTransaction() && !held.holdsMigration()) {
+            return false;
+        }
+        for (Pending before : pending.values()) {
+            String keyword = before.mql == null ? null : MqlLexer.leadingKeyword(before.mql);
+            if ("COMMIT".equalsIgnoreCase(keyword) || "ROLLBACK".equalsIgnoreCase(keyword)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private Pending submit(
@@ -392,23 +844,37 @@ final class WireConnection implements Connection {
             throw new CancelledException(
                     "The cancel handle was cancelled before the request was sent; nothing was sent.", null, null);
         }
-        Frames.ExecuteOptions executeOptions = new Frames.ExecuteOptions(
-                requestOptions.includeTotalCount(),
-                requestOptions.readSources(),
-                requestOptions.pageOffset().isPresent()
-                        ? requestOptions.pageOffset().getAsInt()
-                        : null,
-                requestOptions.pageLimit().isPresent()
-                        ? requestOptions.pageLimit().getAsInt()
-                        : null);
+        boolean asks = this.asks;
+        UUID named = requestOptions.transactionId().orElse(null);
+        boolean alone = delivery == null || delivery.alone;
         Pending request;
         lock.lock();
         try {
             admit(via);
+            SessionState holds = core.sessionState();
+            boolean inside = staysInside(holds)
+                    && (isRollback(statement.text()) || Batches.leavesNothingBehind(List.of(statement)));
+            // Inside a transaction the server that runs it has every write it reads, and refuses a declared read.
+            Frames.ReadBounds read = delivery == null || holds.holdsTransaction() ? null : delivery.read;
+            if (asks && named == null && alone && read == null && commitsAlone()) {
+                named = UUID.randomUUID();
+            }
+            Frames.ExecuteOptions executeOptions = new Frames.ExecuteOptions(
+                    requestOptions.includeTotalCount(),
+                    requestOptions.readSources(),
+                    requestOptions.pageOffset().isPresent()
+                            ? requestOptions.pageOffset().getAsInt()
+                            : null,
+                    requestOptions.pageLimit().isPresent()
+                            ? requestOptions.pageLimit().getAsInt()
+                            : null,
+                    asks || requestOptions.reportCommitOutcome(),
+                    named,
+                    read);
             long requestId;
             try {
                 requestId = core.execute(statement.text(), statement.parameters(), executeOptions);
-            } catch (ConnectionException | SessionTerminatedException ended) {
+            } catch (ConnectionException | SessionTerminatedException | SessionEndedException ended) {
                 // Once the session ended the core refuses, unwritten, every request whose text and values it can carry.
                 if (delivery != null) {
                     delivery.refusedOnEnd = true;
@@ -416,6 +882,12 @@ final class WireConnection implements Connection {
                 throw ended;
             }
             request = register(requestId, collect);
+            request.mql = statement.text();
+            request.read = read;
+            request.inside = inside;
+            if (asks) {
+                request.commits = delivery != null && delivery.commits != null ? delivery.commits : named;
+            }
             request.subscribe = subscribe;
             request.delivery = delivery;
             Duration timeout = requestOptions.timeout().orElse(null);
@@ -445,7 +917,7 @@ final class WireConnection implements Connection {
 
     @Override
     public Rows query(Statement statement, RequestOptions requestOptions) {
-        return query(statement, requestOptions, null, null);
+        return query(statement, requestOptions, delivery(requestOptions, true), null);
     }
 
     /**
@@ -464,6 +936,7 @@ final class WireConnection implements Connection {
                 if (schema != null) {
                     // The operation ends with the rows: at their end, at the failure that ends them, or when closed.
                     request.operation = operation;
+                    request.streamed = true;
                     streaming = true;
                     return new Rows(schema, request);
                 }
@@ -485,7 +958,7 @@ final class WireConnection implements Connection {
 
     @Override
     public Outcome execute(Statement statement, RequestOptions requestOptions) {
-        return execute(statement, requestOptions, null, null);
+        return execute(statement, requestOptions, delivery(requestOptions, false), null);
     }
 
     /**
@@ -508,10 +981,11 @@ final class WireConnection implements Connection {
 
     /**
      * Runs a statement as {@link #execute} does, made through a lease or none, as no operation of its own: a statement of
-     * a batch.
+     * a batch, or a subscription's {@code UNSUBSCRIBE}, which gives no delivery.
      */
-    Outcome executeUntraced(Statement statement, RequestOptions requestOptions, @Nullable Lease via) {
-        Pending request = submit(statement, requestOptions, true, false, null, via);
+    Outcome executeUntraced(
+            Statement statement, RequestOptions requestOptions, @Nullable Delivery delivery, @Nullable Lease via) {
+        Pending request = submit(statement, requestOptions, true, false, delivery, via);
         return awaitOutcome(request);
     }
 
@@ -639,8 +1113,8 @@ final class WireConnection implements Connection {
      * Submits a statement of a batch, made through a lease or none, without waiting for its answer, which
      * {@link #outcomeOf} waits for.
      */
-    Object submitUntraced(Statement statement, @Nullable Lease via) {
-        return submit(statement, RequestOptions.none(), true, false, null, via);
+    Object submitUntraced(Statement statement, Delivery delivery, @Nullable Lease via) {
+        return submit(statement, RequestOptions.none(), true, false, delivery, via);
     }
 
     /** The outcome of a statement {@link #submitUntraced} submitted, waited for. */
@@ -825,7 +1299,7 @@ final class WireConnection implements Connection {
     private Outcome resolve(Pending request) {
         Event.Terminal terminal = Objects.requireNonNull(request.terminal);
         return switch (terminal) {
-            case Event.MqlOk ok -> Outcome.of(ok);
+            case Event.MqlOk ok -> Outcome.of(ok, position(request));
             case Event.ResultEnd end -> {
                 if (request.reason != null && !end.statementOutcome()) {
                     request.rows.clear();
@@ -834,7 +1308,7 @@ final class WireConnection implements Connection {
                 ResultSchema schema = Objects.requireNonNull(request.schema);
                 List<Row> rows = new ArrayList<>(request.rows);
                 request.rows.clear();
-                yield Outcome.of(schema, rows, end);
+                yield Outcome.of(schema, rows, end, position(request));
             }
             case Event.ErrorFrame error -> throw request.failure(error);
             case Event.RequestFailed failed -> {
@@ -843,7 +1317,7 @@ final class WireConnection implements Connection {
                     // Dropped before it was written, because the session ended while the request waited its turn.
                     delivery.refusedOnEnd = true;
                 }
-                throw forCaller(failed.error());
+                throw request.failure(failed);
             }
             default -> throw new IllegalStateException("A statement answered with " + terminal);
         };
@@ -966,6 +1440,20 @@ final class WireConnection implements Connection {
         return url.boundDatabase();
     }
 
+    /**
+     * The transaction the session holds, one it began, as the answers read so far name it; {@code null} when it holds none,
+     * also when it only joined one. A {@code COMMIT} sent now, with no request unanswered, ends that one.
+     */
+    @Nullable
+    UUID heldTransaction() {
+        lock.lock();
+        try {
+            return core.sessionState().holdsTransaction() ? ownTransaction : null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public SessionState sessionState() {
         lock.lock();
@@ -1000,6 +1488,10 @@ final class WireConnection implements Connection {
     public void close() {
         lock.lock();
         try {
+            if (!closed) {
+                // An end the client chose says nothing about the server.
+                endTold.set(true);
+            }
             dispatch(core.close());
             closed = true;
             readable.signalAll();
@@ -1033,6 +1525,9 @@ final class WireConnection implements Connection {
         boolean write = false;
         lock.lock();
         try {
+            if (!held.isEmpty()) {
+                dispatch(List.of());
+            }
             if (request.terminal != null || request.reason != null || closed) {
                 return;
             }
@@ -1049,6 +1544,9 @@ final class WireConnection implements Connection {
                 write = core.hasDataToSend();
                 request.grace = schedule(
                         () -> graceExpired(request), options.cancellationGrace().toNanos());
+                if (request.streamed && reason != Reason.CLOSE) {
+                    noteUnheard(request);
+                }
             }
             request.changed.signalAll();
             readable.signalAll();
@@ -1083,6 +1581,7 @@ final class WireConnection implements Connection {
             answering = request.terminal == null;
             if (answering) {
                 request.discarding = true;
+                noteUnheard(request);
             }
             readable.signalAll();
         } finally {
@@ -1100,18 +1599,25 @@ final class WireConnection implements Connection {
         try {
             while (true) {
                 byte[] bytes;
+                List<PingWaiter> carried;
                 lock.lock();
                 try {
                     if (socketClosed.get() || !core.hasDataToSend()) {
                         return;
                     }
                     bytes = core.dataToSend();
+                    carried = pings.stream().filter(PingWaiter::take).toList();
                 } finally {
                     lock.unlock();
                 }
-                out.write(bytes);
+                for (int at = 0; at < bytes.length; at += PART) {
+                    out.write(bytes, at, Math.min(PART, bytes.length - at));
+                    lastLeft = System.nanoTime();
+                }
                 out.flush();
-                lastWrite = System.nanoTime();
+                long written = System.nanoTime();
+                lastWrite = written;
+                carried.forEach(ping -> ping.written(written));
             }
         } catch (IOException failure) {
             abort(failure);
@@ -1140,22 +1646,50 @@ final class WireConnection implements Connection {
             }
             boolean ended;
             boolean write;
+            List<Event> events;
+            List<StatementAnswer> answers;
+            ServerReport told = null;
+            Listener pool;
             lock.lock();
             try {
-                ended = dispatch(count < 0 ? core.receiveEof() : core.receiveData(buffer, 0, count));
+                events = count < 0 ? core.receiveEof() : core.receiveData(buffer, 0, count);
+                answers = answers(events);
+                pool = listener;
+                for (Event event : events) {
+                    if (event instanceof Event.ServerGroup push) {
+                        told = push.report();
+                    }
+                }
+                if (!answers.isEmpty() || (told != null && pool != null)) {
+                    held = events;
+                    events = List.of();
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (told != null && pool != null) {
+                pool.told(told);
+            }
+            report(answers);
+            lock.lock();
+            try {
+                ended = dispatch(events);
                 write = core.hasDataToSend();
                 if (write) {
                     flushLater();
                 }
                 while (!closed && mustPause()) {
+                    paused = true;
                     readable.awaitUninterruptibly();
                 }
+                paused = false;
                 ended |= closed;
             } finally {
                 lock.unlock();
             }
             if (ended || count < 0) {
                 closeSocket();
+                tellEnd();
                 return;
             }
         }
@@ -1189,10 +1723,31 @@ final class WireConnection implements Connection {
 
     /** Hands each event to the request it answers; whether the connection ended. Called under {@link #lock}. */
     private boolean dispatch(List<Event> events) {
+        if (held.isEmpty()) {
+            return deliver(events);
+        }
+        // What waits for the handler of statement answers goes first, whoever comes: a caller that stops waiting, or
+        // the
+        // connection's end, never waits for a handler that does not return.
+        List<Event> all = new ArrayList<>(held);
+        all.addAll(events);
+        held = List.of();
+        return deliver(all);
+    }
+
+    private boolean deliver(List<Event> events) {
         boolean ended = false;
         Pending overflow = null;
         for (Event event : events) {
             switch (event) {
+                case Event.ConnectRepeated repeated -> {
+                    // The Connect went again without what its server does not know: its answer is the second one's.
+                    Pending request = pending.remove(repeated.requestId());
+                    if (request != null) {
+                        request.id = repeated.repeatedAs();
+                        pending.put(request.id, request);
+                    }
+                }
                 case Event.SchemaReceived received -> {
                     Pending request = pending.get(received.requestId());
                     if (request != null) {
@@ -1214,6 +1769,12 @@ final class WireConnection implements Connection {
                             overflow = request;
                         }
                         request.changed.signalAll();
+                    }
+                }
+                case Event.StatementAnnotations annotated -> {
+                    Pending request = pending.get(annotated.requestId());
+                    if (request != null) {
+                        request.annotations = annotated.values();
                     }
                 }
                 case Event.Terminal terminal -> {
@@ -1319,8 +1880,69 @@ final class WireConnection implements Connection {
         return ended;
     }
 
+    /**
+     * The answers of statements that end within the events, for the handler: none without one, and none for a Connect, a
+     * reset, or a request that got no answer. Called under {@link #lock}.
+     */
+    private List<StatementAnswer> answers(List<Event> events) {
+        if (onStatementAnswered == null) {
+            return List.of();
+        }
+        List<StatementAnswer> answers = new ArrayList<>();
+        for (Event event : events) {
+            if (event instanceof Event.StatementAnnotations annotated) {
+                Pending request = pending.get(annotated.requestId());
+                if (request != null) {
+                    request.annotations = annotated.values();
+                }
+            } else if (event instanceof Event.Terminal terminal && !(terminal instanceof Event.RequestFailed)) {
+                Pending request = pending.get(terminal.requestId());
+                if (request == null) {
+                    continue;
+                }
+                String mql = request.mql;
+                if (mql != null) {
+                    answers.add(new StatementAnswer(mql, !(terminal instanceof Event.ErrorFrame), request.annotations));
+                }
+            }
+        }
+        return answers;
+    }
+
+    /**
+     * Hands the application the answers of statements, on the thread that reads the connection and without {@link #lock},
+     * before their callers see them end ({@link #held}).
+     */
+    private void report(List<StatementAnswer> answers) {
+        Consumer<? super StatementAnswer> handler = onStatementAnswered;
+        if (handler == null) {
+            return;
+        }
+        for (StatementAnswer answer : answers) {
+            try {
+                handler.accept(answer);
+            } catch (Throwable dropped) {
+                // Nothing a handler throws fails the answer it was told of, or ends the thread that reads the
+                // connection: an
+                // Error does neither, nor an exception a language without checked exceptions throws here.
+            }
+        }
+    }
+
     private void settle(Pending request, Event.Terminal terminal) {
         request.terminal = terminal;
+        noteTransaction(terminal);
+        notePosition(request, terminal);
+        Delivery delivery = request.delivery;
+        if (delivery != null) {
+            delivery.terminal = terminal;
+            delivery.cancelled = request.reason != null;
+            delivery.leftNoTransaction = switch (terminal) {
+                case Event.MqlOk ok -> !ok.sessionState().holdsTransaction();
+                case Event.ResultEnd end -> !end.sessionState().holdsTransaction();
+                default -> false;
+            };
+        }
         ScheduledFuture<?> timeout = request.timeout;
         if (timeout != null) {
             timeout.cancel(false);
@@ -1341,6 +1963,20 @@ final class WireConnection implements Connection {
         readable.signalAll();
     }
 
+    /** Notes which transaction an answer leaves the session with. Called under {@link #lock}. */
+    private void noteTransaction(Event.Terminal terminal) {
+        SessionState left = switch (terminal) {
+            case Event.MqlOk ok -> ok.sessionState();
+            case Event.ResultEnd end -> end.sessionState();
+            default -> null;
+        };
+        if (left != null && !left.holdsTransaction()) {
+            ownTransaction = null;
+        } else if (terminal instanceof Event.MqlOk ok && ok.txId() != null) {
+            ownTransaction = ok.txId();
+        }
+    }
+
     /** Ends the connection on a failure of its own: the socket, the grace or a deadline. */
     private void abort(Throwable cause) {
         lock.lock();
@@ -1353,6 +1989,7 @@ final class WireConnection implements Connection {
         }
         closeSocket();
         timers.shutdown();
+        tellEnd();
     }
 
     private void closeSocket() {
@@ -1395,20 +2032,26 @@ final class WireConnection implements Connection {
 
     private MnemicException closedFailure(String message) {
         MnemicException failure = core.error();
-        if (failure instanceof SessionTerminatedException terminated) {
-            return forCaller(terminated);
+        if (failure instanceof ServerException ended) {
+            return forCaller(ended);
         }
         return new ConnectionException(message, RequestOutcome.UNKNOWN, failure);
     }
 
     // Failures
 
+    /** The error of an answer, of unknown outcome when the server marked it with the transaction it left in doubt. */
     private static ServerException serverException(Event.ErrorFrame error) {
+        UUID inDoubt = error.txId();
+        if (inDoubt != null) {
+            return new TransactionOutcomeUnknownException(
+                    error.errorClass(), error.code(), error.message(), error.sessionState(), inDoubt, null);
+        }
         return new ServerException(error.errorClass(), error.code(), error.message(), error.sessionState());
     }
 
     /** The failure the reader recorded, thrown again from the caller's own stack, the reader's kept as its cause. */
-    private static MnemicException forCaller(MnemicException failure) {
+    static MnemicException forCaller(MnemicException failure) {
         String message = Objects.requireNonNullElse(
                 failure.getMessage(), failure.getClass().getSimpleName());
         return switch (failure) {
@@ -1416,6 +2059,7 @@ final class WireConnection implements Connection {
             case SessionTerminatedException terminated ->
                 new SessionTerminatedException(
                         terminated.errorClass(), terminated.code(), terminated.serverMessage(), terminated);
+            case SessionEndedException ended -> new SessionEndedException(ended.reason(), ended.serverMessage(), ended);
             case ConnectionException lost -> new ConnectionException(message, lost.outcome(), lost);
             case RequestTimeoutException timedOut ->
                 new RequestTimeoutException(message, timedOut.sessionState().orElse(null), timedOut);
@@ -1430,6 +2074,27 @@ final class WireConnection implements Connection {
         final @Nullable Condition changed;
         long answeredAt = -1;
         boolean failed;
+        private boolean taken;
+        volatile long writtenAt;
+        volatile boolean written;
+
+        /** Whether it asks for a sign of life, and the time it has for one from now on, when that changed. */
+        boolean probes;
+
+        @Nullable
+        Duration hurried;
+
+        /** Whether the Ping is among the bytes taken to be written now, which it is once. */
+        boolean take() {
+            boolean first = !taken;
+            taken = true;
+            return first;
+        }
+
+        void written(long at) {
+            writtenAt = at;
+            written = true;
+        }
 
         PingWaiter(@Nullable Condition changed) {
             this.changed = changed;
@@ -1452,12 +2117,37 @@ final class WireConnection implements Connection {
 
     /** A request awaiting its terminal answer, and the rows of its answer not read yet. */
     private final class Pending implements Rows.Source {
-        final long id;
+        long id;
         boolean collect;
         boolean subscribe;
         final Condition changed = lock.newCondition();
         final ArrayDeque<Row> rows = new ArrayDeque<>();
         long bytes;
+
+        /** The statement's text; none for a Connect or a ResetSession. */
+        @Nullable
+        String mql;
+
+        /**
+         * The transaction whose commit is of unknown outcome when the request is written and never answered, on a
+         * connection that reports it: the one the statement named, or a {@code COMMIT}'s; none for any other request.
+         */
+        @Nullable
+        UUID commits;
+
+        /** Whether the caller holds the answer's rows, as they arrive. */
+        boolean streamed;
+
+        /** The bounds it was sent with as a declared read; none for any other statement. */
+        Frames.@Nullable ReadBounds read;
+
+        /** Whether the {@code COMMIT} of the transaction it surely runs in alone makes what it writes last. */
+        boolean inside;
+
+        final long sentAt = System.nanoTime();
+
+        /** The values the server's plugins set on the answer, which its terminal frame follows. */
+        Map<String, Object> annotations = Map.of();
 
         @Nullable
         ResultSchema schema;
@@ -1548,10 +2238,25 @@ final class WireConnection implements Connection {
         /** The failure an Error that settled the request reports: cancellation, or the server's error. */
         MnemicException failure(Event.ErrorFrame error) {
             ServerException server = serverException(error);
-            if (reason != null && error.errorClass() == ErrorClass.CANCELLATION) {
+            if (reason != null && error.answersCancellation()) {
                 return cancelled(error.sessionState(), server);
             }
             return server;
+        }
+
+        /**
+         * The failure of the request, which gets no answer: the connection's, or its cancellation when the notice that ended
+         * the session failed a request its caller cancelled, since the session never ran it to an outcome. A commit the
+         * connection reports on that was written and never answered is of unknown outcome, cancelled or not, also when some
+         * of its rows are already with their caller; the notice that ends a session fails only requests that never ran.
+         */
+        MnemicException failure(Event.RequestFailed failed) {
+            MnemicException failure = forCaller(failed.error());
+            UUID transaction = commits;
+            if (transaction != null && failed.written() && failure instanceof ConnectionException) {
+                return TransactionOutcomeUnknownException.unanswered(transaction, failure);
+            }
+            return reason != null && failure instanceof ServerException notice ? cancelled(null, notice) : failure;
         }
 
         /**
@@ -1563,7 +2268,7 @@ final class WireConnection implements Connection {
             if (reported == null) {
                 reported = switch (Objects.requireNonNull(terminal)) {
                     case Event.ErrorFrame error -> failure(error);
-                    case Event.RequestFailed requestFailed -> forCaller(requestFailed.error());
+                    case Event.RequestFailed requestFailed -> failure(requestFailed);
                     case Event.ResultEnd resultEnd
                     when reason != null && !resultEnd.statementOutcome() -> cancelled(resultEnd.sessionState(), null);
                     default -> null;
@@ -1579,7 +2284,9 @@ final class WireConnection implements Connection {
                 while (true) {
                     Event.Terminal settled = terminal;
                     MnemicException failure = settled == null ? null : terminalFailure();
-                    if (failure != null) {
+                    // Of several servers a failure comes behind the rows read before it, so that work whose rows were
+                    // handed over is never sent again.
+                    if (failure != null && (rows.isEmpty() || reason != null || !severalServers)) {
                         rows.clear();
                         throw finished(failure);
                     }
@@ -1593,7 +2300,10 @@ final class WireConnection implements Connection {
                     }
                     if (settled instanceof Event.ResultEnd resultEnd) {
                         end = new Rows.End(
-                                resultEnd.sessionState(), resultEnd.statementOutcome(), resultEnd.totalCount());
+                                resultEnd.sessionState(),
+                                resultEnd.statementOutcome(),
+                                resultEnd.totalCount(),
+                                position(this));
                         finished(null);
                         return null;
                     }
@@ -1784,7 +2494,10 @@ final class WireConnection implements Connection {
             try {
                 if (routed) {
                     withInterruptSetAside(() -> executeUntraced(
-                            Statement.of("UNSUBSCRIBE @id", java.util.Map.of("id", id)), RequestOptions.none(), via));
+                            Statement.of("UNSUBSCRIBE @id", java.util.Map.of("id", id)),
+                            RequestOptions.none(),
+                            null,
+                            via));
                 }
             } catch (Lease.GivenBack ended) {
                 // The lease was given back, whose return ended the subscription; the connection is no longer its own.

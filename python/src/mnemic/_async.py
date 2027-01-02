@@ -13,9 +13,11 @@ import contextlib
 import socket
 import ssl
 import time
+import traceback
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Self, TypeVar
 
@@ -25,17 +27,26 @@ from mnemic._client import (
     CancelReason,
     Feed,
     Notification,
+    Observer,
     Outcome,
     PendingAnswer,
     Session,
+    StatementAnswer,
     batch_cancelled,
     cancelled_before_sending,
+    collected,
+    declared,
+    dropped_of,
     first_answer,
     lease_released,
     nothing,
+    positioned,
     raise_for,
     row_of,
 )
+from mnemic._fork import descriptor_of, follow_forks, let_go
+from mnemic._groups.again import Began, Ending
+from mnemic._groups.settings import DEFAULT_SELECT_TIMEOUT, GroupOptions
 from mnemic._options import (
     DEFAULT_CANCEL_GRACE,
     DEFAULT_CANCEL_ROW_BYTES,
@@ -45,9 +56,12 @@ from mnemic._options import (
     DEFAULT_MAX_UNREAD_NOTIFICATIONS,
     OPEN_FAILURES,
     ConnectOptions,
+    address_of,
 )
+from mnemic._secret import Secret
+from mnemic._sockets import show_sending, unconfirmed
 from mnemic._statement import Parameters, Statement, compile_statement, require_subscribe, statement_text
-from mnemic._sync import DEFAULT_RETRY, _address
+from mnemic._sync import DEFAULT_RETRY
 from mnemic._telemetry import AVAILABLE, Instrumentation, Operation
 from mnemic._tls import TlsOptions, build_context, verify_peer
 from mnemic._transaction import (
@@ -55,22 +69,24 @@ from mnemic._transaction import (
     DEFAULT_UNSUBSCRIBE_TIMEOUT,
     NO_RETRY,
     ROLLBACK,
+    ROLLED_BACK,
     UNSUBSCRIBE,
     Attempt,
+    BatchRun,
     BatchStatement,
     Isolation,
     Rerun,
     RetryPolicy,
     batch_texts,
     begin_statement,
+    commit_failure,
     compile_batch,
-    holds_transaction,
     note_rollback,
     transaction_not_active,
+    went_with_the_session,
 )
+from mnemic._url import Reads
 from mnemic.errors import (
-    BatchError,
-    CancellationError,
     ConnectionFailedError,
     ConnectionLostError,
     InterfaceError,
@@ -78,8 +94,19 @@ from mnemic.errors import (
     RollbackFailedError,
     ServerError,
 )
+from mnemic.protocol.connect import SessionParameter
 from mnemic.protocol.events import Answer, Event
-from mnemic.protocol.frames import ConnectOk, MqlOk, Pong, RequestOptions, ResetOk, ResultEnd, SubscriptionKind
+from mnemic.protocol.frames import (
+    ConnectOk,
+    DeclaredRead,
+    MqlOk,
+    Pong,
+    RequestOptions,
+    ResetOk,
+    ResultEnd,
+    SubscriptionKind,
+)
+from mnemic.protocol.group import ServerGroup
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import ResultSchema
 from mnemic.types import SessionState
@@ -95,6 +122,8 @@ _HIGH_WATER: Final = 4096
 """Buffered events of one answer at which reading pauses, while nothing else awaits an answer."""
 _LOW_WATER: Final = 1024
 """Buffered events at which a paused connection reads on."""
+_PIECE: Final = 1 << 16
+"""How much of a long write a transport is given at once, where it shows nothing of a write until it is gone."""
 _CLOSE_GRACE: Final = 2.0
 
 
@@ -173,16 +202,18 @@ class AsyncRows:
         self._count = 0
         self.outcome: Outcome | None = None
         """How the answer ended: set when the rows ran out, or at once for a statement answered without rows."""
-        self._finalizer: weakref.finalize[[weakref.ref[AsyncConnection], int], AsyncRows] | None = None
+        self._finalizer: weakref.finalize[..., AsyncRows] | None = None
         self._finished = False
         self._release: Callable[[], Awaitable[None]] | None = None
+        self._again: Callable[[PendingAnswer, BaseException, int], Awaitable[AsyncRows | None]] | None = None
+        """Runs the statement once more after a failure, when a pool may, given the number of rows read before it."""
         if isinstance(first, MqlOk):
             self.schema: ResultSchema | None = None
-            self.outcome = Outcome.of_mql_ok(first)
+            self.outcome = connection._positioned(answer, Outcome.of_mql_ok(first))
             self._finish()
         else:
             self.schema = first
-            self._finalizer = weakref.finalize(self, _dropped, weakref.ref(connection), answer.request_id)
+            self._finalizer = self._collects(connection, answer)
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -194,20 +225,47 @@ class AsyncRows:
         """The statement's total row count, when the request asked for it, once the rows ran out."""
         return None if self.outcome is None else self.outcome.total_count
 
+    @property
+    def position(self) -> str | None:
+        """What the server's data had reached; see `Rows.position`."""
+        return None if self.outcome is None else self.outcome.position
+
+    def _collects(self, connection: AsyncConnection, answer: PendingAnswer) -> weakref.finalize[..., AsyncRows]:
+        dropped = dropped_of(answer, connection._observer)
+        return weakref.finalize(self, _dropped, weakref.ref(connection), answer.request_id, dropped, connection.db_name)
+
+    def _go_on_as(self, other: AsyncRows) -> None:
+        """Take the place of the rows of the same statement run once more."""
+        if other._finalizer is not None:
+            other._finalizer.detach()
+            self._finalizer = self._collects(other._connection, other._answer)
+        self._connection, self._answer, self._unregister = other._connection, other._answer, other._unregister
+        self.schema, self.outcome = other.schema, other.outcome
+        self._finished, other._finished = other._finished, True
+        self._release, other._release = other._release, None
+
     def __aiter__(self) -> Self:
         return self
 
     async def __anext__(self) -> Row:
-        if self._finished:
-            raise StopAsyncIteration
-        try:
-            item = row_of(self._answer, await self._connection._next(self._answer))
-        except BaseException as error:
-            self._finish(error)
-            await self._hand_back()
-            raise
+        while True:
+            if self._finished:
+                raise StopAsyncIteration
+            answer = self._answer
+            try:
+                item = row_of(answer, await self._connection._next(answer))
+                break
+            except BaseException as error:
+                self._finish(error)
+                await self._hand_back()
+                rows = None
+                if self._again is not None and isinstance(error, MnemicError):
+                    rows = await self._again(answer, error, self._count)
+                if rows is None:
+                    raise
+            self._go_on_as(rows)
         if isinstance(item, ResultEnd):
-            self.outcome = Outcome.of_rows(item, self._count)
+            self.outcome = self._connection._positioned(self._answer, Outcome.of_rows(item, self._count))
             self._finish()
             await self._hand_back()
             raise StopAsyncIteration
@@ -354,8 +412,8 @@ class AsyncTransaction:
     """A transaction on one connection: `async with connection.transaction() as transaction:`.
 
     The block begins it; leaving the block commits it, and leaving it by an exception rolls it back and lets the
-    exception go on. A cancelled task rolls it back without waiting for the answer. A lease's transaction ends when the
-    lease is given back; see `Transaction`.
+    exception go on. A cancelled task rolls it back without waiting for the answer, also while its `BEGIN` or `COMMIT`
+    is unanswered. A lease's transaction ends when the lease is given back; see `Transaction`.
     """
 
     def __init__(self, connection: AsyncConnection, isolation: Isolation | None = None) -> None:
@@ -368,6 +426,8 @@ class AsyncTransaction:
         """Whether the COMMIT was written and the connection ended before its answer, so it may have committed."""
         self._lease: AsyncLease | None = None
         """The lease that made the transaction, whose release ends it."""
+        self._settles = False
+        """Whether a pool asks what became of its COMMIT when nobody says."""
 
     @property
     def active(self) -> bool:
@@ -391,7 +451,7 @@ class AsyncTransaction:
         statement = begin_statement(self.isolation)
         if self._given_back:
             raise self._refuse(statement)
-        outcome = await self._connection.execute(statement)
+        outcome = await self._connection._execute(statement, own=True)
         self.tx_id = outcome.tx_id
         self._open = True
 
@@ -406,7 +466,8 @@ class AsyncTransaction:
     ) -> Outcome:
         """Run a statement of the transaction; see `AsyncConnection.execute` and `Transaction.execute`."""
         self._check(statement)
-        return await self._connection.execute(statement, parameters, options=options, timeout=timeout, cancel=cancel)
+        own = self._connection._session.within
+        return await self._connection._execute(statement, parameters, options, timeout, cancel, own=own)
 
     async def query(
         self,
@@ -419,7 +480,8 @@ class AsyncTransaction:
     ) -> AsyncRows:
         """Run a statement of the transaction and stream its rows; see `AsyncConnection.query`."""
         self._check(statement)
-        return await self._connection.query(statement, parameters, options=options, timeout=timeout, cancel=cancel)
+        own = self._connection._session.within
+        return await self._connection._query(statement, parameters, options, timeout, cancel, own=own)
 
     def _check(self, statement: Statement) -> None:
         """Refuse a statement once the transaction is not active, an operation that failed all the same."""
@@ -440,8 +502,11 @@ class AsyncTransaction:
         if self._given_back:
             raise self._refuse(COMMIT)
         connection = self._connection
+        held = connection._session.transaction
         try:
-            answer, unregister = await connection._send(COMMIT, None, None, None, None)
+            answer, unregister = await connection._send(
+                COMMIT, None, None, None, None, own=True, commits=held, settles=self._settles
+            )
         except BaseException as error:
             # An exception refused it unwritten, as every statement on a connection that had ended, by the end it
             # reports; a cancelled task stops waiting to write a COMMIT the core has queued already.
@@ -449,12 +514,18 @@ class AsyncTransaction:
             raise
         try:
             return await connection._finish(answer, unregister)
-        except ServerError as error:
+        except ServerError as answered:
+            failed = commit_failure(answered, held)
             # An Error answered the COMMIT, or a SessionTerminated notice failed it before the session started it:
-            # either way nothing committed, and a refused COMMIT already ended the transaction.
-            rollback_error = await connection._end_transaction()
-            if rollback_error is not None:
-                raise RollbackFailedError(error, rollback_error) from None
+            # either way nothing committed, and a refused COMMIT already ended the transaction. One of unknown outcome
+            # because its answer never came has no connection left to roll back on.
+            # What the session holds then may be what another caller began behind the COMMIT.
+            if not connection._session.passed_on(held):
+                rollback_error = await connection._end_transaction(by_hand=True)
+                if rollback_error is not None:
+                    raise RollbackFailedError(failed, rollback_error) from None
+            if failed is not answered:
+                raise failed from None
             raise
         except BaseException:
             # Written, and the connection ended, or the task stopped waiting, before its answer: it may have committed.
@@ -468,7 +539,7 @@ class AsyncTransaction:
             return
         self._open = False
         if not self._given_back:
-            await self._connection.execute(ROLLBACK)
+            await self._connection._execute(ROLLBACK, own=True)
 
     async def _abandon(self, error: BaseException) -> Exception | None:
         """End the transaction after `error`; see `Transaction._abandon`. A cancelled task's rollback is sent behind
@@ -477,7 +548,7 @@ class AsyncTransaction:
         if self._given_back:
             return None
         if isinstance(error, Exception):
-            return await self._connection._end_transaction()
+            return await self._connection._end_transaction(by_hand=True)
         self._connection._roll_back_behind()
         return None
 
@@ -514,22 +585,39 @@ class AsyncConnection:
         self._protocol = protocol
         self._transport = transport
         self._address = address
+        self._session_parameters = tuple(options.session_parameters)
         self._session = Session(
             self._notify,
             unread_limit=options.max_unread_notifications,
             cancel_row_bytes=options.cancel_row_bytes,
+            on_statement_answered=options.on_statement_answered,
+            report_unknown_commit_outcomes=options.report_unknown_commit_outcomes,
         )
         self._grace = options.cancel_grace
         self._telemetry = Instrumentation(address, options.trace_query_text) if AVAILABLE else None
         self._attempt: Attempt | None = None
         """The attempt of a retried transaction running on the connection."""
+        self._features = options.features
+        self._observer: Observer[AsyncConnection] | None = None
+        self._latest: PendingAnswer | None = None
+        """The statement sent last, a `ROLLBACK` of the client's own left out, or the one a batch failed at."""
+        self._declares: DeclaredRead | None = None
+        """What each statement sent on its own says of its data, on a connection opened to read only."""
+        self._wire = transport
+        """The TCP transport, which lies below that of TLS."""
+        self._written = 0
+        self._reads_since = 0.0
+        """When reading last went on after a pause, on the monotonic clock: nothing is seen to arrive during one."""
         self._closed = False
         self._transport_closed = False
         self._paused_for: PendingAnswer | Feed | None = None
         self._write_ready: asyncio.Future[None] | None = None
+        self._held_back: bytearray | None = None
+        """What the transport is yet to be given, where it is given a long write in pieces."""
         self._last_send = time.monotonic()
         self._interval = heartbeat_interval
         self._heartbeat: asyncio.Task[None] | None = None
+        follow_forks(self)
 
     @classmethod
     async def connect(
@@ -546,6 +634,15 @@ class AsyncConnection:
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
         max_unread_notifications: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         connect_answer_timeout: float | None = DEFAULT_CONNECT_ANSWER_TIMEOUT,
+        session_parameters: Iterable[SessionParameter] = (),
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
+        addresses: Sequence[str] | None = None,
+        reads: Reads | None = None,
+        staleness: float | None = None,
+        direct: bool | None = None,
+        group: uuid.UUID | str | None = None,
+        select_timeout: float = DEFAULT_SELECT_TIMEOUT,
     ) -> AsyncConnection:
         """Open a connection and its session from a `tcps://` or `tcp://` URL.
 
@@ -553,9 +650,15 @@ class AsyncConnection:
         and trying its addresses in all, `tls.handshake_timeout` the TLS handshake and `connect_answer_timeout` the
         server's answer to the Connect.
         """
-        return await cls._open(
+        target = Secret(url), user, None if password is None else Secret(password)
+        # The traceback of a failure shows the variables of this frame.
+        del url, password
+        from mnemic._async_servers import connect_one  # noqa: PLC0415 - it builds on this module
+
+        return await connect_one(
+            cls,
             ConnectOptions(
-                _address(url, user, password, tls),
+                address_of(*target, tls),
                 tls,
                 connect_timeout,
                 heartbeat_interval,
@@ -564,28 +667,32 @@ class AsyncConnection:
                 cancel_row_bytes,
                 max_unread_notifications,
                 connect_answer_timeout,
-            )
+                session_parameters,
+                on_statement_answered,
+                report_unknown_commit_outcomes,
+                GroupOptions(addresses, reads, staleness, direct, group, select_timeout=select_timeout),
+            ),
         )
 
     @classmethod
-    async def _open(cls, options: ConnectOptions) -> AsyncConnection:
+    async def _open(cls, options: ConnectOptions, until: float | None = None) -> AsyncConnection:
+        """Open a connection, whose `Connect` has to be written by `until` on the loop's clock when that is given."""
         address = options.address
         tls = options.tls_options
         context = build_context(tls) if address.tls else None
         loop = asyncio.get_running_loop()
         where = f"{address.host}:{address.port}"
         try:
-            async with asyncio.timeout(options.connect_timeout):
+            async with asyncio.timeout_at(_sooner(loop, options.connect_timeout, until)):
                 # The addresses race as RFC 8305 has it, as the blocking client races them.
-                transport, protocol = await loop.create_connection(
-                    _StreamProtocol, address.host, address.port, happy_eyeballs_delay=0.25, interleave=1
-                )
+                transport, protocol = await _raced(loop, address.host, address.port)
         except TimeoutError as error:
             raise ConnectionFailedError(f"Connecting to {where} timed out.") from error
         except OPEN_FAILURES as error:
             raise ConnectionFailedError(f"Could not connect to {where}: {error}") from error
         assert isinstance(transport, asyncio.Transport)
         connection: AsyncConnection | None = None
+        wire = transport
         try:
             raw = transport.get_extra_info("socket")
             if raw is not None:
@@ -593,10 +700,11 @@ class AsyncConnection:
                     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             if context is not None:
-                transport = await _start_tls(loop, transport, protocol, context, tls, address.host, where)
+                transport = await _start_tls(loop, transport, protocol, context, tls, address.host, where, until)
                 verify_peer(transport.get_extra_info("ssl_object").getpeercert(binary_form=True), tls)
             assert isinstance(transport, asyncio.Transport)
             connection = cls(protocol, transport, options)
+            connection._wire = wire
             protocol.attach(connection)
             try:
                 async with asyncio.timeout(options.connect_answer_timeout):
@@ -667,11 +775,23 @@ class AsyncConnection:
         `timeout` bounds the whole answer, the rows included, and `cancel` cancels it from another task or thread;
         either ends the rows as the statement's answer says. Cancelling the awaiting task cancels the statement too.
         """
-        answer, unregister = await self._send(statement, parameters, options, timeout, cancel)
+        return await self._query(statement, parameters, options, timeout, cancel)
+
+    async def _query(
+        self,
+        statement: Statement,
+        parameters: Parameters | None,
+        options: RequestOptions | None,
+        timeout: float | None,
+        cancel: CancelHandle | None,
+        *,
+        own: bool = False,
+    ) -> AsyncRows:
+        answer, unregister = await self._send(statement, parameters, options, timeout, cancel, own=own)
         try:
             first = first_answer(answer, await self._next(answer))
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         return AsyncRows(self, answer, first, unregister)
@@ -689,7 +809,9 @@ class AsyncConnection:
 
         Past its `timeout`, or once `cancel` is cancelled, from another task or thread, the statement is cancelled,
         and a write whose answer shows it completed returns its outcome. Cancelling the awaiting task sends the cancel
-        and propagates at once; the answer is then read and dropped, so what the statement did is lost.
+        and propagates at once; the answer is then read and dropped, so what the statement did is lost. Nothing it
+        began stays open in the session: a transaction or a migration is rolled back, and a `JOIN TRANSACTION` closes
+        the connection, since no `ROLLBACK` ends what it joined.
         """
         return await self._execute(statement, parameters, options, timeout, cancel)
 
@@ -711,22 +833,35 @@ class AsyncConnection:
         timeout: float | None = None,
         cancel: CancelHandle | None = None,
         instrument: bool = True,
+        *,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
     ) -> Outcome:
-        answer, unregister = await self._send(statement, parameters, options, timeout, cancel, instrument)
+        answer, unregister = await self._send(
+            statement, parameters, options, timeout, cancel, instrument, own=own, commits=commits
+        )
         return await self._finish(answer, unregister)
+
+    def _asked(self, options: RequestOptions | None) -> RequestOptions | None:
+        """The options of a statement, declared a read on a connection opened to read only, outside a transaction."""
+        return declared(options, self._declares, self.session_state)
+
+    def _positioned(self, answer: PendingAnswer, outcome: Outcome) -> Outcome:
+        """The outcome with the position its answer told, as text."""
+        return positioned(answer, outcome, self.db_name, self._observer, self._group_report)
 
     async def _finish(self, answer: PendingAnswer, unregister: Callable[[], None]) -> Outcome:
         """Read the answer of a statement `_send` sent to its end, and return how it ended."""
         try:
             outcome = await self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, unregister)
+            self._give_up(answer, unregister, error)
             self._end(answer, error)
             raise
         unregister()
         self._settled(answer)
         self._end(answer, None)
-        return outcome
+        return self._positioned(answer, outcome)
 
     def _end(self, answer: PendingAnswer, error: BaseException | None) -> None:
         """End a statement's operation, when it is instrumented, and tell a retried transaction how its reading ended.
@@ -737,6 +872,8 @@ class AsyncConnection:
         attempt = self._attempt
         if attempt is not None:
             attempt.ended(answer, error)
+        if self._observer is not None and not answer.unsent:
+            self._observer.answered(self, answer)
         operation = answer.operation
         if operation is not None:
             answer.operation = None
@@ -750,12 +887,13 @@ class AsyncConnection:
         *,
         timeout: float | None = None,
     ) -> AsyncSubscription:
-        """Run a `SUBSCRIBE` statement and deliver its notifications; see `Connection.subscribe`."""
+        """Run a `SUBSCRIBE` statement and deliver its notifications; see `Connection.subscribe`. The subscription of a
+        cancelled task ends once its answer names it."""
         answer, _ = await self._send(statement, parameters, None, timeout, None, subscribe=True)
         try:
             outcome = await self._outcome(answer)
         except BaseException as error:
-            self._give_up(answer, nothing)
+            self._give_up(answer, nothing, error)
             self._end(answer, error)
             raise
         self._settled(answer)
@@ -837,12 +975,16 @@ class AsyncConnection:
         attempt: int,
         lost: list[int],
         lease: AsyncLease | None = None,
+        ending: Ending | None = None,
     ) -> T:
         """`run_transaction` from attempt `attempt`; see `Connection._run_transaction`."""
         while True:
             transaction = AsyncTransaction(self, isolation)
             transaction._lease = lease
             record = self._attempt = Attempt()
+            if ending is not None:
+                ending.began = Began()
+                transaction._settles = True
             try:
                 await transaction.begin()
                 record.working = True
@@ -855,6 +997,12 @@ class AsyncConnection:
                 finally:
                     record.working = False
                 await self._settle(record)
+                if ending is not None:
+                    ending.result, ending.tx_id = result, transaction.tx_id
+                if record.ended_by_work:
+                    # See `Connection._run_transaction`: the function ended the transaction itself.
+                    transaction._open = False
+                    return result
                 if record.inside is not None:
                     # See `Connection._run_transaction`: a statement that failed fails the attempt, caught or unread.
                     raise record.inside
@@ -866,6 +1014,8 @@ class AsyncConnection:
                     await transaction._abandon(error)
                 self._leave_attempt(record)
                 if not isinstance(error, Exception):
+                    if ending is not None:
+                        ending.stopped(self._latest, error)
                     raise
                 if record.rollback_error is not None:
                     reported = record.report(error)
@@ -877,6 +1027,9 @@ class AsyncConnection:
                     raise
                 # See `Connection._run_transaction`: nothing committed unless a written COMMIT went unanswered.
                 rerun = record.follows(policy, error, ended=self.closed, commit_unknown=transaction._commit_unknown)
+                if ending is not None:
+                    ending.of(rerun, self._latest, error, record.inside)
+                    raise
                 if rerun is Rerun.NEW_CONNECTION:
                     lost.append(attempt)
                 if rerun is not Rerun.SAME_CONNECTION or attempt >= policy.attempts:
@@ -905,7 +1058,8 @@ class AsyncConnection:
 
         Past `timeout`, or once `cancel` is cancelled, from another task or thread, it stops and raises the
         cancellation. Cancelling the awaiting task stops the batch the same way, without waiting for the rollback's
-        answer.
+        answer, and raises `CancelledError`, though a `COMMIT` among the statements may have succeeded, or a `COMMIT`
+        may be unanswered, whose outcome is unknown then.
         """
         return await self._batch_on(statements, timeout, cancel, None)
 
@@ -957,65 +1111,94 @@ class AsyncConnection:
         def given_back() -> bool:
             return lease is not None and lease.released
 
+        run = BatchRun([mql for mql, _ in compiled])
+        if lease is not None:
+            lease._commits_itself = run.commits_itself
         if given_back():
             raise lease_released()
-        await self._execute(begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False)
-        answers: list[PendingAnswer] = []
+        begun = await self._execute(
+            begin_statement(None), timeout=remaining(), cancel=cancel, instrument=False, own=True
+        )
+        run.begun, run.opened = begun.tx_id, begun.session_state
+        if lease is not None:
+            lease._begun = True
         unregister = nothing
         try:
-            if given_back():
-                raise lease_released()
-            self._session.check_open()
-            for mql, bound in compiled:
-                answer = self._session.execute(mql, bound, None)
-                answer.deadline = deadline
-                answers.append(answer)
-            self._flush()
-            if cancel is not None:
-                unregister = cancel.register(lambda: self._on_loop(self._cancel_all, answers))
-            outcomes = await self._batch_answers(answers)
-            if cancel is not None and cancel.cancelled:
-                raise batch_cancelled()
-        except MnemicError:
+            while True:
+                piece = run.next(run.state)
+                if not piece and run.over:
+                    unregister()
+                    return run.outcomes
+                if run.answers:
+                    if cancel is not None and cancel.cancelled:
+                        raise batch_cancelled(run.nothing_saved())
+                    if run.parted and deadline is not None and self._loop.time() >= deadline:
+                        raise batch_cancelled(run.nothing_saved(), timeout=True)
+                if given_back():
+                    raise lease_released()
+                if not piece:
+                    break
+                self._session.check_open()
+                for index in piece:
+                    answer = self._session.execute(*compiled[index], None, own=True)
+                    answer.own = not run.commits_itself
+                    answer.sent_at = time.monotonic() * 1000
+                    answer.deadline = deadline
+                    run.answers.append(answer)
+                    self._latest = answer
+                self._flush()
+                if cancel is not None:
+                    unregister()
+                    unregister = cancel.register(lambda: self._on_loop(self._cancel_all, run.answers))
+                await self._batch_answers(run)
+        except MnemicError as error:
             unregister()
             # A lease given back meanwhile ended the transaction: the pool's reset rolled it back.
-            if not given_back():
-                await self._end_transaction(instrument=False)
-            raise
+            if not given_back() and run.owns(self._session.transaction):
+                await self._end_transaction(instrument=False, migration=True)
+            failure = run.failure(error)
+            raise failure from failure.__cause__
         except BaseException:
             unregister()
             if not given_back():
-                self._abort_batch(answers)
+                self._abort_batch(run)
             raise
         unregister()
-        if given_back():
-            raise lease_released()
+        run.held = self._session.transaction
         try:
-            await self._execute(COMMIT, timeout=remaining(), instrument=False)
-        except ServerError as error:
-            if not given_back():
-                note_rollback(error, await self._end_transaction(instrument=False))
-            raise
-        return outcomes
+            answer, unregister = await self._send(
+                COMMIT, None, None, remaining(), None, False, own=True, commits=run.held
+            )
+            run.answers.append(answer)
+            await self._finish(answer, unregister)
+        except MnemicError as error:
+            failure = run.failure(error)
+            if not given_back() and run.owns(self._session.transaction):
+                note_rollback(failure, await self._end_transaction(instrument=False, migration=True))
+            raise failure from failure.__cause__
+        return run.outcomes
 
-    async def _batch_answers(self, answers: list[PendingAnswer]) -> list[Outcome]:
-        outcomes: list[Outcome] = []
-        for index, answer in enumerate(answers):
+    async def _batch_answers(self, run: BatchRun) -> None:
+        """Read the answers of the statements sent last, up to the first failure, which cancels the ones behind it."""
+        sent = len(run.outcomes)
+        for index, answer in enumerate(run.answers[sent:], sent):
             try:
-                outcomes.append(await self._outcome(answer))
-            except MnemicError as error:
-                self._settled(answer)
-                await self._stop(answers[index + 1 :])
-                if answer.reason is not None and isinstance(error, CancellationError):
-                    raise
-                raise BatchError(
-                    f"Statement {index} of the batch failed, so nothing was committed: {error}",
-                    index=index,
-                    outcomes=tuple(outcomes),
-                    error=error,
-                ) from error
-            self._settled(answer)
-        return outcomes
+                outcome = await self._outcome(answer)
+            except MnemicError:
+                # What the client cancels behind it decides nothing.
+                self._latest = answer
+                self._statement_ended(answer)
+                await self._stop(run.answers[index + 1 :])
+                raise
+            run.succeeded(outcome)
+            self._statement_ended(answer)
+
+    def _statement_ended(self, answer: PendingAnswer) -> None:
+        """A statement of a batch ended, or its caller stopped waiting: a pool hears of one that may have committed by
+        itself, whose position no answer to the batch's last `COMMIT` tells when the batch fails."""
+        self._settled(answer)
+        if self._observer is not None and not answer.own and not answer.unsent:
+            self._observer.answered(self, answer)
 
     async def _stop(self, answers: list[PendingAnswer]) -> None:
         """Cancel the statements still unanswered and read each answer to its terminal frame."""
@@ -1023,7 +1206,7 @@ class AsyncConnection:
         for answer in answers:
             with contextlib.suppress(MnemicError):
                 await self._outcome(answer)
-            self._settled(answer)
+            self._statement_ended(answer)
 
     def _cancel_all(self, answers: list[PendingAnswer]) -> None:
         """Cancel every statement of a batch still unanswered, in one write."""
@@ -1032,26 +1215,49 @@ class AsyncConnection:
                 self._arm_grace(answer)
         self._flush()
 
-    def _abort_batch(self, answers: list[PendingAnswer]) -> None:
-        """A batch interrupted by a cancelled task: cancel the rest and roll back behind them, without waiting."""
-        for answer in answers:
+    def _abort_batch(self, run: BatchRun) -> None:
+        """A batch interrupted by a cancelled task: cancel the rest and roll back what it may have open behind them,
+        without waiting."""
+        for answer in run.answers:
             if self._session.abandon(answer):
                 self._arm_grace(answer)
-        self._roll_back_behind()
+        boundary = run.boundary
+        if run.may_open(boundary) or run.owns(self._session.transaction):
+            self._roll_back_behind(boundary)
+        for answer in run.answers:
+            self._statement_ended(answer)
 
-    def _roll_back_behind(self) -> None:
-        """Send a ROLLBACK behind what is pending, whose answer is read and dropped."""
-        if self._session.usable:
-            self._session.discard(self._session.execute(ROLLBACK, None, None))
+    def _roll_back_behind(self, given_up: PendingAnswer | None = None) -> None:
+        """Send a ROLLBACK behind what is pending, whose answer is read and dropped. None ends a transaction the
+        session joined, which only its creator ends, so a session that may hold one closes. So does the connection when
+        the ROLLBACK behind a BEGIN or a COMMIT `given_up` could end another task's transaction."""
+        if self._session.joins:
+            self._abort()
+        elif given_up is not None and not self._session.left_alone(given_up):
+            self._dispatch(self._session.end_for_others())
+        elif self._session.usable:
+            self._session.discard(self._session.execute(ROLLBACK, None, None, own=True))
             self._flush()
 
-    async def _end_transaction(self, *, instrument: bool = True) -> Exception | None:
+    def _unsubscribe_behind(self, answer: PendingAnswer) -> None:
+        """End the subscription a statement nobody waits for any more made, once its answer names it."""
+        made = answer.terminal
+        if isinstance(made, MqlOk) and made.subscription_id is not None and self._session.usable:
+            feed = self._session.feeds.get(made.subscription_id)
+            if feed is not None:
+                feed.closing = True
+            self._session.discard(self._session.execute(UNSUBSCRIBE, {"id": made.subscription_id}, None))
+            self._flush()
+
+    async def _end_transaction(
+        self, *, instrument: bool = True, by_hand: bool = False, migration: bool = False
+    ) -> Exception | None:
         """After a failure, roll back the transaction the session still holds, and return the failure of a ROLLBACK
         that was written and failed, or `None`; see `Connection._end_transaction`."""
-        if self.closed or not holds_transaction(self.session_state):
+        if self.closed or not self.session_state & (ROLLED_BACK if migration else SessionState.TRANSACTION):
             return None
         try:
-            answer, unregister = await self._send(ROLLBACK, None, None, None, None, instrument)
+            answer, unregister = await self._send(ROLLBACK, None, None, None, None, instrument, own=True)
         except MnemicError:
             # Refused unwritten: the connection ended first, which rolled the transaction back, or it cannot send the
             # ROLLBACK, and closing it does.
@@ -1065,9 +1271,11 @@ class AsyncConnection:
                 await self.close()
                 return None
             attempt = self._attempt
+            await self.close()
+            if went_with_the_session(rollback_error):
+                return rollback_error if by_hand and attempt is None else None
             if attempt is not None:
                 attempt.rollback_error = rollback_error
-            await self.close()
             return rollback_error
         return None
 
@@ -1076,6 +1284,10 @@ class AsyncConnection:
         if self._closed:
             return
         self._abort()
+        await self._gone()
+
+    async def _gone(self) -> None:
+        """Wait a while for the socket of a connection that closed."""
         try:
             async with asyncio.timeout(_CLOSE_GRACE):
                 await asyncio.shield(self._protocol.lost)
@@ -1103,9 +1315,20 @@ class AsyncConnection:
         self._dispatch(self._session.protocol.close(bound))
         self._close_transport()
 
+    def _forked(self) -> None:
+        """In a child process, where the loop does not run: let go of the socket and refuse every call."""
+        self._transport_closed = self._closed = True
+        self._heartbeat = None
+        self._session = Session.inherited()
+        raw = self._transport.get_extra_info("socket")
+        if raw is not None:
+            let_go(descriptor_of(raw))
+
     async def _authenticate(self) -> None:
         address = self._address
-        answer = self._session.connect(address.db_name, address.user or "", address.password or "")
+        answer = self._session.connect(
+            address.db_name, address.user or "", address.password, self._session_parameters, self._features
+        )
         self._flush()
         event = await self._wait(answer)
         if not isinstance(event, ConnectOk):
@@ -1121,6 +1344,9 @@ class AsyncConnection:
         instrument: bool = True,
         *,
         subscribe: bool = False,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
+        settles: bool = False,
     ) -> tuple[PendingAnswer, Callable[[], None]]:
         """Queue a statement and write it, returning its answer and the function that unregisters it from `cancel`,
         which runs once the answer settled; a statement given a handle already cancelled is never queued."""
@@ -1128,6 +1354,11 @@ class AsyncConnection:
             raise ValueError("A timeout is a positive number of seconds.")
         mql: str | None = None
         abandoned: list[PendingAnswer] = []
+        if statement is not ROLLBACK:
+            # What fails before it is sent has no answer.
+            self._latest = None
+        if not own and not subscribe:
+            options = self._asked(options)
         try:
             mql, bound = compile_statement(statement, parameters)
             if subscribe:
@@ -1139,7 +1370,11 @@ class AsyncConnection:
             if subscribe:
                 answer = self._session.subscribe(mql, bound, options)
             else:
-                answer = self._session.execute(mql, bound, options)
+                answer = self._session.execute(mql, bound, options, own=own, commits=commits)
+            answer.sent_at = time.monotonic() * 1000
+            answer.settled_later = settles
+            if not (own and statement is ROLLBACK):
+                self._latest = answer
             attempt = self._attempt
             if attempt is not None:
                 attempt.sent(answer)
@@ -1163,8 +1398,8 @@ class AsyncConnection:
         if self._write_ready is not None:
             try:
                 await asyncio.shield(self._write_ready)
-            except BaseException:
-                self._give_up(answer, unregister)
+            except BaseException as error:
+                self._give_up(answer, unregister, error)
                 raise
         return answer, unregister
 
@@ -1191,11 +1426,17 @@ class AsyncConnection:
                     continue
             return await self._wait(answer)
 
-    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None]) -> None:
-        """A caller stopped reading an answer, by an exception or a cancelled task: cancel it and drop the rest."""
+    def _give_up(self, answer: PendingAnswer, unregister: Callable[[], None], error: BaseException) -> None:
+        """A caller stopped reading an answer, by an exception or a cancelled task: cancel it and drop the rest. What
+        the statement of a cancelled task leaves the session holding, although it was cancelled, ends with it, since
+        nobody was told of it."""
         unregister()
         if not answer.done:
             self._abandon(answer)
+        if not isinstance(error, Exception):
+            if self._session.left_open(answer):
+                self._roll_back_behind(answer)
+            self._unsubscribe_behind(answer)
         self._settled(answer)
 
     def _cancel(self, answer: PendingAnswer, reason: CancelReason) -> None:
@@ -1310,6 +1551,8 @@ class AsyncConnection:
         if isinstance(waiter, asyncio.Future) and not waiter.done():
             waiter.set_result(None)
         if isinstance(answer, PendingAnswer) and answer.done:
+            if answer.abandoned:
+                self._unsubscribe_behind(answer)
             settler = answer.settler
             if isinstance(settler, asyncio.Future) and not settler.done():
                 settler.set_result(None)
@@ -1320,19 +1563,45 @@ class AsyncConnection:
 
     def _ended(self, error: Exception | None) -> None:
         protocol = self._session.protocol
-        self._dispatch(protocol.receive_eof() if error is None else protocol.connection_lost(error))
+        # Without its frames, one of which holds what was sent, a password when it was the Connect.
+        lost = None if error is None else error.with_traceback(None)
+        self._dispatch(protocol.receive_eof() if lost is None else protocol.connection_lost(lost))
 
     def _dispatch(self, events: list[Event]) -> None:
+        """Report the statements that ended, then let their callers see it."""
+        try:
+            reports = [event for event in events if isinstance(event, ServerGroup)]
+            answers = self._session.answered(events)
+            if reports and self._observer is not None:
+                # Of several that came at once only the newest counts.
+                self._observer.told(self, reports[-1])
+            if answers:
+                self._session.report(answers)
+        finally:
+            self._route(events)
+
+    def _route(self, events: list[Event]) -> None:
         for _, waiter, pong in self._session.receive(events):
             assert isinstance(waiter, PendingAnswer)
             waiter.events.append(pong)
             self._notify(waiter)
+            if self._observer is not None:
+                self._observer.ponged(self)
         if self._session.closed is not None or self._session.terminated is not None:
+            self._tell_end()
             self._close_transport()
             return
         self._release_dropped()
         if self._paused_for is None:
             self._maybe_pause()
+
+    def _tell_end(self) -> None:
+        """Tell the observer that the connection ended, unless the application closed it."""
+        if self._observer is None or self._closed:
+            return
+        session = self._session
+        error = session.terminated.to_exception() if session.terminated is not None else session.protocol.error
+        self._observer.ended(self, error or ConnectionLostError("The server closed the connection."))
 
     def _release_dropped(self) -> None:
         """Abandon the results collected unread, reading their answers to the terminal frame within the grace."""
@@ -1360,21 +1629,47 @@ class AsyncConnection:
     def _resume_reading(self) -> None:
         if self._paused_for is not None:
             self._paused_for = None
+            self._reads_since = time.monotonic()
             if not self._transport_closed:
                 self._transport.resume_reading()
 
     def _flush(self) -> None:
         data = self._session.protocol.data_to_send()
         if data and not self._transport_closed:
-            self._transport.write(data)
+            if self._held_back is None:
+                self._transport.write(data)
+            else:
+                self._held_back += data
+                self._hand_over()
+            self._written += len(data)
             self._last_send = time.monotonic()
 
     def _pause_writing(self) -> None:
         if self._write_ready is None:
             self._write_ready = self._loop.create_future()
 
+    def _show_sending(self) -> None:
+        """Let what leaves for the server be seen, now that its silence is counted. Where the system tells nothing of
+        it, neither does its event loop, which shows a write as waiting until all of it is gone: so it gets pieces."""
+        if self._held_back is None and show_sending(self._wire.get_extra_info("socket")):
+            self._held_back = bytearray()
+            self._transport.set_write_buffer_limits(high=_PIECE)
+
+    def _hand_over(self) -> bool:
+        """Give the transport what was held back, as long as it takes more. Returns whether it still does."""
+        held = self._held_back
+        while held and self._write_ready is None and not self._transport_closed:
+            piece = bytes(held[:_PIECE])
+            del held[:_PIECE]
+            self._transport.write(piece)
+        return self._write_ready is None
+
     def _resume_writing(self) -> None:
         ready, self._write_ready = self._write_ready, None
+        if not self._hand_over() and ready is not None:
+            # It paused again, so who waited for the first pause to end waits on.
+            self._write_ready = ready
+            return
         if ready is not None and not ready.done():
             ready.set_result(None)
 
@@ -1393,6 +1688,41 @@ class AsyncConnection:
         return self._session.last_received
 
     @property
+    def _group_report(self) -> ServerGroup | None:
+        """The newest report the server told of its group on this connection, `None` when it told of none."""
+        return self._session.protocol.server_group
+
+    @property
+    def _waiting_to_leave(self) -> int:
+        """Bytes written that the socket did not take yet."""
+        waiting = self._wire.get_write_buffer_size() + len(self._held_back or b"")
+        return waiting if self._transport is self._wire else waiting + self._transport.get_write_buffer_size()
+
+    @property
+    def _way_out(self) -> float:
+        """A mark that grows when bytes leave for the server."""
+        return self._written - self._waiting_to_leave - self._unconfirmed
+
+    @property
+    def _unconfirmed(self) -> int:
+        return unconfirmed(self._wire.get_extra_info("socket"))
+
+    def _unread(self) -> bool:
+        """Whether reading paused, for rows or notifications nobody takes: nothing is seen to arrive meanwhile."""
+        return self._paused_for is not None
+
+    def _probe(self, waiter: PendingAnswer, *, behind: bool) -> bool:
+        """Send a Ping whose Pong `waiter` will hold; see `Connection._probe`."""
+        session = self._session
+        if not session.usable or self._transport_closed or self._waiting_to_leave:
+            return False
+        if not behind and self._unconfirmed:
+            return False
+        session.wait_for_pong(session.ping(), waiter)
+        self._flush()
+        return True
+
+    @property
     def _reusable(self) -> bool:
         """Whether the connection can serve another lease: open, and with request identifiers left."""
         return not self.closed and not self._session.protocol.exhausted
@@ -1403,17 +1733,41 @@ class AsyncConnection:
             self._flush()
 
 
-def _dropped(reference: weakref.ref[AsyncConnection], request_id: int) -> None:
+def _dropped(
+    reference: weakref.ref[AsyncConnection], request_id: int, dropped: deque[str] | None, database: str
+) -> None:
     """A result collected unread: note its request for abandoning, and abandon it on the loop's next turn.
 
     It runs wherever the collector runs, so it only appends and schedules; a closed loop has nothing left to read.
     """
     connection = reference()
+    collected(deque() if connection is None else connection._session.abandoned, request_id, dropped, database)
     if connection is None:
         return
-    connection._session.abandoned.append(request_id)
     with contextlib.suppress(RuntimeError):
         connection._loop.call_soon_threadsafe(connection._release_dropped)
+
+
+async def _raced(
+    loop: asyncio.AbstractEventLoop, host: str, port: int
+) -> tuple[asyncio.BaseTransport, _StreamProtocol]:
+    try:
+        return await loop.create_connection(_StreamProtocol, host, port, happy_eyeballs_delay=0.25, interleave=1)
+    except asyncio.CancelledError as cancelled:
+        # A race cancelled just after an address answered forgets the socket in a local variable, and nobody closes it.
+        for frame, _ in traceback.walk_tb(cancelled.__traceback__):
+            for value in list(frame.f_locals.values()):
+                if isinstance(value, socket.socket):
+                    value.close()
+        raise
+
+
+def _sooner(loop: asyncio.AbstractEventLoop, timeout: float | None, until: float | None) -> float | None:
+    """When a step of an opening is out of time, on the loop's clock."""
+    bounds = [] if timeout is None else [loop.time() + timeout]
+    if until is not None:
+        bounds.append(until)
+    return min(bounds, default=None)
 
 
 async def _start_tls(
@@ -1424,12 +1778,13 @@ async def _start_tls(
     tls: TlsOptions,
     host: str,
     where: str,
+    until: float | None = None,
 ) -> asyncio.Transport:
     """Run the TLS handshake on an open TCP connection, failing once `tls.handshake_timeout` passes."""
     bound = tls.handshake_timeout
     try:
         # asyncio's own handshake bound, a second later, never ends it first, so a slow handshake is a timeout.
-        async with asyncio.timeout(bound):
+        async with asyncio.timeout_at(_sooner(loop, bound, until)):
             secured = await loop.start_tls(
                 transport,
                 protocol,
@@ -1440,7 +1795,9 @@ async def _start_tls(
     except TimeoutError as error:
         raise ConnectionFailedError(f"The TLS handshake with {where} timed out.") from error
     except (OSError, ssl.SSLError) as error:
-        raise ConnectionFailedError(f"The TLS handshake with {where} failed: {error}") from error
+        failed = ConnectionFailedError(f"The TLS handshake with {where} failed: {error}")
+        failed.untrusted_certificate = isinstance(error, ssl.SSLCertVerificationError)
+        raise failed from error
     if not isinstance(secured, asyncio.Transport):
         raise ConnectionFailedError(f"The TLS handshake with {where} left no transport.")
     protocol.transport = secured

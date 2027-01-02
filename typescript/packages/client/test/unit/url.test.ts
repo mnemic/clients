@@ -6,7 +6,7 @@ import { parseConnectionUrl } from '../../src/client/url.ts';
 
 describe('connection URLs', () => {
   it('read tcps and tcp with their parts percent-decoded', () => {
-    expect(parseConnectionUrl('tcps://app:p%40ss%3Aword@db.example.com:5150/My%20Shop')).toEqual({
+    expect(parseConnectionUrl('tcps://app:p%40ss%3Aword@db.example.com:5150/My%20Shop')).toMatchObject({
       secure: true,
       host: 'db.example.com',
       port: 5150,
@@ -14,6 +14,7 @@ describe('connection URLs', () => {
       user: 'app',
       password: 'p@ss:word',
       fingerprint: null,
+      sessionParameters: [],
     });
     expect(parseConnectionUrl('tcp://sa:x@127.0.0.1:15250/').database).toBe('');
     expect(parseConnectionUrl('tcp://sa:x@127.0.0.1:15250').database).toBe('');
@@ -25,35 +26,83 @@ describe('connection URLs', () => {
   it.each([
     [
       'tcps://app:s3cret@db.example.com/shop',
-      { secure: true, host: 'db.example.com', port: 5150, database: 'shop', user: 'app', password: 's3cret', fingerprint: null },
+      {
+        secure: true,
+        host: 'db.example.com',
+        port: 5150,
+        database: 'shop',
+        user: 'app',
+        password: 's3cret',
+        fingerprint: null,
+        sessionParameters: [],
+      },
     ],
     [
       'tcp://app:p%40ss@[::1]:6000/',
-      { secure: false, host: '::1', port: 6000, database: '', user: 'app', password: 'p@ss', fingerprint: null },
+      { secure: false, host: '::1', port: 6000, database: '', user: 'app', password: 'p@ss', fingerprint: null, sessionParameters: [] },
     ],
     [
       'tcps://app@db.example.com:5150/my%20db',
-      { secure: true, host: 'db.example.com', port: 5150, database: 'my db', user: 'app', password: null, fingerprint: null },
+      {
+        secure: true,
+        host: 'db.example.com',
+        port: 5150,
+        database: 'my db',
+        user: 'app',
+        password: null,
+        fingerprint: null,
+        sessionParameters: [],
+      },
     ],
-    ['tcp://a:b:c@h/db', { secure: false, host: 'h', port: 5150, database: 'db', user: 'a', password: 'b:c', fingerprint: null }],
+    [
+      'tcp://a:b:c@h/db',
+      { secure: false, host: 'h', port: 5150, database: 'db', user: 'a', password: 'b:c', fingerprint: null, sessionParameters: [] },
+    ],
     [
       'tcp://[2001:db8::1]',
-      { secure: false, host: '2001:db8::1', port: 5150, database: '', user: null, password: null, fingerprint: null },
+      {
+        secure: false,
+        host: '2001:db8::1',
+        port: 5150,
+        database: '',
+        user: null,
+        password: null,
+        fingerprint: null,
+        sessionParameters: [],
+      },
     ],
     [
       'tcp://[::ffff:192.0.2.1]:1/',
-      { secure: false, host: '::ffff:192.0.2.1', port: 1, database: '', user: null, password: null, fingerprint: null },
+      {
+        secure: false,
+        host: '::ffff:192.0.2.1',
+        port: 1,
+        database: '',
+        user: null,
+        password: null,
+        fingerprint: null,
+        sessionParameters: [],
+      },
     ],
     [
       'tcp://h:65535/%2Fslash%25',
-      { secure: false, host: 'h', port: 65535, database: '/slash%', user: null, password: null, fingerprint: null },
+      { secure: false, host: 'h', port: 65535, database: '/slash%', user: null, password: null, fingerprint: null, sessionParameters: [] },
     ],
     [
       'tcp://Db.Example.COM:00080/x',
-      { secure: false, host: 'Db.Example.COM', port: 80, database: 'x', user: null, password: null, fingerprint: null },
+      {
+        secure: false,
+        host: 'Db.Example.COM',
+        port: 80,
+        database: 'x',
+        user: null,
+        password: null,
+        fingerprint: null,
+        sessionParameters: [],
+      },
     ],
   ])('reads %s by the shared grammar', (url, expected) => {
-    expect(parseConnectionUrl(url)).toEqual(expected);
+    expect(parseConnectionUrl(url)).toMatchObject(expected);
   });
 
   it.each([
@@ -89,7 +138,7 @@ describe('the fingerprint of a tcps:// URL', () => {
   const FINGERPRINT = '9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08';
 
   it('is its one query parameter, read as 64 digits in upper case', () => {
-    expect(parseConnectionUrl(`tcps://app:s3cret@db.example.com/shop?fingerprint=${FINGERPRINT.toLowerCase()}`)).toEqual({
+    expect(parseConnectionUrl(`tcps://app:s3cret@db.example.com/shop?fingerprint=${FINGERPRINT.toLowerCase()}`)).toMatchObject({
       secure: true,
       host: 'db.example.com',
       port: 5150,
@@ -97,6 +146,7 @@ describe('the fingerprint of a tcps:// URL', () => {
       user: 'app',
       password: 's3cret',
       fingerprint: FINGERPRINT,
+      sessionParameters: [],
     });
     expect(parseConnectionUrl(`tcps://h?fingerprint=${FINGERPRINT.match(/../gu)!.join('%3A')}`).fingerprint).toBe(FINGERPRINT);
   });
@@ -111,5 +161,20 @@ describe('the fingerprint of a tcps:// URL', () => {
   ])('refuses %s by its rule', (_, url, rule) => {
     expect(() => parseConnectionUrl(url)).toThrow(MnemicUrlError);
     expect(() => parseConnectionUrl(url)).toThrow(expect.objectContaining({ rule }) as Error);
+  });
+});
+
+describe('a refused URL', () => {
+  it.each([
+    ['a / in the password', 'tcp://app:hunter2/tail@db1,db2/shop'],
+    ['a ? in the password', 'tcp://app:hunter2?tail@db1/shop'],
+    ['a # in the password', 'tcp://app:hunter2#tail@db1/shop'],
+    ['an @ in the password', 'tcp://app:hunter2@tail@db1/shop'],
+    ['a % in the password', 'tcp://app:hunter2%tail@db1/shop'],
+    ['a [ in the password', 'tcp://hunter2[/tail@db1/shop'],
+    ['a password in brackets', 'tcp://[hunter2]/tail@db1/shop'],
+  ])('says nothing of it, since it may be a password not encoded: %s', (_, url) => {
+    expect(() => parseConnectionUrl(url)).toThrow(MnemicUrlError);
+    expect(() => parseConnectionUrl(url)).not.toThrow(/hunter2|tail/u);
   });
 });

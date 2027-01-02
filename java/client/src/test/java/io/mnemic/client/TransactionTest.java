@@ -272,16 +272,16 @@ class TransactionTest {
     }
 
     /**
-     * A ROLLBACK that was written and then failed in any way stops the retries, whatever failure decided: answered with
-     * an error, which may leave the session holding the transaction, or cut off by the end of the connection or by a
-     * SessionTerminated notice before its answer, since it may have run and failed unseen. The attempt's failure is
-     * thrown with the rollback's suppressed in it.
+     * A ROLLBACK answered with an error stops the retries, whatever failure decided, since the session may still hold the
+     * transaction, and the attempt's failure is thrown with the rollback's suppressed in it. One cut off by the end of the
+     * connection or by a SessionTerminated notice is no failure: the end of the session rolled the transaction back.
      */
     @Test
-    void aRollbackThatFailedStopsTheRetriesAndIsReportedWithTheAttemptsFailure() throws Exception {
+    void aRollbackTheServerRefusedStopsTheRetriesAndOneLostWithItsConnectionDoesNot() throws Exception {
         for (String failing : List.of("refused", "DROP", "TERMINATE")) {
+            boolean refused = failing.equals("refused");
             FakeEngine ending = new FakeEngine();
-            if (failing.equals("refused")) {
+            if (refused) {
                 ending.rollbackFailure = "Internal ROLLBACK_REFUSED";
             } else {
                 ending.rollbackEnd = failing;
@@ -296,22 +296,14 @@ class TransactionTest {
                             return tx.execute("FAIL Conflict TX_CONFLICT_FWW");
                         }));
                 assertEquals("TX_CONFLICT_FWW", failure.code(), failing);
-                assertEquals(1, runs.get(), failing + ": the retries stop at a written ROLLBACK that failed");
-                assertEquals(1, server.sessionsAccepted(), failing);
-                assertEquals(1, failure.getSuppressed().length, failing);
-                Throwable rollback = failure.getSuppressed()[0];
-                switch (failing) {
-                    case "refused" ->
-                        assertEquals(
-                                "ROLLBACK_REFUSED",
-                                assertInstanceOf(ServerException.class, rollback)
-                                        .code());
-                    case "DROP" ->
-                        assertEquals(
-                                RequestOutcome.UNKNOWN,
-                                assertInstanceOf(ConnectionException.class, rollback)
-                                        .outcome());
-                    default -> assertInstanceOf(SessionTerminatedException.class, rollback);
+                assertEquals(refused ? 1 : FAST.retry().attempts(), runs.get(), failing);
+                assertEquals(runs.get(), server.sessionsAccepted(), failing + ": each attempt has a connection");
+                assertEquals(refused ? 1 : 0, failure.getSuppressed().length, failing);
+                if (refused) {
+                    assertEquals(
+                            "ROLLBACK_REFUSED",
+                            assertInstanceOf(ServerException.class, failure.getSuppressed()[0])
+                                    .code());
                 }
             }
         }

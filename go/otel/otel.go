@@ -2,7 +2,8 @@
 
 // Package otel reports the Mnemic Go client's operations and pools to OpenTelemetry, following the database-client
 // semantic conventions with the values the conventions page names (conventions.md#telemetry): a CLIENT span and a
-// db.client.operation.duration measurement per statement or batch, and the db.client.connection.* metrics of a pool.
+// db.client.operation.duration measurement per statement or batch, the db.client.connection.* metrics of a pool, and the
+// mnemic.client.* metrics of what a pool met with its servers.
 // It is its own module, so a program that does not import it pulls no OpenTelemetry code.
 //
 //	cfg, _ := mnemic.ParsePoolConfig(url)
@@ -65,7 +66,26 @@ type telemetry struct {
 	meter     metric.Meter
 	duration  metric.Float64Histogram
 	queryText bool
+
+	// The mnemic.client.* metrics name no server, database or pool, so every pool shares them.
+	serverWait metric.Float64Histogram
+	moves      metric.Int64Counter
+	changes    metric.Int64Counter
+	unknown    metric.Int64Counter
 }
+
+// system is what each mnemic.client.* measurement carries.
+var system = attribute.String("db.system.name", "mnemic")
+
+// waits are the attributes of mnemic.client.server.wait_time, by whether the call was a declared read and found a server.
+var waits = func() (sets [2][2]metric.MeasurementOption) {
+	for read, access := range []string{"write", "read"} {
+		by := attribute.String("mnemic.client.access", access)
+		sets[read][1] = metric.WithAttributeSet(attribute.NewSet(system, by))
+		sets[read][0] = metric.WithAttributeSet(attribute.NewSet(system, by, attribute.String("error.type", "NoServer")))
+	}
+	return sets
+}()
 
 // New is a mnemic.Telemetry over OpenTelemetry, for Config.Telemetry or PoolConfig.Telemetry.
 func New(opts ...Option) mnemic.Telemetry {
@@ -88,6 +108,19 @@ func New(opts ...Option) mnemic.Telemetry {
 	t.duration, _ = t.meter.Float64Histogram("db.client.operation.duration",
 		metric.WithDescription("Duration of database client operations."), metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(durationBuckets...))
+	t.serverWait, _ = t.meter.Float64Histogram("mnemic.client.server.wait_time",
+		metric.WithDescription("The time a call waited until a server fitted it."), metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(durationBuckets...))
+	counter := func(name, unit, description string) metric.Int64Counter {
+		c, _ := t.meter.Int64Counter(name, metric.WithUnit(unit), metric.WithDescription(description))
+		return c
+	}
+	t.moves = counter("mnemic.client.server.moves", "{move}",
+		"The number of times a call went on at another server than its attempt before.")
+	t.changes = counter("mnemic.client.server.writable_changes", "{change}",
+		"The number of times a pool saw another server take over the writes.")
+	t.unknown = counter("mnemic.client.unknown_outcomes", "{call}",
+		"The number of calls that failed without anybody knowing whether their work took effect.")
 	return t
 }
 
@@ -135,6 +168,7 @@ func (t *telemetry) StartOperation(ctx context.Context, op mnemic.Operation) fun
 }
 
 type pool struct {
+	t            *telemetry
 	attrs        attribute.Set
 	registration metric.Registration
 	createTime   metric.Float64Histogram
@@ -146,7 +180,8 @@ type pool struct {
 // Pool reports one pool's db.client.connection.* metrics, each with db.client.connection.pool.name, db.system.name and
 // the db.namespace, server.address and server.port of its connections: the connections by state, the limit and the
 // pending acquires, observed from stats, and the timeouts, create, wait and use times. A connection being opened
-// counts in neither state; one leased, probed for a lease or being reset on its return counts as used.
+// counts in neither state; one leased, probed for a lease or being reset on its return counts as used. The pool's
+// mnemic.client.* metrics carry db.system.name alone, and the wait for a server mnemic.client.access and error.type.
 func (t *telemetry) Pool(info mnemic.PoolInfo, stats func() mnemic.PoolStats) mnemic.PoolTelemetry {
 	m := t.meter
 	common := []attribute.KeyValue{
@@ -158,7 +193,7 @@ func (t *telemetry) Pool(info mnemic.PoolInfo, stats func() mnemic.PoolStats) mn
 	if info.Namespace != "" {
 		common = append(common, attribute.String("db.namespace", info.Namespace))
 	}
-	p := &pool{attrs: attribute.NewSet(common...)}
+	p := &pool{t: t, attrs: attribute.NewSet(common...)}
 	withState := func(state string) metric.MeasurementOption {
 		return metric.WithAttributes(append(append([]attribute.KeyValue(nil), common...), attribute.String("db.client.connection.state", state))...)
 	}
@@ -203,6 +238,29 @@ func (p *pool) Used(d time.Duration)    { p.record(p.useTime, d) }
 func (p *pool) TimedOut() {
 	if p.timeouts != nil {
 		p.timeouts.Add(context.Background(), 1, metric.WithAttributeSet(p.attrs))
+	}
+}
+
+func (p *pool) ServerWaited(d time.Duration, read, found bool) {
+	if p.t.serverWait != nil {
+		p.t.serverWait.Record(context.Background(), d.Seconds(), waits[number(read)][number(found)])
+	}
+}
+
+func number(is bool) int {
+	if is {
+		return 1
+	}
+	return 0
+}
+
+func (p *pool) ServerMoved()           { count(p.t.moves) }
+func (p *pool) WritableServerChanged() { count(p.t.changes) }
+func (p *pool) OutcomeUnknown()        { count(p.t.unknown) }
+
+func count(c metric.Int64Counter) {
+	if c != nil {
+		c.Add(context.Background(), 1, metric.WithAttributes(system))
 	}
 }
 

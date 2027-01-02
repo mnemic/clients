@@ -1,29 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
-// A pool of connections to one server, database, user and TLS setup, leased one caller at a time (connecting.md, connection
-// pooling): a returned connection is reset when its session holds state, probed with a Ping before reuse unless the server spoke
-// recently, evicted when idle too long, and never reused once it faulted or its session ended.
-import { MnemicConnectionError } from '../errors.ts';
+// The client of one server, or of the servers of a group: a bounded pool of connections to each server its work goes to, leased one
+// caller at a time (connecting.md, connection pooling). With one server that belongs to no group every call opens and leases there. With
+// a group each call is given its server by the rules (`servers.ts`), and is sent again only where the protocol says that nothing of it
+// happened (server-groups.md).
+import { MnemicConnectionError, MnemicTransactionOutcomeUnknownError } from '../errors.ts';
+import type { CallAsk, GroupServer } from '../groups/group-server.ts';
+import { whatFollows, type Ending, type Work } from '../groups/sent-again.ts';
+import type { GroupTimers } from '../groups/timers.ts';
+import { moment, positionText } from '../groups/position.ts';
+import type { ResultSchema } from '../protocol/schema.ts';
 import type { Parameters, Row } from '../values/value.ts';
-import { abortReason, isAbortOf } from './abort.ts';
+import { isAbortOf } from './abort.ts';
 import {
   checkDuration,
-  openConnection,
   resolveSettings,
   resolveStatement,
-  unref,
+  type Connection,
   type ConnectionSettings,
   type ConnectOptions,
-  type Connection,
+  type Delivery,
   type RuntimeDefaults,
 } from './connection.ts';
-import type { ExecuteResult, QueryOptions, QueryResult, ResultSummary } from './results.ts';
-import type { ResultSchema } from '../protocol/schema.ts';
+import { endingOf } from './ending.ts';
+import {
+  askOutcome,
+  askUntilSettled,
+  Attempts,
+  closedInDoubt,
+  DAY_MS,
+  followTransaction,
+  inDoubt,
+  Since,
+  waitsForServer,
+  type Finds,
+  type GroupHost,
+  type GroupLease,
+  type OutcomeAnswer,
+} from './group-work.ts';
+import { ResultStream, type ExecuteResult, type QueryOptions, type QueryResult, type ResultSummary } from './results.ts';
+import { askOf, type RequestOptions } from './server-options.ts';
+import type { Reads } from './url.ts';
+import { resolvePool, ServerPool, type Opening, type PoolOptions, type PoolStats, type ResolvedPoolOptions } from './server-pool.ts';
+import { Servers, type Given, type ServerView } from './servers.ts';
 import { Statement, statementText } from './statement.ts';
 import { checkSubscribe, type SubscribeOptions, type Subscription } from './subscription.ts';
 import {
   batchTexts,
   beginText,
   leaseReleased,
+  resolveRetry,
   retryTransaction,
   runBatch,
   runTransaction,
@@ -32,228 +57,461 @@ import {
   type Transaction,
   type TransactionOptions,
 } from './transaction.ts';
-import type { Operation, PoolTelemetry, Telemetry } from './telemetry.ts';
+import type { Operation, Telemetry } from './telemetry.ts';
 
-/** How a client's pool sizes, checks and retires its connections. */
-export interface PoolOptions {
-  /** The most connections the pool holds, leased and idle together; 16 by default. */
-  readonly maxConnections?: number;
-  /** Milliseconds an idle connection is kept before it is closed; 300,000 by default, and 0 keeps it. */
-  readonly idleTimeout?: number;
-  /** Milliseconds an acquire waits for a connection when all are leased; 10,000 by default, and 0 fails at once. */
-  readonly acquireTimeout?: number;
-  /** Whether an idle connection is probed with a `Ping` before it is leased; `true` by default. */
-  readonly healthCheckOnAcquire?: boolean;
-  /** Milliseconds after the server last sent anything within which a connection is leased without a probe; 500 by default. */
-  readonly healthCheckBypassWindow?: number;
-  /** Milliseconds a probe's `Pong` may take before the connection is replaced; 2,000 by default. */
-  readonly healthCheckTimeout?: number;
-  /** Milliseconds between passes that close idle and ended connections; 60,000 by default. */
-  readonly evictionInterval?: number;
-  /** Milliseconds a returned connection's `ResetSession` may take before the connection is closed; 5,000 by default. */
-  readonly resetTimeout?: number;
-}
+export { MnemicPoolExhaustedError, type PoolOptions, type PoolStats } from './server-pool.ts';
 
 /** How `createClient` connects and pools. */
 export interface ClientOptions extends ConnectOptions {
   readonly pool?: PoolOptions;
+  /**
+   * Whether a declared read's data holds what this client wrote before, also when it may be behind; `true` by default. Turn it off when
+   * many unrelated users share one client and read more than they write.
+   */
+  readonly ownWrites?: boolean;
+  /** The most milliseconds `transaction` spends finding out what became of a transaction whose `COMMIT` was lost; 30,000 by default. */
+  readonly settleTimeoutMs?: number;
+  /**
+   * Told of the servers each time something `servers` shows of them changed, their round trips aside. It runs one call at a time,
+   * waits for the promise a call returns, and passes over what a newer change replaced. What it throws is dropped.
+   */
+  readonly onServersChanged?: (servers: readonly ServerView[]) => unknown;
 }
 
-/** A snapshot of a pool's connections. */
-export interface PoolStats {
-  /** Connections the pool holds: idle, leased, opening and being returned. */
-  readonly size: number;
-  readonly idle: number;
-  readonly leased: number;
-  /** Acquires waiting for a connection. */
-  readonly pending: number;
-  readonly maxConnections: number;
+/** How `acquire` leases a connection: with `reads`, the lease is for declared reads, and every `query` on it is one. */
+export type AcquireOptions = Pick<RequestOptions, 'signal' | 'reads' | 'stalenessMs' | 'after'>;
+
+/** What became of a transaction, as the server that takes writes tells it. */
+export interface TransactionOutcome {
+  /** `running` when it may still commit, and `unknown` when no server can tell. */
+  readonly state: 'committed' | 'not-committed' | 'running' | 'unknown';
+  /** For a committed one, the position that covers it, when the server knows it. */
+  readonly position: string | null;
+  /** For an unknown one, why the server cannot tell, a stable code, when it says so. */
+  readonly reason: string | null;
 }
 
-/** No connection became free within the acquire timeout: the pool's connections are all leased. Nothing reached the server. */
-export class MnemicPoolExhaustedError extends Error {
-  override readonly name: string = 'MnemicPoolExhaustedError';
-  readonly host: string;
-  readonly port: number;
-  readonly database: string;
-  readonly maxConnections: number;
-  /** Milliseconds the acquire waited. */
-  readonly waited: number;
-
-  constructor(host: string, port: number, database: string, maxConnections: number, waited: number) {
-    super(`All ${maxConnections} connections to ${host}:${port}/${database} stayed leased for the ${waited} ms the acquire waited.`);
-    this.host = host;
-    this.port = port;
-    this.database = database;
-    this.maxConnections = maxConnections;
-    this.waited = waited;
-  }
+/** What a client does beside what its connections and its pools do. */
+interface ClientSettings {
+  readonly pool: ResolvedPoolOptions;
+  readonly poolName: string | undefined;
+  readonly ownWrites: boolean;
+  readonly timers: GroupTimers;
+  readonly onServersChanged: ClientOptions['onServersChanged'];
 }
 
-interface ResolvedPoolOptions {
-  readonly maxConnections: number;
-  readonly idleTimeout: number;
-  readonly acquireTimeout: number;
-  readonly healthCheckOnAcquire: boolean;
-  readonly healthCheckBypassWindow: number;
-  readonly healthCheckTimeout: number;
-  readonly evictionInterval: number;
-  readonly resetTimeout: number;
-}
-
-function resolvePool(options: PoolOptions | undefined): ResolvedPoolOptions {
-  const resolved = {
-    maxConnections: options?.maxConnections ?? 16,
-    idleTimeout: options?.idleTimeout ?? 300_000,
-    acquireTimeout: options?.acquireTimeout ?? 10_000,
-    healthCheckOnAcquire: options?.healthCheckOnAcquire ?? true,
-    healthCheckBypassWindow: options?.healthCheckBypassWindow ?? 500,
-    healthCheckTimeout: options?.healthCheckTimeout ?? 2_000,
-    evictionInterval: options?.evictionInterval ?? 60_000,
-    resetTimeout: options?.resetTimeout ?? 5_000,
-  };
-  if (!Number.isInteger(resolved.maxConnections) || resolved.maxConnections < 1) {
-    throw new RangeError('pool.maxConnections must be an integer of 1 or more.');
-  }
-  checkDuration(resolved.idleTimeout, 'pool.idleTimeout', true);
-  checkDuration(resolved.acquireTimeout, 'pool.acquireTimeout', true);
-  checkDuration(resolved.healthCheckBypassWindow, 'pool.healthCheckBypassWindow', true);
-  checkDuration(resolved.healthCheckTimeout, 'pool.healthCheckTimeout', false);
-  checkDuration(resolved.evictionInterval, 'pool.evictionInterval', false);
-  checkDuration(resolved.resetTimeout, 'pool.resetTimeout', false);
-  return resolved;
-}
-
-/** A connection handed to an acquire, reserved as leased already, and whether it was opened for it. */
-interface Handed {
-  readonly connection: Connection;
-  readonly fresh: boolean;
-}
-
-interface Waiter {
-  readonly started: number;
-  readonly resolve: (handed: Handed) => void;
-  readonly reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout> | null;
-  readonly signal: AbortSignal | undefined;
-  onAbort: (() => void) | null;
-}
-
-function within<T>(promise: Promise<T>, milliseconds: number): Promise<T | 'timeout'> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<'timeout'>((resolve) => {
-    timer = unref(
-      setTimeout(() => {
-        resolve('timeout');
-      }, milliseconds),
-    );
-  });
-  return Promise.race([promise, timeout]).finally(() => {
-    clearTimeout(timer);
-  });
-}
+const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
 /**
- * A client of one Mnemic server: a pool of connections for one URL and one set of options, so every connection it leases has
- * the same server, database, user and TLS setup. `query`, `execute`, `transaction` and `batch` lease a connection for one call;
- * `acquire` leases one for several.
+ * A client of one Mnemic server, or of several that hold the same data: a pool of connections to each server, for one URL and one set of
+ * options, so every connection it leases has the same database, user and TLS setup. `query`, `execute`, `transaction` and `batch` lease
+ * a connection for one call; `acquire` leases one for several.
  */
 export class Client implements AsyncDisposable {
   readonly #settings: ConnectionSettings;
-  readonly #pool: ResolvedPoolOptions;
-  readonly #idle: { readonly connection: Connection; readonly since: number }[] = [];
-  readonly #leased = new Set<Connection>();
-  readonly #waiters: Waiter[] = [];
-  readonly #closings = new Set<Promise<void>>();
-  #opening = 0;
-  #returning = 0;
+  readonly #options: ClientSettings;
+  readonly #servers: Servers;
+  readonly #pools = new Map<GroupServer, ServerPool>();
+  /** The pools of servers the client knows no more, until the last connection leased from each is closed. */
+  readonly #leaving = new Map<Promise<void>, { readonly of: GroupServer; readonly pool: ServerPool }>();
   /** The leases the client's own subscriptions hold, which closing the client gives back, ending the subscriptions. */
   readonly #subscriptionLeases = new Set<Lease>();
-  #evictor: ReturnType<typeof setInterval> | null = null;
+  readonly #closed = new AbortController();
+  readonly #host: GroupHost;
+  /** What a call asks for when its options say nothing: a query, and anything else. */
+  readonly #queries: CallAsk;
+  readonly #writes: CallAsk;
   #closing: Promise<void> | null = null;
-  #drained: (() => void) | null = null;
-  #telemetry: PoolTelemetry | null = null;
-  readonly #leasedAt = new Map<Connection, number>();
+  /** Whether the application is to be told of the servers, and whether it is being told. */
+  #changed = false;
+  #telling = false;
 
   /** @internal Use `createClient`. */
-  constructor(settings: ConnectionSettings, pool: ResolvedPoolOptions, poolName: string | undefined) {
+  constructor(settings: ConnectionSettings, options: ClientSettings) {
     this.#settings = settings;
-    this.#pool = pool;
-    const { host, port, database } = settings.target;
-    void settings.telemetry.then((telemetry) => {
-      if (telemetry !== null && this.#closing === null) {
-        this.#telemetry = telemetry.pool(poolName ?? telemetry.poolName ?? `${host}:${port}/${database}`, { host, port, database }, () => ({
-          idle: this.#idle.length,
-          // A connection leased, probed for a lease, or being reset on its return is in use.
-          used: this.#leased.size + this.#returning,
-          pending: this.#waiters.length,
-          limit: this.#pool.maxConnections,
-        }));
-      }
-    });
+    this.#options = options;
+    const { database } = settings.target;
+    this.#queries = askOf(settings.servers, database, undefined);
+    this.#writes = askOf({ reads: 'writable', stalenessMs: null }, database, undefined);
+    this.#servers = new Servers(
+      settings,
+      {
+        probe: (server, withinMs) => {
+          this.#pools.get(server)?.probe(withinMs);
+          // One the next list names no more is forgotten already, and its leased connections still finish their work.
+          for (const { of, pool } of this.#leaving.values()) {
+            if (of === server) {
+              pool.probe(withinMs);
+            }
+          }
+        },
+        closeIdle: (server) => this.#pools.get(server)?.closeIdle(),
+        closeCarrying: (server) => this.#pools.get(server)?.closeCarrying(),
+        retire: (server, connection) => this.#pools.get(server)?.retire(connection),
+        keep: (server, connection) => {
+          this.#listen(server, connection);
+          this.#poolOf(server).adopt(connection);
+        },
+        hears: (server) => this.#pools.get(server)?.hears === true,
+        forget: (server) => {
+          this.#forget(server);
+        },
+        changed: () => {
+          this.#tell();
+        },
+      },
+      { ownWrites: options.ownWrites, timers: options.timers },
+    );
+    this.#host = {
+      rules: this.#servers.rules,
+      timers: options.timers,
+      database,
+      closed: this.#closed.signal,
+      lease: (ask, signal, finds) => this.#lease(ask, signal, finds),
+      leaseFor: (mql, signal, lease) => this.#leaseFor(mql, signal, lease),
+    };
+    const [only, another] = this.#servers.rules.servers;
+    if (only !== undefined && another === undefined) {
+      this.#poolOf(only);
+    }
   }
 
-  /** The pool's connections at this moment. */
+  /** The connections of all the client's pools at this moment. */
   get stats(): PoolStats {
-    return {
-      size: this.#size,
-      idle: this.#idle.length,
-      leased: this.#leased.size,
-      pending: this.#waiters.length,
-      maxConnections: this.#pool.maxConnections,
+    const sum = { size: 0, idle: 0, leased: 0, pending: 0 };
+    for (const { stats } of this.#pools.values()) {
+      sum.size += stats.size;
+      sum.idle += stats.idle;
+      sum.leased += stats.leased;
+      sum.pending += stats.pending;
+    }
+    return { ...sum, maxConnections: this.#options.pool.maxConnections };
+  }
+
+  /**
+   * The servers as the client knows them now: those it was given and those they told of. One server alone, which belongs to no group,
+   * is watched by nobody, so only a call that failed there says so.
+   */
+  get servers(): readonly ServerView[] {
+    return this.#servers.view();
+  }
+
+  /**
+   * The highest position of the database any answer reported, as text another process passes to its reads as `after`; `null` while none
+   * did, as on a server that belongs to no group.
+   */
+  get position(): string | null {
+    return this.#servers.rules.position(this.#settings.target.database);
+  }
+
+  /**
+   * Leases a connection for the caller alone until it releases the lease, at the end of an `await using` block or with `release()`. It
+   * stays on the server it is opened to, the one that takes writes unless `reads` says otherwise, and nothing that runs on it is sent
+   * again.
+   */
+  async acquire(options?: AcquireOptions): Promise<Lease> {
+    const ask = options === undefined ? this.#writes : this.#askOf(options, 'writable');
+    const lease = await this.#lease(ask, options?.signal);
+    if (ask.reads !== null) {
+      lease.connection.declares = () => this.#servers.rules.bounds({ ask });
+    }
+    return lease.lease;
+  }
+
+  /** What a call asks for, where `reads` says it when its options do not. */
+  #askOf(options: RequestOptions, reads: Reads): CallAsk {
+    const { stalenessMs } = this.#settings.servers;
+    return askOf({ reads, stalenessMs }, this.#settings.target.database, options);
+  }
+
+  /** Leases a connection to a server that fits what the call asks. */
+  async #lease(ask: CallAsk, signal: AbortSignal | undefined, finds?: Finds): Promise<ClientLease> {
+    const { rules } = this.#servers;
+    if (rules.alone && ask.after === null && this.#settings.servers.group === null) {
+      const [server] = rules.servers;
+      if (server !== undefined) {
+        const pool = this.#poolOf(server);
+        const connection = await pool.take(this.#opening({ server, address: server.address, through: false }), signal);
+        if (this.#servers.rules.alone) {
+          return this.#leased(connection, pool, server, null);
+        }
+        // Its server told of a group, whose servers the call now chooses among.
+        void pool.release(connection);
+      }
+    }
+    const { value, server, call } = await this.#servers.find<Taken>(
+      ask,
+      async (given, moved) => {
+        const pool = this.#poolOf(given.server);
+        return { pool, connection: await pool.take(this.#opening(given), moved) };
+      },
+      ({ pool, connection }) => void pool.release(connection),
+      {
+        ...finds,
+        signal,
+        ready: (given) => {
+          const pool = this.#poolOf(given.server);
+          const connection = pool.takeIdle(given.through);
+          return connection === null ? null : { pool, connection };
+        },
+      },
+    );
+    return this.#leased(value.connection, value.pool, server, call);
+  }
+
+  #leased(connection: Connection, pool: ServerPool, server: GroupServer, call: GroupLease['call']): ClientLease {
+    connection.followsGroup = this.#servers.rules.state === 'Following';
+    connection.declares = null;
+    const lease = new Lease(connection, () => pool.release(connection));
+    return { lease, connection, server, call, release: () => lease.release() };
+  }
+
+  #poolOf(server: GroupServer): ServerPool {
+    let pool = this.#pools.get(server);
+    if (pool === undefined) {
+      const { rules } = this.#servers;
+      const { host, port } = server.address;
+      pool = new ServerPool(this.#options.pool, {
+        telemetry: this.#settings.telemetry,
+        poolName: this.#options.poolName,
+        endpoint: { host, port, database: this.#settings.target.database },
+        // So a takeover does not bring every client to one server's sign-in in the same moment.
+        mostOpenings: () => (rules.alone ? Number.POSITIVE_INFINITY : 2),
+        keeps: () => !server.gone && (rules.alone || (server.state !== 'Down' && server.state !== 'Refused')),
+        inUse: (connections) => {
+          rules.inUse(server, connections);
+        },
+        silentAfter: () => this.#servers.silentAfter,
+        silent: () => {
+          this.#servers.silent(server);
+        },
+      });
+      this.#pools.set(server, pool);
+      if (server.gone || this.#closing !== null) {
+        this.#forget(server);
+      }
+    }
+    return pool;
+  }
+
+  #forget(server: GroupServer): void {
+    const pool = this.#pools.get(server);
+    if (pool === undefined || this.#closing !== null) {
+      return;
+    }
+    this.#pools.delete(server);
+    const left = pool.close(Servers.elsewhere(server)).finally(() => {
+      this.#leaving.delete(left);
+    });
+    this.#leaving.set(left, { of: server, pool });
+  }
+
+  #opening(given: Given): Opening {
+    return { through: given.through, open: (signal) => this.#open(given, signal) };
+  }
+
+  /** Opens a connection at a server, and hands one that turned out to be to another server to that one's pool. */
+  async #open(given: Given, signal: AbortSignal | undefined): Promise<Connection> {
+    const { connection, server } = await this.#servers.open(given, signal);
+    this.#listen(server, connection);
+    if (server !== given.server) {
+      this.#poolOf(server).adopt(connection);
+      throw Servers.elsewhere(server);
+    }
+    return connection;
+  }
+
+  /** Has the client learn what the answers on a connection to the server tell, and how it ends. */
+  #listen(server: GroupServer, connection: Connection): void {
+    const { rules } = this.#servers;
+    const { database } = this.#settings.target;
+    const { timers } = this.#options;
+    const { watches } = this.#settings.servers;
+    if (!rules.alone) {
+      connection.watchAnswers(timers.heartbeatMs, timers.pongMs);
+    }
+    connection.listener = {
+      answered: () => {
+        if (!watches) {
+          rules.answer(performance.now(), server);
+        }
+      },
+      positioned: (value, current, sentAt) => {
+        rules.positioned(performance.now(), database, value, current, sentAt);
+      },
+      positionLost: () => {
+        // A server of no group never tells a position, so none is missing there.
+        if (rules.group !== null) {
+          rules.positionLost(performance.now(), database, moment());
+        }
+      },
+      ended: (error) => {
+        // An idle limit may have ended an idle one, which says nothing; the notice that ends a session does.
+        const tells = !(error instanceof MnemicConnectionError) || error.reason !== 'cancelled-rows-limit';
+        if (tells && (!(error instanceof MnemicConnectionError) || this.#pools.get(server)?.uses(connection) === true)) {
+          rules.ended(performance.now(), server, error);
+        }
+        this.#servers.carryOut();
+      },
     };
   }
 
-  get #size(): number {
-    return this.#idle.length + this.#leased.size + this.#opening + this.#returning;
-  }
-
-  /** Leases a connection for the caller alone until it releases the lease, at the end of an `await using` block or with `release()`. */
-  async acquire(options?: { readonly signal?: AbortSignal }): Promise<Lease> {
-    return (await this.#lease(options?.signal)).lease;
-  }
-
-  /** A lease, with the connection it holds, which the client's own calls run on and the lease gives to no one. */
-  async #lease(signal: AbortSignal | undefined): Promise<Leased> {
-    const started = performance.now();
-    let connection: Connection;
-    try {
-      connection = await this.#take(signal);
-    } catch (error) {
-      if (error instanceof MnemicPoolExhaustedError) {
-        this.#telemetry?.timedOut();
-      }
-      throw error;
+  /** Tells the application of the servers, one call at a time and with what they are by then. */
+  #tell(): void {
+    const { onServersChanged } = this.#options;
+    this.#changed = true;
+    if (onServersChanged === undefined || this.#telling) {
+      return;
     }
-    const now = performance.now();
-    this.#telemetry?.waited(now - started);
-    this.#leasedAt.set(connection, now);
-    return { lease: new Lease(this, connection), connection };
+    this.#telling = true;
+    const tell = async (): Promise<void> => {
+      // Not within what changed them, which the application must not run in the middle of.
+      await Promise.resolve();
+      while (this.#changed && this.#closing === null) {
+        this.#changed = false;
+        try {
+          await onServersChanged(this.servers);
+        } catch {
+          // Nothing it throws is the client's.
+        }
+      }
+      this.#telling = false;
+    };
+    void tell();
   }
 
-  /** Runs a statement on a leased connection and streams its rows; the connection returns to the pool when the answer ends. */
+  /**
+   * Runs a statement on a leased connection and streams its rows; the connection returns to the pool when the answer ends. With `reads`,
+   * the client's or the call's, it is a declared read, which a server that only reads may answer.
+   */
   query<R extends object = Row>(statement: Statement, options?: QueryOptions): QueryResult<R>;
   query<R extends object = Row>(text: string, parameters?: Parameters, options?: QueryOptions): QueryResult<R>;
-  query<R extends object = Row>(statement: Statement | string, second?: Parameters | QueryOptions, third?: QueryOptions): QueryResult<R> {
+  // The signatures a transaction, a lease and a connection have too stay alone, so that a union of them and a client can be called.
+  query<R extends object = Row>(statement: Statement, options: RequestOptions): QueryResult<R>;
+  query<R extends object = Row>(text: string, parameters: Parameters | undefined, options: RequestOptions): QueryResult<R>;
+  query<R extends object = Row>(
+    statement: Statement | string,
+    second?: Parameters | RequestOptions,
+    third?: RequestOptions,
+  ): QueryResult<R> {
     const started = (async () => {
-      const { mql, parameters, options } = await this.#resolve(statement, second, third);
-      const { lease, connection } = await this.#leaseFor(mql, options?.signal);
-      const result = connection.query<R>(mql, parameters, options);
-      const release = (): Promise<void> => lease.release();
-      result.summary().then(release, release);
-      return result;
+      const { mql, parameters, options, ask } = await this.#resolve(statement, second, third, this.#queries);
+      const attempts = new Attempts(this.#host, ask, options?.signal);
+      const lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
+      return this.#stream<R>(mql, parameters, options, ask, attempts, lease);
     })();
     return new LeasedResult(started);
   }
 
+  /** Runs one attempt at a query, and the next one when it ends in a way that lets it run again. */
+  #stream<R extends object>(
+    mql: string,
+    parameters: Parameters | undefined,
+    options: RequestOptions | undefined,
+    ask: CallAsk,
+    attempts: Attempts,
+    lease: ClientLease,
+  ): Streamed<R> {
+    const { connection } = lease;
+    if (this.#servers.rules.state !== 'Following') {
+      const read = attempts.read();
+      const result = connection.queryWith<R>(read === undefined ? undefined : { state: 'refused', read }, mql, parameters, options);
+      const release = (): Promise<void> => lease.release();
+      result.summary().then(release, release);
+      return { result, next: Promise.resolve(null) };
+    }
+    const { sent, named } = this.#delivery(ask, attempts, options);
+    const result = connection.queryWith<R>(sent, mql, parameters, named);
+    const next: Promise<Streamed<R> | null> = result.summary().then(
+      async () => {
+        await lease.release();
+        return null;
+      },
+      async (error: unknown) => {
+        await lease.release();
+        const rows = result instanceof ResultStream && result.handedOut;
+        if (!(await this.#again(attempts, error, { sent, ask, lease, rows, txId: named.txId }))) {
+          return null;
+        }
+        const another = await this.#leaseFor(mql, options?.signal, () => attempts.lease(), attempts);
+        return this.#stream<R>(mql, parameters, options, ask, attempts, another);
+      },
+    );
+    // Whoever reads the result learns of it.
+    next.catch(() => undefined);
+    return { result, next };
+  }
+
+  /** How a statement of a pool that follows a group is sent: a declared read with its bounds, and any other with its transaction's id. */
+  #delivery(
+    ask: CallAsk,
+    attempts: Attempts,
+    options: QueryOptions | undefined,
+  ): { readonly sent: Delivery; readonly named: QueryOptions } {
+    if (ask.reads !== null) {
+      return { sent: { state: 'refused', read: attempts.read() }, named: options ?? {} };
+    }
+    return { sent: { state: 'refused' }, named: { ...options, txId: options?.txId ?? crypto.randomUUID() } };
+  }
+
+  /** Whether another attempt follows one that failed, or throws the unknown outcome it left. */
+  async #again(
+    attempts: Attempts,
+    error: unknown,
+    { sent, ask, lease, rows, txId }: { sent: Delivery; ask: CallAsk; lease: GroupLease; rows: boolean; txId: string | undefined },
+  ): Promise<boolean> {
+    const ending = endingOf(error, sent);
+    if (ending === null) {
+      this.#measure(error);
+      return false;
+    }
+    const refusedUser = ask.reads !== null && attempts.refusedUser(error, lease.server);
+    return this.#goOn(attempts, ask.reads === null ? 'statement' : 'declaredRead', { error, ending, lease, rows, refusedUser, txId });
+  }
+
+  async #goOn(
+    attempts: Attempts,
+    work: Work,
+    {
+      error,
+      ending,
+      lease,
+      rows = false,
+      refusedUser = false,
+      txId,
+    }: { error: unknown; ending: Ending; lease: GroupLease; rows?: boolean; refusedUser?: boolean; txId?: string | undefined },
+  ): Promise<boolean> {
+    const next = whatFollows({ work, ending, rows, refusedUser, commitWritten: false });
+    if (next === 'unknown' && txId !== undefined && !(error instanceof MnemicTransactionOutcomeUnknownError)) {
+      const unknown = inDoubt(error, txId);
+      this.#measure(unknown);
+      throw unknown;
+    }
+    const goesOn = await attempts.goOn(next, ending, lease, error);
+    if (!goesOn) {
+      this.#measure(error);
+    }
+    return goesOn;
+  }
+
+  /** Measures a call that failed with an outcome nobody knows. */
+  #measure(error: unknown): void {
+    if (error instanceof MnemicTransactionOutcomeUnknownError) {
+      this.#servers.measure((measures) => {
+        measures.outcomeUnknown();
+      });
+    }
+  }
+
   /**
    * Runs a `SUBSCRIBE` statement on a connection leased for the subscription's life: the connection stays out of the pool, and
-   * goes back to it, reset, once the subscription ended, whichever way. Closing the client ends its subscriptions quietly.
+   * goes back to it, reset, once the subscription ended, whichever way. It stays on its server and is never made again by itself, since
+   * what happened in between would be lost without a word. Closing the client ends its subscriptions quietly.
    */
   subscribe(statement: Statement, options?: SubscribeOptions): Promise<Subscription>;
   subscribe(text: string, parameters?: Parameters, options?: SubscribeOptions): Promise<Subscription>;
   async subscribe(statement: Statement | string, second?: Parameters | SubscribeOptions, third?: SubscribeOptions): Promise<Subscription> {
-    const { mql, parameters, options } = await this.#resolve(statement, second, third);
+    const { mql, parameters, options } = await this.#resolve(statement, second, third, this.#writes);
     const subscribeOptions = options as SubscribeOptions | undefined;
     // A statement subscribe cannot run is refused before a connection is leased for it.
     try {
@@ -262,7 +520,8 @@ export class Client implements AsyncDisposable {
       await this.#failed(mql, error);
       throw error;
     }
-    const { lease } = await this.#leaseFor(mql, subscribeOptions?.signal);
+    const signal = subscribeOptions?.signal;
+    const { lease } = await this.#leaseFor(mql, signal, () => this.#lease(this.#writes, signal));
     try {
       const subscription = await lease.subscribe(mql, parameters, subscribeOptions);
       this.#subscriptionLeases.add(lease);
@@ -277,16 +536,40 @@ export class Client implements AsyncDisposable {
     }
   }
 
-  /** Runs a statement on a leased connection and returns its whole answer. */
+  /**
+   * Runs a statement on a leased connection and returns its whole answer. It goes to the server that takes writes, and is a declared read
+   * only when `reads` of this call says so.
+   */
   execute(statement: Statement, options?: QueryOptions): Promise<ExecuteResult>;
   execute(text: string, parameters?: Parameters, options?: QueryOptions): Promise<ExecuteResult>;
-  async execute(statement: Statement | string, second?: Parameters | QueryOptions, third?: QueryOptions): Promise<ExecuteResult> {
-    const { mql, parameters, options } = await this.#resolve(statement, second, third);
-    const { lease, connection } = await this.#leaseFor(mql, options?.signal);
-    try {
-      return await connection.execute(mql, parameters, options);
-    } finally {
-      await lease.release();
+  execute(statement: Statement, options: RequestOptions): Promise<ExecuteResult>;
+  execute(text: string, parameters: Parameters | undefined, options: RequestOptions): Promise<ExecuteResult>;
+  async execute(statement: Statement | string, second?: Parameters | RequestOptions, third?: RequestOptions): Promise<ExecuteResult> {
+    const { mql, parameters, options, ask } = await this.#resolve(statement, second, third, this.#writes);
+    const attempts = new Attempts(this.#host, ask, options?.signal);
+    let lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease());
+    if (this.#servers.rules.state !== 'Following') {
+      const read = attempts.read();
+      try {
+        return await lease.connection.executeWith(read === undefined ? undefined : { state: 'refused', read }, mql, parameters, options);
+      } finally {
+        await lease.release();
+      }
+    }
+    for (;;) {
+      const { sent, named } = this.#delivery(ask, attempts, options);
+      let failure: unknown;
+      try {
+        return await lease.connection.run(mql, parameters, named, true, sent);
+      } catch (error) {
+        failure = error;
+      } finally {
+        await lease.release();
+      }
+      if (!(await this.#again(attempts, failure, { sent, ask, lease, rows: false, txId: named.txId }))) {
+        throw failure;
+      }
+      lease = await this.#leaseFor(mql, options?.signal, () => attempts.lease(), attempts);
     }
   }
 
@@ -297,58 +580,178 @@ export class Client implements AsyncDisposable {
    * when that connection ended after the error; the end of the connection before `COMMIT` was written, a SessionTerminated notice
    * that failed a statement or the `COMMIT` included, runs it again on a new lease. A `COMMIT` written and not answered has an
    * unknown outcome and is never retried, and nothing else runs `work` again. `work` may therefore run more than once.
+   *
+   * On the servers of a group each attempt goes to the one that takes writes then. The retry options hold for conflicts and a lack of
+   * resources alone: while the server changes or goes away, `work` runs again for up to `selectTimeoutMs`, however often that is, unless
+   * the options allow one attempt only. After a `COMMIT` whose answer was lost the client asks what became of the transaction: it returns the value of `work` for one that committed, runs `work` again for one that did not,
+   * and throws a `MnemicTransactionOutcomeUnknownError` when nobody can tell.
    */
-  transaction<T>(work: (transaction: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T> {
-    const signal = options?.signal;
+  async transaction<T>(work: (transaction: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
+    const { signal } = options;
+    resolveRetry(options.retry);
+    const begin = beginText(options.isolation);
+    signal?.throwIfAborted();
+    // An attempt the pool gives no connection never sends its BEGIN TRANSACTION, a statement that failed all the same.
+    const open = (): Promise<ClientLease> => this.#leaseFor(begin, signal, () => this.#lease(this.#writes, signal));
+    let first: ClientLease | null = await open();
+    if (this.#servers.rules.state === 'Following') {
+      try {
+        return await followTransaction(this.#host, first, work, options);
+      } catch (error) {
+        this.#measure(error);
+        throw error;
+      }
+    }
     return retryTransaction(
-      async () => {
-        // An attempt the pool gives no connection never sends its BEGIN TRANSACTION, a statement that failed all the same.
-        const { lease, connection } = await this.#leaseFor(beginText(options?.isolation), signal);
-        return { connection, release: () => lease.release() };
+      () => {
+        const lease = first;
+        first = null;
+        return lease === null ? open() : Promise.resolve(lease);
       },
       work,
-      options ?? {},
+      options,
       true,
+      null,
+      this.#closed.signal,
     );
   }
 
   /** Runs statements as one atomic batch on a leased connection; an empty batch sends nothing and leases none. */
   async batch(statements: readonly BatchStatement[], options?: BatchOptions): Promise<ExecuteResult[]> {
+    // Each attempt sends what the caller gave, also when the caller empties the list meanwhile to fill it anew.
+    const given = [...statements];
     const telemetry = await this.#settings.telemetry;
     const signal = options?.signal;
-    return runBatch(
-      {
-        startOperation: (texts): Operation | null => telemetry?.startBatch(texts, this.#endpoint) ?? null,
-        lease: async () => {
-          const { lease, connection } = await this.#lease(signal);
-          return { connection, release: () => lease.release() };
-        },
-      },
-      statements,
-      options ?? {},
-    );
+    const attempts = new Attempts(this.#host, this.#writes, signal);
+    for (;;) {
+      let lease: GroupLease | null = null;
+      let ending: Ending | null = null;
+      try {
+        return await runBatch(
+          {
+            startOperation: (texts): Operation | null => telemetry?.startBatch(texts, this.#endpointOf(lease)) ?? null,
+            lease: async () => (lease = await attempts.lease()),
+            ended: (how) => {
+              ending = how;
+            },
+          },
+          given,
+          options ?? {},
+        );
+      } catch (error) {
+        const used = lease as GroupLease | null;
+        const how = ending as Ending | null;
+        const follows = this.#servers.rules.state === 'Following' && used !== null && how !== null;
+        if (!follows) {
+          this.#measure(error);
+          throw error;
+        }
+        if (!(await this.#goOn(attempts, 'statement', { error, ending: how, lease: used }))) {
+          throw error;
+        }
+      }
+    }
   }
 
-  /** Where the pool's connections run statements, as their operations name it. */
-  get #endpoint(): { host: string; port: number; database: string } {
+  /**
+   * Asks the server that takes writes what became of a transaction, such as the one a `MnemicTransactionOutcomeUnknownError` names.
+   * `ageMs` is how long ago it began at the time of the call, at most a day and never less than the truth: without it the server cannot
+   * tell a transaction it never saw from one it forgot, and answers `unknown`, and by an age that is too short it may answer
+   * `not-committed` for one that committed. The client adds the time the question waits for a server. On the servers of a group it asks
+   * again when the answer is lost, and when none has come within `settleTimeoutMs` it throws a `MnemicTransactionOutcomeUnknownError` of
+   * this transaction, as it does when the client closes meanwhile. A server that belongs to no group refuses with
+   * `FEATURE_NOT_SUPPORTED`.
+   */
+  async transactionOutcome(txId: string, ageMs?: number, options?: { readonly signal?: AbortSignal }): Promise<TransactionOutcome> {
+    if (typeof (txId as unknown) !== 'string' || !GUID.test(txId)) {
+      throw new TypeError('A transaction is named by its GUID, such as the txId of the error that left it in doubt.');
+    }
+    if (ageMs !== undefined && !(ageMs > 0 && ageMs <= DAY_MS)) {
+      throw new RangeError('The age of a transaction is more than 0 and at most 86,400,000 milliseconds.');
+    }
+    const signal = options?.signal;
+    this.#closed.signal.throwIfAborted();
+    const since = new Since();
+    let sentBefore = false;
+    let failure: unknown = null;
+    const outcome = await askUntilSettled(this.#host, signal, async (until) => {
+      let lease: GroupLease;
+      try {
+        lease = await this.#leaseFor('SHOW TRANSACTION OUTCOME', until, () => this.#host.lease(this.#writes, until, { sentBefore }));
+      } catch (error) {
+        failure = until.aborted ? failure : error;
+        if (this.#servers.rules.state === 'Following' && waitsForServer(error)) {
+          return null;
+        }
+        throw error;
+      }
+      const sent: Delivery = { state: 'refused', asks: true };
+      sentBefore = true;
+      try {
+        const age = ageMs === undefined ? null : Math.ceil(ageMs) + since.ms;
+        return this.#outcomeOf(await askOutcome(lease.connection, txId, age === null || age > DAY_MS ? null : age, null, until, sent));
+      } catch (error) {
+        // The end of the time is no failure of its own: what a server said last tells more.
+        failure = until.aborted ? failure : error;
+        const ending = endingOf(error, sent);
+        const unanswered = ending !== null && (ending.end !== 'answered' || ending.errorClass === 'Transient');
+        if (unanswered && this.#servers.rules.state === 'Following') {
+          return null;
+        }
+        // What was unknown stays so, whatever the answer says of the question's own transaction.
+        throw ending?.end === 'lost' || error instanceof MnemicTransactionOutcomeUnknownError ? inDoubt(error, txId) : error;
+      } finally {
+        await lease.release();
+      }
+    });
+    if (outcome === null) {
+      signal?.throwIfAborted();
+      if (this.#closed.signal.aborted) {
+        throw closedInDoubt(txId, this.#closed.signal);
+      }
+      throw inDoubt(failure ?? new MnemicConnectionError('No answer came within the settling time.', 'timeout'), txId);
+    }
+    return outcome;
+  }
+
+  #outcomeOf({ state, position, reason }: OutcomeAnswer): TransactionOutcome {
+    const { group } = this.#servers.rules;
+    return {
+      state: state === 'committed' || state === 'not-committed' || state === 'running' ? state : 'unknown',
+      position:
+        position === null || group === null ? null : positionText({ group, value: position, database: this.#settings.target.database }),
+      reason,
+    };
+  }
+
+  /** Where a statement ran, as its operation names it: the server leased for it, or the first one given. */
+  #endpointOf(lease: GroupLease | null = null): { host: string; port: number; database: string } {
     const { host, port, database } = this.#settings.target;
-    return { host, port, database };
+    return lease === null ? { host, port, database } : { host: lease.connection.host, port: lease.connection.port, database };
   }
 
   /** Records a statement that failed before a connection of the pool was leased for it, when telemetry is on. */
   async #failed(mql: string | null, error: unknown, cancelled = false): Promise<void> {
     const telemetry: Telemetry | null = await this.#settings.telemetry;
-    telemetry?.failed(mql, this.#endpoint, error, cancelled);
+    telemetry?.failed(mql, this.#endpointOf(), error, cancelled);
   }
 
-  /** Resolves a call's statement before a connection is leased for it; a call refused there is an operation that failed. */
+  /**
+   * Resolves a call's statement and what it asks for before a connection is leased for it, `usual` where its options say nothing; a call
+   * refused there is an operation that failed.
+   */
   async #resolve(
     statement: Statement | string,
-    second: Parameters | QueryOptions | undefined,
-    third: QueryOptions | undefined,
-  ): Promise<ReturnType<typeof resolveStatement>> {
+    second: Parameters | RequestOptions | undefined,
+    third: RequestOptions | undefined,
+    usual: CallAsk,
+  ): Promise<{ mql: string; parameters: Parameters | undefined; options: RequestOptions | undefined; ask: CallAsk }> {
     try {
-      return resolveStatement(statement, second, third);
+      const resolved = resolveStatement(statement, second, third);
+      const options: RequestOptions | undefined = resolved.options;
+      const own =
+        options !== undefined && (options.reads !== undefined || options.stalenessMs !== undefined || options.after !== undefined);
+      return { ...resolved, options, ask: own ? this.#askOf(options, usual.reads ?? 'writable') : usual };
     } catch (error) {
       await this.#failed(statementText(statement), error);
       throw error;
@@ -359,11 +762,18 @@ export class Client implements AsyncDisposable {
    * Leases a connection for a statement. A statement the pool gives no connection, its wait run out, its signal aborted or the
    * connection opened for it failed, is an operation that failed, with the pool's failure.
    */
-  async #leaseFor(mql: string, signal: AbortSignal | undefined): Promise<Leased> {
+  async #leaseFor(
+    mql: string,
+    signal: AbortSignal | undefined,
+    lease: () => Promise<GroupLease>,
+    attempts?: Attempts,
+  ): Promise<ClientLease> {
     try {
-      return await this.#lease(signal);
+      return asClientLease(await lease());
     } catch (error) {
-      await this.#failed(mql, error, isAbortOf(error, signal));
+      if (attempts === undefined || error !== attempts.failure) {
+        await this.#failed(mql, error, isAbortOf(error, signal));
+      }
       throw error;
     }
   }
@@ -382,259 +792,33 @@ export class Client implements AsyncDisposable {
   }
 
   async #shutdown(): Promise<void> {
-    if (this.#evictor !== null) {
-      clearInterval(this.#evictor);
-      this.#evictor = null;
-    }
-    this.#telemetry?.dispose();
+    // Whoever is told that the servers are gone finds the client closing already.
+    await Promise.resolve();
     const closed = new MnemicConnectionError('The client was closed.', 'pool-closed', { outcome: 'not-sent' });
-    for (const waiter of this.#waiters.splice(0)) {
-      this.#forget(waiter);
-      waiter.reject(closed);
-    }
-    for (const { connection } of this.#idle.splice(0)) {
-      this.#discard(connection);
-    }
+    this.#closed.abort(closed);
+    const closing = [this.#servers.close(), ...[...this.#pools.values()].map((pool) => pool.close(closed))];
     // A subscription the client made holds its lease until it ends; closing the client is its owner's end of it.
     for (const lease of [...this.#subscriptionLeases]) {
       void lease.release();
     }
-    if (this.#leased.size + this.#opening + this.#returning > 0) {
-      await new Promise<void>((resolve) => {
-        this.#drained = resolve;
-      });
-    }
-    await Promise.all(this.#closings);
-  }
-
-  #checkDrained(): void {
-    if (this.#drained !== null && this.#leased.size + this.#opening + this.#returning === 0) {
-      const drained = this.#drained;
-      this.#drained = null;
-      drained();
-    }
-  }
-
-  #discard(connection: Connection): void {
-    const closing = connection.close().finally(() => {
-      this.#closings.delete(closing);
-    });
-    this.#closings.add(closing);
-  }
-
-  #ensureEvictor(): void {
-    if (this.#evictor !== null || this.#closing !== null) {
-      return;
-    }
-    this.#evictor = unref(
-      setInterval(() => {
-        this.#evict();
-      }, this.#pool.evictionInterval),
-    );
-  }
-
-  #evict(): void {
-    const now = performance.now();
-    for (let i = this.#idle.length - 1; i >= 0; i--) {
-      const entry = this.#idle[i];
-      if (entry === undefined) {
-        continue;
-      }
-      const expired = this.#pool.idleTimeout > 0 && now - entry.since >= this.#pool.idleTimeout;
-      // A connection whose session the server ended while it sat idle is discarded whatever its age.
-      if (expired || !entry.connection.reusable) {
-        this.#idle.splice(i, 1);
-        this.#discard(entry.connection);
-      }
-    }
-  }
-
-  #checkOpen(): void {
-    if (this.#closing !== null) {
-      throw new MnemicConnectionError('The client is closed.', 'pool-closed', { outcome: 'not-sent' });
-    }
-  }
-
-  async #take(signal: AbortSignal | undefined): Promise<Connection> {
-    let first = true;
-    for (;;) {
-      this.#checkOpen();
-      if (signal?.aborted === true) {
-        throw abortReason(signal);
-      }
-      let handed: Handed | null = null;
-      // Acquires queued earlier come first: a new one takes no idle connection, and opens none, ahead of them.
-      if (this.#waiters.length === 0 || !first) {
-        const idle = this.#idle.pop();
-        if (idle !== undefined) {
-          this.#leased.add(idle.connection);
-          handed = { connection: idle.connection, fresh: false };
-        } else if (this.#size < this.#pool.maxConnections) {
-          handed = { connection: await this.#open(signal), fresh: true };
-        }
-      }
-      first = false;
-      handed ??= await this.#wait(signal);
-      const { connection } = handed;
-      if (handed.fresh || (await this.#healthy(connection))) {
-        return connection;
-      }
-      this.#leased.delete(connection);
-      this.#discard(connection);
-      this.#serveWaiters();
-    }
-  }
-
-  async #open(signal: AbortSignal | undefined): Promise<Connection> {
-    this.#opening++;
-    try {
-      const started = performance.now();
-      const connection = await openConnection(this.#settings, signal);
-      this.#telemetry?.created(performance.now() - started);
-      if (this.#closing !== null) {
-        this.#discard(connection);
-        throw new MnemicConnectionError('The client was closed while the connection opened.', 'pool-closed', { outcome: 'not-sent' });
-      }
-      // Leased before it stops counting as opening, so the pool never counts below what it holds.
-      this.#leased.add(connection);
-      this.#ensureEvictor();
-      return connection;
-    } finally {
-      this.#opening--;
-      this.#serveWaiters();
-      this.#checkDrained();
-    }
-  }
-
-  async #healthy(connection: Connection): Promise<boolean> {
-    if (!connection.reusable) {
-      return false;
-    }
-    // A frame from the server within the bypass window already proves the connection alive, so a busy pool pays no round trip.
-    if (!this.#pool.healthCheckOnAcquire || connection.quietFor < this.#pool.healthCheckBypassWindow) {
-      return true;
-    }
-    try {
-      return (await within(connection.ping(), this.#pool.healthCheckTimeout)) !== 'timeout';
-    } catch {
-      return false;
-    }
-  }
-
-  #wait(signal: AbortSignal | undefined): Promise<Handed> {
-    const timeout = this.#pool.acquireTimeout;
-    const started = performance.now();
-    const exhausted = (): Error => {
-      const { host, port, database } = this.#settings.target;
-      return new MnemicPoolExhaustedError(host, port, database, this.#pool.maxConnections, Math.round(performance.now() - started));
-    };
-    if (timeout === 0) {
-      return Promise.reject(exhausted());
-    }
-    return new Promise<Handed>((resolve, reject) => {
-      const waiter: Waiter = { started, resolve, reject, timer: null, signal, onAbort: null };
-      waiter.timer = unref(
-        setTimeout(() => {
-          this.#remove(waiter);
-          reject(exhausted());
-        }, timeout),
-      );
-      if (signal !== undefined) {
-        waiter.onAbort = () => {
-          this.#remove(waiter);
-          reject(abortReason(signal));
-        };
-        signal.addEventListener('abort', waiter.onAbort, { once: true });
-      }
-      this.#waiters.push(waiter);
-    });
-  }
-
-  #forget(waiter: Waiter): void {
-    if (waiter.timer !== null) {
-      clearTimeout(waiter.timer);
-    }
-    if (waiter.onAbort !== null && waiter.signal !== undefined) {
-      waiter.signal.removeEventListener('abort', waiter.onAbort);
-    }
-  }
-
-  #remove(waiter: Waiter): void {
-    const at = this.#waiters.indexOf(waiter);
-    if (at >= 0) {
-      this.#waiters.splice(at, 1);
-    }
-    this.#forget(waiter);
-  }
-
-  /** Hands idle connections, or room for a new one, to the acquires waiting, in the order they came. */
-  #serveWaiters(): void {
-    while (this.#waiters.length > 0 && this.#closing === null) {
-      const idle = this.#idle.pop();
-      if (idle === undefined && this.#size >= this.#pool.maxConnections) {
-        return;
-      }
-      const waiter = this.#waiters.shift();
-      if (waiter === undefined) {
-        if (idle !== undefined) {
-          this.#idle.push(idle);
-        }
-        return;
-      }
-      this.#forget(waiter);
-      if (idle !== undefined) {
-        // Reserved now, before the waiter resumes, so the next waiter cannot be counted into the same room.
-        this.#leased.add(idle.connection);
-        waiter.resolve({ connection: idle.connection, fresh: false });
-      } else {
-        // Room for one more: it is opened for the waiter, ahead of anyone who came later; opening counts it at once.
-        this.#open(waiter.signal).then((connection) => {
-          waiter.resolve({ connection, fresh: true });
-        }, waiter.reject);
-      }
-    }
-  }
-
-  /** @internal Takes a leased connection back: reset when its session holds state, closed when it cannot serve again. */
-  async release(connection: Connection): Promise<void> {
-    if (!this.#leased.delete(connection)) {
-      return;
-    }
-    const leasedAt = this.#leasedAt.get(connection);
-    this.#leasedAt.delete(connection);
-    if (leasedAt !== undefined) {
-      this.#telemetry?.used(performance.now() - leasedAt);
-    }
-    this.#returning++;
-    // The lease's transaction or batch sends nothing more, so the next holder may start one of its own.
-    connection.leaveScope();
-    try {
-      let keep = this.#closing === null && connection.reusable;
-      if (keep && connection.holdsSessionState) {
-        try {
-          keep = (await within(connection.reset(), this.#pool.resetTimeout)) !== 'timeout' && connection.reusable;
-        } catch {
-          keep = false;
-        }
-      }
-      // The client may have begun closing while the reset ran; a closing client keeps no connection idle.
-      if (keep && this.#closing === null) {
-        this.#idle.push({ connection, since: performance.now() });
-      } else {
-        this.#discard(connection);
-      }
-    } finally {
-      this.#returning--;
-      this.#serveWaiters();
-      this.#checkDrained();
-    }
+    await Promise.all([...closing, ...this.#leaving.keys()]);
   }
 }
 
-/** A lease the client made for a call of its own, and the connection it holds, which the client's call runs on. */
-interface Leased {
-  readonly lease: Lease;
+/** A connection taken from a server's pool. */
+interface Taken {
+  readonly pool: ServerPool;
   readonly connection: Connection;
+}
+
+/** A lease the client made for a call of its own, and the connection it holds, which the client's call runs on. */
+interface ClientLease extends GroupLease {
+  readonly lease: Lease;
+}
+
+/** The client's own leases, which its attempts hand back as what they know of them. */
+function asClientLease(lease: GroupLease): ClientLease {
+  return lease as ClientLease;
 }
 
 /** Reads the connection a lease holds; set by `Lease`'s static block, the one place its private connection is read from outside. */
@@ -656,8 +840,8 @@ export function leasedConnection(lease: Lease): Connection {
  * on the connection, since it may already be the next holder's: the pool's reset rolled their transaction back.
  */
 export class Lease implements AsyncDisposable {
-  readonly #client: Client;
   readonly #connection: Connection;
+  readonly #giveBack: () => Promise<void>;
   #released: Promise<void> | null = null;
   /** Whether the lease was given back, as its transactions and batches read it before each statement they send. */
   readonly #guard = { released: false };
@@ -667,9 +851,9 @@ export class Lease implements AsyncDisposable {
   }
 
   /** @internal */
-  constructor(client: Client, connection: Connection) {
-    this.#client = client;
+  constructor(connection: Connection, giveBack: () => Promise<void>) {
     this.#connection = connection;
+    this.#giveBack = giveBack;
   }
 
   /** Whether the lease was given back. */
@@ -810,7 +994,7 @@ export class Lease implements AsyncDisposable {
   /** Gives the connection back to the pool; releasing twice does nothing more. */
   release(): Promise<void> {
     this.#guard.released = true;
-    this.#released ??= this.#client.release(this.#connection);
+    this.#released ??= this.#giveBack();
     return this.#released;
   }
 
@@ -819,38 +1003,89 @@ export class Lease implements AsyncDisposable {
   }
 }
 
+/** One attempt at a query, and the one that took its place when it failed in a way that lets it run again, `null` when none did. */
+interface Streamed<R extends object> {
+  readonly result: QueryResult<R>;
+  readonly next: Promise<Streamed<R> | null>;
+}
+
+/** Ends an attempt nobody reads any more, and the one that takes its place while nobody looked. */
+async function leave<R extends object>(rows: AsyncIterator<R>, { next }: Streamed<R>): Promise<void> {
+  await rows.return?.();
+  next.then(
+    (again) => (again === null ? undefined : leave(again.result[Symbol.asyncIterator](), again)),
+    () => undefined,
+  );
+}
+
 /** The result of a query on a connection the client leases for it, which starts once the lease is granted. */
 class LeasedResult<R extends object> implements QueryResult<R> {
-  readonly #started: Promise<QueryResult<R>>;
+  readonly #started: Promise<Streamed<R>>;
 
-  constructor(started: Promise<QueryResult<R>>) {
+  constructor(started: Promise<Streamed<R>>) {
     this.#started = started;
     started.catch(() => undefined);
   }
 
+  /** Reads from the attempt that did not fail, or fails as the last one did. */
+  async #read<T>(read: (result: QueryResult<R>) => Promise<T>): Promise<T> {
+    let attempt = await this.#started;
+    for (;;) {
+      try {
+        return await read(attempt.result);
+      } catch (error) {
+        const next = await attempt.next;
+        if (next === null) {
+          throw error;
+        }
+        attempt = next;
+      }
+    }
+  }
+
   schema(): Promise<ResultSchema | null> {
-    return this.#started.then((result) => result.schema());
+    return this.#read((result) => result.schema());
   }
 
   summary(): Promise<ResultSummary> {
-    return this.#started.then((result) => result.summary());
+    return this.#read((result) => result.summary());
   }
 
   all(): Promise<R[]> {
-    return this.#started.then((result) => result.all());
+    return this.#read((result) => result.all());
   }
 
   [Symbol.asyncIterator](): AsyncIterator<R> {
-    let inner: AsyncIterator<R> | null = null;
     const started = this.#started;
+    let current: { readonly attempt: Streamed<R>; readonly rows: AsyncIterator<R> } | null = null;
+    const read = (attempt: Streamed<R>): { readonly attempt: Streamed<R>; readonly rows: AsyncIterator<R> } => ({
+      attempt,
+      rows: attempt.result[Symbol.asyncIterator](),
+    });
     return {
       next: async (): Promise<IteratorResult<R>> => {
-        inner ??= (await started)[Symbol.asyncIterator]();
-        return inner.next();
+        const first = await started;
+        for (;;) {
+          const reading = (current ??= read(first));
+          try {
+            return await reading.rows.next();
+          } catch (error) {
+            const next = await reading.attempt.next;
+            if (next === null) {
+              throw error;
+            }
+            // Two calls may have waited for the same row.
+            if (current === reading) {
+              current = read(next);
+            }
+          }
+        }
       },
       return: async (): Promise<IteratorResult<R>> => {
-        inner ??= (await started)[Symbol.asyncIterator]();
-        return (await inner.return?.()) ?? { value: undefined, done: true };
+        const first = await started;
+        const { attempt, rows } = (current ??= read(first));
+        await leave(rows, attempt);
+        return { value: undefined, done: true };
       },
     };
   }
@@ -858,5 +1093,17 @@ class LeasedResult<R extends object> implements QueryResult<R> {
 
 /** Creates a client for one server URL and set of options, with an entry's defaults. */
 export function createClientWith(url: string | URL, options: ClientOptions, defaults: RuntimeDefaults): Client {
-  return new Client(resolveSettings(url, options, defaults), resolvePool(options.pool), options.telemetry?.poolName);
+  const { ownWrites = true, settleTimeoutMs, onServersChanged } = options;
+  if (settleTimeoutMs !== undefined) {
+    checkDuration(settleTimeoutMs, 'settleTimeoutMs', false);
+  }
+  const settings = resolveSettings(url, options, defaults);
+  const { timers } = settings.servers;
+  return new Client(settings, {
+    pool: resolvePool(options.pool),
+    poolName: options.telemetry?.poolName,
+    ownWrites,
+    timers: settleTimeoutMs === undefined ? timers : { ...timers, settleMs: settleTimeoutMs },
+    onServersChanged,
+  });
 }

@@ -20,18 +20,32 @@ import org.jspecify.annotations.Nullable;
  */
 final class Lease implements Connection, Transactions.Held {
     private final ConnectionPool pool;
+    private final ServerConnections.Member member;
     private final WireConnection connection;
+
+    /** The call it was leased for, whose reads its statements are where they do not say it themselves. */
+    private final PoolCall call;
+
     private final long since = System.nanoTime();
     private final AtomicBoolean released = new AtomicBoolean();
 
-    Lease(ConnectionPool pool, WireConnection connection) {
+    private Lease(ConnectionPool pool, ServerConnections.Member member, PoolCall call) {
         this.pool = pool;
-        this.connection = connection;
+        this.member = member;
+        this.connection = member.connection;
+        this.call = call;
     }
 
-    /** When the lease began, as {@link System#nanoTime()}. */
-    long since() {
-        return since;
+    /** Leases a connection the pool took for a call. */
+    static Lease of(ConnectionPool pool, ServerConnections.Member member, PoolCall call) {
+        Lease lease = new Lease(pool, member, call);
+        member.connection.lease(lease);
+        return lease;
+    }
+
+    /** The connection, as the pool keeps it. */
+    ServerConnections.Member member() {
+        return member;
     }
 
     private WireConnection live() {
@@ -89,12 +103,35 @@ final class Lease implements Connection, Transactions.Held {
 
     @Override
     public Rows query(Statement statement, RequestOptions options) {
-        return live(statement.text()).query(statement, options, null, this);
+        return query(statement, options, delivery(options));
+    }
+
+    /** Runs a statement, recording what became of its request. */
+    Rows query(Statement statement, RequestOptions options, WireConnection.Delivery delivery) {
+        return live(statement.text()).query(statement, options, delivery, this);
     }
 
     @Override
     public Outcome execute(Statement statement, RequestOptions options) {
-        return live(statement.text()).execute(statement, options, null, this);
+        return execute(statement, options, delivery(options));
+    }
+
+    /** Runs a statement, recording what became of its request. */
+    Outcome execute(Statement statement, RequestOptions options, WireConnection.Delivery delivery) {
+        return live(statement.text()).execute(statement, options, delivery, this);
+    }
+
+    /**
+     * What a statement is sent with: the bounds of a declared read where its own options say so, or the lease was acquired
+     * for reads and no transaction is open.
+     */
+    private WireConnection.Delivery delivery(RequestOptions options) {
+        if (options.reads().isPresent() || options.transactionId().isPresent()) {
+            return PoolCall.reading(pool, options, false).delivery();
+        }
+        return !released.get() && connection.sessionState().holdsTransaction()
+                ? WireConnection.Delivery.ofStatement(null)
+                : call.delivery();
     }
 
     @Override
@@ -105,7 +142,8 @@ final class Lease implements Connection, Transactions.Held {
     /** Begins a transaction on the leased connection, which giving the lease back ends. */
     @Override
     public Transaction begin(TransactionOptions options) {
-        return TransactionHandle.begin(live(options.beginText()), options.beginText(), false, this);
+        return TransactionHandle.begin(
+                live(options.beginText()), options.beginText(), false, this, new WireConnection.Delivery());
     }
 
     /** Runs a transaction function on the leased connection, every attempt on it, which giving the lease back ends. */
@@ -172,7 +210,7 @@ final class Lease implements Connection, Transactions.Held {
     public void close() {
         if (released.compareAndSet(false, true)) {
             connection.revoke(this);
-            pool.giveBack(this);
+            pool.connections().giveBack(member, since);
         }
     }
 

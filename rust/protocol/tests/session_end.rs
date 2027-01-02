@@ -5,7 +5,7 @@
 //! after it, the end of the stream the server closes behind the notice, a failure of the transport, the application's
 //! close, or a frame after the notice, which faults the connection all the same.
 
-use mnemic_protocol::{CommandError, Connection, Event, ExecuteMql, Failure, Phase, RequestOptions};
+use mnemic_protocol::{CommandError, Connect, Connection, Event, ExecuteMql, Failure, Phase, RequestOptions};
 
 fn frame(opcode: u8, body: &[u8]) -> Vec<u8> {
     let mut out = u32::try_from(body.len() + 1).unwrap().to_le_bytes().to_vec();
@@ -22,7 +22,7 @@ fn text16(out: &mut Vec<u8>, text: &str) {
 /// A connection whose `Connect` succeeded and whose session the server then ended.
 fn terminated() -> Connection {
     let mut core = Connection::default();
-    let id = core.connect("shop", "app", "secret").unwrap();
+    let id = core.connect(&Connect::new("shop", "app", "secret")).unwrap();
     let mut ok = id.to_le_bytes().to_vec();
     ok.extend_from_slice(&1i32.to_le_bytes());
     ok.extend_from_slice(&1u16.to_le_bytes());

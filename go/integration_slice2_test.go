@@ -241,6 +241,38 @@ func TestBatchOnline(t *testing.T) {
 	}
 }
 
+// TestABatchThatEndsItsTransactionOnline runs batches with a COMMIT of their own. One behind a read that fails is never
+// sent, since the failed read leaves a transaction it would commit; one that ends the batch needs no other behind it; and a
+// caller that gives up behind one that succeeded reads in the results that something was saved.
+func TestABatchThatEndsItsTransactionOnline(t *testing.T) {
+	_, pool := itemsDatabase(t, nil)
+	insert := func(id int) mnemic.BatchStatement {
+		return mnemic.BatchStatement{MQL: "INSERT INTO [App].[Items] ([Id]: @id, [N]: 1)", Args: []any{mnemic.Named("id", int32(id))}}
+	}
+	commit, begin := mnemic.BatchStatement{MQL: "COMMIT"}, mnemic.BatchStatement{MQL: "BEGIN TRANSACTION"}
+	var be *mnemic.BatchError
+	for range 20 {
+		_, err := pool.Batch(ctxFor(t), []mnemic.BatchStatement{insert(1), {MQL: "FROM [App].[Nowhere]"}, commit, begin, insert(2)}, mnemic.BatchOptions{})
+		if !errors.As(err, &be) || be.Index != 1 || len(be.Results) != 1 {
+			t.Fatalf("a batch whose read fails: %v", err)
+		}
+		if n := count(t, pool); n != 0 {
+			t.Fatalf("%d rows after a batch whose read failed, want none", n)
+		}
+	}
+	results, err := pool.Batch(ctxFor(t), []mnemic.BatchStatement{insert(1), commit}, mnemic.BatchOptions{})
+	if err != nil || len(results) != 2 || count(t, pool) != 1 {
+		t.Fatalf("a batch that ends its transaction itself: %+v %v", results, err)
+	}
+	ctx, cancel := context.WithTimeout(ctxFor(t), 500*time.Millisecond)
+	defer cancel()
+	slow := mnemic.BatchStatement{MQL: "FROM SERIES 1 TO 1000000 [a] CROSS JOIN SERIES 1 TO 1000000 [b] SELECT COUNT(*) AS [N]"}
+	_, err = pool.Batch(ctx, []mnemic.BatchStatement{insert(2), commit, slow, insert(3)}, mnemic.BatchOptions{})
+	if !errors.As(err, &be) || be.Index != 2 || len(be.Results) != 2 || !errors.Is(err, context.DeadlineExceeded) || count(t, pool) != 2 {
+		t.Fatalf("a batch given up behind its own COMMIT: %v", err)
+	}
+}
+
 // TestSubscriptionOnline receives a change another session commits, on a subscription written as usual and on one
 // whose keyword is in lower case behind a comment a CR ends, which the server reads alike, and ends both with the
 // server's error when the collection is dropped.

@@ -30,8 +30,17 @@ public sealed interface Event {
     /** A frame the server sent without a request. */
     sealed interface Push extends Event {}
 
-    /** The Connect-Ok that answers a Connect. */
-    record ConnectOk(long requestId, int schemaLevel, int protocolVersion, String serverVersion) implements Terminal {}
+    /**
+     * The Connect-Ok that answers a Connect.
+     *
+     * @param report what the server tells of its group, when the Connect asked and there is one
+     */
+    record ConnectOk(
+            long requestId,
+            int schemaLevel,
+            int protocolVersion,
+            String serverVersion,
+            @Nullable ServerReport report) implements Terminal {}
 
     /** The Reset-Ok that answers a ResetSession. */
     record ResetOk(long requestId, int schemaLevel) implements Terminal {}
@@ -41,6 +50,19 @@ public sealed interface Event {
 
     /** One row of an answer, decoded by its schema. */
     record RowReceived(long requestId, DecodedRow row, int size) implements Answer {}
+
+    /**
+     * The values server plugins set on a statement's answer, right before the event that ends it.
+     *
+     * @param values the values by name, each a String, a Long or a Boolean, in the server's order
+     */
+    record StatementAnnotations(long requestId, Map<String, Object> values) implements Answer {}
+
+    /**
+     * The server refused a Connect for something it does not know, so the core sent it again without that, as another
+     * request, whose answer is the Connect's.
+     */
+    record ConnectRepeated(long requestId, long repeatedAs) implements Event {}
 
     /** The ResultEnd that ends an answer with rows. */
     record ResultEnd(long requestId, SessionState sessionState, boolean statementOutcome, long totalCount)
@@ -64,9 +86,41 @@ public sealed interface Event {
         public static final int DONE = 2;
     }
 
-    /** The Error that ends the answer to a request that failed or was refused. */
-    record ErrorFrame(long requestId, SessionState sessionState, String message, ErrorClass errorClass, String code)
-            implements Terminal {}
+    /**
+     * The Error that ends the answer to a request that failed or was refused.
+     *
+     * @param outcomeUnknown for a request that asked for its commit's outcome, whether the commit of {@code txId} may have
+     *     taken effect; {@code null} for any other, and where the server did not say
+     * @param txId the transaction whose commit may have taken effect, or {@code null}
+     */
+    record ErrorFrame(
+            long requestId,
+            SessionState sessionState,
+            String message,
+            ErrorClass errorClass,
+            String code,
+            @Nullable Boolean outcomeUnknown,
+            @Nullable UUID txId)
+            implements Terminal {
+        /** The server's code for a commit whose outcome it cannot know. */
+        public static final String COMMIT_OUTCOME_UNKNOWN = "COMMIT_OUTCOME_UNKNOWN";
+
+        /**
+         * Whether the Error, answering a request its caller cancelled, is that cancellation: one of class
+         * {@code Cancellation}, and the retryable answer of a drain or of a catalog publication that stopped the
+         * statement as its caller cancelled it, or of the end of a session a server plugin ended, which left no outcome
+         * of its own either. One that leaves a commit in doubt never is, since a cancellation says that nothing took effect.
+         */
+        public boolean answersCancellation() {
+            if (code.equals(COMMIT_OUTCOME_UNKNOWN) || txId != null) {
+                return false;
+            }
+            return errorClass == ErrorClass.CANCELLATION
+                    || code.equals("STATEMENT_DRAINED")
+                    || code.equals("CATALOG_PUBLICATION_RETRY")
+                    || code.equals("SESSION_ENDED");
+        }
+    }
 
     /**
      * A request that will get no answer: its connection faulted, ended, was terminated or was closed.
@@ -100,11 +154,20 @@ public sealed interface Event {
     record SubscriptionEnded(String subscriptionId, String message, ErrorClass errorClass, String code)
             implements Push {}
 
+    /** What the server now knows of its group. */
+    record ServerGroup(ServerReport report) implements Push {}
+
     /** The bound database's schema level rose. */
     record SchemaChanged(int schemaLevel) implements Push {}
 
     /** The server ended the session; every request awaiting its answer failed with it. */
     record SessionTerminated(String message, ErrorClass errorClass, String code) implements Push {}
+
+    /**
+     * A server plugin ended the session for a reason of its own, a stable code such as {@code MAINTENANCE}, once it ran no
+     * request and held no transaction or migration; every request awaiting its answer failed with it.
+     */
+    record SessionEnded(String reason, String message, ErrorClass errorClass, String code) implements Push {}
 
     /**
      * The core stopped routing a subscription: a reset, a rebinding Connect, or the end of the connection.

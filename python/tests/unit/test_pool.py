@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 import mnemic
+from mnemic import _sync_servers
 from mnemic._client import PendingAnswer
 from mnemic._telemetry import error_type
 from mnemic.protocol.connection import MAX_PENDING_REQUESTS
@@ -213,6 +214,27 @@ def test_close_closes_leases_past_its_timeout(engine: FakeEngine) -> None:
     leased.release()
 
 
+def test_close_leaves_no_thread_of_the_pool(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    evict = _sync_servers._evict
+
+    def ends_late(*given: Any) -> None:
+        evict(*given)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(_sync_servers, "_evict", ends_late)
+    before = set(threading.enumerate())
+
+    def threads() -> list[str]:
+        """The client's threads this test started; the engine's, which it started too, have other names."""
+        return [each.name for each in set(threading.enumerate()) - before if each.name.startswith("mnemic-")]
+
+    pool = _pool(engine)
+    pool.execute("WRITE 1")
+    assert "mnemic-pool-eviction" in threads()
+    pool.close()
+    assert threads() == []
+
+
 def test_connection_returned_mid_answer_is_closed(engine: FakeEngine) -> None:
     with _pool(engine) as pool:
         with pool.connection() as connection:
@@ -323,14 +345,12 @@ _Steps = tuple[tuple[str, ...], ...]
 @dataclass(frozen=True)
 class _Case:
     """What the first attempt of a work does, step by step, and what follows: the attempts that run, every later one
-    writing and returning, the ROLLBACKs written, the class of the failed ROLLBACK's error the attempt reports with
-    its own, when one failed, the COMMITs written, by default one when an attempt succeeds and none otherwise, and the
-    code of the server's error the transaction raises, when it raises one the work caught."""
+    writing and returning, the ROLLBACKs written, the COMMITs written, by default one when an attempt succeeds and none
+    otherwise, and the code of the server's error the transaction raises, when it raises one the work caught."""
 
     steps: _Steps
     attempts: int
     rollbacks: int = 0
-    rollback_error: type[Exception] | None = None
     commits: int | None = None
     code: str | None = None
 
@@ -408,14 +428,14 @@ _CASES = {
     "a statement the connection's end kept from being written, caught, then the work's own failure": _Case(
         (("drop", "before writing"), ("catch", "INSERT B"), ("raise",)), 1
     ),
-    "a Conflict whose ROLLBACK the connection's end failed": _Case(
-        (("end rollbacks",), ("run", "CONFLICT ended 9")), 1, rollbacks=1, rollback_error=mnemic.TransportError
+    "a Conflict whose ROLLBACK was lost with the connection": _Case(
+        (("end rollbacks",), ("run", "CONFLICT ended 9")), 2, rollbacks=1
     ),
     "a Conflict whose ROLLBACK a SessionTerminated notice failed": _Case(
-        (("terminate rollbacks",), ("run", "CONFLICT terminated 9")),
-        1,
-        rollbacks=1,
-        rollback_error=mnemic.SessionTerminatedError,
+        (("terminate rollbacks",), ("run", "CONFLICT terminated 9")), 2, rollbacks=1
+    ),
+    "a User error whose ROLLBACK was lost with the connection": _Case(
+        (("end rollbacks",), ("run", "FAIL USER UNKNOWN_FIELD")), 1, rollbacks=1, code="UNKNOWN_FIELD"
     ),
 }
 """The conventions page's retrying transactions: the first failure, in sending order, of a statement the client sent
@@ -582,14 +602,7 @@ def test_pool_runs_a_transaction_again_only_as_its_deciding_failure_says(
     if expected.attempts == 1:
         with pytest.raises((mnemic.MnemicError, _OwnFailure, TypeError, ExceptionGroup)) as failed:
             run()
-        if expected.rollback_error is None:
-            assert not isinstance(failed.value, ExceptionGroup)
-        else:
-            assert isinstance(failed.value, mnemic.RollbackFailedError)
-            attempt_error, rollback_error = failed.value.exceptions
-            assert isinstance(attempt_error, mnemic.ConflictError)
-            assert isinstance(rollback_error, expected.rollback_error)
-            assert (failed.value.error_class, failed.value.code) == (attempt_error.error_class, attempt_error.code)
+        assert not isinstance(failed.value, ExceptionGroup)
         if expected.code is not None:
             assert isinstance(failed.value, mnemic.ServerError)
             assert failed.value.code == expected.code
@@ -630,9 +643,9 @@ def test_async_pool_reruns_a_transaction_whose_commit_or_rollback_the_window_hel
         execute = session.execute
 
         def execute_then_drop(
-            mql: str, parameters: Mapping[str, object] | None, options: mnemic.RequestOptions | None
+            mql: str, parameters: Mapping[str, object] | None, options: mnemic.RequestOptions | None, **own: Any
         ) -> PendingAnswer:
-            answer = execute(mql, parameters, options)
+            answer = execute(mql, parameters, options, **own)
             if mql == ending:
                 # The other task's statements fill the window, the function's having answered, and this one waits.
                 assert session.protocol.pending_requests == MAX_PENDING_REQUESTS + 1
@@ -1203,12 +1216,11 @@ def test_a_batch_on_a_lease_given_back_while_it_runs_sends_nothing_more(engine: 
             connection = lease._connection
             answers = connection._batch_answers
 
-            def answered_then_given_back(pending: Any) -> Any:
-                outcomes = answers(pending)
+            def answered_then_given_back(run: Any) -> None:
+                answers(run)
                 lease.release()
-                return outcomes
 
-            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign,assignment]
+            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign]
             with pytest.raises(mnemic.InterfaceError, match="lease was released"):
                 lease.batch(["INSERT A", "INSERT B"])
             del connection._batch_answers
@@ -1220,12 +1232,11 @@ def test_a_batch_on_a_lease_given_back_while_it_runs_sends_nothing_more(engine: 
             connection = lease._connection
             answers = connection._batch_answers
 
-            async def answered_then_given_back(pending: Any) -> Any:
-                outcomes = await answers(pending)
+            async def answered_then_given_back(run: Any) -> None:
+                await answers(run)
                 await lease.release()
-                return outcomes
 
-            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign,assignment]
+            connection._batch_answers = answered_then_given_back  # type: ignore[method-assign]
             with pytest.raises(mnemic.InterfaceError, match="lease was released"):
                 await lease.batch(["INSERT A", "INSERT B"])
             del connection._batch_answers

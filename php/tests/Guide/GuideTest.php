@@ -241,14 +241,14 @@ final class GuideTest extends IntegrationTestCase
     /**
      * Each section of the walkthrough's placeholder fixture, and a page the test writes with a carriage return inside a
      * line: what the section shows, what its block prints, and whether the one grammar of the house style's "What an
-     * output matches" (`.github/STYLE.md#what-an-output-matches`, its owner) matches them. The fixture's first section
+     * output matches" (`.tooling/STYLE.md#what-an-output-matches`, its owner) matches them. The fixture's first section
      * matches by every form the grammar names, and each later one differs at the one line the grammar refuses.
      *
      * @return iterable<string, array{string, string, bool}>
      */
     public static function outputs(): iterable
     {
-        $path = self::guide() . '/../../.github/walkthrough/fixtures/pages/placeholders.md';
+        $path = self::guide() . '/../../.tooling/walkthrough/fixtures/pages/placeholders.md';
         if (!is_file($path)) {
             throw new \LogicException('The walkthrough\'s placeholder fixture is missing from ' . $path . ': check out the manual, or set MNEMIC_GUIDE_DIR.');
         }

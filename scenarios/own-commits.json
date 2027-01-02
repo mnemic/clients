@@ -1,0 +1,67 @@
+{
+  "scenarios": [
+    {
+      "name": "the work ends its transaction with a statement, COMMIT: no second COMMIT",
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, a COMMIT in lower case behind a comment: no second COMMIT",
+      "connections": [{"/* mine */ commit": ["done, no transaction"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "/* mine */ commit"}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "/* mine */ commit"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, ROLLBACK: no COMMIT",
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "ROLLBACK"}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "ROLLBACK"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, COMMIT, and the connection ends: nothing is committed again",
+      "connections": [{"COMMIT": ["done, no transaction", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}, {"pause": true}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, COMMIT, and the connection ends under its next statement: nothing is committed again",
+      "connections": [{"AFTER": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}, {"execute": "AFTER"}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT", "AFTER"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, COMMIT, and its next statement fails with a retryable error: nothing is committed again",
+      "connections": [{"AFTER": ["Transient/BUSY, no transaction"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}, {"execute": "AFTER"}]},
+      "then": {"outcome": "Transient/BUSY", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT", "AFTER"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, a COMMIT never answered: nothing is committed again",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with a statement, a COMMIT refused with a retryable error: the work runs again",
+      "connections": [{"COMMIT": [["Conflict/TX_CONFLICT_FWW, no transaction"], ["done, no transaction"]]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"execute": "COMMIT"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's commit, and the connection ends: nothing is committed again",
+      "connections": [{"COMMIT": ["done, no transaction", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "commit"}, {"pause": true}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's commit, never answered: nothing is committed again",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "commit"}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "the work ends its transaction with its handle's rollback: no COMMIT",
+      "run": {"transaction": [{"execute": "WORK"}, {"call": "rollback"}]},
+      "then": {"outcome": "success", "runs": 1, "received": [["BEGIN", "WORK", "ROLLBACK"]]}
+    }
+  ]
+}

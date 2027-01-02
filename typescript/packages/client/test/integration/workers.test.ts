@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // The Workers entry inside workerd, through Miniflare, against the live test server: the connection over cloudflare:sockets,
-// the pool, transactions, batches and cancellation, and the TLS options Workers cannot honour refused.
+// the pool, transactions, batches and cancellation, and the TLS options Workers cannot honour refused; and against scripted servers
+// of a group, one of them frozen.
 import { fileURLToPath } from 'node:url';
 import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readKit } from '../support/kit.ts';
+import { ScriptedGroup, type GroupKit, type Scenario } from '../support/scripted-group.ts';
 import { required } from './support.ts';
 
 const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -70,6 +73,28 @@ describe('the Workers entry in workerd', () => {
       expect(String(value['message'])).toMatch(/cannot check a fingerprint/u);
     },
   );
+
+  it('asks the next server beside one that accepts connections and never answers', async () => {
+    const kit = readKit('groups.json') as GroupKit & { readonly scenarios: readonly Scenario[] };
+    const scenario = kit.scenarios.find(({ name }) => name === 'a server that accepts and never answers');
+    if (scenario === undefined) {
+      throw new Error('The kit has no frozen server.');
+    }
+    const group = new ScriptedGroup(scenario, kit);
+    await group.listen();
+    try {
+      const url = encodeURIComponent(group.addressed(scenario.url));
+      const { took } = (await run(`severalServers?url=${url}`)) as { took: [number, number] };
+      // The second of the frozen one, and once it is known no more than the statement itself; it was 15 s, and the call failed.
+      expect(took[0]).toBeGreaterThanOrEqual(900);
+      expect(took[0]).toBeLessThan(5_000);
+      expect(took[1]).toBeLessThan(900);
+      expect(group.server('c').received.map(({ word }) => word)).toEqual(['WORK', 'WORK']);
+      await expect.poll(() => group.server('a').sessions.size).toBe(0);
+    } finally {
+      await group.close();
+    }
+  });
 
   it('refuses a self-signed certificate no public authority issued', async () => {
     expect(await run('selfSigned')).toMatchObject({ refused: true, name: 'MnemicConnectionError', reason: 'tls-failed' });

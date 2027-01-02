@@ -2,7 +2,13 @@
 // OpenTelemetry, after the database-client semantic conventions: a client span and a `db.client.operation.duration` measurement
 // per statement, and the pool's `db.client.connection.*` metrics. The `@opentelemetry/api` package is an optional peer: the
 // client finds it when it is installed, or takes it from the options, and without it records nothing and pays nothing.
-import { MnemicConnectionError, MnemicError, MnemicProtocolError, refusedWithoutEnding } from '../errors.ts';
+import {
+  MnemicConnectionError,
+  MnemicError,
+  MnemicProtocolError,
+  MnemicTransactionOutcomeUnknownError,
+  refusedWithoutEnding,
+} from '../errors.ts';
 import { isBlank } from '../protocol/fold.ts';
 import { CLIENT_VERSION } from '../version.ts';
 import { leadingWord } from './brackets.ts';
@@ -93,11 +99,15 @@ export function operationName(mql: string): string | null {
 /**
  * The conventions' `error.type`: `<Class>/<CODE>` for an error the server answered, a cancellation it answered and a
  * SessionTerminated notice included; otherwise the shared value of the client's own failure: `Cancelled`, `Timeout`,
- * `ConnectionFailed`, `ProtocolFault`, `PoolExhausted`, `Refused` or `_OTHER`. A statement refused because its connection had
+ * `ConnectionFailed`, `ProtocolFault`, `PoolExhausted`, `NoServer`, `Refused` or `_OTHER`. A statement refused because its connection had
  * already ended fails with that end's own failure, and so reports it; one refused for what it holds, for a limit or on a handle the
  * application finished, a connection that used every request identifier and a client it closed among them, is `Refused`.
  */
 export function errorType(error: unknown): string {
+  if (error instanceof MnemicTransactionOutcomeUnknownError && error.cause !== undefined) {
+    // The server answered nothing: the failure is the connection's.
+    return errorType(error.cause);
+  }
   if (error instanceof MnemicError) {
     return `${error.errorClass}/${error.code}`;
   }
@@ -113,6 +123,9 @@ export function errorType(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === 'MnemicPoolExhaustedError') {
       return 'PoolExhausted';
+    }
+    if (error.name === 'MnemicNoServerError') {
+      return 'NoServer';
     }
     // The application's own timeout, such as AbortSignal.timeout(), is a Timeout; any other cancellation of its own Cancelled.
     if (error.name === 'TimeoutError') {
@@ -142,6 +155,7 @@ export class Telemetry {
   readonly #meter: OtelMeter;
   readonly #duration: { record(value: number, attributes?: Attributes): void };
   readonly poolName: string | undefined;
+  #servers: ServersTelemetry | null = null;
 
   constructor(api: OpenTelemetryApi, options: TelemetryOptions) {
     this.#api = api;
@@ -154,6 +168,46 @@ export class Telemetry {
       unit: 's',
       advice: { explicitBucketBoundaries: DURATION_BUCKETS },
     });
+  }
+
+  /** What a client measures of its servers. It names none of them, since they come and go and each address would be a series of its own. */
+  get servers(): ServersTelemetry {
+    if (this.#servers === null) {
+      const system = { 'db.system.name': 'mnemic' };
+      const waitTime = this.#meter.createHistogram('mnemic.client.server.wait_time', {
+        description: 'The time a call waited until a server fitted it.',
+        unit: 's',
+        advice: { explicitBucketBoundaries: DURATION_BUCKETS },
+      });
+      const moves = this.#meter.createCounter('mnemic.client.server.moves', {
+        description: 'The number of times a call went on at another server than its attempt before.',
+        unit: '{move}',
+      });
+      const changes = this.#meter.createCounter('mnemic.client.server.writable_changes', {
+        description: 'The number of times a pool saw another server take over the writes.',
+        unit: '{change}',
+      });
+      const unknown = this.#meter.createCounter('mnemic.client.unknown_outcomes', {
+        description: 'The number of calls that failed without anybody knowing whether their work took effect.',
+        unit: '{call}',
+      });
+      this.#servers = {
+        chose: (milliseconds, reads, found) => {
+          const access = { ...system, 'mnemic.client.access': reads ? 'read' : 'write' };
+          waitTime.record(milliseconds / 1000, found ? access : { ...access, 'error.type': 'NoServer' });
+        },
+        moved: () => {
+          moves.add(1, system);
+        },
+        changedWritable: () => {
+          changes.add(1, system);
+        },
+        outcomeUnknown: () => {
+          unknown.add(1, system);
+        },
+      };
+    }
+    return this.#servers;
   }
 
   /** Starts the span and the clock of one statement, as a child of the active context. */
@@ -224,7 +278,7 @@ export class Telemetry {
           const type = cancelled && !(error instanceof MnemicError) ? own : errorType(error);
           measured['error.type'] = type;
           span.setAttribute('error.type', type);
-          if (error instanceof MnemicError) {
+          if (error instanceof MnemicError && !(error instanceof MnemicTransactionOutcomeUnknownError && error.cause !== undefined)) {
             measured['db.response.status_code'] = error.code;
             span.setAttribute('db.response.status_code', error.code);
           }
@@ -307,6 +361,18 @@ export class Telemetry {
       },
     };
   }
+}
+
+/** What a client reports of the servers of its group. */
+export interface ServersTelemetry {
+  /** A call waited until a server fitted it, without the opening of a connection, or found none in its time. */
+  chose(milliseconds: number, reads: boolean, found: boolean): void;
+  /** A call went on at another server than its attempt before. */
+  moved(): void;
+  /** Another server took over the writes. */
+  changedWritable(): void;
+  /** A call failed, and nobody knows whether its work took effect. */
+  outcomeUnknown(): void;
 }
 
 /** What a pool reports. */

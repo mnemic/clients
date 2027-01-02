@@ -88,7 +88,7 @@ import org.opentest4j.AssertionFailedError;
  * and a {@code gradle --quiet <task>} line runs that task in the page's project.
  *
  * <p>A {@code text} block after a paragraph that ends "It prints:" is compared with what the page's last program or
- * command printed on standard output, by the grammar of the manual's {@code .github/STYLE.md}, "What an output
+ * command printed on standard output, by the grammar of the manual's {@code .tooling/STYLE.md}, "What an output
  * matches", and every program shows its output. The harness's own tests run it on the guides of the
  * {@code guide-fixtures} resources and the output grammar on the walkthrough's {@code placeholders.md}.
  */
@@ -427,7 +427,7 @@ class GuideTest {
      */
     @TestFactory
     Stream<DynamicTest> theOutputGrammarIsStyleMds() throws IOException {
-        Path page = manual().resolve(".github/walkthrough/fixtures/pages/placeholders.md");
+        Path page = manual().resolve(".tooling/walkthrough/fixtures/pages/placeholders.md");
         List<Block> blocks = blocks("placeholders.md", Files.readString(page).replace("\r\n", "\n"), false);
         List<DynamicTest> cases = new ArrayList<>();
         for (int index = 0; index + 1 < blocks.size(); index++) {
@@ -1489,13 +1489,24 @@ class GuideTest {
     /**
      * Runs a task of the page's project as its Gradle command does, with this build's Gradle in a daemon of the run's
      * own, on the test's JDK, under the init script that holds the compilers to warnings as errors, and fails on a
-     * build script's warning or a Gradle deprecation; what the build printed on standard output.
+     * build script's warning or a Gradle deprecation; what the build printed on standard output. The project takes only
+     * files whose SHA-256 this repository's verification metadata holds, plugins and transitive ones included, but for the
+     * client's own, which this build made a moment ago.
      */
     private static String gradle(Path work, String task, Map<String, String> variables) throws Exception {
         Map<String, String> environment = new HashMap<>(variables);
         environment.put("JAVA_HOME", System.getProperty("java.home"));
         Path init = Path.of(Objects.requireNonNull(GuideTest.class.getResource("/guide.init.gradle"))
                 .toURI());
+        String metadata = Files.readString(Path.of(property("mnemic.guide.verification")));
+        String trusting = metadata.replace(
+                "   </configuration>",
+                "      <trusted-artifacts>\n         <trust group=\"io.mnemic\"/>\n      </trusted-artifacts>\n   </configuration>");
+        if (trusting.equals(metadata)) {
+            fail("The verification metadata has no <configuration> to trust the client's own artifacts in.");
+        }
+        Files.createDirectories(work.resolve("gradle"));
+        Files.writeString(work.resolve("gradle").resolve("verification-metadata.xml"), trusting);
         return execute(
                         work,
                         List.of(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A live server: pools that reset what a lease left, cancellation by timeout, by handle and by task, retried
 transactions over a real write conflict, a failure the function caught and rows it left unread, and batches that
-commit all or nothing."""
+commit all or nothing, or what their own COMMITs did."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import asyncio
 import contextlib
 import threading
 import time
+from typing import Any
 
 import pytest
 
 import mnemic
+from support.both import KINDS, pool_of
 from support.server import with_database
 
 LONG = "FROM SERIES 1 TO 10000001 [s] GROUP BY [Value] % 7 SELECT COUNT(*) AS [N]"
@@ -264,6 +266,141 @@ def test_batch_commits_all_or_nothing(server_url: str, database: str) -> None:
         assert failed.value.error.code == "UNIQUE_VIOLATION"
         assert _count(connection) == 51
         assert connection.session_state is mnemic.SessionState.NONE
+
+
+def _insert(identifier: int) -> str:
+    return f"INSERT INTO [T].[Items] ([Id]: {identifier}, [Value]: 0)"
+
+
+READ_FAILS = "FROM [T].[Items] SELECT CAST('x' AS INT32) AS [N]"
+"""A read that fails once it runs, which leaves its transaction to be committed."""
+CONFLICTS = "UPDATE [T].[Items] SET ([Value]: 1) WHERE [Id] = 1"
+
+
+def _saved(pool: Any) -> list[int]:
+    return sorted(row["Id"] for row in pool.query("FROM [T].[Items] SELECT [Id]"))
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("batch", "index", "saved"),
+    [
+        ([_insert(2), READ_FAILS, "COMMIT"], 1, []),
+        ([_insert(2), READ_FAILS, "COMMIT", "BEGIN TRANSACTION", _insert(3)], 1, []),
+        ([_insert(1), "ROLLBACK", "BEGIN TRANSACTION", _insert(2), "COMMIT"], 0, []),
+        ([_insert(1), "COMMIT", _insert(2)], 0, []),
+        ([_insert(2), "BEGIN TRANSACTION", _insert(3), "COMMIT"], 1, []),
+        ([_insert(2), "COMMIT", READ_FAILS, _insert(3)], 2, [2]),
+        ([_insert(2), "COMMIT", "BEGIN TRANSACTION", _insert(1), "ROLLBACK", _insert(3)], 3, [2]),
+    ],
+)
+def test_a_batch_that_fails_saved_what_its_error_says(
+    server_url: str, database: str, kind: str, batch: list[str], index: int, saved: list[int]
+) -> None:
+    url = with_database(server_url, database)
+    _schema(url)
+    with pool_of(kind, url=url, heartbeat_interval=None) as pool:
+        with pytest.raises(mnemic.BatchError) as failed:
+            pool.batch(batch)
+        assert (failed.value.index, len(failed.value.outcomes)) == (index, index)
+        assert isinstance(failed.value.error, mnemic.ServerError)
+        assert _saved(pool) == [1, *saved]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("means", ["timeout", "handle"])
+@pytest.mark.parametrize(
+    ("batch", "index", "saved"),
+    [
+        ([_insert(2), "COMMIT", LONG, _insert(3)], 2, [2]),
+        ([_insert(2), "COMMIT", "BEGIN TRANSACTION", _insert(3), LONG, "COMMIT"], 4, [2]),
+        ([_insert(2), "ROLLBACK", _insert(3), "BEGIN TRANSACTION", LONG], 4, [3]),
+        ([_insert(2), LONG, "COMMIT", "BEGIN TRANSACTION", _insert(3)], None, []),
+        ([_insert(2), "ROLLBACK", "BEGIN TRANSACTION", _insert(3), LONG, "COMMIT"], None, []),
+    ],
+)
+def test_a_batch_its_caller_stops_is_a_cancellation_only_when_nothing_is_saved(
+    server_url: str, database: str, kind: str, means: str, batch: list[str], index: int | None, saved: list[int]
+) -> None:
+    url = with_database(server_url, database)
+    _schema(url)
+    handle = mnemic.CancelHandle()
+    with pool_of(kind, url=url, heartbeat_interval=None) as pool:
+        if means == "handle":
+            threading.Timer(0.5, handle.cancel).start()
+        with pytest.raises(mnemic.MnemicError) as raised:
+            pool.batch(batch, **({"timeout": 0.5} if means == "timeout" else {"cancel": handle}))
+        stopped: BaseException = raised.value
+        if index is not None:
+            assert isinstance(stopped, mnemic.BatchError)
+            assert (stopped.index, len(stopped.outcomes)) == (index, index)
+            stopped = stopped.error
+        assert isinstance(stopped, mnemic.CancellationError)
+        assert isinstance(stopped, mnemic.RequestTimeoutError) is (means == "timeout")
+        assert _saved(pool) == [1, *saved]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("batch", "saved"),
+    [
+        ([_insert(2), "COMMIT"], [2]),
+        ([_insert(2), "ROLLBACK"], []),
+        ([_insert(2), "COMMIT", _insert(3), _insert(4)], [2, 3, 4]),
+        ([_insert(2), "COMMIT", "BEGIN TRANSACTION", _insert(3)], [2, 3]),
+        ([_insert(2), "COMMIT", "BEGIN MIGRATION 1", "ABORT MIGRATION"], [2]),
+        (
+            [
+                _insert(2),
+                "COMMIT",
+                "BEGIN MIGRATION 1",
+                "CREATE COLLECTION [T].[More] WITH SCHEMA ([Id] INT32 PRIMARY KEY)",
+                "COMMIT MIGRATION",
+                "BEGIN TRANSACTION",
+                "INSERT INTO [T].[More] ([Id]: 1)",
+                _insert(3),
+            ],
+            [2, 3],
+        ),
+    ],
+)
+def test_a_batch_that_ends_its_own_transactions_succeeds_with_all_of_it_saved(
+    server_url: str, database: str, kind: str, batch: list[str], saved: list[int]
+) -> None:
+    url = with_database(server_url, database)
+    _schema(url)
+    with pool_of(kind, url=url, heartbeat_interval=None) as pool:
+        assert len(pool.batch(batch)) == len(batch)
+        assert _saved(pool) == [1, *saved]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_last_commit_that_is_refused_shows_what_the_batch_had_saved(
+    server_url: str, database: str, kind: str
+) -> None:
+    """Another session writes what the second transaction read, so that its COMMIT meets a conflict."""
+    url = with_database(server_url, database)
+    _schema(url)
+
+    def writes_between(answered: mnemic.StatementAnswer) -> None:
+        if answered.mql == _insert(3):
+            with mnemic.connect(url, heartbeat_interval=None) as other:
+                other.execute(CONFLICTS)
+
+    batch = [
+        _insert(2),
+        "COMMIT",
+        "BEGIN TRANSACTION ISOLATION SERIALIZABLE",
+        "FROM [T].[Items] SELECT [Value]",
+        _insert(3),
+    ]
+    with pool_of(kind, url=url, heartbeat_interval=None, on_statement_answered=writes_between) as pool:
+        with pytest.raises(mnemic.BatchError) as failed:
+            pool.batch(batch)
+        assert (failed.value.index, len(failed.value.outcomes)) == (5, 5)
+        assert isinstance(failed.value.error, mnemic.ConflictError)
+        assert not mnemic.RetryPolicy().retries(failed.value)
+        assert _saved(pool) == [1, 2]
 
 
 def test_async_batch_and_retried_transaction(server_url: str, database: str) -> None:

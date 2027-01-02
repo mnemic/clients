@@ -11,7 +11,9 @@ use Mnemic\Internal\Binary;
 use Mnemic\Protocol\ClientFrames;
 use Mnemic\Protocol\Event\ConnectionClosed;
 use Mnemic\Protocol\Event\RequestFailed;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\Opcode;
+use Mnemic\Protocol\RequestOptions;
 use Mnemic\Tests\Support\Harness;
 use Mnemic\Tests\Support\Kit;
 use Mnemic\Tests\Support\KitFrames;
@@ -62,6 +64,15 @@ final class FramesKitTest extends TestCase
                 Kit::string($fields['dbName']),
                 Kit::string($fields['user']),
                 Kit::string($fields['password']),
+                Kit::int($fields['features'] ?? 0),
+            ),
+            Opcode::ConnectWithSessionParameters => ClientFrames::connectWithSessionParameters(
+                Kit::int($fields['requestId']),
+                Kit::string($fields['dbName']),
+                Kit::string($fields['user']),
+                Kit::string($fields['password']),
+                KitFrames::sessionParameters($fields),
+                Kit::int($fields['features']),
             ),
             Opcode::ResetSession => ClientFrames::resetSession(Kit::int($fields['requestId'])),
             Opcode::CancelRequest => ClientFrames::cancelRequest(Kit::int($fields['targetRequestId'])),
@@ -83,7 +94,8 @@ final class FramesKitTest extends TestCase
         $body = Kit::bytes($entry['payload']);
         $fields = Kit::object($entry['fields']);
         self::assertSame(Kit::string($entry['frame']), bin2hex(ClientFrames::frame($opcode, $body)));
-        $parsed = KitFrames::parse($opcode, $body, \array_key_exists('protocolVersion', $fields) ? 'Connect' : 'ResetSession');
+        $answers = $entry['answers'] ?? (\array_key_exists('protocolVersion', $fields) ? 'Connect' : 'ResetSession');
+        $parsed = KitFrames::parse($opcode, $body, Kit::string($answers));
         $properties = get_object_vars($parsed);
         foreach ($fields as $name => $expected) {
             self::assertArrayHasKey($name, $properties, $name . ' is no field of ' . $parsed::class);
@@ -117,16 +129,17 @@ final class FramesKitTest extends TestCase
         $opcode = Opcode::from(Kit::int($entry['opcode']));
         $answers = $entry['answers'] ?? null;
         if ($answers === 'Connect') {
-            $requestId = $harness->connect();
+            $requestId = $harness->connect(features: Feature::READ);
             $harness->written();
         } else {
             $harness->connected();
             if ($answers === 'ResetSession') {
                 $requestId = $harness->core->resetSession();
                 $harness->written();
-            } elseif ($opcode === Opcode::MqlOk || $opcode === Opcode::ResultEnd || $opcode === Opcode::Error) {
+            } elseif (\in_array($opcode, [Opcode::MqlOk, Opcode::ResultEnd, Opcode::Error, Opcode::StatementAnnotations], true)) {
                 $requestId = Binary::u32($body, 0);
-                while (($current = $harness->execute()) !== $requestId) {
+                $options = new RequestOptions(reportCommitOutcome: $answers === KitFrames::ASKED_OUTCOME);
+                while (($current = $harness->execute(options: $options)) !== $requestId) {
                     $harness->written();
                     $harness->server(Harness::mqlOk($current));
                 }
@@ -138,7 +151,7 @@ final class FramesKitTest extends TestCase
                 // Route the subscription the payload names, of the kind its push needs, so the push reaches routing;
                 // an identifier no MqlOk can carry routes another, and the push is refused on its own.
                 $length = \strlen($body) >= 2 ? Binary::u16($body, 0) : 0;
-                $subscriptionId = $length >= 1 && $length <= 255 ? substr($body, 2, $length) : 's';
+                $subscriptionId = !\in_array($opcode, [Opcode::SessionEnded, Opcode::ServerGroup], true) && $length >= 1 && $length <= 255 ? substr($body, 2, $length) : 's';
                 $subscribe = $harness->execute('SUBSCRIBE TO [Shop].[Orders]');
                 $harness->written();
                 $kind = $opcode === Opcode::PluginNotification ? 3 : 1;

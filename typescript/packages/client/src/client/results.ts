@@ -35,6 +35,11 @@ export interface ResultSummary {
   readonly txId: string | null;
   /** The subscription `SUBSCRIBE` made. */
   readonly subscriptionId: string | null;
+  /**
+   * How far the database had come, as text another client's read takes as `after`; `null` when the server told none, as one that belongs
+   * to no server group.
+   */
+  readonly position: string | null;
 }
 
 /** The whole answer to a statement run with `execute`. */
@@ -60,7 +65,7 @@ export interface QueryResult<R extends object = Row> extends AsyncIterable<R> {
   all(): Promise<R[]>;
 }
 
-export function summaryOfEnd(frame: ResultEndFrame): ResultSummary {
+export function summaryOfEnd(frame: ResultEndFrame, position: string | null): ResultSummary {
   return {
     kind: 'rows',
     sessionState: frame.sessionState,
@@ -70,10 +75,11 @@ export function summaryOfEnd(frame: ResultEndFrame): ResultSummary {
     message: '',
     txId: null,
     subscriptionId: null,
+    position,
   };
 }
 
-export function summaryOfOk(frame: MqlOkFrame): ResultSummary {
+export function summaryOfOk(frame: MqlOkFrame, position: string | null): ResultSummary {
   return {
     kind: frame.resultKind,
     sessionState: frame.sessionState,
@@ -83,6 +89,7 @@ export function summaryOfOk(frame: MqlOkFrame): ResultSummary {
     message: frame.message,
     txId: frame.txId,
     subscriptionId: frame.subscriptionId,
+    position,
   };
 }
 
@@ -90,8 +97,9 @@ export function summaryOfOk(frame: MqlOkFrame): ResultSummary {
 export interface RequestSink {
   onSchema(schema: ResultSchema): void;
   onRow(row: Row, size: number): void;
-  onEnd(frame: ResultEndFrame): void;
-  onOk(frame: MqlOkFrame): void;
+  /** How the answer ended, with the position it told. */
+  onEnd(frame: ResultEndFrame, position: string | null): void;
+  onOk(frame: MqlOkFrame, position: string | null): void;
   /** The server's Error answer, or a failure of the connection; either is the request's last delivery. */
   onFail(error: Error): void;
   /** The request was cancelled: rows that follow may still be the outcome of a statement that completed. */
@@ -140,6 +148,9 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
   #iterated = false;
   #wake: (() => void) | null = null;
   readonly #schema = deferred<ResultSchema | null>();
+  #started = false;
+  #handedOut = false;
+  #gathers = false;
   readonly #summary = deferred<ResultSummary>();
 
   constructor(host: ResultHost) {
@@ -176,7 +187,18 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
     return this.#schema.promise;
   }
 
+  /** Whether the answer's rows began, which the application may read already. */
+  get started(): boolean {
+    return this.#started;
+  }
+
+  /** Whether the application was handed a row, or left the rest of them. */
+  get handedOut(): boolean {
+    return this.#handedOut;
+  }
+
   onSchema(schema: ResultSchema): void {
+    this.#started = true;
     this.#schema.resolve(schema);
   }
 
@@ -209,15 +231,15 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
     this.#holding = true;
   }
 
-  onEnd(frame: ResultEndFrame): void {
+  onEnd(frame: ResultEndFrame, position: string | null): void {
     this.#holding = false;
-    this.#finish(summaryOfEnd(frame));
+    this.#finish(summaryOfEnd(frame, position));
   }
 
-  onOk(frame: MqlOkFrame): void {
+  onOk(frame: MqlOkFrame, position: string | null): void {
     this.#holding = false;
     this.#schema.resolve(null);
-    this.#finish(summaryOfOk(frame));
+    this.#finish(summaryOfOk(frame, position));
   }
 
   #finish(summary: ResultSummary): void {
@@ -250,6 +272,8 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
 
   async all(): Promise<R[]> {
     const rows: R[] = [];
+    // Gathered first, they reach the application all together or not at all.
+    this.#gathers = true;
     for await (const row of this) {
       rows.push(row);
     }
@@ -266,6 +290,7 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
         for (;;) {
           const row = this.#holding ? undefined : this.#rows[this.#head];
           if (row !== undefined) {
+            this.#handedOut = !this.#gathers;
             this.#bufferedBytes -= this.#sizes[this.#head] ?? 0;
             this.#head++;
             if (this.#head > 256 && this.#head * 2 > this.#rows.length) {
@@ -285,11 +310,17 @@ export class ResultStream<R extends object = Row> implements QueryResult<R>, Req
             return { value: undefined, done: true };
           }
           await new Promise<void>((resolve) => {
-            this.#wake = resolve;
+            // Another call may wait already, and what comes may be for either.
+            const before = this.#wake;
+            this.#wake = () => {
+              before?.();
+              resolve();
+            };
           });
         }
       },
       return: (): Promise<IteratorResult<R>> => {
+        this.#handedOut = true;
         if (!this.#finished) {
           // Leaving early cancels the rest of the answer; its rows are discarded as they arrive.
           this.#discarding = true;
@@ -328,12 +359,12 @@ export class ExecuteSink implements RequestSink {
     return this.#bytes;
   }
 
-  onEnd(frame: ResultEndFrame): void {
-    this.#result.resolve({ ...summaryOfEnd(frame), schema: this.#schema, rows: this.#rows });
+  onEnd(frame: ResultEndFrame, position: string | null): void {
+    this.#result.resolve({ ...summaryOfEnd(frame, position), schema: this.#schema, rows: this.#rows });
   }
 
-  onOk(frame: MqlOkFrame): void {
-    this.#result.resolve({ ...summaryOfOk(frame), schema: null, rows: [] });
+  onOk(frame: MqlOkFrame, position: string | null): void {
+    this.#result.resolve({ ...summaryOfOk(frame, position), schema: null, rows: [] });
   }
 
   onFail(error: Error): void {

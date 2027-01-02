@@ -5,18 +5,20 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use mnemic_protocol::{ResultSchema, Uuid};
+use mnemic_protocol::{ResultSchema, SessionState, Uuid};
 
 use super::{Connection, Rows};
 use crate::decode::Row;
-use crate::error::{BatchError, BatchStep, Error, RequestOutcome, Result, RollbackFailed};
+use crate::error::{Error, Result};
 use crate::outcome::Outcome;
 use crate::statement::{Statement, batch_requests};
 use crate::telemetry::{Recording, batch_name, batch_text};
 use crate::transaction::{
-    Backoff, Isolation, Next, ROLLBACK, ROLLBACK_FAILED, Shared as Record, TransactionOptions, after_failure,
-    holds_transaction, plain, rollback_failed,
+    Attempt, Backoff, FailedRun, Finish, Isolation, Progress, ROLLBACK, ROLLBACK_FAILED, Sender, Shared as Record,
+    TransactionOptions, holds_of_batch, holds_transaction, is_lost, not_begun, out_of_time, plain, rollback_failed,
+    within,
 };
 
 /// A transaction on one connection, begun by [`Connection::begin`] or a lease's `begin`. Its statements are sent
@@ -31,6 +33,10 @@ pub struct Transaction<'l> {
     record: Record,
     id: Option<Uuid>,
     open: bool,
+    /// Whether the client asks what became of the commit when its answer is lost.
+    settles: bool,
+    /// When the call of the transaction function is over that runs it, and the time it was given.
+    until: Option<(Instant, Duration)>,
     lease: PhantomData<&'l ()>,
 }
 
@@ -48,18 +54,27 @@ impl Connection {
 
     /// Begins a transaction of `isolation`, returning it once the server answered.
     pub fn begin_with(&self, isolation: Isolation) -> Result<Transaction<'static>> {
-        self.begin_recorded(isolation, self.inner().record(isolation.begin()))
+        self.begin_recorded(isolation, self.inner().record(isolation.begin()), None)
     }
 
     /// Begins a transaction whose `BEGIN TRANSACTION` is the operation `recording` already records, as a pool's
     /// transaction function's is from before the pool leases it a connection.
-    fn begin_recorded(&self, isolation: Isolation, recording: Recording) -> Result<Transaction<'static>> {
-        let begun = self.execute_recorded(&Statement::new(isolation.begin()), recording)?;
+    fn begin_recorded(
+        &self,
+        isolation: Isolation,
+        recording: Recording,
+        until: Option<(Instant, Duration)>,
+    ) -> Result<Transaction<'static>> {
+        let first = Statement::new(isolation.begin());
+        let record = Record::default();
+        let begun = self.execute_recorded(&within(&first, until), recording, &Sender::Begin(record.clone()))?;
         Ok(Transaction {
             conn: self.clone(),
-            record: Record::default(),
+            record,
             id: begun.transaction_id(),
             open: true,
+            settles: false,
+            until,
             lease: PhantomData,
         })
     }
@@ -72,18 +87,23 @@ impl Connection {
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
         let mut backoff = Backoff::new(options.retry());
-        let mut attempts = 0;
+        let (mut attempts, until) = (0, options.until());
         loop {
             attempts += 1;
-            match attempt(self, options.isolation(), &mut work, None) {
+            match attempt(self, options.isolation(), &mut work, None, (false, until)) {
                 Attempt::Done(result) => return result,
-                Attempt::Again(failure, next) => {
-                    if !next.here(self.is_open()) || attempts >= options.retry().max_attempts() {
-                        return Err(failure);
+                Attempt::Failed(failed) => {
+                    if !failed.next().here(self.is_open()) || attempts >= options.retry().max_attempts() {
+                        return Err(failed.error);
                     }
                 }
             }
-            std::thread::sleep(backoff.next_delay());
+            let left = until.map(|(until, _)| until.saturating_duration_since(Instant::now()));
+            let pause = backoff.next_delay();
+            std::thread::sleep(left.map_or(pause, |left| left.min(pause)));
+            if let Some(late) = out_of_time(until, true) {
+                return Err(E::from(late));
+            }
         }
     }
 
@@ -123,128 +143,141 @@ impl Connection {
     }
 
     fn run_batch(&self, statements: &[Statement], isolation: Isolation) -> Result<Vec<Outcome>> {
-        let stop = |step, outcomes, error| Error::Batch(Box::new(BatchError { step, outcomes, error }));
+        let record = Record::default();
         let requests = batch_requests(statements)?;
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        self.execute_unrecorded(&plain(isolation.begin())).map_err(|e| stop(BatchStep::Begin, Vec::new(), e))?;
-        let mut ids = Vec::with_capacity(requests.len());
+        let begun = self
+            .execute_unrecorded(&plain(isolation.begin()), &Sender::Begin(record.clone()))
+            .map_err(|e| not_begun(e, record.stops()))?;
+        let mut progress = Progress::new(&begun, statements);
         let mut failure = None;
-        for (i, (request, statement)) in requests.iter().zip(statements).enumerate() {
-            match self.inner().with(|s, now| s.execute(request, statement.timeout(), now)) {
-                Ok(id) => ids.push(id),
-                Err(e) => {
-                    failure = Some((i, e));
-                    break;
+        while failure.is_none()
+            && let Some(piece) = progress.piece()
+        {
+            let mut ids = Vec::with_capacity(piece.len());
+            for at in piece {
+                match self.inner().with(|s, now| {
+                    s.execute(&requests[at], statements[at].timeout(), now, &Sender::Batch(record.clone()))
+                        .inspect(|id| record.sent(*id, statements[at].text()))
+                }) {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            for (next, id) in ids.iter().enumerate() {
+                match self.rows_of(*id, Recording::none(), None).and_then(Rows::into_outcome) {
+                    Ok(outcome) => progress.answered(outcome),
+                    Err(e) => {
+                        // The statements behind it are cancelled, those not written withdrawn, and the transaction rolled
+                        // back behind them, whose answer arrives once theirs did.
+                        self.inner().with(|s, now| ids[next + 1..].iter().for_each(|id| s.abandon(*id, now)));
+                        failure = Some(e);
+                        break;
+                    }
                 }
             }
         }
-        let mut outcomes = Vec::with_capacity(ids.len());
-        let mut next = 0;
-        while next < ids.len() && failure.is_none() {
-            let answered = self.rows_of(ids[next], Recording::none(), None).and_then(Rows::into_outcome);
-            match answered {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(e) => failure = Some((next, e)),
-            }
-            next += 1;
+        if let Some(error) = failure {
+            // Behind a COMMIT of its own the batch holds nothing, and what the session holds is another call's.
+            let rolled_back = if progress.is_open() {
+                rollback(self, &record, holds_of_batch, Some(&error)).err().filter(|rollback| !is_lost(rollback))
+            } else {
+                None
+            };
+            return Err(progress.stopped(error, rolled_back, record.stops()));
         }
-        if let Some((i, error)) = failure {
-            // The statements not answered yet are cancelled, those not written withdrawn, and the transaction rolled
-            // back behind them, whose answer arrives once theirs did.
-            self.inner().with(|s, now| {
-                for id in &ids[next.min(ids.len())..] {
-                    s.abandon(*id, now);
-                }
-            });
-            rollback(self).ok();
-            return Err(stop(BatchStep::Statement(i), outcomes, error));
+        if !progress.is_open() {
+            return Ok(progress.into_outcomes());
         }
-        match self.execute_unrecorded(&plain("COMMIT")) {
-            Ok(_) => Ok(outcomes),
+        let commit = Sender::Commit { begun: progress.held(), settles: false };
+        match self.execute_unrecorded(&plain("COMMIT"), &commit) {
+            Ok(_) => Ok(progress.into_outcomes()),
             Err(error) => {
-                rollback(self).ok();
-                Err(stop(BatchStep::Commit, outcomes, error))
+                let rolled_back =
+                    rollback(self, &record, holds_of_batch, Some(&error)).err().filter(|rollback| !is_lost(rollback));
+                Err(progress.uncommitted(error, rolled_back, record.stops()))
             }
         }
     }
 }
 
-/// Whether a failed attempt ends the call or runs again.
-pub(crate) enum Attempt<T, E> {
-    Done(Result<T, E>),
-    Again(E, Next),
-}
-
-/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, with what its deciding failure
-/// says follows.
+/// One run of a transaction function: `BEGIN`, `work`, and `COMMIT` or `ROLLBACK`, and how it failed; `settles` when the
+/// caller asks what became of a `COMMIT` without an answer, and `until` when the call is over.
 pub(crate) fn attempt<T, E, F>(
     conn: &Connection,
     isolation: Isolation,
     work: &mut F,
     begin: Option<Recording>,
+    (settles, until): (bool, Option<(Instant, Duration)>),
 ) -> Attempt<T, E>
 where
     F: FnMut(&Transaction<'_>) -> Result<T, E>,
     E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
 {
     let begin = begin.unwrap_or_else(|| conn.inner().record(isolation.begin()));
-    let tx = match conn.begin_recorded(isolation, begin) {
+    let failed =
+        |error, deciding, commit, stops| Attempt::Failed(Box::new(FailedRun { error, deciding, commit, stops }));
+    let mut tx = match conn.begin_recorded(isolation, begin, until) {
         Ok(tx) => tx,
-        Err(e) => {
-            let next = after_failure(&e, false, false);
-            return Attempt::Again(E::from(e), next);
-        }
+        Err(e) => return failed(E::from(e.clone()), e, None, false),
     };
+    tx.settles = settles;
+    let transaction = tx.id;
     let worked = work(&tx);
     let record = tx.record.clone();
+    if record.ended_by_work() {
+        // No COMMIT follows what the work ended, and nothing runs again, whatever failed after it.
+        return Attempt::Done(worked);
+    }
     match worked {
         Ok(value) => match tx.finish() {
             Ok(()) => Attempt::Done(Ok(value)),
-            Err(Finish::RolledBack(failure)) => {
-                let next = after_failure(&failure, false, record.cleanup_failed());
-                Attempt::Again(E::from(failure), next)
+            Err(finish) if finish.may_hold_it() => Attempt::Done(Err(E::from(finish.into_error()))),
+            Err(finish) => {
+                let Finish { failure, committing, .. } = *finish;
+                let commit = committing.then_some((value, transaction));
+                failed(E::from(failure.clone()), failure, commit, record.stops())
             }
-            Err(Finish::Commit(failure)) => {
-                let written = failure.outcome() == Some(RequestOutcome::Unknown);
-                let next = after_failure(&failure, written, record.cleanup_failed());
-                Attempt::Again(E::from(failure), next)
-            }
-            Err(Finish::RollbackFailed(error)) => Attempt::Done(Err(E::from(error))),
         },
         Err(failure) => {
-            if let Err(rollback) = tx.abort() {
+            if let Err(rollback) = tx.abort()
+                && !is_lost(&rollback)
+            {
                 return Attempt::Done(Err(rollback_failed(failure, rollback)));
             }
             match record.deciding(&failure) {
-                Some(deciding) => {
-                    let next = after_failure(&deciding, false, record.cleanup_failed());
-                    Attempt::Again(failure, next)
-                }
+                Some(deciding) => failed(failure, deciding, None, record.stops()),
                 None => Attempt::Done(Err(failure)),
             }
         }
     }
 }
 
-/// How a transaction's end failed.
-enum Finish {
-    RolledBack(Error),
-    Commit(Error),
-    RollbackFailed(Error),
-}
-
 /// Ends a failed transaction with `ROLLBACK`, by the rules of the async API's: sent only while the session holds the
 /// transaction and the connection is open, no failure when the session ended before it was written, and when written
 /// and then failed, closing the connection and returned.
-fn rollback(conn: &Connection) -> Result<()> {
-    if !holds_transaction(conn.session_state()) || !conn.is_open() {
+fn rollback(
+    conn: &Connection,
+    record: &Record,
+    holds: fn(SessionState) -> bool,
+    answered: Option<&Error>,
+) -> Result<()> {
+    let state = answered.and_then(Error::server_error).and_then(mnemic_protocol::ServerError::session_state);
+    if !holds(state.unwrap_or_else(|| conn.session_state())) || !conn.is_open() {
+        return Ok(());
+    }
+    if conn.inner().lock().is_shared(record) {
+        conn.inner().with(|s, now| s.take_back(record, now));
         return Ok(());
     }
     let statement = Statement::new(ROLLBACK);
     let mut recording = conn.inner().record(statement.text());
-    let Ok(id) = conn.send_recorded(&statement, &mut recording, None) else {
+    let Ok(id) = conn.send_recorded(&statement, &mut recording, &Sender::Transaction(None)) else {
         // Never written: the session ended first, or the connection sends nothing more, whose closing ends it.
         conn.abort("the connection could not send the ROLLBACK of a failed transaction");
         return Ok(());
@@ -284,8 +317,12 @@ impl Transaction<'_> {
     /// by why it was refused.
     fn send(&self, statement: &Statement) -> Result<(u32, Recording)> {
         let mut recording = self.conn.inner().record(statement.text());
-        match self.conn.send_recorded(statement, &mut recording, Some(&self.record)) {
-            Ok(id) => Ok((id, recording)),
+        let statement = &*within(statement, self.until);
+        match self.conn.send_recorded(statement, &mut recording, &Sender::Transaction(Some(self.record.clone()))) {
+            Ok(id) => {
+                self.record.sent(id, statement.text());
+                Ok((id, recording))
+            }
             Err(e) => {
                 self.record.refused(&e);
                 Err(e)
@@ -296,53 +333,47 @@ impl Transaction<'_> {
     /// Commits the transaction: `COMMIT` once every statement succeeded, or, after a failed statement, `ROLLBACK`
     /// and that statement's failure.
     pub fn commit(self) -> Result<()> {
-        self.finish().map_err(|failure| match failure {
-            Finish::RolledBack(e) | Finish::Commit(e) | Finish::RollbackFailed(e) => e,
-        })
+        self.finish().map_err(|finish| finish.into_error())
     }
 
     /// Rolls the transaction back: `ROLLBACK` while the session holds it; a session that ended rolled it back.
     pub fn rollback(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn)
+        rollback(&self.conn, &self.record, holds_transaction, None)
     }
 
-    fn finish(mut self) -> std::result::Result<(), Finish> {
+    fn finish(mut self) -> std::result::Result<(), Box<Finish>> {
         self.open = false;
-        let failed = |failure: Error, rollback| {
-            Finish::RollbackFailed(Error::RollbackFailed(Box::new(RollbackFailed {
-                failure: Arc::new(failure),
-                rollback,
-            })))
-        };
         if let Some(failure) = self.record.first_failure() {
-            return match rollback(&self.conn) {
-                // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
-                Ok(()) => Err(Finish::RolledBack(self.record.first_failure().unwrap_or(failure))),
-                Err(rollback) => Err(failed(failure, rollback)),
-            };
+            let rollback = rollback(&self.conn, &self.record, holds_transaction, None).err();
+            // The answer of a statement given up on, read before the ROLLBACK's, may have told how it failed.
+            let failure = self.record.first_failure().unwrap_or(failure);
+            return Err(Box::new(Finish { failure, committing: false, rollback }));
         }
-        match self.conn.execute_plain("COMMIT") {
+        // Another transaction than the one it was made for, when a statement ended that one and a second began this.
+        let held = self.record.held(self.id);
+        match self.conn.execute_plain("COMMIT", &Sender::Commit { begun: held, settles: self.settles }) {
             Ok(_) => Ok(()),
             // A refused COMMIT ended the transaction; one that never ran left it held and abort-only.
-            Err(failure) => match rollback(&self.conn) {
-                Ok(()) => Err(Finish::Commit(failure)),
-                Err(rollback) => Err(failed(failure, rollback)),
-            },
+            Err(failure) => {
+                let rollback = rollback(&self.conn, &self.record, holds_transaction, Some(&failure)).err();
+                let failure = failure.of_commit(held);
+                Err(Box::new(Finish { failure, committing: true, rollback }))
+            }
         }
     }
 
     /// Rolls back after the work failed.
     fn abort(mut self) -> Result<()> {
         self.open = false;
-        rollback(&self.conn)
+        rollback(&self.conn, &self.record, holds_transaction, None)
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.open && self.conn.is_open() && holds_transaction(self.conn.session_state()) {
-            self.conn.execute_detached(ROLLBACK);
+            self.conn.inner().with(|s, now| s.take_back(&self.record, now));
         }
     }
 }

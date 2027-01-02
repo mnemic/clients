@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import io.mnemic.client.ConnectionException;
-import io.mnemic.client.ErrorClass;
 import io.mnemic.client.ProtocolException;
 import io.mnemic.client.ServerException;
 import io.mnemic.client.internal.protocol.ClientProtocol;
@@ -46,6 +45,10 @@ final class SessionReplay {
     private static final class Request {
         boolean cancelled;
         ResultSchema schema;
+
+        /** The values of the answer's StatementAnnotations, by name, each its type and its value; none without one. */
+        Map<String, Object> annotations;
+
         final List<Event.DecodedRow> rows = new ArrayList<>();
     }
 
@@ -55,12 +58,17 @@ final class SessionReplay {
         boolean closedHere;
         boolean ended;
 
+        /** The identifier of the Connect the core sent on its own in place of a refused one, the next send step. */
+        Long repeated;
+
         boolean send(int opcode, Map<String, Object> fields) {
             long issued;
             switch (opcode) {
-                case Frames.CONNECT ->
-                    issued = core.connect(
-                            Kit.string(fields, "dbName"), Kit.string(fields, "user"), Kit.string(fields, "password"));
+                case Frames.CONNECT, Frames.CONNECT_WITH_SESSION_PARAMETERS -> {
+                    Long again = repeated;
+                    repeated = null;
+                    issued = again != null ? again : core.connect(KitFrames.connect(fields));
+                }
                 case Frames.RESET_SESSION -> issued = core.resetSession();
                 case Frames.CANCEL_REQUEST -> {
                     long target = ((BigDecimal) fields.get("targetRequestId")).longValueExact();
@@ -92,6 +100,12 @@ final class SessionReplay {
             List<Map<String, Object>> reached = new ArrayList<>();
             for (Event event : events) {
                 Map<String, Object> outcome = outcome(event, serverClosed);
+                if (outcome != null && event instanceof Event.Answer answer && outcome.containsKey("sessionState")) {
+                    Map<String, Object> annotations = requests.get(answer.requestId()).annotations;
+                    if (annotations != null) {
+                        outcome.put("annotations", annotations);
+                    }
+                }
                 if (outcome != null && !closedHere) {
                     reached.add(outcome);
                 }
@@ -107,6 +121,9 @@ final class SessionReplay {
                     outcome.put("result", "connected");
                     outcome.put("schemaLevel", ok.schemaLevel());
                     outcome.put("serverVersion", ok.serverVersion());
+                    if (ok.report() != null) {
+                        outcome.put("serverGroup", KitFrames.report(ok.report()));
+                    }
                 }
                 case Event.ResetOk ok -> {
                     outcome.put("answer", ok.requestId());
@@ -119,6 +136,20 @@ final class SessionReplay {
                 }
                 case Event.RowReceived received -> {
                     requests.get(received.requestId()).rows.add(received.row());
+                    return null;
+                }
+                case Event.ConnectRepeated again -> {
+                    repeated = again.repeatedAs();
+                    return null;
+                }
+                case Event.StatementAnnotations annotated -> {
+                    Map<String, Object> annotations = new LinkedHashMap<>();
+                    for (Map<String, Object> value : KitFrames.annotations(annotated.values())) {
+                        annotations.put(
+                                (String) value.get("name"),
+                                Map.of("type", value.get("type"), "value", value.get("value")));
+                    }
+                    requests.get(annotated.requestId()).annotations = annotations;
                     return null;
                 }
                 case Event.ResultEnd end -> {
@@ -155,7 +186,7 @@ final class SessionReplay {
                 case Event.ErrorFrame error -> {
                     Request request = requests.get(error.requestId());
                     outcome.put("answer", error.requestId());
-                    if (request.cancelled && error.errorClass() == ErrorClass.CANCELLATION) {
+                    if (request.cancelled && error.answersCancellation()) {
                         outcome.put("result", "cancelled");
                         outcome.put("sessionState", error.sessionState().bits());
                         return outcome;
@@ -211,11 +242,22 @@ final class SessionReplay {
                     outcome.put("pushed", "SchemaChanged");
                     outcome.put("schemaLevel", changed.schemaLevel());
                 }
+                case Event.ServerGroup told -> {
+                    outcome.put("pushed", "ServerGroup");
+                    outcome.putAll(KitFrames.report(told.report()));
+                }
                 case Event.SessionTerminated terminated -> {
                     ended = true;
                     outcome.put("terminated", true);
                     outcome.put("errorClass", terminated.errorClass().wireByte());
                     outcome.put("code", terminated.code());
+                }
+                case Event.SessionEnded sessionEnded -> {
+                    ended = true;
+                    outcome.put("terminated", true);
+                    outcome.put("errorClass", sessionEnded.errorClass().wireByte());
+                    outcome.put("code", sessionEnded.code());
+                    outcome.put("reason", sessionEnded.reason());
                 }
                 case Event.ConnectionClosed closed -> {
                     if (closed.error() instanceof ProtocolException fault) {

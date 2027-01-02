@@ -6,11 +6,12 @@
 // The README runs first, top to bottom, in an empty folder of a temporary directory and on a database that does not exist yet, and
 // every page then runs in the order its list gives, in the same folder and on the same database, as a reader who follows the guide
 // runs them. Shell blocks run their commands: `npm` makes the project, with the packed @mnemic/client and @mnemic/codegen of this
-// workspace in place of the registry's, `node <file>` runs a program and `npx mnemic-codegen` the installed generator; any other
+// workspace in place of the registry's and every other package at the version and the hash the workspace's package-lock.json
+// holds, `node <file>` runs a program and `npx mnemic-codegen` the installed generator; any other
 // command fails. A titled block is written into the folder, at the path its title names; an untitled TypeScript block is a
 // program, run with Node.js; a generated-file block is compared with the file the last generator command wrote; a Worker runs
 // inside workerd. A text block after a paragraph that ends "It prints:" is compared, by the grammar of the manual's
-// .github/STYLE.md#what-an-output-matches, with what the program or command before it printed, in which the run's database is
+// .tooling/STYLE.md#what-an-output-matches, with what the program or command before it printed, in which the run's database is
 // shown as `shop`, the name a reader's MNEMIC_URL names.
 //
 // Every program and command runs on the test's own Node.js, which must be Node.js 24, the release the README names as the one that
@@ -601,6 +602,81 @@ function tarballs(root: string): Promise<Readonly<Record<string, string>>> {
   return packed;
 }
 
+/** A package of a lock file, as npm records it. */
+interface LockedPackage {
+  readonly version?: string;
+  readonly integrity?: string;
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly peerDependencies?: Readonly<Record<string, string>>;
+}
+
+type Packages = Record<string, LockedPackage>;
+
+/** The packages a folder's lock file records, by their paths; none where the folder has no lock file yet. */
+async function lockedIn(folder: string): Promise<{ readonly packages: Packages }> {
+  const path = join(folder, 'package-lock.json');
+  return existsSync(path) ? (JSON.parse(await readFile(path, 'utf8')) as { packages: Packages }) : { packages: {} };
+}
+
+/** The path of the package `name` as Node.js finds it from `from`, a package's path or the root's. */
+function installedPath(packages: Packages, name: string, from: string): string {
+  for (let folder = from; ; folder = folder.slice(0, Math.max(0, folder.lastIndexOf('/node_modules/')))) {
+    const path = folder === '' ? `node_modules/${name}` : `${folder}/node_modules/${name}`;
+    if (packages[path] !== undefined) {
+      return path;
+    }
+    if (folder === '') {
+      throw new Error(`the page installs ${name}, which the workspace's package-lock.json does not pin: add it to its devDependencies`);
+    }
+  }
+}
+
+/**
+ * The arguments of an `npm install` with each package of the registry at the version the workspace's lock file holds, once the
+ * project's lock file holds that package and what it needs as the workspace's does: npm then keeps those versions, checks each
+ * download against its hash and resolves no release this repository does not pin.
+ */
+async function pinnedInstall(args: readonly string[], project: string): Promise<string[]> {
+  const from = (await lockedIn(join(workspace, '..'))).packages;
+  const lock = await lockedIn(project);
+  const take = (path: string): void => {
+    const locked = from[path];
+    if (locked === undefined || lock.packages[path] !== undefined) {
+      return;
+    }
+    lock.packages[path] = Object.fromEntries(Object.entries(locked).filter(([field]) => field !== 'dev'));
+    for (const name of Object.keys({ ...locked.dependencies, ...locked.peerDependencies })) {
+      take(installedPath(from, name, path));
+    }
+  };
+  const pinned = args.map((arg) => {
+    if (arg.startsWith('-') || isAbsolute(arg) || arg === 'install') {
+      return arg;
+    }
+    const path = installedPath(from, arg, '');
+    take(path);
+    return `${arg}@${from[path]?.version ?? ''}`;
+  });
+  if (pinned.some((arg, i) => arg !== args[i])) {
+    await writeFile(join(project, 'package-lock.json'), JSON.stringify(lock, null, 2), 'utf8');
+  }
+  return pinned;
+}
+
+/** Fails when a project's lock file holds a package of the registry that the workspace's does not, by its name, version and hash. */
+async function checkPinned(project: string): Promise<void> {
+  const known = (packages: Packages): string[] =>
+    Object.entries(packages).flatMap(([path, { version, integrity }]) => {
+      const name = path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length);
+      return integrity === undefined || name.startsWith('@mnemic/') ? [] : [`${name}@${version ?? ''} ${integrity}`];
+    });
+  const pinned = new Set(known((await lockedIn(join(workspace, '..'))).packages));
+  const strange = known((await lockedIn(project)).packages).filter((entry) => !pinned.has(entry));
+  if (strange.length > 0) {
+    throw new Error(`the page installed what the workspace's package-lock.json does not pin: ${strange.join(', ')}`);
+  }
+}
+
 /** A key and self-signed certificate for the mutual-TLS example, which a server that asks for none never checks. */
 async function clientCertificate(directory: string): Promise<void> {
   await run(
@@ -896,7 +972,10 @@ class GuideRun {
     if (first === 'npm') {
       const packages = await tarballs(this.#directory);
       const [file = 'npm', ...prefix] = npm();
-      await this.#execute(page, command.line, file, [...prefix, ...args.map((arg) => packages[arg] ?? arg)], project);
+      const local = args.map((arg) => packages[arg] ?? arg);
+      const installs = local[0] === 'install' ? await pinnedInstall(local, project) : local;
+      await this.#execute(page, command.line, file, [...prefix, ...installs], project);
+      await checkPinned(project);
       return { printed: { line: command.line, text: null }, wrote: null };
     }
     if (first === 'npx' && args[0] === 'mnemic-codegen') {
@@ -1308,11 +1387,11 @@ describe("the guide test's own checks", () => {
   });
 });
 
-describe('the output grammar every harness shares (.github/STYLE.md#what-an-output-matches)', () => {
+describe('the output grammar every harness shares (.tooling/STYLE.md#what-an-output-matches)', () => {
   // The walkthrough's fixture page of the grammar: its first section matches by every form the grammar names, and each later
   // section holds one line the grammar refuses.
   const name = 'placeholders.md';
-  const markdown = readPage(join(manual, '.github', 'walkthrough', 'fixtures', 'pages', name));
+  const markdown = readPage(join(manual, '.tooling', 'walkthrough', 'fixtures', 'pages', name));
   const cases = grammarCases({ name, markdown, blocks: blocks(name, markdown) });
 
   it.each(cases.map((grammar, index) => ({ ...grammar, matches: index === 0 })))(

@@ -1,117 +1,212 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The blocking API's pool (`conventions.md#connection-pools`), by the same rules as the async one: each connection
-//! leased to one holder at a time, probed before reuse, reset before the next holder gets it, and closed when
-//! anything of the last holder could still reach the next. A thread of its own closes idle connections past their
-//! time.
+//! The blocking pool (`conventions.md#connection-pools`, `server-groups.md`): the types an application uses, and the
+//! [`Transport`] the shared pool of `groups/hub.rs` opens connections and waits by. Its futures block the thread that
+//! polls them and are ready at the first poll, so [`now`] needs no runtime.
 
 use std::borrow::Cow;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use mnemic_protocol::SessionState;
+use mnemic_protocol::{Position, ServerReport, SessionState, Uuid};
 
-use super::tx::{Attempt, Transaction, attempt};
+use super::tx::{Transaction, attempt};
 use super::{Connection, Rows, Subscription};
-use crate::error::{Error, PoolExhausted, Result};
+use crate::address::{Reads, ServerAddress};
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::groups::hub::{Hub, Leased, Signal, Stop, Transport, Want, Wire, closed, stats_source};
+use crate::groups::sent_again;
+use crate::groups::work::{Begun, Done, Job, Runner, Settling, Tries, Verdict, next_run};
+use crate::known::{KnownServer, TransactionOutcome};
 use crate::outcome::Outcome;
-use crate::pool_state::{Acquire, Grant, PoolConfig, PoolState};
+use crate::pool_state::PoolConfig;
+use crate::session::Witness;
 use crate::statement::{Statement, check_batch};
-use crate::telemetry::{
-    Operation, PoolInfo, PoolRecord, PoolStats, PoolStatsSource, Recording, batch_name, batch_text, leading_keyword,
-};
-use crate::transaction::{Backoff, Isolation, Next, TransactionOptions};
+use crate::telemetry::{PoolInfo, PoolStats, Recording};
+use crate::transaction::{Attempt, Isolation, Next, Sender, TransactionOptions};
 
-struct PoolInner {
-    config: PoolConfig,
-    state: Mutex<PoolState<Connection, ()>>,
-    /// Signalled whenever something is handed to a waiting lease, a connection leaves the pool, or it closes.
+/// The result of a future of the blocking transport, which blocks where another would wait.
+fn now<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Threads of the standard library.
+pub(crate) struct Threads;
+
+/// Wakes one thread.
+#[derive(Default)]
+pub(crate) struct Bell {
+    rung: Mutex<bool>,
     changed: Condvar,
-    record: Option<Box<dyn PoolRecord>>,
 }
 
-impl PoolInner {
-    fn lock(&self) -> MutexGuard<'_, PoolState<Connection, ()>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn discard(&self, conn: &Connection, reason: &str) {
-        conn.abort(reason);
-        self.lock().discard();
+#[allow(clippy::unused_async_trait_impl)]
+impl Signal for Bell {
+    fn raise(&self) {
+        *self.rung.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.changed.notify_all();
     }
 
-    fn give_back_now(&self, conn: Connection) {
-        let given = self.lock().give_back(conn, Instant::now());
-        if let Err(conn) = given {
-            conn.abort("the pool is closed");
+    async fn wait(&self, until: Option<Instant>) {
+        let mut rung = self.rung.lock().unwrap_or_else(PoisonError::into_inner);
+        while !std::mem::take(&mut *rung) {
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            rung = match left {
+                Some(left) if left.is_zero() => return,
+                Some(left) => self.changed.wait_timeout(rung, left).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.changed.wait(rung).unwrap_or_else(PoisonError::into_inner),
+            };
         }
-        self.changed.notify_all();
-    }
-
-    fn operation<'a>(
-        &'a self,
-        name: Option<Cow<'a, str>>,
-        batch_size: Option<usize>,
-        text: Option<Cow<'a, str>>,
-    ) -> Operation<'a> {
-        let config = &self.config.config;
-        Operation {
-            name,
-            batch_size,
-            namespace: (!config.is_server_level()).then_some(config.database.as_str()),
-            server_address: &config.host,
-            server_port: config.port,
-            text,
-        }
-    }
-
-    fn record_statement(&self, text: &str) -> Recording {
-        Recording::start(self.config.config.telemetry.as_ref(), || {
-            self.operation(leading_keyword(text).map(Cow::Borrowed), None, Some(Cow::Borrowed(text)))
-        })
-    }
-
-    /// Gives a leased connection back, as the async pool does.
-    fn give_back(&self, conn: Connection, since: Instant) {
-        if let Some(record) = &self.record {
-            record.lease_used(since.elapsed());
-        }
-        if !conn.is_reusable() {
-            self.discard(&conn, "the connection can no longer be reused");
-            return;
-        }
-        if conn.awaited_requests() > 0 {
-            self.discard(&conn, "the lease was given back while a request on it awaited its answer");
-            return;
-        }
-        if !conn.settle(self.config.config.cancel_grace) {
-            self.discard(&conn, "the answers given up on did not end within the cancellation grace");
-            return;
-        }
-        if conn.holds_session_state() && conn.reset_within(Some(Instant::now() + self.config.reset_timeout)).is_err() {
-            self.discard(&conn, "the session's reset failed or took too long");
-            return;
-        }
-        self.give_back_now(conn);
     }
 }
 
-/// A blocking pool of connections of one [`PoolConfig`]: the same server, database, user, password and TLS settings
-/// for every connection. A `Pool` is a handle whose clones share one pool, safe to use from any thread.
+#[allow(clippy::unused_async_trait_impl)]
+impl Wire for Connection {
+    fn last_received(&self) -> Instant {
+        Self::last_received(self)
+    }
+
+    fn is_reusable(&self) -> bool {
+        Self::is_reusable(self)
+    }
+
+    fn holds_session_state(&self) -> bool {
+        Self::holds_session_state(self)
+    }
+
+    fn awaited_requests(&self) -> usize {
+        Self::awaited_requests(self)
+    }
+
+    fn report(&self) -> Option<Arc<ServerReport>> {
+        self.server_report()
+    }
+
+    fn abort(&self, reason: &str) {
+        Self::abort(self, reason);
+    }
+
+    async fn finish(&self) {
+        self.close().ok();
+    }
+
+    fn probe(&self, awaiting: bool, within: Option<Duration>) {
+        self.inner().ask_whether_there(awaiting, within);
+    }
+
+    async fn answers(&self, within: Duration) -> bool {
+        self.ping_within(Instant::now() + within).is_ok()
+    }
+
+    async fn settles(&self, within: Duration) -> bool {
+        self.settle(within)
+    }
+
+    async fn resets(&self, within: Duration) -> bool {
+        self.reset_within(Some(Instant::now() + within)).is_ok()
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl Transport for Threads {
+    type Conn = Connection;
+    type Signal = Bell;
+
+    async fn connect(
+        config: Config,
+        witness: Arc<dyn Witness>,
+        stop: Arc<Stop>,
+        until: Option<Instant>,
+    ) -> Option<Result<Connection>> {
+        let opened = Connection::open(&config, Some(witness), &stop, until);
+        // A stop closes the socket, also of a connection that opened a moment before; the end of the caller's time looks
+        // like a failure of the connection, and is none.
+        let given_up = stop.is_over() || (opened.is_err() && until.is_some_and(|until| until <= Instant::now()));
+        if given_up { None } else { Some(opened) }
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        // Without a thread the task is dropped, and what it holds says that it failed.
+        drop(std::thread::Builder::new().name("mnemic-pool".into()).spawn(move || now(task)));
+    }
+
+    fn give_back(&self, task: impl Future<Output = ()> + Send + 'static) {
+        now(task);
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl Runner for Threads {
+    type Rows = Rows;
+    type Subscription = Subscription;
+
+    async fn run(leased: Leased<Self>, job: &Job<'_>, follows: bool, recording: Recording) -> Result<Done<Self>> {
+        let conn = leased.conn().clone();
+        match job {
+            Job::Execute(statement) => {
+                let result = conn.execute_recorded(statement, recording, &Sender::Application { collected: true });
+                leased.release().await;
+                result.map(Done::Outcome)
+            }
+            Job::Query(statement) => {
+                let mut rows = conn.query_recorded(statement, recording, Some(Box::new(leased)))?;
+                if follows {
+                    rows.read_first()?;
+                }
+                Ok(Done::Rows(rows.handed_out()))
+            }
+            Job::Subscribe(statement) => {
+                conn.subscribe_recorded(statement, recording, Some(Box::new(leased))).map(Done::Subscription)
+            }
+            Job::Batch(statements, isolation) => {
+                let result = conn.batch_recorded(statements, *isolation, recording);
+                leased.release().await;
+                result.map(Done::Outcomes)
+            }
+        }
+    }
+
+    async fn ask(conn: &Connection, statement: &Statement, until: Instant) -> Option<Result<Outcome>> {
+        conn.execute_until(statement, conn.inner().record(statement.text()), &Sender::Question, until)
+    }
+}
+
+/// A pool of connections of one [`PoolConfig`], blocking: the same database, user, password and TLS settings for every
+/// connection, so no lease ever gets a connection opened otherwise. A `Pool` is a handle whose clones share one pool;
+/// connections open as leases need them, up to its size for each server, and idle ones close after their time.
+///
+/// Where a server tells of its server group, the pool works with all of it by itself: each statement goes to a server that
+/// fits, writes to the one that takes writes, and work that another server's takeover cut short is sent again where that is
+/// safe (`server-groups.md`).
 #[derive(Clone)]
 pub struct Pool {
-    inner: Arc<PoolInner>,
+    hub: Arc<Hub<Threads>>,
+    /// Shared by the clones alone, so that the metrics end with the last of them.
+    _handles: Arc<()>,
 }
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pool").field("name", &self.inner.config.name()).field("stats", &self.stats()).finish()
+        f.debug_struct("Pool")
+            .field("name", &self.hub.config.name())
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
     }
 }
 
 impl Pool {
-    /// A pool of connections to the server a URL names, with the conventions' defaults.
+    /// A pool of connections to the server or the servers a URL names, with the conventions' defaults.
     pub fn new(url: &str) -> Result<Self> {
         Self::with_config(PoolConfig::parse(url)?)
     }
@@ -119,6 +214,7 @@ impl Pool {
     /// A pool as `config` says.
     pub fn with_config(config: PoolConfig) -> Result<Self> {
         config.check()?;
+        let transport = Threads;
         let info = PoolInfo {
             name: config.name(),
             namespace: (!config.config.is_server_level()).then(|| config.config.database.clone()),
@@ -126,204 +222,188 @@ impl Pool {
             server_port: config.config.port,
         };
         let telemetry = config.config.telemetry.clone();
-        let interval = config.eviction_interval;
-        let inner = Arc::new_cyclic(|weak: &Weak<PoolInner>| {
-            let weak = weak.clone();
-            let source: PoolStatsSource = Arc::new(move || weak.upgrade().map(|inner| inner.lock().stats()));
-            PoolInner {
-                state: Mutex::new(PoolState::new(config.max_connections)),
-                config,
-                changed: Condvar::new(),
-                record: telemetry.map(|t| t.pool(&info, source)),
-            }
-        });
-        let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
-            .name("mnemic-pool".into())
-            .spawn(move || evict(&weak, interval))
-            .map_err(|e| Error::refused(format!("the pool's eviction thread did not start: {e}")))?;
-        Ok(Self { inner })
+        let handles = Arc::new(());
+        let hub = Hub::new(config, transport, |weak| telemetry.map(|t| t.pool(&info, stats_source(weak, &handles))));
+        hub.start_keeper();
+        Ok(Self { hub, _handles: handles })
     }
 
-    /// The pool's connections now.
+    /// The pool's connections now, those to every server together.
     #[must_use]
     pub fn stats(&self) -> PoolStats {
-        self.inner.lock().stats()
+        self.hub.stats()
     }
 
     /// The configuration the pool was made with.
     #[must_use]
     pub fn config(&self) -> &PoolConfig {
-        &self.inner.config
+        &self.hub.config
     }
 
-    /// Leases a connection to the caller alone until the [`Lease`] is given back, waiting in arrival order when every
-    /// connection is leased, and failing with [`Error::PoolExhausted`] once the wait passed.
+    /// The servers the pool knows now, in the order it learned of them.
+    #[must_use]
+    pub fn servers(&self) -> Vec<KnownServer> {
+        self.hub.servers()
+    }
+
+    /// The highest position of the pool's database that any answer told, once one did: a read
+    /// [`after`](Statement::with_after) it shows everything this pool wrote.
+    #[must_use]
+    pub fn position(&self) -> Option<Position> {
+        self.hub.position()
+    }
+
+    /// Asks the server that takes writes what became of a transaction, by the id an
+    /// [`Error::TransactionOutcomeUnknown`] carries (`server-groups.md#a-lost-commit`). `age` is how long ago it began at
+    /// least; never give too short a time, since the server may then take a transaction it forgot for one it never saw.
+    /// Without an age, or past one day, a transaction the server has no trace of is [`TransactionOutcome::Unknown`].
+    pub fn transaction_outcome(&self, transaction: Uuid, age: Option<Duration>) -> Result<TransactionOutcome> {
+        now(self.hub.outcome_of(transaction, age))
+    }
+
+    /// Leases a connection to the caller alone until the [`Lease`] is given back: an idle one, the most recently
+    /// returned first and probed with a Ping unless it read a frame just before, or a new one while the pool holds
+    /// fewer than its size; otherwise the lease waits in arrival order, and fails with [`Error::PoolExhausted`] once
+    /// its wait passed. Of a server group it is the server that takes writes, on which the
+    /// lease then stays.
     pub fn acquire(&self) -> Result<Lease> {
-        let inner = &self.inner;
-        let started = Instant::now();
-        let deadline = started + inner.config.acquire_timeout;
-        loop {
-            let asked = inner.lock().acquire(|| ());
-            let conn = match asked {
-                Acquire::Closed => return Err(closed()),
-                Acquire::Idle(conn) => self.probe(conn),
-                Acquire::Open => Some(self.open()?),
-                Acquire::Wait(ticket) => match self.wait(ticket, started, deadline)? {
-                    Grant::Connection(conn) => self.probe(conn),
-                    Grant::Open => Some(self.open()?),
-                    Grant::Closed => return Err(closed()),
-                },
-            };
-            if let Some(conn) = conn {
-                if let Some(record) = &inner.record {
-                    record.lease_waited(started.elapsed());
-                }
-                return Ok(Lease { conn: Some(conn), pool: Arc::clone(inner), since: Instant::now() });
-            }
-        }
+        let leased = now(self.hub.lease(&mut Want::writes()))?;
+        Ok(Lease { leased, reads: None })
     }
 
-    fn wait(&self, ticket: u64, started: Instant, deadline: Instant) -> Result<Grant<Connection>> {
-        let mut state = self.inner.lock();
-        loop {
-            if let Some(grant) = state.take_grant(ticket) {
-                return Ok(grant);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                if let Some(grant) = state.cancel_wait(ticket) {
-                    return Ok(grant);
-                }
-                drop(state);
-                if let Some(record) = &self.inner.record {
-                    record.lease_timed_out();
-                }
-                let config = &self.inner.config;
-                return Err(Error::PoolExhausted(PoolExhausted {
-                    address: config.address(),
-                    database: config.config.database.clone(),
-                    max_connections: config.max_connections,
-                    waited: started.elapsed(),
-                }));
-            }
-            state = self.inner.changed.wait_timeout(state, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
-        }
+    /// [`acquire`](Self::acquire) of a server that fits `reads` and the pool's
+    /// [`Config::with_staleness`](crate::Config::with_staleness), whatever the pool's own
+    /// [`Config::with_reads`](crate::Config::with_reads) says. The queries of the lease are declared reads, unless `reads` is
+    /// [`Reads::Writable`]; it shows the pool's own writes as the pool's queries do.
+    pub fn acquire_read(&self, reads: Reads) -> Result<Lease> {
+        let staleness = self.hub.config.config.staleness();
+        let mut want = Want { reads, staleness, ..Want::writes() };
+        let leased = now(self.hub.lease(&mut want))?;
+        Ok(Lease { leased, reads: Some(want) })
     }
 
-    fn open(&self) -> Result<Connection> {
-        let started = Instant::now();
-        match Connection::connect_with(&self.inner.config.config) {
-            Ok(conn) => {
-                self.inner.lock().opened();
-                if let Some(record) = &self.inner.record {
-                    record.connection_created(started.elapsed());
-                }
-                Ok(conn)
-            }
-            Err(e) => {
-                self.inner.lock().open_failed();
-                self.inner.changed.notify_all();
-                Err(e)
-            }
-        }
-    }
-
-    fn probe(&self, conn: Connection) -> Option<Connection> {
-        let config = &self.inner.config;
-        if !conn.is_reusable() {
-            self.inner.discard(&conn, "the connection can no longer be reused");
-            return None;
-        }
-        if !config.health_check || conn.last_received().elapsed() < config.health_check_bypass {
-            return Some(conn);
-        }
-        if conn.ping_within(Instant::now() + config.health_check_timeout).is_ok() {
-            Some(conn)
-        } else {
-            self.inner.discard(&conn, "the connection did not answer its probe in time");
-            None
-        }
-    }
-
-    /// A lease for an operation the client did not refuse: `checked` is its verdict on what the operation would
-    /// send, decided before the operation waits for a lease, so a refused statement is refused as itself even while
-    /// every connection is leased or the server is down; either failure ends the operation's record.
-    fn lease_for(&self, recording: &mut Recording, checked: Result<()>) -> Result<Lease> {
-        let leased = checked.and_then(|()| self.acquire());
-        if let Err(e) = &leased {
-            recording.end(Some(e));
-        }
-        leased
-    }
-
-    /// Leases a connection for one statement and returns its whole answer.
+    /// Leases a connection for one statement and returns its whole answer. It goes to the server that takes writes, unless
+    /// the statement itself says where it may be read ([`Statement::with_reads`]).
     pub fn execute(&self, statement: impl Into<Statement>) -> Result<Outcome> {
         let statement = statement.into();
-        let mut recording = self.inner.record_statement(statement.text());
-        let lease = self.lease_for(&mut recording, statement.check())?;
-        lease.conn().execute_recorded(&statement, recording)
+        let checked = statement.check();
+        match now(self.hub.run(Job::Execute(Cow::Owned(statement)), checked))? {
+            Done::Outcome(outcome) => Ok(outcome),
+            _ => Err(mixed()),
+        }
     }
 
     /// Leases a connection for one statement and returns its rows, which hold the lease until they ran out or are
-    /// dropped.
+    /// dropped. Of a server group it goes where the pool's [`Config::with_reads`](crate::Config::with_reads) or the
+    /// statement's own [`Statement::with_reads`] says, and the rows are returned once the first of them arrived, so that a
+    /// query cut off before is sent again.
     pub fn query(&self, statement: impl Into<Statement>) -> Result<Rows> {
         let statement = statement.into();
-        let mut recording = self.inner.record_statement(statement.text());
-        let lease = self.lease_for(&mut recording, statement.check())?;
-        let conn = lease.conn().clone();
-        conn.query_recorded(&statement, recording, Some(Box::new(lease)))
+        let checked = statement.check();
+        match now(self.hub.run(Job::Query(Cow::Owned(statement)), checked))? {
+            Done::Rows(rows) => Ok(rows),
+            _ => Err(mixed()),
+        }
     }
 
-    /// Leases a connection for a `SUBSCRIBE` statement and returns its subscription, which holds the lease until it
-    /// ends.
+    /// Leases a connection for a `SUBSCRIBE` statement and returns its subscription, which holds the lease, and so
+    /// keeps the connection out of the pool, until it ends; the lease is then reset as it goes back. It stays on its
+    /// server, and ends when that server does.
     pub fn subscribe(&self, statement: impl Into<Statement>) -> Result<Subscription> {
         let statement = statement.into();
-        let mut recording = self.inner.record_statement(statement.text());
-        let lease = self.lease_for(&mut recording, statement.check_subscribe())?;
-        let conn = lease.conn().clone();
-        conn.subscribe_recorded(&statement, recording, Some(Box::new(lease)))
+        let checked = statement.check_subscribe();
+        match now(self.hub.run(Job::Subscribe(Cow::Owned(statement)), checked))? {
+            Done::Subscription(subscription) => Ok(subscription),
+            _ => Err(mixed()),
+        }
     }
 
-    /// Runs `work` in a transaction on a leased connection, running it again where its deciding failure says, as the
-    /// async pool's does: on the same lease after a retryable error while the connection serves, and on a new lease
-    /// when the connection ended before the `COMMIT` was written or after a retryable error.
-    pub fn transaction<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    /// Runs `work` in a transaction on a leased connection, as [`Connection::transaction`] does, and runs it again
+    /// where its deciding failure says, within the same attempts: on the same lease after an error of a retryable
+    /// class while the connection serves, and on a new lease when the connection ended before the `COMMIT` was
+    /// written, a `SessionTerminated` that failed a statement or the `COMMIT` included, or after a retryable error.
+    ///
+    /// With a server group it chooses the server that takes writes anew for each attempt, and only those that ended in a
+    /// `Conflict` or a `ResourcePressure` count among the attempts. When the server changed or went away, `work` runs again
+    /// as soon as another takes writes, for up to [`Config::with_select_timeout`](crate::Config::with_select_timeout), and
+    /// then the call fails with what ended its last attempt, or with an [`Error::NoServer`] that has it as its source. With
+    /// one attempt allowed, `work` runs once whatever ended it. When the answer to the `COMMIT`
+    /// is lost, it asks what became of the transaction for up to [`PoolConfig::with_settle_timeout`], returns what `work`
+    /// returned when it committed and runs `work` again when it did not. A pool closed meanwhile
+    /// leaves its outcome unknown.
+    pub fn transaction<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
     where
         F: FnMut(&Transaction<'_>) -> Result<T, E>,
         E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
     {
-        let mut backoff = Backoff::new(options.retry());
-        let mut attempts = 0;
-        let mut kept: Option<Lease> = None;
+        let result = self.transact(options, work);
+        self.hub.measured(result)
+    }
+
+    fn transact<T, E, F>(&self, options: TransactionOptions, mut work: F) -> Result<T, E>
+    where
+        F: FnMut(&Transaction<'_>) -> Result<T, E>,
+        E: From<Error> + Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    {
+        let (hub, until) = (&self.hub, options.until());
+        let mut tries = Tries::new(options.retry());
+        tries.want.until = until;
+        let mut kept: Option<Leased<Threads>> = None;
         loop {
-            attempts += 1;
-            let (lease, begin) = if let Some(lease) = kept.take() {
-                (lease, None)
+            let at = Begun::now();
+            let (leased, begin) = if let Some(leased) = kept.take() {
+                (leased, None)
             } else {
                 // The attempt's operation is its BEGIN TRANSACTION from before the lease, so one the pool leases no
                 // connection is an operation with the pool's failure (`conventions.md#telemetry`).
-                let mut begin = self.inner.record_statement(options.isolation().begin());
-                (self.lease_for(&mut begin, Ok(()))?, Some(begin))
+                let mut begin = hub.record_statement(options.isolation().begin());
+                match now(hub.lease_for(&mut tries.want, &mut begin, Ok(()))) {
+                    Ok(leased) => (leased, Some(begin)),
+                    Err(error) => return Err(tries.unleased(error)),
+                }
             };
-            match attempt(lease.conn(), options.isolation(), &mut work, begin) {
-                Attempt::Again(_, next) if next != Next::Stop && attempts < options.retry().max_attempts() => {
-                    // A retryable error runs the function again on the same connection while it serves, and on a new
-                    // lease once it ended; the end of the connection runs it again on a new lease.
-                    if next.here(lease.conn().is_open() && lease.conn().is_reusable()) {
-                        kept = Some(lease);
-                    } else {
-                        drop(lease);
+            let (server, follows) = (leased.server(), hub.follows());
+            let attempted = attempt(leased.conn(), options.isolation(), &mut work, begin, (follows, until));
+            let mut failed = match attempted {
+                Attempt::Done(result) => {
+                    now(leased.release());
+                    return result;
+                }
+                Attempt::Failed(failed) => *failed,
+            };
+            // With one server alone every attempt counts. A retryable error runs the function again on the same connection
+            // while it serves, and on a new lease once it ended, as the end of the connection does.
+            let alone = failed.next();
+            let mut next = match alone {
+                _ if follows => next_run(&failed),
+                Next::Stop => sent_again::Next::Fail,
+                Next::Retry | Next::RetryElsewhere => sent_again::Next::Again,
+            };
+            let settling = Settling::new(hub, next == sent_again::Next::Settle);
+            if !follows && alone.here(leased.conn().is_open() && leased.conn().is_reusable()) {
+                kept = Some(leased);
+            } else {
+                now(leased.release());
+            }
+            if next == sent_again::Next::Settle {
+                let Some((value, transaction)) = failed.commit.take() else {
+                    return Err(failed.error);
+                };
+                match now(hub.settle(settling, transaction, at)) {
+                    Verdict::Committed => return Ok(value),
+                    Verdict::Unknown => return Err(E::from(hub.unsettled(failed.deciding, transaction))),
+                    Verdict::NotCommitted => {
+                        failed.deciding = failed.deciding.not_committed();
+                        failed.error = E::from(failed.deciding.clone());
+                        next = sent_again::Next::Changed;
                     }
                 }
-                Attempt::Again(failure, _) => return Err(failure),
-                Attempt::Done(result) => return result,
             }
-            std::thread::sleep(backoff.next_delay());
+            now(tries.again(hub, server, next, &failed.deciding, failed.error))?;
         }
     }
 
-    /// Runs `statements` as one batch on a leased connection.
+    /// Runs `statements` as one batch on a leased connection, as [`Connection::batch`] does.
     pub fn batch<I>(&self, statements: I) -> Result<Vec<Outcome>>
     where
         I: IntoIterator,
@@ -332,96 +412,90 @@ impl Pool {
         self.batch_with(statements, Isolation::Default)
     }
 
-    /// [`batch`](Self::batch) in a transaction of `isolation`.
+    /// [`batch`](Self::batch) in a transaction of `isolation`. With a server group, a batch that failed before its `COMMIT`
+    /// was written is sent again as a lone statement is, when each of its statements begins with `FROM`, `WITH`, `INSERT`,
+    /// `UPDATE`, `REPLACE`, `DELETE`, `SEAL` or `UNSEAL`. Any other may commit by itself, as `COMMIT` and `GRANT` do, so a
+    /// batch with one is sent again only when nothing of it was written.
     pub fn batch_with<I>(&self, statements: I, isolation: Isolation) -> Result<Vec<Outcome>>
     where
         I: IntoIterator,
         I::Item: Into<Statement>,
     {
         let statements: Vec<Statement> = statements.into_iter().map(Into::into).collect();
-        let texts: Vec<&str> = statements.iter().map(Statement::text).collect();
-        let mut recording = Recording::start(self.inner.config.config.telemetry.as_ref(), || {
-            let (name, size) = batch_name(&texts);
-            self.inner.operation(name, size, batch_text(&texts))
-        });
         if statements.is_empty() {
-            recording.end(None);
+            self.hub.record_job(&Job::Batch(&statements, isolation)).end(None);
             return Ok(Vec::new());
         }
-        let lease = self.lease_for(&mut recording, check_batch(&statements))?;
-        lease.conn().batch_recorded(&statements, isolation, recording)
+        match now(self.hub.run(Job::Batch(&statements, isolation), check_batch(&statements)))? {
+            Done::Outcomes(outcomes) => Ok(outcomes),
+            _ => Err(mixed()),
+        }
+    }
+
+    #[cfg(all(test, feature = "tokio", feature = "blocking"))]
+    pub(crate) fn hub(&self) -> &Hub<Threads> {
+        &self.hub
     }
 
     /// Closes the pool: it leases nothing more, waiting leases fail, idle connections close, and it returns once
-    /// every lease was given back and its connection closed.
+    /// every lease was given back and its connection closed, the pool's subscriptions' included. A transaction function
+    /// that asks what became of its `COMMIT` ends with an unknown outcome.
     pub fn close(&self) {
-        let (idle, _) = self.inner.lock().close();
-        self.inner.changed.notify_all();
-        for conn in idle {
-            conn.close().ok();
-        }
-        let mut state = self.inner.lock();
-        while !state.is_empty() {
-            state = self.inner.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
+        now(self.hub.close());
     }
 }
 
-fn closed() -> Error {
-    Error::refused("the pool is closed")
+fn mixed() -> Error {
+    Error::refused("the pool answered with something else than it was asked for")
 }
 
-/// Closes idle connections past their time, and those whose session ended, every eviction interval, until the pool
-/// is gone or closed.
-fn evict(pool: &Weak<PoolInner>, interval: Duration) {
-    loop {
-        let Some(inner) = pool.upgrade() else {
-            return;
-        };
-        let deadline = Instant::now() + interval;
-        let mut state = inner.lock();
-        while !state.is_closed() && Instant::now() < deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            // Woken early by any change of the pool, the thread lets go of the pool at least once a second, so a
-            // dropped pool ends it soon.
-            let wait = left.min(Duration::from_secs(1));
-            state = inner.changed.wait_timeout(state, wait).unwrap_or_else(PoisonError::into_inner).0;
-            if Arc::strong_count(&inner) == 1 {
-                return;
-            }
-        }
-        if state.is_closed() {
-            return;
-        }
-        let evicted = state.evict(Instant::now(), inner.config.idle_timeout, Connection::is_reusable);
-        drop(state);
-        for conn in evicted {
-            conn.close().ok();
-        }
-    }
+/// Opens a connection to the server a configuration asks for, of several or of a server group, which it then stays on.
+pub(crate) fn connect_one(config: &Config) -> Result<Connection> {
+    let mut settings = PoolConfig::new(config.clone()).with_max_connections(1);
+    settings.single = true;
+    let hub = Hub::new(settings, Threads, |_| None);
+    let mut want = Want { reads: config.reads(), staleness: config.staleness(), ..Want::writes() };
+    let leased = now(hub.lease(&mut want))?;
+    // The hub ends here, and with it whatever still looks at the other servers.
+    hub.detach(leased).ok_or_else(closed)
 }
 
-/// A connection leased from a [`Pool`] to one holder; dropping the lease, or [`release`](Self::release), gives it
-/// back, reset when its session holds state and closed when anything of it could still reach the next holder.
+/// A connection leased from a [`Pool`] to one holder. Its statements run on that connection alone, so a session's
+/// state, a transaction, a migration or `SET`, is the holder's; dropping the lease, or
+/// [`release`](Self::release), gives it back. A connection that still awaits an answer when it comes back is
+/// closed, and one whose session holds state is reset first, and closed when the reset fails or takes too long.
 pub struct Lease {
-    conn: Option<Connection>,
-    pool: Arc<PoolInner>,
-    since: Instant,
+    leased: Leased<Threads>,
+    /// What its queries are declared reads by, for one that [`Pool::acquire_read`] leased.
+    reads: Option<Want>,
 }
 
 impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lease").field("connection", &self.conn).finish_non_exhaustive()
+        f.debug_struct("Lease").field("connection", self.leased.conn()).finish_non_exhaustive()
     }
 }
 
 impl Lease {
-    fn conn(&self) -> &Connection {
-        self.conn.as_ref().expect("a lease holds its connection until it is given back")
+    pub(crate) fn conn(&self) -> &Connection {
+        self.leased.conn()
+    }
+
+    /// The server the lease is on.
+    #[must_use]
+    pub fn server_address(&self) -> Option<&ServerAddress> {
+        self.leased.address()
     }
 
     /// Sends a statement on the leased connection and returns once its answer began.
     pub fn query(&self, statement: impl Into<Statement>) -> Result<Rows> {
+        let mut statement = statement.into();
+        if let Some(want) = self.reads.as_ref().filter(|_| statement.reads().is_none()) {
+            let own =
+                Want { staleness: statement.staleness().or(want.staleness), after: statement.after()?, ..want.clone() };
+            let timeout = statement.timeout();
+            statement = statement.prepared(self.leased.hub().bounds(&own), timeout);
+        }
         self.conn().query(statement)
     }
 
@@ -531,13 +605,7 @@ impl Lease {
     }
 
     /// Gives the connection back now, returning once it is reset and back in the pool, or closed.
-    pub fn release(self) {}
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            self.pool.give_back(conn, self.since);
-        }
+    pub fn release(self) {
+        now(self.leased.release());
     }
 }

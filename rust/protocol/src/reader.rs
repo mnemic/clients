@@ -41,7 +41,7 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    fn array<const N: usize>(&mut self, field: &str) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self, field: &str) -> Result<[u8; N]> {
         let bytes = self.take(N, field)?;
         let mut out = [0; N];
         out.copy_from_slice(bytes);

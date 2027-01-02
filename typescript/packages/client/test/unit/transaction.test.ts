@@ -10,6 +10,7 @@ import {
   MnemicBatchError,
   MnemicConnectionError,
   MnemicError,
+  MnemicNoServerError,
   MnemicRollbackFailedError,
   mql,
   type Client,
@@ -246,6 +247,21 @@ describe('transaction', () => {
     expect(isRetryableError(new MnemicError('x', 'User', 'UNIQUE_VIOLATION', 1))).toBe(false);
     expect(isRetryableError(new MnemicError('x', 'Cancellation', 'SESSION_TERMINATED', null))).toBe(false);
     expect(isRetryableError(new MnemicConnectionError('x', 'io'))).toBe(false);
+  });
+
+  it('calls a call that found no server retryable, but for addresses of more than one group', () => {
+    const error = new MnemicNoServerError('NO_WRITABLE_SERVER', 15_000, [], true);
+    expect(isRetryableError(error)).toBe(true);
+    expect(isRetryableError(new MnemicRollbackFailedError(error, new Error('y')))).toBe(true);
+    expect(isRetryableError(new MnemicNoServerError('SERVERS_NOT_ONE_GROUP', 0, [], true))).toBe(false);
+  });
+
+  it('does not run again because the work found no server of another client, which waited for one already', async () => {
+    const { db, engine } = await open();
+    const error = new MnemicNoServerError('NO_WRITABLE_SERVER', 15_000, [], true);
+    await expect(db.transaction(() => Promise.reject(error), { retry: FAST })).rejects.toBe(error);
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await db.close();
   });
 
   it('runs again after a ResourcePressure failure, and not after TX_ABORTED alone', async () => {
@@ -645,14 +661,14 @@ describe('the end of a retry', () => {
 });
 
 describe('where an attempt runs again', () => {
-  /** A client whose every connection is a FakeEngine the test can reach, the first one scripted. */
-  function scriptedClient(script: FakeEngine['script']): { client: Client; engines: FakeEngine[] } {
+  /** A client whose every connection is a FakeEngine the test can reach, the first one scripted, or `every` one. */
+  function scriptedClient(script: FakeEngine['script'], every = false): { client: Client; engines: FakeEngine[] } {
     const engines: FakeEngine[] = [];
     const client = createClient('tcp://sa:secret@fake:5150/kit', {
       heartbeatInterval: 0,
       transport: () => {
         const engine = new FakeEngine();
-        if (engines.length === 0) {
+        if (every || engines.length === 0) {
           engine.script = script;
         }
         engines.push(engine);
@@ -738,15 +754,67 @@ describe('where an attempt runs again', () => {
   });
 
   it.each([
-    ['answered with an error', { kind: 'error', errorClass: 'Internal', code: 'INTERNAL_ERROR' }],
-    ['failed by the end of the connection before its answer', { kind: 'close' }],
+    ['cut short by the end of its connection', { kind: 'close' }],
     ['failed by a SessionTerminated notice', { kind: 'terminate' }],
-  ] as const)('is none once a written ROLLBACK was %s, whatever failure decided', async (_, answer) => {
+    ['failed by a SessionEnded notice', { kind: 'end' }],
+  ] as const)('is another connection after a ROLLBACK %s, which is no failed one', async (_, answer) => {
+    for (const conflicts of [1, 5]) {
+      const { client, engines } = scriptedClient(
+        (text) =>
+          text.startsWith('UPDATE') && runs <= conflicts
+            ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
+            : text === 'ROLLBACK'
+              ? answer
+              : undefined,
+        true,
+      );
+      let runs = 0;
+      const outcome = await client
+        .transaction(
+          async (tx) => {
+            runs++;
+            await tx.execute('UPDATE [Kit].[Ids] SET ([N]: 1)');
+            return 'done';
+          },
+          { retry: FAST },
+        )
+        .catch((error: unknown) => error);
+      if (conflicts === 1) {
+        expect(outcome).toBe('done');
+      } else {
+        // The last attempt's own failure, and nothing of its ROLLBACK.
+        expect(outcome).toBeInstanceOf(MnemicError);
+        expect(outcome).toMatchObject({ code: 'TX_CONFLICT_FWW' });
+      }
+      expect(runs).toBe(Math.min(conflicts + 1, 5));
+      expect(engines).toHaveLength(runs);
+      await client.close();
+    }
+  });
+
+  it('is none on one connection alone after its ROLLBACK was lost with it, whose failure is the attempt’s', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) =>
+      text.startsWith('UPDATE')
+        ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
+        : text === 'ROLLBACK'
+          ? { kind: 'close' }
+          : undefined;
+    const failure = await db
+      .transaction((tx) => tx.execute('UPDATE [Kit].[Ids] SET ([N]: 1)'), { retry: FAST })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(MnemicError);
+    expect(failure).toMatchObject({ code: 'TX_CONFLICT_FWW' });
+    expect(engine.texts.filter((text) => text.startsWith('UPDATE'))).toHaveLength(1);
+    await db.close();
+  });
+
+  it('is none once a written ROLLBACK was answered with an error, whatever failure decided', async () => {
     const { client, engines } = scriptedClient((text) =>
       text.startsWith('UPDATE')
         ? { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' }
         : text === 'ROLLBACK'
-          ? answer
+          ? { kind: 'error', errorClass: 'Internal', code: 'INTERNAL_ERROR' }
           : undefined,
     );
     let runs = 0;
@@ -1140,6 +1208,435 @@ describe('batch', () => {
     await expect(running).rejects.toThrow('stop the batch');
     expect(engine.texts).not.toContain('COMMIT');
     expect(engine.texts.at(-1)).toBe('ROLLBACK');
+    await db.close();
+  });
+
+  it('sends nothing behind a BEGIN that succeeds although its signal aborted meanwhile', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'BEGIN TRANSACTION' ? { kind: 'hold' } : undefined);
+    const controller = new AbortController();
+    const running = db.batch(['INSERT INTO [Kit].[Ids] ([Id]: 1)'], { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort(new Error('stop the batch'));
+    engine.release(engine.statements[0]!.requestId, { kind: 'ok' });
+    await expect(running).rejects.toThrow('stop the batch');
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await db.close();
+  });
+
+  it('cancels the statement that runs when its signal aborts, however many answers it waited for before', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'DELETE 3' || text === 'INSERT 4' ? { kind: 'hold' } : undefined);
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' });
+    };
+    const controller = new AbortController();
+    const reason = new Error('stop the batch');
+    const running = db.batch(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT 2', 'DELETE 3', 'INSERT 4'], {
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort(reason);
+    const failure = await running.catch((error: unknown) => error);
+    // Its COMMIT saved row 1, so the abort does not stand alone.
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({ index: 4 });
+    expect((failure as MnemicBatchError).cause).toBe(reason);
+    expect((failure as MnemicBatchError).results).toHaveLength(4);
+    expect(isRetryableError(failure)).toBe(false);
+    expect(engine.texts.at(-1)).toBe('ROLLBACK');
+    await db.close();
+  });
+
+  /** Runs a batch with a short grace and aborts it at its last statement, which then gets `answer` or none: what it rejects with. */
+  async function givenUpAtLast(statements: string[], reason: Error, joined = false, answer?: Answer): Promise<unknown> {
+    const engine = new FakeEngine();
+    engine.script = (text, at) => {
+      engine.extraState = joined && !text.startsWith('BEGIN') && text !== 'ROLLBACK' ? 0x02 : 0;
+      return at === statements.length ? { kind: 'hold' } : undefined;
+    };
+    engine.onCancel = (requestId) => {
+      if (answer !== undefined) {
+        engine.release(requestId, answer);
+      }
+    };
+    const transport = () => Promise.resolve(engine.server);
+    const db = await connect('tcp://sa:secret@fake:5150/kit', { transport, heartbeatInterval: 0, cancellationGrace: 5 });
+    const controller = new AbortController();
+    const running = db.batch(statements, { signal: controller.signal }).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(engine.texts).toHaveLength(statements.length + 1);
+    });
+    controller.abort(reason);
+    const failure = await running;
+    expect(engine.cancelled).toHaveLength(1);
+    await db.close();
+    return failure;
+  }
+
+  it.each([
+    { what: 'behind a ROLLBACK, with nothing saved before', statements: ['INSERT 1', 'ROLLBACK', 'LAST 2'], joined: false },
+    { what: 'behind a COMMIT', statements: ['INSERT 1', 'COMMIT', 'LAST 2'], joined: false },
+    { what: 'in a transaction of another session', statements: ['ROLLBACK', "JOIN TRANSACTION 'x'", 'LAST 2'], joined: true },
+  ])('says that a cancelled statement without an answer may be saved $what', async ({ statements, joined }) => {
+    const failure = await givenUpAtLast(statements, new Error('stop the batch'), joined);
+    // The end of the connection takes back nothing of a statement outside the session's own transaction.
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({
+      index: 2,
+      cause: { name: 'MnemicConnectionError', reason: 'cancellation-timeout', outcome: 'unknown' },
+    });
+    expect((failure as MnemicBatchError).results).toHaveLength(2);
+    expect(isRetryableError(failure)).toBe(false);
+  });
+
+  it('throws the reason alone when a cancelled statement of its own transaction got no answer, since the end of the session takes it back', async () => {
+    const reason = new Error('stop the batch');
+    expect(await givenUpAtLast(['INSERT 1', 'LAST 2'], reason)).toBe(reason);
+    expect(await givenUpAtLast(['INSERT 1', 'ROLLBACK', 'BEGIN TRANSACTION', 'LAST 2'], reason)).toBe(reason);
+    const saved = await givenUpAtLast(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'LAST 2'], reason);
+    expect(saved).toBeInstanceOf(MnemicBatchError);
+    expect(saved).toMatchObject({ index: 3 });
+    expect((saved as MnemicBatchError).cause).toBe(reason);
+  });
+
+  it.each([
+    { what: 'ROLLBACK', statements: ['INSERT 1', 'ROLLBACK'] },
+    { what: 'BEGIN', statements: ['INSERT 1', 'ROLLBACK', 'BEGIN TRANSACTION'] },
+    { what: 'JOIN', statements: ['INSERT 1', 'ROLLBACK', "JOIN TRANSACTION 'x'"] },
+  ])('throws the reason alone when a cancelled $what got no answer, since it saves nothing', async ({ statements }) => {
+    const reason = new Error('stop the batch');
+    expect(await givenUpAtLast(statements, reason)).toBe(reason);
+  });
+
+  it.each<{ what: string; statements: string[]; answer: Answer }>([
+    { what: 'the cancelled one', statements: ['INSERT 1'], answer: { kind: 'ok' } },
+    {
+      what: 'one before the cancelled one',
+      statements: ['INSERT 1', 'INSERT 2'],
+      answer: { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' },
+    },
+  ])('tells the answers when a statement succeeded in a transaction of another session, $what', async ({ statements, answer }) => {
+    const reason = new Error('stop the batch');
+    const failure = await givenUpAtLast(['ROLLBACK', "JOIN TRANSACTION 'x'", ...statements], reason, true, answer);
+    // The other session may commit it.
+    expect(failure).toBeInstanceOf(MnemicBatchError);
+    expect(failure).toMatchObject({ index: 3 });
+    expect((failure as MnemicBatchError).cause).toBe(reason);
+    expect((failure as MnemicBatchError).results).toHaveLength(3);
+    // In its own transaction the ROLLBACK takes it back.
+    expect(await givenUpAtLast(statements, reason, false, answer)).toBe(reason);
+  });
+
+  it.each([
+    { what: 'outside a transaction', statements: ['INSERT 1', 'ROLLBACK', 'INSERT 2'], index: 2 },
+    { what: 'that is a COMMIT', statements: ['INSERT 1', 'COMMIT'], index: 1 },
+  ])('says so of a cancelled statement $what whose outcome the server answered as unknown', async ({ statements, index }) => {
+    const { db, engine } = await open();
+    engine.script = (_, at) => (at === index + 1 ? { kind: 'hold' } : undefined);
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'COMMIT_OUTCOME_UNKNOWN' });
+    };
+    const controller = new AbortController();
+    const running = db.batch(statements, { signal: controller.signal }).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(engine.statements).toHaveLength(index + 2);
+    });
+    controller.abort(new Error('stop the batch'));
+    expect(await running).toMatchObject({ name: 'MnemicBatchError', index, cause: { code: 'COMMIT_OUTCOME_UNKNOWN' } });
+    await db.close();
+  });
+
+  it.each<{ what: string; last: string; run: (db: Connection) => Promise<unknown> }>([
+    { what: 'a batch at its COMMIT', last: 'COMMIT', run: (db) => db.batch(['INSERT 1']) },
+    { what: 'a batch at a statement outside a transaction', last: 'LAST', run: (db) => db.batch(['INSERT 1', 'ROLLBACK', 'LAST']) },
+    { what: 'a transaction function at its COMMIT', last: 'COMMIT', run: (db) => db.transaction((tx) => tx.execute('INSERT 1')) },
+  ])('leaves a transaction alone that another call began behind $what, which the server refused', async ({ last, run }) => {
+    const { db, engine } = await open();
+    let refused = 0;
+    engine.script = (text) => {
+      if (text === last && refused === 0) {
+        refused = engine.statements.at(-1)!.requestId;
+        return { kind: 'hold' };
+      }
+      return refused !== 0 && text === 'BEGIN TRANSACTION' ? { kind: 'hold' } : undefined;
+    };
+    const failure = run(db).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(refused).not.toBe(0);
+    });
+    const begun = db.execute('BEGIN TRANSACTION');
+    await vi.waitFor(() => {
+      expect(engine.texts.at(-1)).toBe('BEGIN TRANSACTION');
+    });
+    // The client reads both answers at once.
+    const frames: Uint8Array[] = [];
+    const queue = engine.server.sendBytes.bind(engine.server);
+    engine.server.sendBytes = (bytes) => void frames.push(bytes);
+    engine.release(refused, { kind: 'error', errorClass: 'Conflict', code: 'TX_CONFLICT_FWW' });
+    engine.release(engine.statements.at(-1)!.requestId, { kind: 'ok' });
+    engine.server.sendBytes = queue;
+    queue(Uint8Array.from(frames.flatMap((bytes) => [...bytes])));
+    await begun;
+    expect(await failure).toBeInstanceOf(Error);
+    await db.execute('INSERT 2');
+    await db.execute('COMMIT');
+    expect(engine.texts.slice(-3)).toEqual(['BEGIN TRANSACTION', 'INSERT 2', 'COMMIT']);
+    await db.close();
+  });
+
+  /**
+   * Runs `run` on a connection whose statement at `at` waits until another call's BEGIN stands behind it, then answers both at once,
+   * as `answer` says or as the cancel of `signal` is, and returns what `run` came to and what it sent before the other went on.
+   */
+  async function shared(
+    { at, answer = { kind: 'ok' }, loses = false, cancels = false, script = () => undefined }: Shared,
+    run: (db: Connection, signal: AbortSignal) => Promise<unknown>,
+  ): Promise<{ failure: unknown; sent: string[]; rest: string[] }> {
+    const { db, engine } = await open();
+    const controller = new AbortController();
+    engine.script = (text, index) => (index === at || index === at + 1 ? { kind: 'hold' } : index > at ? script(text) : undefined);
+    const failure = run(db, controller.signal).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() => {
+      expect(engine.statements).toHaveLength(at + 1);
+    });
+    const begun = db.execute('BEGIN TRANSACTION');
+    await vi.waitFor(() => {
+      expect(engine.statements).toHaveLength(at + 2);
+    });
+    if (cancels) {
+      controller.abort(new Error('given up'));
+      await vi.waitFor(() => {
+        expect(engine.cancelled).toHaveLength(1);
+      });
+    }
+    // The client reads both answers at once.
+    const frames: Uint8Array[] = [];
+    const queue = engine.server.sendBytes.bind(engine.server);
+    engine.server.sendBytes = (bytes) => void frames.push(bytes);
+    if (loses) {
+      engine.inTransaction = false;
+    }
+    engine.release(engine.statements[at]!.requestId, cancels ? { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' } : answer);
+    engine.release(engine.statements[at + 1]!.requestId, { kind: 'ok' });
+    engine.server.sendBytes = queue;
+    queue(Uint8Array.from(frames.flatMap((bytes) => [...bytes])));
+    await begun;
+    const ended = await failure;
+    const sent = engine.texts.slice(at + 2);
+    await db.execute('INSERT other');
+    await db.execute('COMMIT');
+    await db.close();
+    return { failure: ended, sent, rest: engine.texts.slice(at + 2 + sent.length) };
+  }
+
+  interface Shared {
+    readonly at: number;
+    readonly answer?: Answer;
+    /** Whether the failure of the statement at `at` ends the transaction. */
+    readonly loses?: boolean;
+    readonly cancels?: boolean;
+    /** The answers of what the call sends later. */
+    readonly script?: (text: string) => Answer | undefined;
+  }
+
+  const refused: Answer = { kind: 'error', errorClass: 'User', code: 'INVALID_TRANSACTION_STATE' };
+
+  it.each<Shared & { what: string; run: (db: Connection, signal: AbortSignal) => Promise<unknown>; sends?: string[]; saves?: boolean }>([
+    {
+      what: 'whose list begins the next transaction, which is refused',
+      at: 2,
+      run: (db) => db.batch(['INSERT 1', 'COMMIT', 'BEGIN TRANSACTION', 'INSERT 2']),
+      script: (text) => (text === 'BEGIN TRANSACTION' ? refused : undefined),
+      sends: ['BEGIN TRANSACTION'],
+    },
+    {
+      what: 'whose list begins the next transaction behind a ROLLBACK, which is refused',
+      at: 2,
+      run: (db) => db.batch(['INSERT 1', 'ROLLBACK', 'BEGIN TRANSACTION', 'INSERT 2']),
+      script: (text) => (text === 'BEGIN TRANSACTION' ? refused : undefined),
+      sends: ['BEGIN TRANSACTION'],
+    },
+    {
+      what: 'whose list joins a transaction, which is refused',
+      at: 2,
+      run: (db) => db.batch(['INSERT 1', 'COMMIT', "JOIN TRANSACTION 'x'"]),
+      script: (text) => (text.startsWith('JOIN') ? refused : undefined),
+      sends: ["JOIN TRANSACTION 'x'"],
+    },
+    {
+      what: 'whose list goes on behind its COMMIT and fails',
+      at: 2,
+      run: (db) => db.batch(['INSERT 1', 'COMMIT', 'INSERT 2', 'FAIL', 'INSERT 3']),
+      script: (text) => (text === 'FAIL' ? { kind: 'error', errorClass: 'User', code: 'UNKNOWN_FIELD' } : undefined),
+      // One at a time, the transaction being another's.
+      sends: ['INSERT 2', 'FAIL'],
+    },
+    {
+      what: 'whose list goes on behind its COMMIT and succeeds',
+      at: 2,
+      run: (db) => db.batch(['INSERT 1', 'COMMIT', 'INSERT 2', 'INSERT 3']),
+      sends: ['INSERT 2', 'INSERT 3'],
+      saves: true,
+    },
+    { what: 'whose list ends with its COMMIT', at: 2, run: (db) => db.batch(['INSERT 1', 'COMMIT']), saves: true },
+    { what: 'cancelled at its COMMIT', at: 2, cancels: true, run: (db, signal) => db.batch(['INSERT 1'], { signal }) },
+    {
+      what: "cancelled at its list's COMMIT",
+      at: 2,
+      cancels: true,
+      run: (db, signal) => db.batch(['INSERT 1', 'COMMIT', 'INSERT 2'], { signal }),
+    },
+    { what: 'whose statement lost its transaction', at: 1, answer: refused, loses: true, run: (db) => db.batch(['INSERT 1']) },
+    { what: 'cancelled at its BEGIN', at: 0, cancels: true, run: (db, signal) => db.batch(['INSERT 1'], { signal }) },
+  ])(
+    'leaves alone the transaction another call began behind a statement of a batch $what',
+    async ({ run, sends = [], saves = false, ...how }) => {
+      const { failure, sent, rest } = await shared(how, run);
+      expect(sent).toEqual(sends);
+      expect(rest).toEqual(['INSERT other', 'COMMIT']);
+      expect(failure === null).toBe(saves);
+    },
+  );
+
+  it.each<Shared & { what: string }>([
+    { what: 'cancelled at its COMMIT', at: 2, cancels: true },
+    { what: 'whose statement lost its transaction', at: 1, answer: refused, loses: true },
+    { what: 'cancelled at its BEGIN', at: 0, cancels: true },
+  ])('leaves alone the transaction another call began behind a statement of a function $what', async (how) => {
+    const { failure, sent, rest } = await shared(how, (db, signal) =>
+      db.transaction((tx) => tx.execute('INSERT 1'), { signal, retry: false }),
+    );
+    expect(sent).toEqual([]);
+    expect(rest).toEqual(['INSERT other', 'COMMIT']);
+    expect(failure).toBeInstanceOf(Error);
+  });
+
+  it('closes the connection rather than roll back what another call may begin behind an unanswered COMMIT', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'COMMIT' ? { kind: 'hold' } : engine.held.size > 0 ? { kind: 'hold' } : undefined);
+    const told: Promise<unknown>[] = [];
+    const failure = await db
+      .transaction(
+        async (tx) => {
+          await tx.execute('INSERT 1');
+          told.push(...['COMMIT', 'BEGIN TRANSACTION'].map((text) => db.execute(text).catch((error: unknown) => error)));
+          throw new Error('the work');
+        },
+        { retry: false },
+      )
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: 'the work' });
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'INSERT 1', 'COMMIT', 'BEGIN TRANSACTION']);
+    for (const error of await Promise.all(told)) {
+      expect(error).toBeInstanceOf(MnemicConnectionError);
+      expect((error as MnemicConnectionError).outcome).toBe('unknown');
+    }
+    expect(db.closed).toBe(true);
+  });
+
+  it('rolls back a transaction while the BEGIN of another call, which the server surely refuses, is unanswered', async () => {
+    const { db, engine } = await open();
+    engine.script = (text) => {
+      if (text === 'ROLLBACK') {
+        engine.release([...engine.held.keys()][0]!, refused);
+      }
+      return text === 'BEGIN TRANSACTION' && engine.inTransaction ? { kind: 'hold' } : undefined;
+    };
+    const other: Promise<unknown>[] = [];
+    const failure = db.transaction(
+      async (tx) => {
+        await tx.execute('INSERT 1');
+        other.push(db.execute('BEGIN TRANSACTION').catch((error: unknown) => error));
+        throw new Error('the work');
+      },
+      { retry: false },
+    );
+    await expect(failure.finally(() => undefined)).rejects.toThrow('the work');
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'INSERT 1', 'BEGIN TRANSACTION', 'ROLLBACK']);
+    expect(db.closed).toBe(false);
+    await db.close();
+    await Promise.all(other);
+  });
+
+  it.each<{ what: string; run: (db: Connection) => Promise<unknown>; sends: string[] }>([
+    {
+      what: "a batch's list",
+      run: (db) => db.batch(['COMMIT', 'BEGIN TRANSACTION', 'FAIL']),
+      sends: ['BEGIN TRANSACTION', 'COMMIT', 'BEGIN TRANSACTION', 'FAIL', 'ROLLBACK'],
+    },
+    {
+      what: "a function's work",
+      run: (db) =>
+        db.transaction(
+          async (tx) => {
+            await tx.execute('FAIL').catch(() => undefined);
+            await tx.execute('ROLLBACK');
+            await tx.execute('BEGIN TRANSACTION');
+            throw new Error('the work');
+          },
+          { retry: false },
+        ),
+      sends: ['BEGIN TRANSACTION', 'FAIL', 'ROLLBACK', 'BEGIN TRANSACTION', 'ROLLBACK'],
+    },
+  ])('rolls back the transaction that $what began itself', async ({ run, sends }) => {
+    const { db, engine } = await open();
+    engine.script = (text) => (text === 'FAIL' ? { kind: 'error', errorClass: 'User', code: 'UNKNOWN_FIELD' } : undefined);
+    await expect(run(db)).rejects.toBeInstanceOf(Error);
+    expect(engine.texts).toEqual(sends);
+    await db.close();
+  });
+
+  it('is never run again by a function whose work ran it on another connection, once a COMMIT of its own succeeded', async () => {
+    const { db, engine } = await open();
+    const other = await open();
+    other.engine.script = (text) => (text === 'INSERT 2' ? { kind: 'error', errorClass: 'Transient', code: 'BUSY' } : undefined);
+    let runs = 0;
+    const failure = await db
+      .transaction(
+        async () => {
+          runs++;
+          await other.db.batch(['INSERT 1', 'COMMIT', 'INSERT 2']);
+        },
+        { retry: FAST },
+      )
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'MnemicBatchError', index: 2, cause: { code: 'BUSY' } });
+    expect(isRetryableError(failure)).toBe(false);
+    expect(runs).toBe(1);
+    expect(other.engine.texts).toEqual(['BEGIN TRANSACTION', 'INSERT 1', 'COMMIT', 'INSERT 2']);
+    expect(engine.texts).toEqual(['BEGIN TRANSACTION', 'ROLLBACK']);
+    await other.db.close();
+    await db.close();
+  });
+
+  it('knows a COMMIT, a ROLLBACK or a BEGIN of its own in any case and behind comments, and no other word for one', async () => {
+    const { db, engine } = await open();
+    engine.script = (mql) => (mql === 'BEGIN TRANSACTION' || mql === 'ROLLBACK' ? undefined : { kind: 'hold' });
+    engine.onCancel = (requestId) => {
+      engine.release(requestId, { kind: 'error', errorClass: 'Cancellation', code: 'CANCELLED' });
+    };
+    for (const [text, waits] of [
+      ['commit', true],
+      ['/* a /* b */ */ -- c\n Rollback', true],
+      ['begin transaction', true],
+      ['JOIN TRANSACTION @id', true],
+      ['abort migration', true],
+      ['COMMITTED', false],
+      ['MERGE MIGRATION 0 TO 1', false],
+      ["INSERT INTO [Kit].[Ids] ([Name]: 'COMMIT')", false],
+    ] as const) {
+      const before = engine.statements.length;
+      const running = db.batch(['INSERT 1', text]);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(engine.texts.slice(before), text).toEqual(['BEGIN TRANSACTION', 'INSERT 1', ...(waits ? [] : [text])]);
+      engine.release(engine.statements[before + 1]!.requestId, { kind: 'error', errorClass: 'User', code: 'UNKNOWN_FIELD' });
+      await expect(running).rejects.toMatchObject({ index: 0 });
+      expect(engine.texts.slice(before).filter((mql) => mql === text)).toHaveLength(waits ? 0 : 1);
+    }
     await db.close();
   });
 

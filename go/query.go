@@ -9,6 +9,7 @@ import (
 	"iter"
 	"runtime"
 	"slices"
+	"time"
 
 	"mnemic.io/go/protocol"
 )
@@ -26,17 +27,52 @@ func Named(name string, value any) NamedArg {
 // map writes the same bytes.
 type NamedArgs map[string]any
 
-// RequestOptions say how a statement's result is delivered: its total count, its read sources and which page of it.
-// Passed among a statement's arguments, they change how its answer arrives, never what it computes.
-type RequestOptions = protocol.RequestOptions
+// RequestOptions say how a statement is answered: its total count, its read sources, which page of it and what its
+// failure says of a commit, and which transaction it commits in. Passed among a statement's arguments, they never
+// change what it computes.
+type RequestOptions struct {
+	// IncludeTotalCount asks for the number of rows the statement returns, Result.TotalCount.
+	IncludeTotalCount bool
+	// ReadSources asks the result schema to carry the read sources of its columns.
+	ReadSources bool
+	// Page asks for one page of the result.
+	Page *Page
+	// ReportCommitOutcome asks an error answering the statement to say whether its failure left a commit of the statement
+	// in doubt, and to name that commit's transaction (requests.md#unknown-commit-outcomes), which the error's
+	// OutcomeUnknown and TxID then hold. A server of the 1.0 releases refuses the statement as malformed, so set it only
+	// for a server known to take it.
+	ReportCommitOutcome bool
+	// TxID names the transaction the statement commits in on its own, so the program knows it before the commit
+	// (requests.md#named-transactions); nil names none. The server refuses it, and ends what the session holds, inside a
+	// transaction or a migration. It identifies the commit and deduplicates nothing.
+	TxID *UUID
+
+	// Reads is where the statement goes among several servers; ReadsDefault leaves that to the pool, and sends any
+	// statement but a query to the server that takes writes. With any other value than ReadsWritable the statement is a
+	// declared read, which the server refuses if it writes (server-groups.md#choose-where-reads-go). A statement on a
+	// Conn or a Lease stays on its server.
+	Reads Reads
+	// Staleness is how old the data of a declared read may be, 1ms to 1h; 0 leaves that to the pool, and NoStaleness asks
+	// for current data.
+	Staleness time.Duration
+	// After is a position the data of a declared read must have reached, as Pool.Position or Result.Position gave it,
+	// perhaps to another process. One of another server group or database is refused before anything is sent.
+	After string
+}
+
+// request are the options that go to the server as they are.
+func (o RequestOptions) request() protocol.RequestOptions {
+	return protocol.RequestOptions{IncludeTotalCount: o.IncludeTotalCount, ReadSources: o.ReadSources, Page: o.Page, ReportCommitOutcome: o.ReportCommitOutcome, TxID: o.TxID}
+}
 
 // Page asks for one page of a statement's result.
 type Page = protocol.Page
 
 // compile is the ExecuteMql of a statement's text and arguments: NamedArg and NamedArgs values bind parameters, and
 // RequestOptions set the delivery options. Any other argument is refused, since MQL names every parameter.
-func compile(mql string, args []any) (protocol.ExecuteMql, error) {
+func compile(mql string, args []any) (protocol.ExecuteMql, RequestOptions, error) {
 	req := protocol.ExecuteMql{MQL: mql}
+	var asked RequestOptions
 	options := false
 	for i, arg := range args {
 		switch a := arg.(type) {
@@ -48,25 +84,22 @@ func compile(mql string, args []any) (protocol.ExecuteMql, error) {
 			for _, name := range slices.Sorted(mapKeys(a)) {
 				req.Params = append(req.Params, NamedArg{Name: name, Value: a[name]})
 			}
-		case RequestOptions:
+		case RequestOptions, *RequestOptions:
 			if options {
-				return req, errors.New("mnemic: a statement takes one RequestOptions")
+				return req, asked, errors.New("mnemic: a statement takes one RequestOptions")
 			}
 			options = true
-			req.Options = a
-		case *RequestOptions:
-			if options {
-				return req, errors.New("mnemic: a statement takes one RequestOptions")
+			if given, pointer := a.(*RequestOptions); !pointer {
+				asked = a.(RequestOptions)
+			} else if given != nil {
+				asked = *given
 			}
-			options = true
-			if a != nil {
-				req.Options = *a
-			}
+			req.Options = asked.request()
 		default:
-			return req, fmt.Errorf("mnemic: argument %d is %s; a statement's values are named parameters, passed as mnemic.Named(\"name\", value) or mnemic.NamedArgs, and @name in its text", i, describeGoValue(arg))
+			return req, asked, fmt.Errorf("mnemic: argument %d is %s; a statement's values are named parameters, passed as mnemic.Named(\"name\", value) or mnemic.NamedArgs, and @name in its text", i, describeGoValue(arg))
 		}
 	}
-	return req, nil
+	return req, asked, nil
 }
 
 func mapKeys(m NamedArgs) iter.Seq[string] {
@@ -81,12 +114,19 @@ func mapKeys(m NamedArgs) iter.Seq[string] {
 
 // submitOptions say how a request's answer is handled: discard drops its rows as they arrive, traced measures it as
 // an operation of its own, and subscribe makes the subscription its MqlOk names; via is the lease the request is made
-// through, which refuses it unsent once it no longer holds the connection (Conn.admitLocked), nil for none.
+// through, which refuses it unsent once it no longer holds the connection (Conn.admitLocked), nil for none; inTx marks a
+// transaction's own statements, its BEGIN, COMMIT and ROLLBACK among them, which name no transaction to commit in.
 type submitOptions struct {
 	discard   bool
 	traced    bool
 	subscribe bool
+	inTx      bool
 	via       *Lease
+	// query marks a statement whose reads the Conn or the Lease has a default for, and firstRow one whose rows are given
+	// out only once the first arrived. read are the bounds of a declared read. question is the client's own about a
+	// transaction, and settles a COMMIT whose lost answer the pool settles.
+	query, firstRow, question, settles bool
+	read                               *protocol.DeclaredRead
 }
 
 // submit sends a statement and registers its answer.
@@ -95,7 +135,10 @@ func (c *Conn) submit(ctx context.Context, mql string, args []any, opts submitOp
 	if opts.traced {
 		measured = c.cfg.startOperation(ctx, c.cfg.operation(operationName(mql), mql))
 	}
-	req, err := compile(mql, args)
+	req, asked, err := compile(mql, args)
+	if err == nil {
+		opts.read, err = c.declare(asked, opts)
+	}
 	if err != nil {
 		err = refused(err)
 		if measured != nil {
@@ -122,12 +165,19 @@ func (c *Conn) submitCompiled(ctx context.Context, req protocol.ExecuteMql, opts
 		}
 		return nil, err
 	}
+	if opts.read != nil {
+		req.Options.Read = opts.read
+	}
+	named := c.askOutcomeLocked(&req, opts.inTx, opts.question)
+	sentAt := c.link.f.now()
 	id, err := c.core.Execute(req)
 	var r *request
 	if err == nil {
-		r = c.track(id, protocol.RequestExecute, opts.discard)
+		r = c.trackStatement(id, req.MQL, opts.discard)
 		r.subscribe = opts.subscribe
 		r.measured = measured
+		r.named = named
+		r.sentAt, r.inTx, r.declared, r.question, r.settles = sentAt, opts.inTx, opts.read != nil, opts.question, opts.settles
 		c.flushLocked()
 	}
 	events := c.core.TakeEvents()
@@ -154,6 +204,9 @@ type Result struct {
 	// StatementOutcome is set when the rows are the outcome of a statement that ran to completion, such as a write's
 	// RETURNING, rather than the rows of a query.
 	StatementOutcome bool
+	// Position is the position of a write, or of the data a query read, as text for the After of a RequestOptions, or empty
+	// when the server told none, as one without a server group.
+	Position string
 	// TotalCount is the statement's row count when RequestOptions asked for it, or -1.
 	TotalCount int64
 	// Message is the server's message for people, never parsed for meaning.
@@ -170,10 +223,12 @@ type Result struct {
 
 // outcome is the request's settled answer by the committed-outcome rule (requests.md#cancellation): an MqlOk, or rows
 // a ResultEnd marks as a statement's outcome, are the result even when the request was cancelled; the rows of a
-// query, a Cancellation error, and a request withdrawn before it was written are a cancellation; any other error is
-// that error. It reports whether the answer is a result.
+// query, an error that answers the cancellation (Error.AnswersCancellation), the notice that ended the session, and a
+// request withdrawn before it was written are a cancellation; any other error is that error. It reports whether the
+// answer is a result. An error that leaves a commit in doubt is that unknown outcome, never a cancellation, and so is the
+// end of the connection under a statement that named its transaction.
 func (r *request) outcome() (Result, error) {
-	result := Result{RowsAffected: -1, TotalCount: -1}
+	result := Result{RowsAffected: -1, TotalCount: -1, Position: r.positionText}
 	switch {
 	case r.ok != nil:
 		result.Message = r.ok.Message
@@ -195,12 +250,21 @@ func (r *request) outcome() (Result, error) {
 		}
 		return result, nil
 	case r.serverErr != nil:
-		if r.cancelling && r.serverErr.Class == ClassCancellation {
-			return result, &CanceledError{Cause: r.cause, Server: r.serverErr, SessionState: r.serverErr.SessionState}
+		if r.serverErr.OutcomeUnknown {
+			return result, answeredUnknown(r.serverErr, r.serverErr.TxID)
+		}
+		if r.cancelling && r.serverErr.AnswersCancellation() {
+			return result, &CanceledError{Cause: r.cause, Server: stopping(r.serverErr), SessionState: r.serverErr.SessionState}
 		}
 		return result, r.serverErr
 	case errors.Is(r.failure, protocol.ErrWithdrawn):
 		return result, &CanceledError{Cause: r.cause, Outcome: OutcomeNotSent}
+	case r.cancelling && endNotice(r.failure) != nil:
+		// The notice fails only requests the session never started, so the statement stopped without an outcome.
+		return result, &CanceledError{Cause: r.cause, Server: stopping(endNotice(r.failure))}
+	case r.named != nil && r.written && endNotice(r.failure) == nil:
+		// Rows the caller was handed say nothing of the commit: the statement may have run to its end or not.
+		return result, unanswered(*r.named, "the statement", r.failure)
 	}
 	return result, r.failure
 }
@@ -214,6 +278,42 @@ func (r *request) sent() bool {
 
 // wasSent is sent for a request that may be nil, one the client refused before handing it to the connection, which
 // reached no session.
+// stopping is the server's error as the one that stopped a cancelled statement: a copy no retry follows, nil for nil.
+func stopping(server *Error) *Error {
+	if server == nil {
+		return nil
+	}
+	stopped := *server
+	stopped.Cancelled = true
+	return &stopped
+}
+
+// leftNoTransaction reports whether the request succeeded and its answer reported a session without a transaction.
+func (r *request) leftNoTransaction() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.ok != nil:
+		return r.ok.SessionState&SessionTransaction == 0
+	case r.end != nil:
+		return r.end.SessionState&SessionTransaction == 0
+	}
+	return false
+}
+
+// wasCancelled reports whether the request's caller cancelled it before it settled, by its context or by closing its rows.
+func (r *request) wasCancelled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cancelling
+}
+
 func (r *request) wasSent() bool {
 	if r == nil {
 		return false
@@ -228,15 +328,28 @@ func (r *request) wasSent() bool {
 // When ctx is done, the statement is cancelled and its answer decides what Exec returns: a write that completed
 // returns its result, never a cancellation.
 func (c *Conn) Exec(ctx context.Context, mql string, args ...any) (Result, error) {
-	result, _, err := c.exec(ctx, mql, args, nil)
+	result, _, err := c.exec(ctx, mql, args, nil, false)
 	return result, err
 }
 
 // exec is Exec, made through the lease via when it is not nil, which also returns the statement's request once it
 // settled, whose identifier places it among the connection's requests and which tells whether it was written to the
-// stream (request.sent); nil when the client refused the statement before handing it to the connection.
-func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease) (Result, *request, error) {
-	r, err := c.submit(ctx, mql, args, submitOptions{discard: true, traced: true, via: via})
+// stream (request.sent); nil when the client refused the statement before handing it to the connection. inTx marks a
+// transaction's own statement.
+func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease, inTx bool) (Result, *request, error) {
+	r, err := c.submit(ctx, mql, args, submitOptions{discard: true, traced: true, inTx: inTx, via: via})
+	return executed(r, err)
+}
+
+// execCompiled runs a statement compiled before, whose where and how opts say.
+func (c *Conn) execCompiled(ctx context.Context, req protocol.ExecuteMql, opts submitOptions) (Result, *request, error) {
+	opts.discard = true
+	r, err := c.submitCompiled(ctx, req, opts, c.cfg.startOperation(ctx, c.cfg.operation(operationName(req.MQL), req.MQL)))
+	return executed(r, err)
+}
+
+// executed waits for the answer to a statement without its rows.
+func executed(r *request, err error) (Result, *request, error) {
 	if err != nil {
 		return Result{RowsAffected: -1, TotalCount: -1}, nil, err
 	}
@@ -252,23 +365,34 @@ func (c *Conn) exec(ctx context.Context, mql string, args []any, via *Lease) (Re
 // schema and no rows whose Result is its outcome. When ctx is done, the statement is cancelled and its answer decides
 // what the rows report: rows a write returned are its result; the rest of a query's rows end in a *CanceledError.
 func (c *Conn) Query(ctx context.Context, mql string, args ...any) (*Rows, error) {
-	rows, _, err := c.query(ctx, mql, args, nil)
+	rows, _, err := c.query(ctx, mql, args, nil, false)
 	return rows, err
 }
 
 // query is Query, made through the lease via when it is not nil, which also returns the statement's request, as exec
 // does; nil when the client refused the statement before handing it to the connection.
-func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease) (*Rows, *request, error) {
-	r, err := c.submit(ctx, mql, args, submitOptions{traced: true, via: via})
+func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease, inTx bool) (*Rows, *request, error) {
+	r, err := c.submit(ctx, mql, args, submitOptions{traced: true, inTx: inTx, via: via, query: true})
+	return queried(r, err, false)
+}
+
+// queryCompiled runs a query compiled before, whose where and how opts say.
+func (c *Conn) queryCompiled(ctx context.Context, req protocol.ExecuteMql, opts submitOptions) (*Rows, *request, error) {
+	r, err := c.submitCompiled(ctx, req, opts, c.cfg.startOperation(ctx, c.cfg.operation(operationName(req.MQL), req.MQL)))
+	return queried(r, err, opts.firstRow)
+}
+
+// queried waits for the schema of an answer or its end, and with firstRow for the first row or the end.
+func queried(r *request, err error, firstRow bool) (*Rows, *request, error) {
 	if err != nil {
 		return nil, nil, err
 	}
 	for {
 		r.mu.Lock()
 		switch {
-		case r.cancelling && !r.finished:
+		case r.cancelling && !r.released:
 			// Rows that arrive after a cancel are held until the answer says what they are.
-		case r.finished && (r.schema == nil || r.cancelling):
+		case r.released && (r.schema == nil || r.cancelling || firstRow && len(r.queue) == 0):
 			result, err := r.outcome()
 			schema := r.schema
 			r.mu.Unlock()
@@ -276,8 +400,9 @@ func (c *Conn) query(ctx context.Context, mql string, args []any, via *Lease) (*
 				return nil, r, err
 			}
 			return newRows(r, schema, result), r, nil
-		case r.schema != nil:
+		case r.schema != nil && (!firstRow || len(r.queue) > 0):
 			schema := r.schema
+			r.given = true
 			r.mu.Unlock()
 			return newRows(r, schema, Result{}), r, nil
 		}
@@ -330,7 +455,7 @@ func (rs *Rows) Next() bool {
 	for {
 		r.mu.Lock()
 		// Once cancelled, rows are held until the terminal frame says whether they are a statement's outcome.
-		hold := r.cancelling && (!r.finished || r.end == nil || !r.end.StatementOutcome)
+		hold := r.cancelling && (!r.released || r.end == nil || !r.end.StatementOutcome)
 		if !hold && len(r.queue) > 0 {
 			next := r.queue[0]
 			r.queue[0] = queuedRow{}
@@ -341,7 +466,7 @@ func (rs *Rows) Next() bool {
 			rs.current = next.row
 			return true
 		}
-		if r.finished {
+		if r.released {
 			rs.result, rs.err = r.outcome()
 			r.queue = nil
 			r.mu.Unlock()
@@ -420,7 +545,8 @@ type CanceledError struct {
 	Cause error
 	// Outcome is OutcomeNotSent for a statement withdrawn before it was written, which therefore had no effect.
 	Outcome RequestOutcome
-	// Server is the server's Cancellation-class error, when it answered with one.
+	// Server is the error the server answered the cancelled statement with, when it did, of class Cancellation or of a
+	// drain that stopped the statement as it was cancelled, or the notice that ended the session. Its Retryable says no.
 	Server *Error
 	// SessionState is what the session held once the statement settled, when the server answered.
 	SessionState SessionState

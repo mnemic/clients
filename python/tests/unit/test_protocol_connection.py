@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import struct
+import uuid
 from collections.abc import Callable
 
 import pytest
@@ -22,6 +23,7 @@ from mnemic.protocol.events import ConnectionClosed, RequestFailed, RouteClosed,
 from mnemic.protocol.frames import (
     ChangeNotification,
     ConnectOk,
+    DeclaredRead,
     ErrorFrame,
     MqlOk,
     Opcode,
@@ -592,6 +594,61 @@ def test_subscription_ended_stops_routing() -> None:
     events = scenario.server(_ended("sub_1"), _change("sub_1"))
     assert [type(event) for event in events] == [SubscriptionEnded]
     assert scenario.protocol.subscriptions == {}
+
+
+def _report(instance: int, number: int, *, named: bool = True) -> bytes:
+    """A ServerGroup frame of the server `a`, or of one its list does not name."""
+    body = (
+        uuid.UUID(int=1).bytes
+        + struct.pack("<qqq", instance, number, 1)
+        + bytes(16)
+        + struct.pack("<BIBBBB", 0, 0, 0, 0 if named else 255, 255, 1)
+        + b"\x01a\x06a.test"
+        + struct.pack("<HB", 5150, 0)
+    )
+    return harness.server_frame(0x78, body)
+
+
+def test_a_report_of_a_start_another_replaced_is_ignored() -> None:
+    scenario = harness.Scenario()
+    scenario.connected()
+    kept = [(1, 3), (2, 1), (3, 1), (4, 1), (5, 1)]
+    for instance, number in kept:
+        assert len(scenario.server(_report(instance, number))) == 1
+    for instance, number in ((1, 4), (2, 2), (4, 9), (5, 1)):
+        assert scenario.server(_report(instance, number)) == []
+    report = scenario.protocol.server_group
+    assert report is not None
+    assert report.instance == struct.pack("<q", 5)
+    # One that names nobody may be another server's, so it replaces no start.
+    assert len(scenario.server(_report(6, 1, named=False))) == 1
+    assert len(scenario.server(_report(5, 2))) == 1
+
+
+def test_another_connect_asks_for_the_group_anew() -> None:
+    scenario = harness.Scenario()
+    scenario.connected()
+    scenario.server(_report(1, 3), _report(2, 1))
+    again = scenario.connect()
+    scenario.written()
+    scenario.server(harness.connect_ok(again))
+    assert scenario.protocol.server_group is None
+    assert len(scenario.server(_report(1, 1))) == 1
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        lambda: DeclaredRead(max_staleness_ms=-1),
+        lambda: DeclaredRead(max_staleness_ms=3_600_001),
+        lambda: DeclaredRead(min_position=-1),
+        lambda: DeclaredRead(min_position=1 << 63),
+        lambda: RequestOptions(read=DeclaredRead(), tx_id=uuid.UUID(int=1)),
+    ],
+)
+def test_a_declared_read_out_of_its_bounds_is_refused(options: Callable[[], object]) -> None:
+    with pytest.raises(ValueError, match=r"lies from|names no transaction"):
+        options()
 
 
 def test_reset_ok_and_a_rebinding_connect_ok_drop_every_route() -> None:

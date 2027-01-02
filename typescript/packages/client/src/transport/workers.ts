@@ -5,13 +5,15 @@
 // fingerprint among them, rather than ignore them.
 import { connect, type Socket } from 'cloudflare:sockets';
 import { MnemicConnectionError } from '../errors.ts';
-import type { Transport, TransportTarget } from './transport.ts';
+import { trustedFingerprints } from './fingerprint.ts';
+import { piecesOf, type Transport, type TransportTarget } from './transport.ts';
 
 class WorkersTransport implements Transport {
   readonly #socket: Socket;
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
   #writing: Promise<void> = Promise.resolve();
+  #sent = 0;
   #error: Error | null = null;
   #closed = false;
 
@@ -46,15 +48,22 @@ class WorkersTransport implements Transport {
       return;
     }
     // Writes are chained, so frames leave in order; a failed write fails the next read.
-    for (const chunk of chunks) {
+    for (const piece of piecesOf(chunks)) {
       this.#writing = this.#writing.then(
-        () => this.#writer.write(chunk),
+        async () => {
+          await this.#writer.write(piece);
+          this.#sent += piece.byteLength;
+        },
         () => undefined,
       );
     }
     this.#writing.catch((cause: unknown) => {
       this.#error ??= new MnemicConnectionError(`Writing to the connection failed: ${String(cause)}`, 'io', { cause });
     });
+  }
+
+  get sent(): number {
+    return this.#sent;
   }
 
   async close(): Promise<void> {
@@ -79,7 +88,7 @@ class WorkersTransport implements Transport {
 /** Opens a TCP connection through `cloudflare:sockets`, inside TLS for `tcps://`. */
 export async function openWorkersTransport(target: TransportTarget): Promise<Transport> {
   const tls = target.tls;
-  if (tls !== null && (tls.fingerprint !== undefined || tls.ca !== undefined || tls.clientCertificate !== undefined)) {
+  if (tls !== null && (trustedFingerprints(tls).length > 0 || tls.ca !== undefined || tls.clientCertificate !== undefined)) {
     throw new TypeError(
       'Cloudflare Workers validates a server certificate only against the public authorities: it cannot check a fingerprint, from the options or the URL, trust another authority or present a client certificate.',
     );

@@ -6,8 +6,11 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
-use mnemic_protocol::{ExecuteMql, Page, Param, Parameter, RequestOptions, Scanner, TokenKind};
+use mnemic_protocol::{
+    DeclaredRead, ExecuteMql, Page, Param, Parameter, Position, RequestOptions, Scanner, ServerReport, TokenKind, Uuid,
+};
 
+use crate::address::{Reads, staleness_ms};
 use crate::bind::ToParameter;
 use crate::error::{BatchError, BatchStep, Error, Result};
 
@@ -215,6 +218,7 @@ impl StatementBuilder {
             timeout: None,
             refusal: None,
             parts: Some(self.parts.clone()),
+            route: Route::default(),
         })
     }
 
@@ -275,6 +279,15 @@ pub struct Statement {
     timeout: Option<Duration>,
     refusal: Option<Error>,
     parts: Option<Vec<Part>>,
+    route: Route,
+}
+
+/// What a statement says itself of the server it runs on.
+#[derive(Clone, Debug, Default)]
+struct Route {
+    reads: Option<Reads>,
+    staleness: Option<Duration>,
+    after: Option<String>,
 }
 
 impl Statement {
@@ -288,6 +301,7 @@ impl Statement {
             timeout: None,
             refusal: None,
             parts: None,
+            route: Route::default(),
         }
     }
 
@@ -348,6 +362,24 @@ impl Statement {
         self
     }
 
+    /// Asks an error answering the statement to say whether its failure left a commit in doubt, which is then an
+    /// [`Error::TransactionOutcomeUnknown`] naming the transaction. A server of the 1.0 releases refuses the statement
+    /// with `MALFORMED_REQUEST`.
+    #[must_use]
+    pub fn with_commit_outcome(mut self) -> Self {
+        self.options.report_commit_outcome = true;
+        self
+    }
+
+    /// Names the transaction the statement commits in on its own, so the program knows it before the commit. The server
+    /// refuses it, and ends what the session holds, inside a transaction or a migration, and a server of the 1.0 releases
+    /// refuses it with `MALFORMED_REQUEST`. It identifies the commit and deduplicates nothing.
+    #[must_use]
+    pub fn with_transaction_id(mut self, transaction: Uuid) -> Self {
+        self.options.transaction_id = Some(transaction);
+        self
+    }
+
     /// Cancels the statement when it has not answered within `timeout`. A cancelled statement's own answer decides
     /// what the call reports: a write that completed is reported, never cancelled.
     #[must_use]
@@ -380,9 +412,94 @@ impl Statement {
         self.timeout
     }
 
-    /// The refusal the statement carries, when a value could not be bound or placed.
+    /// Where this statement may run, in place of the pool's [`Config::with_reads`](crate::Config::with_reads). Any but
+    /// [`Reads::Writable`] makes it a declared read, one given to `execute` too, which the server refuses before it runs
+    /// when it would write (`server-groups.md#choose-where-reads-go`). On a single connection or a lease it declares the read
+    /// and changes no server. A statement of a transaction or a batch takes none.
+    #[must_use]
+    pub fn with_reads(mut self, reads: Reads) -> Self {
+        self.route.reads = Some(reads);
+        self
+    }
+
+    /// How old the data of this declared read may be, from 1 ms to 1 h, in place of the pool's
+    /// [`Config::with_staleness`](crate::Config::with_staleness).
+    #[must_use]
+    pub fn with_staleness(mut self, age: Duration) -> Self {
+        self.route.staleness = Some(age);
+        self
+    }
+
+    /// Reads what another process wrote: the text of the position its answer told, an
+    /// [`Outcome::position`](crate::Outcome::position) or a [`Pool::position`](crate::Pool::position). One of another server
+    /// group or database is refused before anything is sent, and so is every one where the server told of no group.
+    #[must_use]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn with_after(mut self, position: impl ToString) -> Self {
+        self.route.after = Some(position.to_string());
+        self
+    }
+
+    pub(crate) fn reads(&self) -> Option<Reads> {
+        self.route.reads
+    }
+
+    pub(crate) fn staleness(&self) -> Option<Duration> {
+        self.route.staleness
+    }
+
+    pub(crate) fn after(&self) -> Result<Option<Position>> {
+        self.route.after.as_deref().map(|text| text.parse::<Position>().map_err(Error::from)).transpose()
+    }
+
+    /// The statement sent as this declared read, and within this time.
+    pub(crate) fn prepared(mut self, read: Option<DeclaredRead>, timeout: Option<Duration>) -> Self {
+        (self.options.read, self.timeout) = (read, timeout);
+        self
+    }
+
+    /// The statement for a session that stays on its server: declared as a read by its own `reads`, or as a `query` by the
+    /// session's, where the server told of a group.
+    pub(crate) fn on_session(
+        &self,
+        query: bool,
+        opening: (Reads, Option<Duration>),
+        report: Option<&ServerReport>,
+        database: &str,
+    ) -> Result<ExecuteMql> {
+        let mut request = self.request()?;
+        let after = self.after()?;
+        if let Some(after) = &after
+            && !report.is_some_and(|r| r.group == after.group && after.database.eq_ignore_ascii_case(database))
+        {
+            return Err(Error::refused("the position to read after is one of another server group or database"));
+        }
+        let reads = self.route.reads.or(query.then_some(opening.0)).unwrap_or(Reads::Writable);
+        if request.options.read.is_none() && reads != Reads::Writable && report.is_some() {
+            let max_staleness_ms = self.route.staleness.or(opening.1).and_then(staleness_ms).unwrap_or(0);
+            // Current data has every write, so a current read names no position.
+            let min_position = after.map(|after| after.value).filter(|_| max_staleness_ms > 0);
+            request.options.read = Some(DeclaredRead { max_staleness_ms, min_position });
+        }
+        Ok(request)
+    }
+
+    /// The refusal the statement carries, when a value could not be bound or placed, and of a position or an age that is
+    /// none.
     pub fn check(&self) -> Result<()> {
+        if self.route.staleness.is_some_and(|age| staleness_ms(age).is_none()) {
+            return Err(Error::refused("the staleness of a read lies from 1 ms to 1 h"));
+        }
+        self.after()?;
         self.refusal.clone().map_or(Ok(()), Err)
+    }
+
+    /// [`check`](Self::check) for a statement of a transaction, which runs where the transaction does.
+    pub(crate) fn check_inside(&self) -> Result<()> {
+        if self.route.reads.is_some() || self.route.staleness.is_some() || self.route.after.is_some() {
+            return Err(Error::refused("a statement of a transaction runs on the server of the transaction"));
+        }
+        self.check()
     }
 
     pub(crate) fn request(&self) -> Result<ExecuteMql> {
@@ -407,18 +524,39 @@ impl Statement {
 
 /// A batch refused at its statement `at`, before anything was sent.
 fn refused_at(at: usize, error: Error) -> Error {
-    Error::Batch(Box::new(BatchError { step: BatchStep::Statement(at), outcomes: Vec::new(), error }))
+    Error::Batch(Box::new(BatchError {
+        step: BatchStep::Statement(at),
+        outcomes: Vec::new(),
+        error,
+        rollback: None,
+        stops: true,
+    }))
 }
 
-/// The requests of a batch's statements, the batch refused at the first that carries a refusal.
+/// The requests of a batch's statements, the batch refused at the first that carries a refusal or that no frame can hold. Found
+/// only as it is sent, that one would leave the batch waiting for the statements sent before it.
 pub(crate) fn batch_requests(statements: &[Statement]) -> Result<Vec<ExecuteMql>> {
-    statements.iter().enumerate().map(|(at, statement)| statement.request().map_err(|e| refused_at(at, e))).collect()
+    statements
+        .iter()
+        .enumerate()
+        .map(|(at, statement)| {
+            let request = statement.check_inside().and_then(|()| statement.request());
+            let fits = |request| match mnemic_protocol::Connection::check_execute(&request) {
+                Ok(()) => Ok(request),
+                Err(too_long) => Err(Error::refused(too_long.to_string())),
+            };
+            request.and_then(fits).map_err(|e| refused_at(at, e))
+        })
+        .collect()
 }
 
 /// Whether a batch may be sent: refused at the first statement that carries a refusal, as [`batch_requests`] refuses
 /// it, which a pool asks before it leases a connection for the batch.
 pub(crate) fn check_batch(statements: &[Statement]) -> Result<()> {
-    statements.iter().enumerate().try_for_each(|(at, statement)| statement.check().map_err(|e| refused_at(at, e)))
+    statements
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, statement)| statement.check_inside().map_err(|e| refused_at(at, e)))
 }
 
 fn prefix(error: Error, name: &str) -> Error {

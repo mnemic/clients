@@ -29,7 +29,7 @@ const (
 	PhaseUnauthenticated Phase = iota
 	// PhaseReady is a connection that serves statements.
 	PhaseReady
-	// PhaseTerminated is a connection whose session the server ended with SessionTerminated.
+	// PhaseTerminated is a connection whose session the server ended with SessionTerminated or SessionEnded.
 	PhaseTerminated
 	// PhaseFaulted is a connection the server broke the protocol on.
 	PhaseFaulted
@@ -63,15 +63,21 @@ func (k RequestKind) String() string {
 var ErrWithdrawn = errors.New("mnemic: the statement was withdrawn before it was written")
 
 type request struct {
-	id         uint32
-	kind       RequestKind
-	frame      []byte
-	size       int
-	database   string
+	id    uint32
+	kind  RequestKind
+	frame []byte
+	size  int
+	// connect is what a Connect carries, held until its answer, in place of which it may go again.
+	connect    ConnectRequest
 	totalCount bool
-	written    bool
-	cancelSent bool
-	decoder    *RowDecoder
+	// commitOutcome is set for a statement that asked for its commit outcome, which decides the layout of an Error
+	// answering it.
+	commitOutcome bool
+	written       bool
+	cancelSent    bool
+	decoder       *RowDecoder
+	// annotated is set once the answer's StatementAnnotations was read, behind which only its terminal frame comes.
+	annotated bool
 }
 
 // Options are limits of a Conn that a test may narrow.
@@ -102,6 +108,8 @@ type Conn struct {
 	database      string
 	schemaLevel   int32
 	serverVersion string
+	serverGroup   *GroupReport
+	features      Features
 	sessionState  SessionState
 	holdsState    bool
 	reusable      bool
@@ -155,6 +163,14 @@ func (c *Conn) SchemaLevel() int32 { return c.schemaLevel }
 // ServerVersion is the server's release from the last Connect-Ok, for diagnostics only.
 func (c *Conn) ServerVersion() string { return c.serverVersion }
 
+// ServerGroup is the newest report of the server's group that the session read, from its Connect-Ok or pushed since, or
+// nil while the server told of none.
+func (c *Conn) ServerGroup() *GroupReport { return c.serverGroup }
+
+// Features are the features the last successful Connect asked for: none once a server refused them and the Connect went
+// again without them.
+func (c *Conn) Features() Features { return c.features }
+
 // SessionState is the session-state byte of the last terminal answer, 0 after a successful Connect or ResetSession.
 func (c *Conn) SessionState() SessionState { return c.sessionState }
 
@@ -205,7 +221,7 @@ func (c *Conn) stopped() bool {
 }
 
 // checkOpen is why the connection takes no further request, or nil while it takes one. A session the server ended
-// fails every later request with its SessionTerminated notice, whatever ended the connection after the notice, the
+// fails every later request with its SessionTerminated or SessionEnded notice, whatever ended the connection after the notice, the
 // stream's end behind it included (connection.md#session-termination); any other end with a *ConnectionError that
 // wraps it.
 func (c *Conn) checkOpen() error {
@@ -226,17 +242,17 @@ func (c *Conn) frameLimit() int {
 	return MaxFrameLengthBeforeConnect
 }
 
-// submit queues a request whose frame build writes. What the request holds is checked before the connection is: a
+// submit queues the request r, whose frame build writes for the identifier it gives r. What the request holds is checked before the connection is: a
 // value it cannot bind or a frame over the limit is refused for itself, a *BindingError or a *RefusedError, also on a
 // connection that ended, and only a request no other connection would refuse fails with the connection's end, so a
 // transaction tells the two apart by why the request was refused (conventions.md#retrying-transactions).
-func (c *Conn) submit(kind RequestKind, build func(id uint32) ([]byte, error), database string, totalCount bool) (uint32, error) {
+func (c *Conn) submit(r *request, build func(id uint32) ([]byte, error)) (uint32, error) {
 	id := uint32(c.nextID)
 	frame, err := build(id)
 	if err != nil {
 		return 0, err
 	}
-	if err := fitFrame(kind, frame, c.frameLimit()); err != nil {
+	if err := fitFrame(r.kind, frame, c.frameLimit()); err != nil {
 		return 0, err
 	}
 	if err := c.checkOpen(); err != nil {
@@ -247,7 +263,8 @@ func (c *Conn) submit(kind RequestKind, build func(id uint32) ([]byte, error), d
 		return 0, &RefusedError{Message: "the connection used every request identifier; open a new one"}
 	}
 	c.nextID++
-	c.queue = append(c.queue, &request{id: id, kind: kind, frame: frame, size: len(frame) - 5, database: database, totalCount: totalCount})
+	r.id, r.frame, r.size = id, frame, len(frame)-5
+	c.queue = append(c.queue, r)
 	c.admit()
 	return id, nil
 }
@@ -272,19 +289,43 @@ func CheckExecute(req ExecuteMql) error {
 	return fitFrame(RequestExecute, frame, MaxFrameLength)
 }
 
-// Connect sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
-// An empty or white-space database opens a server-level connection.
+// Connect sends a Connect that asks for no feature (ConnectWith).
 func (c *Conn) Connect(database, user, password string) (uint32, error) {
-	return c.submit(RequestConnect, func(id uint32) ([]byte, error) {
-		return AppendConnect(nil, id, database, user, password)
-	}, database, false)
+	return c.ConnectWith(ConnectRequest{Database: database, User: user, Password: password})
+}
+
+// ConnectWith sends a Connect, the first request of a connection or a rebinding one later, and returns its identifier.
+// An empty or white-space database opens a server-level connection. A Connect that gives or asks for something its server does
+// not know is sent again without it, as the event ConnectRepeated says.
+func (c *Conn) ConnectWith(req ConnectRequest) (uint32, error) {
+	return c.submit(&request{kind: RequestConnect, connect: req}, func(id uint32) ([]byte, error) {
+		return AppendConnectRequest(nil, id, req)
+	})
+}
+
+// repeatConnect queues, ahead of every waiting request, the Connect that goes in place of r, which refusal answered,
+// and reports whether one does.
+func (c *Conn) repeatConnect(r *request, refusal *ErrorFrame) bool {
+	req, again := r.connect.without(refusal)
+	if !again || c.nextID > math.MaxUint32 {
+		return false
+	}
+	id := uint32(c.nextID)
+	frame, err := AppendConnectRequest(nil, id, req)
+	if err != nil {
+		return false
+	}
+	c.nextID++
+	c.queue = slices.Insert(c.queue, 0, &request{id: id, kind: RequestConnect, connect: req, frame: frame, size: len(frame) - 5})
+	c.events = append(c.events, ConnectRepeated{RequestID: r.id, RepeatedAs: id})
+	return true
 }
 
 // Reset sends a ResetSession and returns its identifier.
 func (c *Conn) Reset() (uint32, error) {
-	return c.submit(RequestReset, func(id uint32) ([]byte, error) {
+	return c.submit(&request{kind: RequestReset}, func(id uint32) ([]byte, error) {
 		return AppendResetSession(nil, id), nil
-	}, "", false)
+	})
 }
 
 // Execute sends an ExecuteMql once the pending window has room for it, and returns its identifier. Only a connection
@@ -293,9 +334,9 @@ func (c *Conn) Execute(req ExecuteMql) (uint32, error) {
 	if c.phase == PhaseUnauthenticated {
 		return 0, &RefusedError{Message: "no Connect has succeeded on the connection, so it runs no statement"}
 	}
-	return c.submit(RequestExecute, func(id uint32) ([]byte, error) {
+	return c.submit(&request{kind: RequestExecute, totalCount: req.Options.IncludeTotalCount, commitOutcome: req.Options.ReportCommitOutcome}, func(id uint32) ([]byte, error) {
 		return AppendExecuteMql(nil, id, req)
-	}, "", req.Options.IncludeTotalCount)
+	})
 }
 
 // Cancel cancels a statement. One not yet written is withdrawn and never sent, failing with ErrWithdrawn; one written
@@ -406,8 +447,8 @@ func (c *Conn) Receive(data []byte) {
 	}
 }
 
-// ReceiveEnd takes the end of the server's stream: a framing fault inside a frame; after SessionTerminated the
-// expected end; otherwise every request awaiting its answer fails with an unknown outcome.
+// ReceiveEnd takes the end of the server's stream: a framing fault inside a frame; after SessionTerminated or
+// SessionEnded the expected end; otherwise every request awaiting its answer fails with an unknown outcome.
 func (c *Conn) ReceiveEnd() {
 	if c.stopped() {
 		return
@@ -535,10 +576,10 @@ func asFault(err error) *ProtocolError {
 
 func (c *Conn) handle(f Frame) *ProtocolError {
 	if c.phase == PhaseTerminated {
-		return faultf(FaultGrammar, "a frame of opcode %s followed SessionTerminated", f.Opcode)
+		return faultf(FaultGrammar, "a frame of opcode %s followed the notice that ended the session", f.Opcode)
 	}
 	switch f.Opcode {
-	case OpOk, OpError, OpResultSchema, OpRow, OpResultEnd, OpMqlOk:
+	case OpOk, OpError, OpResultSchema, OpRow, OpResultEnd, OpMqlOk, OpStatementAnnotations:
 		return c.handleAnswer(f)
 	case OpPong:
 		pong, err := ParsePong(f.Body)
@@ -609,18 +650,51 @@ func (c *Conn) handle(f Frame) *ProtocolError {
 		if err != nil {
 			return asFault(err)
 		}
-		c.phase = PhaseTerminated
-		c.reusable = false
-		c.terminated = terminated.Err()
-		c.err = c.terminated
-		c.out = nil
-		c.failAll(func(bool) error { return terminated.Err() })
-		c.dropRoutes(c.terminated)
+		c.endSession(terminated.Err)
 		c.events = append(c.events, terminated)
+	case OpSessionEnded:
+		ended, err := ParseSessionEnded(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		if !c.asked(FeatureSessionEnded) {
+			return faultf(FaultBody, "a SessionEnded arrived on a session that did not ask for it")
+		}
+		c.endSession(ended.Err)
+		c.events = append(c.events, ended)
+	case OpServerGroup:
+		group, err := ParseServerGroup(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		if !c.asked(FeatureServerGroup) {
+			return faultf(FaultBody, "a ServerGroup arrived on a session that did not ask for it")
+		}
+		if group.Report.Newer(c.serverGroup) {
+			c.serverGroup = &group.Report
+			c.events = append(c.events, group)
+		}
 	default:
 		return faultf(FaultOpcode, "the opcode %s is no frame a server sends", f.Opcode)
 	}
 	return nil
+}
+
+// asked reports whether the session's Connect, the last that succeeded, asked for a feature.
+func (c *Conn) asked(feature Features) bool {
+	return c.authenticated && c.features&feature != 0
+}
+
+// endSession takes the notice of a session the server ended: every request awaiting its answer and every later one fails
+// with its error, which notice makes, every subscription ends with it, and no frame follows it.
+func (c *Conn) endSession(notice func() *ServerError) {
+	c.phase = PhaseTerminated
+	c.reusable = false
+	c.terminated = notice()
+	c.err = c.terminated
+	c.out = nil
+	c.failAll(func(bool) error { return notice() })
+	c.dropRoutes(c.terminated)
 }
 
 func (c *Conn) route(id string, kind SubscriptionKind) (bool, *ProtocolError) {
@@ -638,6 +712,9 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	if len(f.Body) < 4 {
 		return faultf(FaultBody, "a %s is too short to carry a request identifier", f.Opcode)
 	}
+	if f.Opcode == OpStatementAnnotations && !c.asked(FeatureStatementAnnotations) {
+		return faultf(FaultBody, "a StatementAnnotations arrived on a session that did not ask for it")
+	}
 	id := binary.LittleEndian.Uint32(f.Body)
 	r := c.byID[id]
 	if r == nil {
@@ -645,7 +722,7 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	}
 	var errFrame *ErrorFrame
 	if f.Opcode == OpError {
-		parsed, err := ParseError(f.Body)
+		parsed, err := parseError(f.Body, r.commitOutcome)
 		if err != nil {
 			return asFault(err)
 		}
@@ -657,8 +734,12 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 	}
 	if errFrame != nil {
 		state := errFrame.SessionState
+		if r.kind == RequestConnect && c.repeatConnect(r, errFrame) {
+			c.settle(r, &state)
+			return nil
+		}
 		c.settle(r, &state)
-		c.events = append(c.events, ErrorReceived{Frame: *errFrame, Cancelled: r.cancelSent && errFrame.Class == ClassCancellation})
+		c.events = append(c.events, ErrorReceived{Frame: *errFrame, Cancelled: r.cancelSent && errFrame.Err().AnswersCancellation()})
 		if r.kind == RequestReset {
 			c.resetFailed(errFrame.Err())
 		}
@@ -687,16 +768,21 @@ func (c *Conn) handleAnswer(f Frame) *ProtocolError {
 // onConnectOk takes a Connect-Ok. A Connect naming, byte for byte, the database the connection is bound to binds it
 // again, whose level is never below one read for it; any other binding starts the levels anew (push.md#schemachanged).
 func (c *Conn) onConnectOk(r *request, ok ConnectOk) *ProtocolError {
-	again := c.authenticated && c.bound && r.database == c.database
+	if ok.ServerGroup != nil && r.connect.Features&FeatureServerGroup == 0 {
+		return faultf(FaultBody, "a Connect-Ok carries a report of a server group its Connect did not ask for")
+	}
+	again := c.authenticated && c.bound && r.connect.Database == c.database
 	if again && ok.SchemaLevel < c.schemaLevel {
 		return faultf(FaultBody, "a Connect-Ok binding the database again reports the schema level %d, below the %d already read for it", ok.SchemaLevel, c.schemaLevel)
 	}
 	c.authenticated = true
 	c.phase = PhaseReady
-	c.bound = !IsBlank(r.database)
-	c.database = r.database
+	c.bound = !IsBlank(r.connect.Database)
+	c.database = r.connect.Database
+	c.features = r.connect.Features
 	c.schemaLevel = ok.SchemaLevel
 	c.serverVersion = ok.ServerVersion
+	c.serverGroup = ok.ServerGroup
 	// A rebinding Connect replaces the whole session: no push of the old session's subscriptions follows it.
 	c.dropRoutes(nil)
 	c.holdsState = false
@@ -723,7 +809,17 @@ func (c *Conn) onResetOk(r *request, ok ResetOk) *ProtocolError {
 
 func (c *Conn) handleExecuteAnswer(r *request, f Frame) *ProtocolError {
 	id := r.id
+	if r.annotated && f.Opcode != OpResultEnd && f.Opcode != OpMqlOk {
+		return faultf(FaultGrammar, "a %s answers request %d after its StatementAnnotations, behind which only the answer's end comes", f.Opcode, id)
+	}
 	switch f.Opcode {
+	case OpStatementAnnotations:
+		annotations, err := ParseStatementAnnotations(f.Body)
+		if err != nil {
+			return asFault(err)
+		}
+		r.annotated = true
+		c.events = append(c.events, annotations)
 	case OpResultSchema:
 		if r.decoder != nil {
 			return faultf(FaultGrammar, "a second ResultSchema answers request %d", id)

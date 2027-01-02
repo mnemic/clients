@@ -22,6 +22,8 @@ export const Opcode = {
   Connect: 0x60,
   ResetSession: 0x61,
   CancelRequest: 0x62,
+  /** A Connect that gives session parameters. */
+  ConnectWithSessionParameters: 0x63,
   Ping: 0x70,
   ExecuteMql: 0xa0,
   Pong: 0x71,
@@ -30,12 +32,15 @@ export const Opcode = {
   PluginNotification: 0x74,
   SessionTerminated: 0x75,
   SubscriptionEnded: 0x76,
+  SessionEnded: 0x77,
+  ServerGroup: 0x78,
   Ok: 0x80,
   Error: 0x81,
   ResultEnd: 0xa2,
   MqlOk: 0xa3,
   Row: 0xa4,
   ResultSchema: 0xa5,
+  StatementAnnotations: 0xa6,
 } as const;
 
 /** The `ExecuteMql` flag bits. */
@@ -43,6 +48,9 @@ export const ExecuteFlag = {
   TotalCount: 0x01,
   ReadSources: 0x02,
   Page: 0x04,
+  CommitOutcome: 0x08,
+  Transaction: 0x10,
+  Read: 0x20,
 } as const;
 
 /** The parameter tags, which also type the keys of change notifications. */

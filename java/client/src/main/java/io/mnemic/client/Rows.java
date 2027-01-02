@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import org.jspecify.annotations.Nullable;
@@ -51,7 +52,11 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     }
 
     /** The end of an answer with rows. */
-    record End(SessionState sessionState, boolean statementOutcome, long totalCount) {}
+    record End(
+            SessionState sessionState,
+            boolean statementOutcome,
+            long totalCount,
+            @Nullable String position) {}
 
     private final ResultSchema schema;
     private final @Nullable Source source;
@@ -60,7 +65,7 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     private @Nullable End end;
     private boolean iterated;
     private boolean closed;
-    private @Nullable Runnable onEnd;
+    private @Nullable Consumer<@Nullable RuntimeException> onEnd;
 
     Rows(ResultSchema schema, Source source) {
         this.schema = schema;
@@ -102,13 +107,13 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
             row = source.next();
         } catch (RuntimeException failure) {
             closed = true;
-            runOnEnd();
+            runOnEnd(failure);
             throw failure;
         }
         if (row == null) {
             end = source.end();
             closed = true;
-            runOnEnd();
+            runOnEnd(null);
             return false;
         }
         peeked = row;
@@ -239,6 +244,15 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
     }
 
     /**
+     * Which writes the server's data holds at least after this answer, as {@link Outcome#position()}, once the rows ran out.
+     *
+     * @throws IllegalStateException before the end of the rows
+     */
+    public Optional<String> position() {
+        return outcome != null ? outcome.position() : Optional.ofNullable(ended().position());
+    }
+
+    /**
      * Cancels the statement from any thread. Its own answer settles it: rows of a query end with a
      * {@link CancelledException}, while the rows of a statement that ran to completion are still read.
      */
@@ -246,6 +260,11 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
         if (source != null) {
             source.cancel();
         }
+    }
+
+    /** Waits for the first row or the end of the answer, whose failure it throws; the row stays the first one read. */
+    void first() {
+        advance();
     }
 
     /** Waits for the answer's end, the rows kept; the failure that ended it, or {@code null}. */
@@ -265,24 +284,24 @@ public final class Rows implements Iterable<Row>, AutoCloseable {
             }
             closed = true;
         } finally {
-            runOnEnd();
+            runOnEnd(null);
         }
     }
 
-    /** Runs {@code action} once the rows end, fail or are closed: a pooled query's lease going back. */
-    Rows onEnd(Runnable action) {
+    /** Runs {@code action} once the rows end, fail, with the failure, or are closed: a pooled query's lease going back. */
+    Rows onEnd(Consumer<@Nullable RuntimeException> action) {
         onEnd = action;
-        if (source == null) {
-            runOnEnd();
+        if (closed) {
+            runOnEnd(null);
         }
         return this;
     }
 
-    private void runOnEnd() {
-        Runnable action = onEnd;
+    private void runOnEnd(@Nullable RuntimeException failure) {
+        Consumer<@Nullable RuntimeException> action = onEnd;
         onEnd = null;
         if (action != null) {
-            action.run();
+            action.accept(failure);
         }
     }
 }

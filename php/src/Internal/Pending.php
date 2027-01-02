@@ -6,12 +6,12 @@ declare(strict_types=1);
 
 namespace Mnemic\Internal;
 
-use Mnemic\ErrorClass;
-use Mnemic\Exception\CancellationException;
 use Mnemic\Exception\CancelledException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RequestTimeoutException;
 use Mnemic\Exception\ServerException;
+use Mnemic\Exception\TransactionOutcomeUnknownException;
+use Mnemic\Internal\Group\Position;
 use Mnemic\Outcome;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
@@ -23,6 +23,7 @@ use Mnemic\Protocol\Row;
 use Mnemic\Protocol\Schema\ResultSchema;
 use Mnemic\SessionState;
 use Mnemic\Subscription;
+use Mnemic\Uuid;
 
 /**
  * One request's answer as it arrives: its result schema, the rows not delivered yet, its terminal frame or the
@@ -83,6 +84,32 @@ final class Pending
     /** A SUBSCRIBE whose MqlOk makes `$subscription`. */
     public bool $subscribe = false;
     public ?Subscription $subscription = null;
+    /**
+     * The transaction the request may commit: the one a `COMMIT` ends, or, on a connection that reports unknown commit
+     * outcomes, the one the statement names.
+     */
+    public ?Uuid $commits = null;
+    /** Whether such a commit written and never answered is reported as one of unknown outcome. */
+    public bool $reportsUnanswered = false;
+    /** A statement's text. */
+    public ?string $text = null;
+    /** @var array<string, string|int|bool> the values the server's plugins set on the answer, by name */
+    public array $annotations = [];
+    /** Whether the statement is a declared read. */
+    public bool $declared = false;
+    /**
+     * Whether its effect may last once it is answered: the session held nothing by the answers read when it was sent,
+     * whatever was still unanswered, it is the `COMMIT` of a transaction or another statement that may commit by itself, or
+     * it was sent behind one that may have ended the transaction.
+     */
+    public bool $lasts = false;
+    /** Whether whoever sent it finds out what became of it, and notes the position of what it wrote. */
+    public bool $followedUp = false;
+    /** When it was sent, by the clock of the pool's own writes. */
+    public int $sentAt = 0;
+    /** What the position of its answer is of: the group of the server, and the database. */
+    public ?Uuid $group = null;
+    public string $database = '';
     private ?ServerException $serverError = null;
 
     public function __construct(
@@ -107,9 +134,11 @@ final class Pending
 
     /**
      * The settled answer by the committed-outcome rule: an MqlOk, or rows a ResultEnd marks a statement's outcome, are
-     * the result even when the request was cancelled; the rows of a cancelled query, a `Cancellation`-class error
-     * answering a cancelled request and a request withdrawn before it was written are a `CancelledException`, a
-     * `RequestTimeoutException` when a timeout cancelled it; any other error is that error.
+     * the result even when the request was cancelled; the rows of a cancelled query, an error answering a cancelled
+     * request that says it stopped without an outcome, the notice that ended its session, which never ran it to one, and a
+     * request withdrawn before it was written are a `CancelledException`, a `RequestTimeoutException` when a timeout
+     * cancelled it; any other error is that error, and one that leaves the commit of a transaction the client knows in
+     * doubt names it in a `TransactionOutcomeUnknownException`.
      *
      * @throws MnemicException
      */
@@ -117,17 +146,17 @@ final class Pending
     {
         $terminal = $this->terminal;
         if ($terminal instanceof MqlOk) {
-            return Outcome::ofMqlOk($terminal);
+            return Outcome::ofMqlOk($terminal, $this->position());
         }
         if ($terminal instanceof ResultEnd) {
             if ($this->cancelled !== null && !$terminal->statementOutcome) {
                 throw $this->cancellation(true, null, $terminal->sessionState);
             }
-            return Outcome::ofRows($terminal, $this->rowCount);
+            return Outcome::ofRows($terminal, $this->rowCount, $this->position());
         }
         if ($terminal instanceof ErrorFrame) {
-            $error = $this->serverError ??= $terminal->toException();
-            if ($this->cancelled !== null && $error instanceof CancellationException && $terminal->errorClass === ErrorClass::Cancellation) {
+            $error = $this->serverError ??= $this->answeredError($terminal);
+            if ($this->cancelled !== null && Failures::answersCancellation($error)) {
                 throw $this->cancellation(true, $error, $terminal->sessionState);
             }
             throw $error;
@@ -136,21 +165,45 @@ final class Pending
             throw $this->cancellation(false, null, null);
         }
         if ($this->failure !== null) {
+            if ($this->cancelled !== null && $this->failure instanceof ServerException) {
+                throw $this->cancellation($this->written, $this->failure, null);
+            }
+            // The notice that ends a session fails only requests that never ran.
+            if ($this->reportsUnanswered && $this->commits !== null && $this->written && !$this->failure instanceof ServerException) {
+                throw TransactionOutcomeUnknownException::unanswered($this->commits, $this->failure);
+            }
             throw $this->failure;
         }
         throw new \LogicException('The request has not settled.');
+    }
+
+    /** The position its answer told, as text an application passes on, or null when it told none. */
+    public function position(): ?string
+    {
+        $value = $this->annotations['mnemic.position'] ?? null;
+        return $this->group === null || !\is_int($value) || $value < 0 || $this->database === ''
+            ? null
+            : (string) new Position($this->group, $value, $this->database);
     }
 
     /** The server's error answering the request, when one did. */
     public function serverError(): ?ServerException
     {
         if ($this->terminal instanceof ErrorFrame) {
-            return $this->serverError ??= $this->terminal->toException();
+            return $this->serverError ??= $this->answeredError($this->terminal);
         }
         return null;
     }
 
-    private function cancellation(bool $written, ?CancellationException $server, ?SessionState $state): CancelledException
+    /** The server's error, which names the transaction of a `COMMIT` whose outcome the server cannot know. */
+    private function answeredError(ErrorFrame $error): ServerException
+    {
+        return $this->commits !== null && $error->txId === null && $error->code === ServerException::COMMIT_OUTCOME_UNKNOWN
+            ? new TransactionOutcomeUnknownException($error->message, $error->errorClass, $error->code, $this->commits, $error->sessionState)
+            : $error->toException();
+    }
+
+    private function cancellation(bool $written, ?ServerException $server, ?SessionState $state): CancelledException
     {
         $what = match ($this->cancelled) {
             self::TIMEOUT => 'its timeout passed',

@@ -4,17 +4,29 @@ package io.mnemic.client.kotlin
 import io.mnemic.client.CancelledException
 import io.mnemic.client.ChangeNotification
 import io.mnemic.client.Connection
+import io.mnemic.client.ConnectionOptions
 import io.mnemic.client.ConnectionPool
 import io.mnemic.client.Mnemic
 import io.mnemic.client.Outcome
+import io.mnemic.client.PoolOptions
 import io.mnemic.client.PoolStatistics
+import io.mnemic.client.PoolTransactionOutcome
+import io.mnemic.client.Reads
+import io.mnemic.client.RequestOptions
 import io.mnemic.client.ServerException
 import io.mnemic.client.Statement
+import io.mnemic.client.TransactionOutcomeUnknownException
 import io.mnemic.client.internal.protocol.Frames
 import io.mnemic.client.testing.FakeEngine
 import io.mnemic.client.testing.FakeServer
+import io.mnemic.client.testing.Json
+import io.mnemic.client.testing.Kit
+import io.mnemic.client.testing.ScriptedServer
 import java.io.IOException
+import java.time.Duration
+import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.stream.Stream
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -27,6 +39,7 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -236,6 +249,77 @@ class CoroutinesTest {
     }
 
     @Test
+    fun `cancelling a batch whose last statement still succeeds is the coroutine's cancellation`(): Unit = runBlocking {
+        val engine = FakeEngine()
+        FakeServer(engine).use { server ->
+            connect(server.url("shop")).use { connection ->
+                var thrown: Throwable? = null
+                val job = launch {
+                    thrown = runCatching { connection.awaitBatch(listOf(Statement.of("LATE 300"))) }.exceptionOrNull()
+                }
+                waitFor { engine.statements.contains("LATE 300") }
+                job.cancelAndJoin()
+                assertIs<CancellationException>(thrown)
+                assertFalse(engine.statements.contains("COMMIT"))
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling a batch before anything of it was sent is the coroutine's cancellation`(): Unit = runBlocking {
+        val engine = FakeEngine()
+        FakeServer(engine).use { server ->
+            connect(server.url("shop")).use { connection ->
+                var thrown: Throwable? = null
+                val job =
+                    launch(start = CoroutineStart.LAZY) {
+                        val own = currentCoroutineContext()
+                        val statements =
+                            object : java.util.AbstractList<Statement>() {
+                                override val size = 1
+
+                                override fun get(index: Int): Statement = Statement.of("INSERT")
+
+                                override fun stream(): Stream<Statement> {
+                                    // The batch was checked by now, and nothing of it is sent yet.
+                                    own.cancel()
+                                    while (!Thread.currentThread().isInterrupted) {
+                                        Thread.onSpinWait()
+                                    }
+                                    return Stream.of(get(0))
+                                }
+                            }
+                        thrown = runCatching { connection.awaitBatch(statements) }.exceptionOrNull()
+                    }
+                job.join()
+                assertIs<CancellationException>(thrown)
+                assertFalse(engine.statements.contains("BEGIN TRANSACTION"))
+            }
+        }
+    }
+
+    @Test
+    fun `a cancelled coroutine's statement of unknown outcome is thrown as it is, not as the cancellation`(): Unit =
+        runBlocking {
+            val engine = FakeEngine()
+            engine.script = FakeEngine.Script { _, _, _ -> true }
+            val options =
+                ConnectionOptions.builder()
+                    .reportUnknownCommitOutcomes(true)
+                    .cancellationGrace(Duration.ofMillis(20))
+                    .build()
+            FakeServer(engine).use { server ->
+                connect(server.url("shop"), options).use { connection ->
+                    var thrown: Throwable? = null
+                    val job = launch { thrown = runCatching { connection.awaitExecute("INSERT") }.exceptionOrNull() }
+                    waitFor { engine.statements.contains("INSERT") }
+                    job.cancelAndJoin()
+                    assertTrue(thrown is TransactionOutcomeUnknownException, "$thrown")
+                }
+            }
+        }
+
+    @Test
     fun `a pool's transaction runs again on a new connection when its connection ended before the COMMIT`(): Unit =
         runBlocking {
             FakeServer(FakeEngine()).use { server ->
@@ -289,6 +373,104 @@ class CoroutinesTest {
                 subscription.asFlow().catch { ended = it }.collect { keys += key(it) }
                 assertEquals(listOf(1, 2), keys)
                 assertEquals("COLLECTION_NOT_FOUND", assertIs<ServerException>(ended).code())
+            }
+        }
+    }
+
+    /** Two scripted servers of one group: `a` takes writes and has these answers, and `b` only reads. */
+    @Suppress("UNCHECKED_CAST")
+    private fun twoServers(answers: String): ScriptedServer.Scenario {
+        val scenario =
+            """{"servers": {
+                "a": {"tells": {"epoch": 7, "flags": ["writes", "reads", "outcomes"]}, "answers": $answers},
+                "b": {"tells": {"epoch": 7, "flags": ["reads"], "writable": "a"}}}}"""
+        return ScriptedServer.Scenario(Kit.load("groups.json"), Json.parse(scenario) as Map<String, Any>)
+    }
+
+    @Test
+    fun `a coroutine cancelled while its COMMIT runs on one of several servers has an unknown outcome`(): Unit =
+        runBlocking {
+            val options =
+                PoolOptions.builder()
+                    .connection(ConnectionOptions.builder().cancellationGrace(Duration.ofMillis(20)).build())
+                    .build()
+            twoServers("""{"COMMIT": [{"waitMs": 30000}]}""").use { servers ->
+                Mnemic.pool(servers.url("tcp://app:secret@{a}/shop"), options).use { pool ->
+                    var thrown: Throwable? = null
+                    val job = launch {
+                        thrown = runCatching { pool.transaction { awaitExecute("WORK") } }.exceptionOrNull()
+                    }
+                    waitFor { servers.servers.getValue("a").received.contains("COMMIT") }
+                    job.cancelAndJoin()
+                    assertTrue(thrown is TransactionOutcomeUnknownException, "$thrown")
+                    assertFalse(servers.servers.getValue("a").received.contains("SHOW"))
+                }
+            }
+        }
+
+    @Test
+    fun `a coroutine cancelled between two attempts gets its cancellation and not the failure before it`(): Unit =
+        runBlocking {
+            twoServers("""{"WORK": [["Transient/BUSY, in the transaction"], ["done"]]}""").use { servers ->
+                Mnemic.pool(servers.url("tcp://app:secret@{a}/shop")).use { pool ->
+                    var thrown: Throwable? = null
+                    val job = launch {
+                        thrown =
+                            runCatching {
+                                pool.transaction {
+                                    try {
+                                        awaitExecute("WORK")
+                                    } catch (refused: ServerException) {
+                                        currentCoroutineContext().cancel()
+                                        throw refused
+                                    }
+                                }
+                            }
+                                .exceptionOrNull()
+                    }
+                    job.join()
+                    assertTrue(thrown is CancellationException, "$thrown")
+                    assertEquals(1, servers.servers.getValue("a").received.count { it == "WORK" })
+                }
+            }
+        }
+
+    @Test
+    fun `a batch of a coroutine is sent again exactly when the kit says so`(): Unit = runBlocking {
+        val kit = Kit.load("groups.json")
+        val batches = Kit.objects(kit, "scenarios").filter { Kit.objects(it, "run").first().containsKey("batch") }
+        assertTrue(batches.isNotEmpty())
+        for (scenario in batches) {
+            val name = Kit.string(scenario, "name")
+            val step = Kit.objects(scenario, "run").single()
+            val statements = (step.getValue("batch") as List<*>).map { Statement.of(it as String) }
+            ScriptedServer.Scenario(kit, scenario).use { servers ->
+                val done =
+                    Mnemic.pool(servers.url(Kit.string(scenario, "url"))).use { pool ->
+                        runCatching { pool.awaitBatch(statements) }
+                    }
+                val wanted = Kit.string(Kit.`object`(step, "then"), "outcome")
+                assertEquals(wanted, if (done.isSuccess) "success" else "failed", "$name: $done")
+                Kit.`object`(Kit.`object`(scenario, "then"), "received").forEach { (letter, received) ->
+                    assertEquals(received, servers.servers.getValue(letter).received.toList(), name)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a pool of several servers leases for reads and tells what became of a transaction`(): Unit = runBlocking {
+        val committed = """{"SHOW": ["schema of an outcome", "committed", "end of rows"]}"""
+        twoServers(committed).use { servers ->
+            val options = PoolOptions.builder().settleTimeout(Duration.ofSeconds(3)).build()
+            Mnemic.pool(servers.url("tcp://app:secret@{a}/shop"), options).use { pool ->
+                val lease = pool.awaitAcquireRead(RequestOptions.builder().reads(Reads.READ_ONLY).build())
+                assertEquals(1, lease.queryFlow("ROWS").toList().size)
+                lease.close()
+                assertEquals(listOf("ROWS"), servers.servers.getValue("b").received)
+                val transaction = UUID.fromString("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13")
+                val outcome = pool.awaitTransactionOutcome(transaction, Duration.ofMinutes(1))
+                assertEquals(PoolTransactionOutcome.State.COMMITTED, outcome.state())
             }
         }
     }

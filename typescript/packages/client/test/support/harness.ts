@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Scenario replay over the sans-I/O core: feed the server's bytes, collect the bytes the client wrote and the events it
 // reported. A scenario of the kit's sessions.json is a list of such steps.
+import { FEATURES_READ } from '../../src/protocol/connect.ts';
 import { ProtocolConnection, type ProtocolConnectionOptions, type ProtocolEvent } from '../../src/protocol/connection.ts';
 import { FrameDecoder, type Frame } from '../../src/protocol/framer.ts';
 import { connectOk, frame, Opcode } from './server-frames.ts';
@@ -74,10 +75,12 @@ export class ScenarioHarness {
   }
 }
 
-/** A harness whose connection has sent a `Connect` to the database `kit` and read its Connect-Ok. */
-export function connectedSession(options?: ProtocolConnectionOptions & { readonly schemaLevel?: number }): ScenarioHarness {
+/** A harness whose connection has sent a `Connect` to the database `kit`, asking for every feature read, and read its Connect-Ok. */
+export function connectedSession(
+  options?: ProtocolConnectionOptions & { readonly schemaLevel?: number; readonly features?: number },
+): ScenarioHarness {
   const harness = new ScenarioHarness(options);
-  const id = harness.connection.connect({ dbName: 'kit', user: 'sa', password: 'secret' });
+  const id = harness.connection.connect({ dbName: 'kit', user: 'sa', password: 'secret', features: options?.features ?? FEATURES_READ });
   harness.serverSends(Opcode.Ok, connectOk(id, options?.schemaLevel ?? 0));
   return harness.clear();
 }

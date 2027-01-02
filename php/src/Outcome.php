@@ -35,10 +35,15 @@ final readonly class Outcome
         public ?string $subscriptionId,
         public ?SubscriptionKind $subscriptionKind,
         public SessionState $sessionState,
+        /**
+         * The position of the server group's data the answer told, for a read to go after wherever it runs, in this process
+         * or another; null from a server alone. An application passes the text on and reads nothing from it.
+         */
+        public ?string $position = null,
     ) {}
 
     /** @internal */
-    public static function ofMqlOk(MqlOk $ok): self
+    public static function ofMqlOk(MqlOk $ok, ?string $position = null): self
     {
         $affected = $ok->resultKind === ResultKind::AffectedCount;
         return new self(
@@ -52,11 +57,12 @@ final readonly class Outcome
             $ok->subscriptionId,
             $ok->subscriptionKind,
             $ok->sessionState,
+            $position,
         );
     }
 
     /** @internal */
-    public static function ofRows(ResultEnd $end, int $rowCount): self
+    public static function ofRows(ResultEnd $end, int $rowCount, ?string $position = null): self
     {
         return new self(
             OutcomeKind::Rows,
@@ -69,6 +75,7 @@ final readonly class Outcome
             null,
             null,
             $end->sessionState,
+            $position,
         );
     }
 }

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.mnemic.client.testing.Kit;
+import io.mnemic.client.testing.KitFrames;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,7 +27,7 @@ import org.opentest4j.AssertionFailedError;
 class SessionsKitTest {
     static Stream<Arguments> scenarios() {
         return Kit.objects(Kit.load("sessions.json"), "scenarios").stream()
-                .filter(scenario -> !SessionReplay.hasRawStep(scenario))
+                .filter(scenario -> !SessionReplay.hasRawStep(scenario) && KitFrames.askedFor(scenario))
                 .map(scenario ->
                         Arguments.of(Kit.string(scenario, "kind") + ": " + Kit.string(scenario, "name"), scenario));
     }

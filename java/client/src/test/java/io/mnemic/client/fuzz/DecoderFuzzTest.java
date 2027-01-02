@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.mnemic.client.FaultCategory;
 import io.mnemic.client.internal.protocol.ClientProtocol;
+import io.mnemic.client.internal.protocol.ConnectRequest;
 import io.mnemic.client.internal.protocol.Event;
 import io.mnemic.client.internal.protocol.FrameReader;
 import io.mnemic.client.internal.protocol.Frames;
@@ -39,7 +40,16 @@ import net.jqwik.api.constraints.Size;
  * the input as {@link Malformed}, and throws nothing else, as fail-closed decoding requires.
  */
 class DecoderFuzzTest {
+    /** The layout of an Error answering a request that asked for its commit's outcome. */
+    private static final Map<String, Object> ASKED_OUTCOME = Map.of("outcome", 1);
+
+    // A Connect-Ok whose Connect asked for the group of its server.
+    private static final Map<String, Object> ASKED_GROUP = Map.of("protocolVersion", 1, "serverGroup", Map.of());
+
     private static final int[] SERVER_OPCODES = {
+        Frames.SESSION_ENDED,
+        Frames.SERVER_GROUP,
+        Frames.STATEMENT_ANNOTATIONS,
         Frames.OK,
         Frames.ERROR,
         Frames.RESULT_END,
@@ -131,6 +141,8 @@ class DecoderFuzzTest {
     void aServerFrameParserRefusesRandomBytesOnlyAsMalformed(
             @ForAll("serverOpcodes") int opcode, @ForAll @Size(max = 300) byte[] payload) {
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, Map.of()));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, ASKED_OUTCOME));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf(opcode, payload, ASKED_GROUP));
     }
 
     @Provide
@@ -144,6 +156,8 @@ class DecoderFuzzTest {
     @Property
     void aServerFrameParserRefusesAMutatedKitFrameOnlyAsMalformed(@ForAll("mutatedFrames") Object[] frame) {
         refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], Map.of()));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], ASKED_OUTCOME));
+        refusesOnlyAsMalformed(() -> KitFrames.fieldsOf((Integer) frame[0], (byte[]) frame[1], ASKED_GROUP));
     }
 
     @Provide
@@ -246,7 +260,7 @@ class DecoderFuzzTest {
     @Property
     void theConnectionFaultsOnAnyBytesAndNeverThrows(@ForAll @Size(max = 32) List<@Size(max = 64) byte[]> chunks) {
         ClientProtocol core = new ClientProtocol();
-        long connect = core.connect("shop", "app", "s3cret");
+        long connect = core.connect(new ConnectRequest("shop", "app", "s3cret", List.of()));
         core.dataToSend();
         byte[] connectOk = Frames.frame(
                 Frames.OK, Kit.hex("%08x0100000001000500312e302e30".formatted(Integer.reverseBytes((int) connect))));

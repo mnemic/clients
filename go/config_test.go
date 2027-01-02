@@ -109,6 +109,15 @@ func TestConfigurationRefusals(t *testing.T) {
 		url    string
 		mutate func(*mnemic.Config)
 	}{
+		"a session parameter twice in another case": {"tcp://u:p@127.0.0.1:1/?set.kit.p=1", func(c *mnemic.Config) {
+			c.SessionParameters = append(c.SessionParameters, mnemic.SessionParameter{Name: "Kit.P", Value: "1"})
+		}},
+		"a session parameter of an empty name": {"tcp://u:p@127.0.0.1:1/", func(c *mnemic.Config) { c.SessionParameters = []mnemic.SessionParameter{{Value: "1"}} }},
+		"session parameters that do not fit a Connect": {"tcp://u:p@127.0.0.1:1/", func(c *mnemic.Config) {
+			for _, name := range []string{"a", "b", "c", "d"} {
+				c.SessionParameters = append(c.SessionParameters, mnemic.SessionParameter{Name: name, Value: strings.Repeat("v", 4096)})
+			}
+		}},
 		"TLS options for tcp://":                          {"tcps://u:p@127.0.0.1:1/", func(c *mnemic.Config) { c.TLS = false; c.CertificateFingerprint = fingerprint }},
 		"a URL's fingerprint for tcp://":                  {"tcps://u:p@127.0.0.1:1/?fingerprint=" + fingerprint, func(c *mnemic.Config) { c.TLS = false }},
 		"a malformed fingerprint":                         {"tcps://u:p@127.0.0.1:1/", func(c *mnemic.Config) { c.CertificateFingerprint = "abc" }},

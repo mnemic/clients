@@ -18,9 +18,12 @@ type Opcode uint8
 
 // The opcodes.
 const (
-	OpConnect            Opcode = 0x60
-	OpResetSession       Opcode = 0x61
-	OpCancelRequest      Opcode = 0x62
+	OpConnect       Opcode = 0x60
+	OpResetSession  Opcode = 0x61
+	OpCancelRequest Opcode = 0x62
+	// OpConnectWithSessionParameters is a Connect that also gives the session parameters the session starts with.
+	OpConnectWithSessionParameters Opcode = 0x63
+
 	OpPing               Opcode = 0x70
 	OpExecuteMql         Opcode = 0xA0
 	OpPong               Opcode = 0x71
@@ -29,12 +32,16 @@ const (
 	OpPluginNotification Opcode = 0x74
 	OpSessionTerminated  Opcode = 0x75
 	OpSubscriptionEnded  Opcode = 0x76
+	OpSessionEnded       Opcode = 0x77
+	OpServerGroup        Opcode = 0x78
 	OpOk                 Opcode = 0x80
 	OpError              Opcode = 0x81
 	OpResultEnd          Opcode = 0xA2
 	OpMqlOk              Opcode = 0xA3
 	OpRow                Opcode = 0xA4
 	OpResultSchema       Opcode = 0xA5
+	// OpStatementAnnotations carries the values server plugins set on the answer whose terminal frame it comes before.
+	OpStatementAnnotations Opcode = 0xA6
 )
 
 // String names the opcode as the framing page does.
@@ -46,6 +53,8 @@ func (o Opcode) String() string {
 		return "ResetSession"
 	case OpCancelRequest:
 		return "CancelRequest"
+	case OpConnectWithSessionParameters:
+		return "ConnectWithSessionParameters"
 	case OpPing:
 		return "Ping"
 	case OpExecuteMql:
@@ -62,6 +71,10 @@ func (o Opcode) String() string {
 		return "SessionTerminated"
 	case OpSubscriptionEnded:
 		return "SubscriptionEnded"
+	case OpSessionEnded:
+		return "SessionEnded"
+	case OpServerGroup:
+		return "ServerGroup"
 	case OpOk:
 		return "Ok"
 	case OpError:
@@ -74,6 +87,8 @@ func (o Opcode) String() string {
 		return "Row"
 	case OpResultSchema:
 		return "ResultSchema"
+	case OpStatementAnnotations:
+		return "StatementAnnotations"
 	}
 	return "0x" + hexByte(uint8(o))
 }

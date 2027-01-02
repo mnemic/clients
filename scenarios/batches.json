@@ -1,0 +1,275 @@
+{
+  "scenarios": [
+    {
+      "name": "a batch's COMMIT never answered",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered by a frame no server sends",
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "fault, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered by a frame no server sends, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT past the batch's timeout, never answered",
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "WORK"], "timeout": true},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch's COMMIT past the batch's timeout, never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "WORK"], "timeout": true},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch's COMMIT answered COMMIT_OUTCOME_UNKNOWN",
+      "connections": [{"COMMIT": ["Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "unknown", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT refused",
+      "connections": [{"COMMIT": ["Conflict/TX_CONFLICT_FWW, no transaction"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "Conflict/TX_CONFLICT_FWW", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's COMMIT failed by a SessionEnded notice",
+      "connections": [{"COMMIT": ["SessionEnded", "(close)"]}],
+      "run": {"batch": ["WORK", "WORK"]},
+      "then": {"outcome": "Transient/SESSION_ENDED", "received": [["BEGIN", "WORK", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose statement fails",
+      "connections": [{"BAD": ["User/SYNTAX_ERROR"]}],
+      "run": {"batch": ["BAD"]},
+      "then": {"outcome": "User/SYNTAX_ERROR", "received": [["BEGIN", "BAD", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch with a COMMIT and a BEGIN of its own, whose last COMMIT is never answered: it is the second transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch with a ROLLBACK and a BEGIN of its own, whose last COMMIT is never answered: it is the second transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "ROLLBACK", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "ROLLBACK", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch with a COMMIT and a BEGIN of its own, whose last COMMIT is answered COMMIT_OUTCOME_UNKNOWN: it is the second transaction's",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], ["Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f14", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is never answered: what stands behind it is not saved, so no transaction is named",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose statement in front of its own COMMIT is never answered: that COMMIT was never written, so nothing is in doubt",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"SLOW": ["(wait)", "(close)"]}],
+      "run": {"batch": ["WORK", "SLOW", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "stopped at 1, connection", "received": [["BEGIN", "WORK", "SLOW", "(answer)"]]}
+    },
+    {
+      "name": "a batch past its timeout at a query whose rows end early for it: the batch's own COMMIT behind it is never written, so nothing is saved",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"(cancel) SLOW": ["schema", "the rows end early"]}],
+      "run": {"batch": ["WORK", "SLOW", "COMMIT"], "timeout": true},
+      "then": {"outcome": "cancellation", "received": [["BEGIN", "WORK", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT runs past the batch's timeout, never answered",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": []}],
+      "run": {"batch": ["WORK", "COMMIT"], "timeout": true},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is answered and the BEGIN behind it is not: nothing is in doubt",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION"]},
+      "then": {"outcome": "stopped at 2, connection", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT and BEGIN are answered and the statement behind them is not: nothing is in doubt",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "AFTER": ["(close)"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "AFTER"]},
+      "then": {"outcome": "stopped at 3, connection", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "AFTER"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT is answered with an error marked unknown: it is that statement's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["Transient/BUSY marked unknown, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT"]},
+      "then": {"outcome": "stopped at 1, unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose own COMMIT, past the batch's timeout, is answered with an error marked unknown: it is no cancellation",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": [], "(cancel) COMMIT": ["Transient/BUSY marked unknown, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT"], "timeout": true},
+      "then": {"outcome": "stopped at 1, unknown", "transaction": "0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch without a COMMIT, ROLLBACK or BEGIN of its own goes out in one piece",
+      "connections": [{"SLOW": ["(wait)", "done, in the transaction"]}],
+      "run": {"batch": ["SLOW", "WORK", "WORK"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "SLOW", "WORK", "WORK", "(answer)", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's own COMMIT waits for every answer in front of it, and what stands behind it for its own",
+      "connections": [{"SLOW": ["(wait)", "done, in the transaction"], "COMMIT": [["(wait)", "done, no transaction"], ["done, no transaction"]], "BEGIN": [["began"], ["(wait)", "began, a second transaction"]]}],
+      "run": {"batch": ["SLOW", "WORK", "COMMIT", "BEGIN TRANSACTION", "SLOW", "WORK"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "SLOW", "WORK", "(answer)", "COMMIT", "(answer)", "BEGIN", "(answer)", "SLOW", "WORK", "(answer)", "COMMIT"]]}
+    },
+    {
+      "name": "a batch's own ROLLBACK waits for every answer in front of it, and what stands behind it for its own",
+      "connections": [{"SLOW": ["(wait)", "done, in the transaction"], "ROLLBACK": ["(wait)", "done, no transaction"], "BEGIN": [["began"], ["(wait)", "began, a second transaction"]]}],
+      "run": {"batch": ["SLOW", "WORK", "ROLLBACK", "BEGIN TRANSACTION", "SLOW", "WORK"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "SLOW", "WORK", "(answer)", "ROLLBACK", "(answer)", "BEGIN", "(answer)", "SLOW", "WORK", "(answer)", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose statement fails in front of its own COMMIT, which would still commit what stands before: that COMMIT is never written",
+      "connections": [{"BAD": ["(wait)", "User/SYNTAX_ERROR"]}],
+      "run": {"batch": ["WORK", "BAD", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "stopped at 1, User/SYNTAX_ERROR", "received": [["BEGIN", "WORK", "BAD", "(answer)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch whose own BEGIN is refused: nothing behind it is written",
+      "connections": [{"BEGIN": [["began"], ["(wait)", "User/INVALID_TRANSACTION_STATE, in the transaction"]]}],
+      "run": {"batch": ["WORK", "BEGIN TRANSACTION", "WORK", "COMMIT"]},
+      "then": {"outcome": "stopped at 1, User/INVALID_TRANSACTION_STATE", "received": [["BEGIN", "WORK", "BEGIN", "(answer)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch's statements behind its own COMMIT commit one by one, so each waits for the answer of the one before",
+      "connections": [{"AFTER": ["(wait)", "done, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT", "AFTER", "AFTER"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "WORK", "COMMIT", "AFTER", "(answer)", "AFTER", "(answer)"]]}
+    },
+    {
+      "name": "a batch that ends with its own COMMIT: the client sends none behind it, and it is a success",
+      "run": {"batch": ["WORK", "COMMIT"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch that ends with its own ROLLBACK: the client sends no COMMIT behind it, and it is a success",
+      "run": {"batch": ["WORK", "ROLLBACK"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "WORK", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch that ends with its own ABORT MIGRATION behind its own COMMIT: the client sends no COMMIT behind it, and it is a success",
+      "connections": [{"BEGIN MIGRATION 0": ["done, in a migration"], "ABORT MIGRATION": ["done, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN MIGRATION 0", "ABORT MIGRATION"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN MIGRATION 0", "ABORT MIGRATION"]]}
+    },
+    {
+      "name": "a batch without a COMMIT, ROLLBACK or BEGIN of its own whose last answer reports no transaction: its COMMIT is sent all the same and tells what became of it",
+      "connections": [{"COMMIT": ["User/INVALID_TRANSACTION_STATE, no transaction"]}],
+      "run": {"batch": ["WORK", "AFTER"]},
+      "then": {"outcome": "User/INVALID_TRANSACTION_STATE", "received": [["BEGIN", "WORK", "AFTER", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose last COMMIT is refused once its own COMMIT succeeded: it is the batch's error, which holds the answers",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], ["Conflict/TX_CONFLICT_FWW, no transaction"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "stopped at 4, Conflict/TX_CONFLICT_FWW", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch whose statement behind its own COMMIT fails: the next is never written, which would commit by itself",
+      "connections": [{"BAD": ["(wait)", "User/SYNTAX_ERROR, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BAD", "AFTER"]},
+      "then": {"outcome": "stopped at 2, User/SYNTAX_ERROR", "received": [["BEGIN", "WORK", "COMMIT", "BAD", "(answer)"]]}
+    },
+    {
+      "name": "a batch whose statement behind its own COMMIT is never answered: it is the batch's error there, and names no transaction",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"AFTER": ["(close)"]}],
+      "run": {"batch": ["WORK", "COMMIT", "AFTER", "WORK"]},
+      "then": {"outcome": "stopped at 2, connection", "received": [["BEGIN", "WORK", "COMMIT", "AFTER"]]}
+    },
+    {
+      "name": "a batch in a transaction it joined goes one statement at a time, and its last COMMIT, never answered, is no transaction's",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"JOIN": ["(wait)", "joined"], "SHARED": ["(wait)", "done, in a joined transaction"], "COMMIT": [["done, no transaction"], ["(close)"]]}],
+      "run": {"batch": ["WORK", "COMMIT", "JOIN TRANSACTION '0193f2a1-7b5c-7d11-8e2a-91b7c4d05f15'", "SHARED", "SHARED"]},
+      "then": {"outcome": "connection, may have committed", "received": [["BEGIN", "WORK", "COMMIT", "JOIN", "(answer)", "SHARED", "(answer)", "SHARED", "(answer)", "COMMIT"]]}
+    },
+    {
+      "name": "a migration in a batch goes one statement at a time",
+      "connections": [{"BEGIN MIGRATION 0": ["(wait)", "done, in a migration"], "CREATE": ["(wait)", "done, in a migration"], "COMMIT MIGRATION": ["(wait)", "done, no transaction"], "BEGIN": [["began"], ["began, a second transaction"]]}],
+      "run": {"batch": ["COMMIT", "BEGIN MIGRATION 0", "CREATE", "CREATE", "COMMIT MIGRATION", "BEGIN TRANSACTION", "WORK"]},
+      "then": {"outcome": "success", "received": [["BEGIN", "COMMIT", "BEGIN MIGRATION 0", "(answer)", "CREATE", "(answer)", "CREATE", "(answer)", "COMMIT MIGRATION", "(answer)", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a batch past its timeout once its own COMMIT succeeded: it is the batch's error, which holds the cancellation",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "(cancel) SLOW": ["Cancellation/CANCELLED"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "SLOW"], "timeout": true},
+      "then": {"outcome": "stopped at 3, cancellation", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch past its timeout while its own COMMIT runs, which then succeeds: it stops at the statement behind it",
+      "connections": [{"COMMIT": [], "(cancel) COMMIT": ["done, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"], "timeout": true},
+      "then": {"outcome": "stopped at 2, cancellation", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch past its timeout while its own COMMIT runs at its end, which then succeeds: nothing is left to do, so it is a success",
+      "connections": [{"COMMIT": [], "(cancel) COMMIT": ["done, no transaction"]}],
+      "run": {"batch": ["WORK", "COMMIT"], "timeout": true},
+      "then": {"outcome": "success", "received": [["BEGIN", "WORK", "COMMIT", "(cancel)"]]}
+    },
+    {
+      "name": "a batch past its timeout at its last COMMIT, which is cancelled, once its own COMMIT succeeded",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "COMMIT": [["done, no transaction"], []], "(cancel) COMMIT": ["Cancellation/CANCELLED"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN TRANSACTION", "WORK"], "timeout": true},
+      "then": {"outcome": "stopped at 4, cancellation", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch past its timeout once a statement behind its own ROLLBACK committed by itself",
+      "connections": [{"(cancel) SLOW": ["Cancellation/CANCELLED, no transaction"]}],
+      "run": {"batch": ["WORK", "ROLLBACK", "AFTER", "SLOW"], "timeout": true},
+      "then": {"outcome": "stopped at 3, cancellation", "received": [["BEGIN", "WORK", "ROLLBACK", "AFTER", "SLOW", "(cancel)"]]}
+    },
+    {
+      "name": "a batch past its timeout behind its own ROLLBACK, when nothing was saved: it is the cancellation",
+      "connections": [{"BEGIN": [["began"], ["began, a second transaction"]], "(cancel) SLOW": ["Cancellation/CANCELLED"]}],
+      "run": {"batch": ["WORK", "ROLLBACK", "BEGIN TRANSACTION", "SLOW", "COMMIT"], "timeout": true},
+      "then": {"outcome": "cancellation", "received": [["BEGIN", "WORK", "ROLLBACK", "BEGIN", "SLOW", "(cancel)", "ROLLBACK"]]}
+    },
+    {
+      "name": "a batch past its timeout while its BEGIN MIGRATION runs, which then succeeds: the migration is rolled back",
+      "connections": [{"BEGIN MIGRATION 0": [], "(cancel) BEGIN MIGRATION 0": ["done, in a migration"]}],
+      "run": {"batch": ["WORK", "COMMIT", "BEGIN MIGRATION 0", "CREATE"], "timeout": true},
+      "then": {"outcome": "stopped at 3, cancellation", "received": [["BEGIN", "WORK", "COMMIT", "BEGIN MIGRATION 0", "(cancel)", "ROLLBACK"]]}
+    }
+  ]
+}

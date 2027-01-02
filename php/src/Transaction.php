@@ -11,7 +11,10 @@ use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\RollbackFailedException;
 use Mnemic\Internal\Failures;
 use Mnemic\Internal\Pending;
+use Mnemic\Mql\Scanner;
+use Mnemic\Protocol\MqlOk;
 use Mnemic\Protocol\RequestOptions;
+use Mnemic\Protocol\ResultEnd;
 
 /**
  * One transaction's statements on the connection it runs on: they are sent only behind its successful
@@ -30,6 +33,14 @@ final class Transaction
     /** The first failure of a statement the transaction wrote to the stream, by its request identifier. */
     private ?\Throwable $failure = null;
     private int $failureId = \PHP_INT_MAX;
+    /**
+     * Whether nothing may run the attempt again: the caller had cancelled the statement whose failure is `$failure`,
+     * whatever answered it, or nothing at all; or that statement is a `COMMIT` of the work's own, written and never
+     * answered, which may have committed; or a `ROLLBACK` the work sent failed.
+     */
+    private bool $final = false;
+    /** The first statement that succeeded and left the session without the transaction, by its request identifier. */
+    private int $endedId = \PHP_INT_MAX;
     private bool $cleanup = false;
     /** @var list<\Throwable> the failures of statements refused unwritten because the connection had ended */
     private array $ends = [];
@@ -115,7 +126,9 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            return $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending);
+            $outcome = $this->connection->run($statement, $parameters, $options, $timeout, $cancel, true, $pending, own: $this->endedId === \PHP_INT_MAX);
+            $this->succeeded($pending);
+            return $outcome;
         } catch (\Throwable $error) {
             $this->record($error, $pending);
             throw $error;
@@ -134,7 +147,7 @@ final class Transaction
         $this->open($statement);
         $pending = null;
         try {
-            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending);
+            $rows = $this->connection->rows($statement, $parameters, $options, $timeout, $cancel, $pending, own: $this->endedId === \PHP_INT_MAX);
         } catch (\Throwable $error) {
             $this->record($error, $pending);
             throw $error;
@@ -147,7 +160,9 @@ final class Transaction
 
     /**
      * Send `COMMIT` once every statement answered successfully; after a failed statement roll back instead and throw
-     * that failure. An Error answering `COMMIT` committed nothing. A `ROLLBACK` written after either failure that
+     * that failure. When statements of the transaction ended it and began another, the `COMMIT` is that one's, and an outcome
+     * that is unknown names it. An Error answering `COMMIT` committed nothing, but a `TransactionOutcomeUnknownException`, which
+     * says that nobody can tell. A `ROLLBACK` written after either failure that
      * fails too closes the connection, whose end rolls the session back, and the failure is thrown in a
      * `RollbackFailedException` with the rollback's, which answers with the failure's class and code.
      *
@@ -163,10 +178,15 @@ final class Transaction
         if ($failure !== null) {
             throw $this->rolledBackAfter($failure);
         }
+        $pending = null;
+        $committed = $this->connection->link()->heldTransaction();
         try {
-            return $this->connection->run('COMMIT', [], null, $timeout, null, true);
+            $outcome = $this->connection->run('COMMIT', [], null, $timeout, null, true, $pending, own: true, commits: $committed);
+            $this->succeeded($pending);
+            return $outcome;
         } catch (\Throwable $error) {
-            throw $this->rolledBackAfter($error);
+            $this->record($error, $pending);
+            throw self::with($error, $this->rollbackBehindCommit($committed));
         }
     }
 
@@ -176,8 +196,24 @@ final class Transaction
      */
     private function rolledBackAfter(\Throwable $failure): \Throwable
     {
-        $rollback = $this->rollbackIfHeld();
+        return self::with($failure, $this->rollbackIfHeld());
+    }
+
+    private static function with(\Throwable $failure, ?\Throwable $rollback): \Throwable
+    {
         return $rollback === null ? $failure : new RollbackFailedException($failure, $rollback);
+    }
+
+    /**
+     * The same as `rollbackIfHeld` once a `COMMIT` sent into `$committed` failed. It may have ended that transaction, and
+     * what the session holds then is what another caller of the connection began behind it, which stays.
+     *
+     * @internal
+     */
+    public function rollbackBehindCommit(?Uuid $committed): ?\Throwable
+    {
+        $held = $this->connection->link()->heldTransaction();
+        return $held !== null && ($committed === null || !$held->equals($committed)) ? null : $this->rollbackIfHeld();
     }
 
     /**
@@ -196,8 +232,11 @@ final class Transaction
             return;
         }
         $this->settle();
-        $error = $this->connection->rollbackIfHeld();
+        $pending = null;
+        $error = $this->connection->rollbackIfHeld($pending);
+        $this->succeeded($pending);
         if ($error !== null) {
+            $this->final = true;
             throw $error;
         }
     }
@@ -229,6 +268,8 @@ final class Transaction
         if ($this->failure === null || $pending->id < $this->failureId) {
             $this->failure = $error;
             $this->failureId = $pending->id;
+            $this->final = $pending->cancelled !== null
+                || (strcasecmp(Scanner::leadingWord($pending->text ?? '') ?? '', 'COMMIT') === 0 && Failures::mayHaveCommitted($error, true));
         }
     }
 
@@ -247,6 +288,7 @@ final class Transaction
             $this->connection->link()->await(static fn(): bool => $pending->isSettled());
             try {
                 $pending->outcome();
+                $this->succeeded($pending);
             } catch (\Throwable $error) {
                 $this->record($error, $pending);
             }
@@ -270,7 +312,32 @@ final class Transaction
         return false;
     }
 
-    /** @internal */
+    /** Note a statement that succeeded: whether it left the session without the transaction. */
+    private function succeeded(?Pending $pending): void
+    {
+        $terminal = $pending?->terminal;
+        if (($terminal instanceof MqlOk || $terminal instanceof ResultEnd) && !$terminal->sessionState->holdsTransaction()) {
+            $this->endedId = min($this->endedId, $pending->id);
+        }
+    }
+
+    /**
+     * @internal whether the work ended the transaction itself, by a `COMMIT` or a `ROLLBACK` it sent, through the handle or
+     * as a statement, before any statement failed: a failed one makes the transaction abort-only, so what ends it after
+     * that rolled it back, and the failure decides
+     */
+    public function isEndedByWork(): bool
+    {
+        return $this->endedId < $this->failureId;
+    }
+
+    /** @internal whether nothing may run the attempt again, whatever class its failure is of */
+    public function isFinal(): bool
+    {
+        return $this->final;
+    }
+
+    /** @internal whether a statement of the transaction failed with `ROLLBACK_CLEANUP_FAILED` */
     public function cleanupFailed(): bool
     {
         return $this->cleanup;

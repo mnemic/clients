@@ -10,3 +10,27 @@ export function abortReason(signal: AbortSignal): Error {
 export function isAbortOf(error: unknown, signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true && (error === signal.reason || (error instanceof Error && error.name === 'AbortError'));
 }
+
+/** Waits for `milliseconds`, and fails with the reason of the caller's `signal`, or of `closed`, the client's end, when either is aborted. */
+export async function pause(milliseconds: number, signal: AbortSignal | undefined, closed?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  closed?.throwIfAborted();
+  const { promise, resolve } = Promise.withResolvers<undefined>();
+  const end = (): void => {
+    resolve(undefined);
+  };
+  // The pause is part of a call the application waits for, so its timer keeps the process alive until the call goes on.
+  const timer = setTimeout(end, milliseconds);
+  signal?.addEventListener('abort', end, { once: true });
+  closed?.addEventListener('abort', end, { once: true });
+  await promise;
+  clearTimeout(timer);
+  signal?.removeEventListener('abort', end);
+  closed?.removeEventListener('abort', end);
+  if (signal?.aborted === true) {
+    throw abortReason(signal);
+  }
+  if (closed?.aborted === true) {
+    throw abortReason(closed);
+  }
+}

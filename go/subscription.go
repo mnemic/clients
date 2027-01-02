@@ -276,7 +276,7 @@ func (s *Subscription) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	notify(s.space)
 	notify(s.signal)
-	_, _, err := s.c.exec(ctx, "UNSUBSCRIBE @id", []any{Named("id", s.id)}, s.via)
+	_, _, err := s.c.exec(ctx, "UNSUBSCRIBE @id", []any{Named("id", s.id)}, s.via, false)
 	if errors.Is(err, ErrLeaseReleased) {
 		// The lease's release ended the subscription with the session; the connection is no longer the lease's.
 		s.end(nil)
@@ -315,18 +315,19 @@ func subscribeRefusal(mql string) error {
 // connection ends it. A SUBSCRIBE whose ctx ended but which the server answered all the same is ended with UNSUBSCRIBE
 // before Subscribe returns the cancellation.
 func (c *Conn) Subscribe(ctx context.Context, mql string, args ...any) (*Subscription, error) {
-	return c.subscribe(ctx, mql, args, nil)
+	sub, _, err := c.subscribe(ctx, mql, args, nil)
+	return sub, err
 }
 
 // subscribe is Subscribe, made through the lease via when it is not nil, which the subscription keeps for its
 // UNSUBSCRIBE.
-func (c *Conn) subscribe(ctx context.Context, mql string, args []any, via *Lease) (*Subscription, error) {
+func (c *Conn) subscribe(ctx context.Context, mql string, args []any, via *Lease) (*Subscription, *request, error) {
 	if err := subscribeRefusal(mql); err != nil {
-		return nil, c.cfg.refuse(ctx, c.cfg.operation(operationName(mql), mql), err)
+		return nil, nil, c.cfg.refuse(ctx, c.cfg.operation(operationName(mql), mql), err)
 	}
 	r, err := c.submit(ctx, mql, args, submitOptions{discard: true, traced: true, subscribe: true, via: via})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	<-r.finishedCh
 	r.mu.Lock()
@@ -334,16 +335,16 @@ func (c *Conn) subscribe(ctx context.Context, mql string, args []any, via *Lease
 	result, err := r.outcome()
 	r.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, r, err
 	}
 	if sub == nil {
-		return nil, errors.New("mnemic: the statement made no subscription")
+		return nil, r, errors.New("mnemic: the statement made no subscription")
 	}
 	sub.via = via
 	_ = result
 	if ctx.Err() != nil {
 		sub.closeWithin(ctx)
-		return nil, &CanceledError{Cause: context.Cause(ctx)}
+		return nil, r, &CanceledError{Cause: context.Cause(ctx)}
 	}
-	return sub, nil
+	return sub, r, nil
 }

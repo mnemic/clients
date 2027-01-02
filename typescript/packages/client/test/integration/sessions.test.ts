@@ -13,7 +13,7 @@ import { Opcode } from '../../src/protocol/constants.ts';
 import { FrameDecoder, type Frame } from '../../src/protocol/framer.ts';
 import { serverFrameFields } from '../support/frames.ts';
 import { parameterFromCanonical, toHex } from '../support/kit.ts';
-import { sessions, sortedJson, stepBytes, type Scenario, type Step } from '../support/sessions.ts';
+import { connectFieldsOf, type Scenario, sessions, sortedJson, type Step, stepBytes } from '../support/sessions.ts';
 import { onServer, required, uniqueName, withDatabase } from './support.ts';
 
 const plain = new URL(required('MNEMIC_TEST_URL'));
@@ -126,18 +126,15 @@ function sendBytes(step: Step): Uint8Array {
   if (step.raw === true || fields === undefined) {
     return stepBytes(send);
   }
-  if (send.opcode === Opcode.Connect) {
+  if (send.opcode === Opcode.Connect || send.opcode === Opcode.ConnectWithSessionParameters) {
     const dbName = fields['dbName'] === setup.database ? database : (fields['dbName'] as string);
     const asAdministrator = fields['user'] === administrator.user && fields['password'] === administrator.password;
     if (dbName === fields['dbName'] && !asAdministrator) {
       return stepBytes(send);
     }
-    return buildConnect({
-      requestId: fields['requestId'] as number,
-      dbName,
-      user: fields['user'] as string,
-      password: asAdministrator ? livePassword : (fields['password'] as string),
-    }).bytes;
+    const connect = connectFieldsOf(fields);
+    const password = asAdministrator ? livePassword : connect.password;
+    return buildConnect({ ...connect, requestId: fields['requestId'] as number, dbName, password }).bytes;
   }
   const named = `[${setup.database}]`;
   if (send.opcode === Opcode.ExecuteMql && (fields['mql'] as string).includes(named)) {

@@ -18,6 +18,7 @@ import io.mnemic.client.FaultCategory;
 import io.mnemic.client.Instrumentation;
 import io.mnemic.client.Mnemic;
 import io.mnemic.client.MnemicException;
+import io.mnemic.client.NoServerException;
 import io.mnemic.client.PoolExhaustedException;
 import io.mnemic.client.PoolOptions;
 import io.mnemic.client.ProtocolException;
@@ -29,6 +30,7 @@ import io.mnemic.client.ServerException;
 import io.mnemic.client.SessionTerminatedException;
 import io.mnemic.client.Statement;
 import io.mnemic.client.Transaction;
+import io.mnemic.client.TransactionOutcomeUnknownException;
 import io.mnemic.client.internal.protocol.ClientProtocol;
 import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.testing.FakeEngine;
@@ -54,9 +56,12 @@ import java.math.BigDecimal;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeoutException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -200,6 +205,17 @@ class MnemicTelemetryTest {
             assertEquals("ConnectionFailed", attribute(span, "error.type", String.class));
             assertNull(attribute(span, "db.response.status_code", String.class));
         }
+        ConnectionOptions asking = options(MnemicTelemetry.create(sdk)).toBuilder()
+                .reportUnknownCommitOutcomes(true)
+                .build();
+        spans.reset();
+        try (FakeServer server = new FakeServer(new FakeEngine());
+                Connection connection = Mnemic.connect(server.url("shop"), asking)) {
+            assertThrows(TransactionOutcomeUnknownException.class, () -> connection.execute("DROP"));
+            SpanData span = spans.getFinishedSpanItems().get(0);
+            assertEquals("ConnectionFailed", attribute(span, "error.type", String.class));
+            assertNull(attribute(span, "db.response.status_code", String.class));
+        }
         ServerException answered = new ServerException(ErrorClass.CANCELLATION, "CANCELLED", "Cancelled.", null);
         CancelledException interrupted =
                 new CancelledException("Interrupted.", null, new InterruptedException("interrupted"));
@@ -246,9 +262,28 @@ class MnemicTelemetryTest {
                 "Timeout"
             },
             {new ConnectionException("Lost.", RequestOutcome.UNKNOWN, null), "ConnectionFailed"},
+            {
+                new TransactionOutcomeUnknownException(
+                        ErrorClass.CANCELLATION,
+                        "COMMIT_OUTCOME_UNKNOWN",
+                        "In doubt.",
+                        null,
+                        new UUID(1, 1),
+                        new ConnectionException("Lost.", RequestOutcome.UNKNOWN, null)),
+                "ConnectionFailed"
+            },
+            {
+                new TransactionOutcomeUnknownException(
+                        ErrorClass.TRANSIENT, "WAL_FLUSH_FAILED", "In doubt.", null, new UUID(1, 1), null),
+                "Transient/WAL_FLUSH_FAILED"
+            },
             {new ProtocolException("A bad frame.", FaultCategory.GRAMMAR, RequestOutcome.UNKNOWN, null), "ProtocolFault"
             },
             {new PoolExhaustedException("127.0.0.1:1", 1, Duration.ofMillis(1)), "PoolExhausted"},
+            {
+                new NoServerException(NoServerException.NO_WRITABLE_SERVER, Duration.ofMillis(1), List.of(), true),
+                "NoServer"
+            },
             {new IllegalArgumentException("Not strict UTF-8."), "Refused"},
             {
                 new BatchException(
@@ -855,6 +890,83 @@ class MnemicTelemetryTest {
             assertEquals(parent.getSpanContext().getSpanId(), child.getParentSpanId());
             assertEquals(parent.getSpanContext().getTraceId(), child.getTraceId());
         }
+    }
+
+    /** Each carries the system alone, besides what it is measured by: no server and no database. */
+    @Test
+    void aPoolOfSeveralServersReportsItsChoicesByTheConventionsNames() {
+        Instrumentation.ServerGroupInstruments observed =
+                Objects.requireNonNull(MnemicTelemetry.create(sdk).startServerGroup());
+        observed.serverWaited(Duration.ofMillis(20), true, true);
+        observed.serverWaited(Duration.ofMillis(40), false, true);
+        observed.serverWaited(Duration.ofSeconds(2), false, false);
+        observed.callMoved();
+        observed.writableServerChanged();
+        observed.writableServerChanged();
+        observed.outcomeUnknown();
+        Collection<MetricData> collected = metrics.collectAllMetrics();
+        MetricData waits = metric(collected, "mnemic.client.server.wait_time").orElseThrow();
+        assertEquals("s", waits.getUnit());
+        Map<Attributes, Double> sums = new HashMap<>();
+        for (HistogramPointData point : waits.getHistogramData().getPoints()) {
+            assertEquals(BUCKETS, point.getBoundaries());
+            assertEquals(1, point.getCount());
+            sums.put(point.getAttributes(), point.getSum());
+        }
+        assertEquals(
+                Map.of(
+                        attributes("db.system.name", "mnemic", "mnemic.client.access", "read"),
+                        0.02,
+                        attributes("db.system.name", "mnemic", "mnemic.client.access", "write"),
+                        0.04,
+                        attributes(
+                                "db.system.name", "mnemic", "mnemic.client.access", "write", "error.type", "NoServer"),
+                        2.0),
+                sums);
+        Map.of(
+                        "mnemic.client.server.moves", "{move} 1",
+                        "mnemic.client.server.writable_changes", "{change} 2",
+                        "mnemic.client.unknown_outcomes", "{call} 1")
+                .forEach((name, counted) -> {
+                    MetricData counter = metric(collected, name).orElseThrow();
+                    LongPointData point =
+                            counter.getLongSumData().getPoints().iterator().next();
+                    assertEquals(counted, counter.getUnit() + " " + point.getValue(), name);
+                    assertEquals(attributes("db.system.name", "mnemic"), point.getAttributes(), name);
+                });
+    }
+
+    /** What several pools report with the same attributes is added up, which the SDK does; none of it is lost. */
+    @Test
+    void poolsWithTheSameAttributesAreOneMeasurement() throws Exception {
+        try (FakeServer server = new FakeServer(new FakeEngine())) {
+            MnemicTelemetry telemetry = MnemicTelemetry.create(sdk);
+            PoolOptions options = PoolOptions.builder()
+                    .connection(options(telemetry))
+                    .maxSize(3)
+                    .build();
+            ConnectionPool first = Mnemic.pool(server.url("shop"), options);
+            try (ConnectionPool second = Mnemic.pool(server.url("shop"), options);
+                    Connection lease = second.acquire()) {
+                first.query("SHOW DATABASES").toList();
+                assertTrue(lease.isOpen());
+                assertEquals(List.of(1L, 1L), observed("db.client.connection.count"));
+                assertEquals(List.of(6L), observed("db.client.connection.limit"));
+                assertEquals(List.of(0L), observed("db.client.connection.pending_requests"));
+                first.close();
+                assertEquals(List.of(0L, 1L), observed("db.client.connection.count"));
+                assertEquals(List.of(3L), observed("db.client.connection.limit"));
+            }
+            assertTrue(metric(metrics.collectAllMetrics(), "db.client.connection.count")
+                    .isEmpty());
+        }
+    }
+
+    private List<Long> observed(String name) {
+        return metric(metrics.collectAllMetrics(), name).orElseThrow().getLongSumData().getPoints().stream()
+                .map(LongPointData::getValue)
+                .sorted()
+                .toList();
     }
 
     @Test

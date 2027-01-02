@@ -2,9 +2,14 @@
 
 //! What a statement's answer reports.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use mnemic_protocol::{MqlOk, ResultEnd, ResultKind, ResultSchema, SessionState, SubscriptionRef, Uuid};
+use mnemic_protocol::{
+    AnnotationValue, MqlOk, Position, ResultEnd, ResultKind, ResultSchema, SessionState, SubscriptionRef, Uuid,
+};
 
 use crate::decode::Row;
 
@@ -32,11 +37,13 @@ pub struct Outcome {
     pub(crate) completed: bool,
     pub(crate) schema: Option<Arc<ResultSchema>>,
     pub(crate) rows: Vec<Row>,
+    pub(crate) position: Option<Position>,
 }
 
 impl Outcome {
-    pub(crate) fn from_ok(ok: MqlOk) -> Self {
+    pub(crate) fn from_ok(ok: MqlOk, position: Option<Position>) -> Self {
         Self {
+            position,
             kind: match ok.result_kind {
                 ResultKind::Affected => OutcomeKind::Affected(ok.affected_count),
                 ResultKind::Done => OutcomeKind::Done,
@@ -52,8 +59,15 @@ impl Outcome {
         }
     }
 
-    pub(crate) fn from_end(end: &ResultEnd, schema: Arc<ResultSchema>, count: u64, rows: Vec<Row>) -> Self {
+    pub(crate) fn from_end(
+        end: &ResultEnd,
+        schema: Arc<ResultSchema>,
+        count: u64,
+        rows: Vec<Row>,
+        position: Option<Position>,
+    ) -> Self {
         Self {
+            position,
             kind: OutcomeKind::Rows(count),
             session_state: end.session_state,
             message: String::new(),
@@ -130,9 +144,49 @@ impl Outcome {
         &self.rows
     }
 
+    /// The position of the database that covers what this answer shows or wrote, where its server told one: a server of a
+    /// server group does. Its text is what another process gives to
+    /// [`Statement::with_after`](crate::Statement::with_after) to read the same (`server-groups.md#own-writes`).
+    #[must_use]
+    pub fn position(&self) -> Option<&Position> {
+        self.position.as_ref()
+    }
+
     /// The rows, taken.
     #[must_use]
     pub fn into_rows(self) -> Vec<Row> {
         self.rows
+    }
+}
+
+/// The answer to a statement, as the handler [`Config::with_statement_answered`](crate::Config::with_statement_answered)
+/// takes receives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatementAnswer {
+    /// The statement's text.
+    pub mql: String,
+    /// Whether the server answered with rows or an acknowledgement, not with an error.
+    pub succeeded: bool,
+    /// The values the server's plugins set on the answer, by name, a plugin's namespace, a dot and a name; empty when it
+    /// carried none.
+    pub annotations: BTreeMap<String, AnnotationValue>,
+}
+
+/// What receives each statement's answer.
+#[derive(Clone)]
+pub(crate) struct AnswerHandler(pub(crate) Arc<dyn Fn(&StatementAnswer) + Send + Sync>);
+
+impl AnswerHandler {
+    /// Hands the application an answer; what the handler panics with is dropped, since an observer of the answers never
+    /// stops one from reaching its caller.
+    pub(crate) fn call(&self, answer: &StatementAnswer) {
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.0)(answer)));
+    }
+}
+
+impl fmt::Debug for AnswerHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AnswerHandler")
     }
 }

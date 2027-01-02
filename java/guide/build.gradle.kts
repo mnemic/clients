@@ -62,6 +62,8 @@ tasks.named<Test>("integrationTest") {
     val wrapper = rootProject.layout.projectDirectory
         .file(if (System.getProperty("os.name").startsWith("Windows")) "gradlew.bat" else "gradlew")
         .asFile.absolutePath
+    // The SHA-256 of every file the reader's projects download too, their Kotlin plugin among them.
+    val verification = rootProject.layout.projectDirectory.file("gradle/verification-metadata.xml").asFile.absolutePath
     val guide = providers.environmentVariable("MNEMIC_GUIDE_DIR")
         .orElse(rootProject.layout.projectDirectory.dir("../spec/Clients/Java").asFile.absolutePath)
     jvmArgumentProviders.add(CommandLineArgumentProvider {
@@ -71,6 +73,7 @@ tasks.named<Test>("integrationTest") {
             "-Dmnemic.guide.repository=" + repository,
             "-Dmnemic.guide.version=" + version,
             "-Dmnemic.guide.gradle=" + wrapper,
+            "-Dmnemic.guide.verification=" + verification,
         )
     })
     maxHeapSize = "1g"

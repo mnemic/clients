@@ -1,0 +1,61 @@
+{
+  "scenarios": [
+    {
+      "name": "a COMMIT never answered",
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "connection", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT never answered, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "unknown", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT answered by a frame no server sends",
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "fault", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT answered by a frame no server sends, unknown outcomes asked for",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["a frame no server sends"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "unknown", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT answered COMMIT_OUTCOME_UNKNOWN",
+      "connections": [{"COMMIT": ["Cancellation/COMMIT_OUTCOME_UNKNOWN, no transaction"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "unknown", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT answered COMMIT_OUTCOME_UNKNOWN whose ROLLBACK fails too",
+      "connections": [{"COMMIT": ["Cancellation/COMMIT_OUTCOME_UNKNOWN, in the transaction"], "ROLLBACK": ["(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "unknown", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT", "ROLLBACK"]]}
+    },
+    {
+      "name": "a COMMIT answered by a retryable error marked unknown",
+      "options": {"reportUnknownCommitOutcomes": true},
+      "connections": [{"COMMIT": ["Transient/BUSY marked unknown, no transaction"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "unknown", "runs": 1, "received": [["BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT refused with a retryable error: the work runs again",
+      "connections": [{"COMMIT": [["Conflict/TX_CONFLICT_FWW, no transaction"], ["done, no transaction"]]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "COMMIT", "BEGIN", "WORK", "COMMIT"]]}
+    },
+    {
+      "name": "a COMMIT failed by a SessionEnded notice: the work runs again on another connection",
+      "connections": [{"COMMIT": ["SessionEnded", "(close)"]}],
+      "run": {"transaction": [{"execute": "WORK"}]},
+      "then": {"outcome": "success", "runs": 2, "received": [["BEGIN", "WORK", "COMMIT"], ["BEGIN", "WORK", "COMMIT"]]}
+    }
+  ]
+}

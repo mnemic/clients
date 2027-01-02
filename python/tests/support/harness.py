@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mnemic.errors import ErrorClass
+from mnemic.protocol.connect import FEATURES_READ
 from mnemic.protocol.connection import ClientProtocol
 from mnemic.protocol.events import ConnectionClosed, Event, RequestFailed
 from mnemic.protocol.frames import Opcode, RequestOptions, frame
@@ -161,7 +162,7 @@ class Scenario:
     # Client actions
 
     def connect(self, db_name: str = "shop", user: str = "app", password: str = "s3cret") -> int:
-        return self.protocol.connect(db_name, user, password)
+        return self.protocol.connect(db_name, user, password, FEATURES_READ)
 
     def execute(
         self,

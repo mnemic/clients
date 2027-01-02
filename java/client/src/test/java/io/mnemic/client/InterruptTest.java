@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.mnemic.client.internal.protocol.Frames;
 import io.mnemic.client.testing.FakeEngine;
 import io.mnemic.client.testing.FakeServer;
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +36,35 @@ class InterruptTest {
             assertEquals("ROLLBACK", engine.statements.get(engine.statements.size() - 1));
             assertTrue(connection.isOpen(), "the rollback ran, so the connection is kept");
             assertTrue(connection.sessionState().isEmpty());
+        }
+    }
+
+    /** Also when the policy waits for nothing between two attempts. */
+    @Test
+    void aFunctionInterruptedBetweenTwoAttemptsBeginsNoOther() throws Exception {
+        FakeEngine engine = new FakeEngine();
+        TransactionOptions atOnce = TransactionOptions.defaults()
+                .retry(new RetryPolicy(3, Duration.ZERO, Duration.ZERO, RetryPolicy.DEFAULT.errorClasses()));
+        try (FakeServer server = new FakeServer(engine);
+                Connection connection = Mnemic.connect(server.url("shop"))) {
+            CancelledException cancelled = assertThrows(
+                    CancelledException.class,
+                    () -> connection.runTransaction(atOnce, transaction -> {
+                        try {
+                            return transaction.execute("FAIL Conflict TX_CONFLICT_FWW");
+                        } catch (ServerException conflict) {
+                            Thread.currentThread().interrupt();
+                            throw conflict;
+                        }
+                    }));
+            assertTrue(Thread.interrupted(), "the interrupt stays set");
+            assertEquals("TX_CONFLICT_FWW", ((ServerException) cancelled.getSuppressed()[0]).code());
+            assertEquals(
+                    1,
+                    engine.statements.stream()
+                            .filter(statement -> statement.startsWith("BEGIN"))
+                            .count());
+            assertTrue(connection.isOpen(), "the rollback ran, so the connection is kept");
         }
     }
 

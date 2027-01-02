@@ -16,6 +16,10 @@ import java.util.concurrent.ThreadLocalRandom;
  * wait after failed attempt {@code n}, counted from 1, is drawn uniformly below
  * {@code min(maxDelay, initialDelay * 2^(n-1))}, full jitter.
  *
+ * <p>On a pool of several servers the attempts and the waits are those after an error of the class {@code Conflict} or
+ * {@code ResourcePressure}. Work that has to go on because its server went away or no longer takes writes is bounded by a
+ * time instead ({@link ConnectionPool#runTransaction}), unless the policy allows one attempt only.
+ *
  * @param attempts the attempts in all, the first included
  * @param initialDelay the ceiling of the first wait
  * @param maxDelay the largest ceiling of a wait
@@ -51,9 +55,14 @@ public record RetryPolicy(int attempts, Duration initialDelay, Duration maxDelay
         return new RetryPolicy(attempts, DEFAULT.initialDelay, DEFAULT.maxDelay, DEFAULT.errorClasses);
     }
 
-    /** Whether a failure is one to run the transaction again for: the server's error, of one of the policy's classes. */
+    /**
+     * Whether a failure is one to run the transaction again for: the server's error, of one of the policy's classes, and
+     * never an unknown outcome, whatever its class, since running the work again could apply it twice.
+     */
     public boolean retries(Throwable failure) {
-        return failure instanceof ServerException server && errorClasses.contains(server.errorClass());
+        return failure instanceof ServerException server
+                && !(failure instanceof TransactionOutcomeUnknownException)
+                && errorClasses.contains(server.errorClass());
     }
 
     /** The wait after the failed attempt {@code attempt}, counted from 1, before the next one. */

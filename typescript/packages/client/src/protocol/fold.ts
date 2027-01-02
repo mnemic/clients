@@ -38,3 +38,8 @@ const BLANK = /^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\
 export function isBlank(text: string): boolean {
   return BLANK.test(text);
 }
+
+/** Whether text holds a character of the Unicode White_Space property. */
+export function holdsWhiteSpace(text: string): boolean {
+  return Array.from(text).some(isBlank);
+}

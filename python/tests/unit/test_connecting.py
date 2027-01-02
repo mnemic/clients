@@ -24,10 +24,13 @@ from mnemic._certificate import (
     read_fingerprint,
     subject_public_key_info,
 )
+from mnemic._options import ConnectOptions
+from mnemic._secret import Secret
 from mnemic._statement import compile_statement
 from mnemic._tls import TlsOptions, build_context, trusted, verify_peer
-from mnemic._url import UrlError, parse_url, with_database
+from mnemic._url import HostPort, UrlError, parse_url, with_database
 from mnemic.errors import ConnectionFailedError
+from mnemic.protocol.connect import Features
 
 # Defaults
 
@@ -92,13 +95,13 @@ def test_url_decodes_every_part() -> None:
     address = parse_url("TCPS://al%40ice:p%3Ass%20w@db.example.com:5150/My%20Shop")
     assert address.tls
     assert (address.host, address.port) == ("db.example.com", 5150)
-    assert (address.user, address.password, address.db_name) == ("al@ice", "p:ss w", "My Shop")
+    assert (address.user, address.password, address.db_name) == ("al@ice", Secret("p:ss w"), "My Shop")
 
 
 def test_credentials_absent_from_the_url_are_none() -> None:
     assert (parse_url("tcp://h:1/db").user, parse_url("tcp://h:1/db").password) == (None, None)
     assert (parse_url("tcp://u@h:1/db").user, parse_url("tcp://u@h:1/db").password) == ("u", None)
-    assert parse_url("tcp://u:@h/db").password == ""
+    assert parse_url("tcp://u:@h/db").password == Secret("")
 
 
 def test_a_refused_url_is_a_value_error_naming_its_rule() -> None:
@@ -162,7 +165,7 @@ _DIGEST = bytes(range(32))
 )
 def test_a_fingerprint_is_64_hexadecimal_digits_with_an_optional_colon_between_pairs(text: str) -> None:
     assert parse_fingerprint(text) == read_fingerprint(text) == _DIGEST
-    assert TlsOptions(fingerprint=text).fingerprint_digest == _DIGEST
+    assert TlsOptions(fingerprint=text).digests == (_DIGEST,)
 
 
 @pytest.mark.parametrize(
@@ -234,22 +237,52 @@ def test_context_allowing_old_tls_or_no_verification_is_refused() -> None:
 
 def test_the_urls_fingerprint_is_trusted_alone_or_beside_the_same_one() -> None:
     url = parse_url("tcps://h/db?fingerprint=" + _DIGEST.hex())
-    alone = trusted(None, url.fingerprint)
+    alone = trusted(None, url.fingerprints)
     assert alone is not None
-    assert alone.fingerprint_digest == _DIGEST
+    assert alone.digests == (_DIGEST,)
     given = TlsOptions(server_name="db.internal", handshake_timeout=3.0, client_certificate="client.pem")
-    merged = trusted(given, url.fingerprint)
+    merged = trusted(given, url.fingerprints)
     assert merged is not None
-    assert merged.fingerprint_digest == _DIGEST
+    assert merged.digests == (_DIGEST,)
     assert (merged.server_name, merged.handshake_timeout, merged.client_certificate) == (
         "db.internal",
         3.0,
         "client.pem",
     )
     same = TlsOptions(fingerprint=":".join(f"{byte:02X}" for byte in _DIGEST))
-    assert trusted(same, url.fingerprint) is same
-    assert trusted(given, None) is given
-    assert trusted(None, None) is None
+    assert trusted(same, url.fingerprints) is same
+    assert trusted(given, ()) is given
+    assert trusted(None, ()) is None
+
+
+def test_a_connection_to_a_listed_server_checks_that_servers_name_and_fingerprint() -> None:
+    other = bytes(range(32))
+    url = "tcps://app:secret@db1,db2/shop?fingerprint=" + _DIGEST.hex()
+    told = HostPort("db9.internal", 7001)
+
+    by_fingerprint = ConnectOptions(parse_url(url)).toward(told, fingerprint=other)
+    assert (by_fingerprint.address.host, by_fingerprint.address.port) == told
+    assert by_fingerprint.address.tls
+    assert not by_fingerprint.address.others
+    assert set(by_fingerprint.tls_options.digests) == {_DIGEST, other}
+    assert by_fingerprint.tls_options.server_name is None
+    # What one server is trusted by holds for that one alone.
+    assert ConnectOptions(parse_url(url)).toward(told, fingerprint=None).tls_options.digests == (_DIGEST,)
+
+    named = TlsOptions(server_name="db.example", handshake_timeout=3.0)
+    by_authority = ConnectOptions(parse_url("tcps://app:secret@db1,db2/shop"), tls=named)
+    trust = by_authority.toward(told, fingerprint=other).tls_options
+    assert (trust.server_name, trust.handshake_timeout, trust.digests) == ("db.example", 3.0, ())
+
+
+def test_a_watch_is_a_connection_of_the_server_alone() -> None:
+    options = ConnectOptions(parse_url("tcp://app:secret@db1/shop?set.kit.a=1"), heartbeat_interval=20.0)
+    watch = options.toward(HostPort("db1", 7000), fingerprint=None, watch=True)
+    assert (watch.address.db_name, watch.session_parameters, watch.heartbeat_interval) == ("", (), None)
+    assert (options.address.db_name, len(list(options.session_parameters))) == ("shop", 1)
+    elsewhere = options.toward(HostPort("db1", 7000), fingerprint=None, served_here=False)
+    assert Features.SERVED_HERE in watch.features
+    assert Features.SERVED_HERE not in elsewhere.features
 
 
 _OTHER_BYTES = "URL's fingerprint and the TLS options' fingerprint are different"
@@ -264,13 +297,13 @@ def _beside_the_urls(own: str) -> str:
 def test_the_urls_fingerprint_refuses_other_bytes_or_trust_of_the_applications_own() -> None:
     url = parse_url("tcps://h/db?fingerprint=" + _DIGEST.hex())
     with pytest.raises(ValueError, match=_OTHER_BYTES):
-        trusted(TlsOptions(fingerprint="00" * 32), url.fingerprint)
+        trusted(TlsOptions(fingerprint="00" * 32), url.fingerprints)
     with pytest.raises(ValueError, match=_beside_the_urls("ca_file")):
-        trusted(TlsOptions(ca_file="authority.pem"), url.fingerprint)
+        trusted(TlsOptions(ca_file="authority.pem"), url.fingerprints)
     own = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     own.minimum_version = ssl.TLSVersion.TLSv1_2
     with pytest.raises(ValueError, match=_beside_the_urls("context")):
-        trusted(TlsOptions(context=own), url.fingerprint)
+        trusted(TlsOptions(context=own), url.fingerprints)
 
 
 _URL = "tcps://sa:pw@127.0.0.1:1/db?fingerprint=" + _DIGEST.hex()

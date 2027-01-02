@@ -47,9 +47,19 @@ public final class FakeServer implements AutoCloseable {
         /** An ExecuteMql's text. */
         public String mql() {
             int flags = body[4] & 0xFF;
-            int at = 5 + ((flags & 0x04) != 0 ? 8 : 0);
+            int at = 5 + ((flags & 0x04) != 0 ? 8 : 0) + ((flags & 0x10) != 0 ? 16 : 0);
             int length = Bytes.i32(body, at);
             return new String(body, at + 4, length, StandardCharsets.UTF_8);
+        }
+
+        /** An ExecuteMql's flags. */
+        public int flags() {
+            return body[4] & 0xFF;
+        }
+
+        /** The transaction an ExecuteMql names, or none. */
+        public UUID txId() {
+            return (flags() & 0x10) == 0 ? null : Bytes.guid(body, 5 + ((flags() & 0x04) != 0 ? 8 : 0));
         }
     }
 
@@ -62,6 +72,9 @@ public final class FakeServer implements AutoCloseable {
 
     /** Whether a Connect is answered with Connect-Ok. */
     public volatile boolean answerConnect = true;
+
+    /** Whether a Connect that asks for features is refused, as a server of the 1.0 releases refuses it. */
+    public volatile boolean refuseFeatures;
 
     /** Whether a Ping is answered with its Pong. */
     public volatile boolean answerPings = true;
@@ -169,9 +182,12 @@ public final class FakeServer implements AutoCloseable {
                     int opcode = frame[0] & 0xFF;
                     byte[] body = Arrays.copyOfRange(frame, 1, frame.length);
                     received.add(new Received(opcode, body));
-                    if (opcode == Frames.CONNECT) {
-                        if (answerConnect) {
-                            send(connectOk(Bytes.i32(body, 0) & 0xFFFF_FFFFL));
+                    if (opcode == Frames.CONNECT || opcode == Frames.CONNECT_WITH_SESSION_PARAMETERS) {
+                        long id = Bytes.i32(body, 0) & 0xFFFF_FFFFL;
+                        if (refuseFeatures && asksForFeatures(body)) {
+                            send(error(id, ErrorClass.USER, "MALFORMED_REQUEST"));
+                        } else if (answerConnect) {
+                            send(connectOk(id));
                         }
                     } else if (opcode == Frames.PING) {
                         if (answerPings) {
@@ -244,6 +260,15 @@ public final class FakeServer implements AutoCloseable {
 
     // Frames
 
+    /** Whether a Connect's body goes on behind its three texts. */
+    private static boolean asksForFeatures(byte[] body) {
+        int at = 6;
+        for (int text = 0; text < 3; text++) {
+            at += 2 + (Bytes.i16(body, at) & 0xFFFF);
+        }
+        return at < body.length;
+    }
+
     public static byte[] connectOk(long requestId) {
         byte[] version = "1.0.0-test".getBytes(StandardCharsets.UTF_8);
         return Frames.frame(
@@ -313,6 +338,18 @@ public final class FakeServer implements AutoCloseable {
                         .toByteArray());
     }
 
+    /** An error the server marked with the transaction it left in doubt, to a request that asked for its commit's outcome. */
+    public static byte[] errorInDoubt(long requestId, ErrorClass errorClass, String code, UUID txId) {
+        byte[] error = error(requestId, errorClass, code);
+        return Frames.frame(
+                Frames.ERROR,
+                new WireWriter()
+                        .bytes(Arrays.copyOfRange(error, 5, error.length))
+                        .u8(1)
+                        .guid(txId)
+                        .toByteArray());
+    }
+
     public static byte[] cancelled(long requestId) {
         return error(requestId, ErrorClass.CANCELLATION, "CANCELLED");
     }
@@ -368,6 +405,41 @@ public final class FakeServer implements AutoCloseable {
                         .u8(3)
                         .u8(code.length)
                         .bytes(code)
+                        .toByteArray());
+    }
+
+    /** The notice of a session a server plugin ended, with its reason. */
+    public static byte[] sessionEnded(String reason) {
+        byte[] why = reason.getBytes(StandardCharsets.UTF_8);
+        byte[] message = "The session was ended by the server.".getBytes(StandardCharsets.UTF_8);
+        byte[] code = "SESSION_ENDED".getBytes(StandardCharsets.UTF_8);
+        return Frames.frame(
+                Frames.SESSION_ENDED,
+                new WireWriter()
+                        .u8(why.length)
+                        .bytes(why)
+                        .i16(message.length)
+                        .bytes(message)
+                        .u8(1)
+                        .u8(code.length)
+                        .bytes(code)
+                        .toByteArray());
+    }
+
+    /** A StatementAnnotations of one text value, {@code kit.note}. */
+    public static byte[] annotated(long requestId, String note) {
+        byte[] name = "kit.note".getBytes(StandardCharsets.UTF_8);
+        byte[] value = note.getBytes(StandardCharsets.UTF_8);
+        return Frames.frame(
+                Frames.STATEMENT_ANNOTATIONS,
+                new WireWriter()
+                        .i32((int) requestId)
+                        .u8(1)
+                        .u8(name.length)
+                        .bytes(name)
+                        .u8(1)
+                        .i32(value.length)
+                        .bytes(value)
                         .toByteArray());
     }
 

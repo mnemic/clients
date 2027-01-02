@@ -2,7 +2,9 @@
 
 //! OpenTelemetry for the Mnemic client: a client span and a duration for every statement and batch, and the
 //! connections of each pool, by the OpenTelemetry semantic conventions for database clients, version 1.45.0, with the
-//! values every Mnemic client shares (`conventions.md#telemetry`).
+//! values every Mnemic client shares (`conventions.md#telemetry`). Beside those it counts what a pool that works with
+//! several servers meets, as `mnemic.client.*`: the waits for a server, the moves to another, the takeovers of the writes
+//! and the calls of unknown outcome.
 //!
 //! [`OpenTelemetry`] is the [`mnemic::telemetry::Telemetry`] a [`mnemic::Config`] takes. It reports under the
 //! instrumentation scope `mnemic`, the client's crate as crates.io lists it, whose version is the client's release
@@ -133,9 +135,14 @@ impl Builder {
     }
 }
 
+/// The attribute everything the client reports has.
+fn system() -> KeyValue {
+    KeyValue::new("db.system.name", "mnemic")
+}
+
 /// The attributes an operation's span and its duration share.
 fn shared_attributes(operation: &Operation<'_>) -> Vec<KeyValue> {
-    let mut attributes = vec![KeyValue::new("db.system.name", "mnemic")];
+    let mut attributes = vec![system()];
     if let Some(namespace) = operation.namespace {
         attributes.push(KeyValue::new("db.namespace", namespace.to_owned()));
     }
@@ -183,6 +190,14 @@ struct Record {
 }
 
 impl OperationRecord for Record {
+    fn server(&mut self, address: &str, port: u16) {
+        let reached =
+            [KeyValue::new("server.address", address.to_owned()), KeyValue::new("server.port", i64::from(port))];
+        self.attributes.retain(|known| reached.iter().all(|new| known.key != new.key));
+        self.attributes.extend(reached.clone());
+        self.span.set_attributes(reached);
+    }
+
     fn end(mut self: Box<Self>, error: Option<&Error>) {
         let mut attributes = std::mem::take(&mut self.attributes);
         if let Some(error) = error {
@@ -201,13 +216,18 @@ impl OperationRecord for Record {
 }
 
 /// A pool's metrics: its connections by state, its size and waiting leases, read whenever metrics are collected,
-/// and the times it opens connections, leases wait and hold them, and the leases that gave up.
+/// and the times it opens connections, leases wait and hold them, and the leases that gave up; and how its calls and its
+/// servers fared, without a server or a database among the attributes, since each would be a series of its own.
 struct PoolMetrics {
     attributes: Vec<KeyValue>,
     create_time: Histogram<f64>,
     wait_time: Histogram<f64>,
     use_time: Histogram<f64>,
     timeouts: Counter<u64>,
+    server_wait_time: Histogram<f64>,
+    moves: Counter<u64>,
+    writable_changes: Counter<u64>,
+    unknown_outcomes: Counter<u64>,
     _observed: [ObservableUpDownCounter<i64>; 3],
 }
 
@@ -217,10 +237,7 @@ fn count(n: usize) -> i64 {
 
 impl PoolMetrics {
     fn new(meter: &Meter, pool: &PoolInfo, stats: PoolStatsSource) -> Self {
-        let mut attributes = vec![
-            KeyValue::new("db.client.connection.pool.name", pool.name.clone()),
-            KeyValue::new("db.system.name", "mnemic"),
-        ];
+        let mut attributes = vec![KeyValue::new("db.client.connection.pool.name", pool.name.clone()), system()];
         if let Some(namespace) = &pool.namespace {
             attributes.push(KeyValue::new("db.namespace", namespace.clone()));
         }
@@ -269,6 +286,9 @@ impl PoolMetrics {
         let seconds = |name: &'static str, description: &'static str| {
             meter.f64_histogram(name).with_unit("s").with_description(description).build()
         };
+        let counter = |name: &'static str, unit: &'static str, description: &'static str| {
+            meter.u64_counter(name).with_unit(unit).with_description(description).build()
+        };
         Self {
             create_time: seconds("db.client.connection.create_time", "The time it took to create a new connection."),
             wait_time: seconds(
@@ -279,13 +299,32 @@ impl PoolMetrics {
                 "db.client.connection.use_time",
                 "The time between borrowing a connection and returning it to the pool.",
             ),
-            timeouts: meter
-                .u64_counter("db.client.connection.timeouts")
-                .with_unit("{timeout}")
-                .with_description(
-                    "The number of connection timeouts that have occurred trying to obtain a connection from the pool.",
-                )
+            timeouts: counter(
+                "db.client.connection.timeouts",
+                "{timeout}",
+                "The number of connection timeouts that have occurred trying to obtain a connection from the pool.",
+            ),
+            server_wait_time: meter
+                .f64_histogram("mnemic.client.server.wait_time")
+                .with_unit("s")
+                .with_description("The time a call waited until a server fitted it.")
+                .with_boundaries(DURATION_BUCKETS.to_vec())
                 .build(),
+            moves: counter(
+                "mnemic.client.server.moves",
+                "{move}",
+                "The number of times a call went on at another server than its attempt before.",
+            ),
+            writable_changes: counter(
+                "mnemic.client.server.writable_changes",
+                "{change}",
+                "The number of times another server took over the writes.",
+            ),
+            unknown_outcomes: counter(
+                "mnemic.client.unknown_outcomes",
+                "{call}",
+                "The number of calls that failed without anybody knowing whether their work took effect.",
+            ),
             attributes,
             _observed: [connections, limit, pending],
         }
@@ -307,5 +346,23 @@ impl PoolRecord for PoolMetrics {
 
     fn lease_timed_out(&self) {
         self.timeouts.add(1, &self.attributes);
+    }
+
+    fn server_waited(&self, waited: Duration, read: bool, found: bool) {
+        let access = KeyValue::new("mnemic.client.access", if read { "read" } else { "write" });
+        let attributes = [system(), access, KeyValue::new("error.type", "NoServer")];
+        self.server_wait_time.record(waited.as_secs_f64(), if found { &attributes[..2] } else { &attributes });
+    }
+
+    fn server_moved(&self) {
+        self.moves.add(1, &[system()]);
+    }
+
+    fn writable_changed(&self) {
+        self.writable_changes.add(1, &[system()]);
+    }
+
+    fn outcome_unknown(&self) {
+        self.unknown_outcomes.add(1, &[system()]);
     }
 }

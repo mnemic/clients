@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::address::ServerAddress;
 use crate::error::Error;
 
 /// The version of the semantic conventions the client's telemetry follows.
@@ -35,6 +36,12 @@ pub trait Telemetry: Send + Sync + 'static {
 
 /// One operation's record, ended once with how the operation ended.
 pub trait OperationRecord: Send + Sync {
+    /// The operation runs on the server at this address, which may be another than its [`Operation`] named: a pool that
+    /// works with several servers chooses one after the operation began.
+    fn server(&mut self, address: &str, port: u16) {
+        let _ = (address, port);
+    }
+
     /// The operation ended: with `None` when it succeeded, otherwise with its failure.
     fn end(self: Box<Self>, error: Option<&Error>);
 }
@@ -49,6 +56,18 @@ pub trait PoolRecord: Send + Sync {
     fn lease_used(&self, held: Duration);
     /// A lease gave up waiting for a connection.
     fn lease_timed_out(&self);
+    /// A call waited this long until a server fitted it, without opening the connection, or until it failed as none was
+    /// `found`; `read` says that it was a declared read. A pool with one server in no group has none to choose, and tells
+    /// nothing.
+    fn server_waited(&self, waited: Duration, read: bool, found: bool) {
+        let _ = (waited, read, found);
+    }
+    /// A call went on at another server than its attempt before.
+    fn server_moved(&self) {}
+    /// Another server took over the writes.
+    fn writable_changed(&self) {}
+    /// A call failed without anybody knowing whether its transaction committed.
+    fn outcome_unknown(&self) {}
 }
 
 /// Reads a pool's connections, `None` once the pool is gone.
@@ -170,6 +189,12 @@ pub fn batch_text<'a>(texts: &[&'a str]) -> Option<Cow<'a, str>> {
 /// `Refused`, and `_OTHER`. A failed `ROLLBACK` reports the failure of the attempt it ended.
 #[must_use]
 pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
+    if let Error::TransactionOutcomeUnknown(unknown) = error
+        && let Some(cause) = unknown.cause()
+    {
+        // The server answered nothing: the failure is the connection's.
+        return error_type(cause);
+    }
     if let Some(server) = error.server_error() {
         return (Cow::Owned(format!("{}/{}", server.class().as_str(), server.code())), Some(server.code().to_owned()));
     }
@@ -180,13 +205,14 @@ pub fn error_type(error: &Error) -> (Cow<'static, str>, Option<String>) {
         Error::Connection(_) => "ConnectionFailed",
         Error::Protocol(_) => "ProtocolFault",
         Error::PoolExhausted(_) => "PoolExhausted",
+        Error::NoServer(_) => "NoServer",
         Error::Refused(_) => "Refused",
         Error::Batch(batch) => return error_type(batch.error()),
         Error::RollbackFailed(failed) => match failed.attempt() {
             Some(attempt) => return error_type(attempt),
             None => "_OTHER",
         },
-        Error::Server(_) => "_OTHER",
+        Error::Server(_) | Error::SessionEnded(_) | Error::TransactionOutcomeUnknown(_) => "_OTHER",
     };
     (Cow::Borrowed(kind), None)
 }
@@ -204,6 +230,13 @@ impl Recording {
     /// only then.
     pub(crate) fn start<'a>(telemetry: Option<&Arc<dyn Telemetry>>, operation: impl FnOnce() -> Operation<'a>) -> Self {
         Self(telemetry.map(|t| t.operation(&operation())))
+    }
+
+    /// The operation runs on the server at this address.
+    pub(crate) fn reached(&mut self, address: Option<&ServerAddress>) {
+        if let (Some(record), Some(address)) = (&mut self.0, address) {
+            record.server(address.host(), address.port());
+        }
     }
 
     pub(crate) fn end(&mut self, error: Option<&Error>) {

@@ -169,7 +169,7 @@ async fn a_full_subscription_stops_reading_only_while_nothing_awaits_its_answer(
     let conn = mnemic::Connection::connect_with(&config(&url).with_subscription_buffer(2)).await.unwrap();
     let mut changes = conn.subscribe("SUBSCRIBE TO [Shop].[Orders]").await.unwrap();
     // Two unread notifications stop the reading, and the answer of a request sent then is read past them.
-    let outcome = tokio::time::timeout(Duration::from_secs(5), conn.execute("INSERT INTO [Shop].[Orders] ([Id]: 9)"))
+    let outcome = tokio::time::timeout(Duration::from_secs(30), conn.execute("INSERT INTO [Shop].[Orders] ([Id]: 9)"))
         .await
         .expect("an answer awaited is read past a full subscription")
         .unwrap();

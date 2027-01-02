@@ -15,13 +15,16 @@ use Mnemic\Exception\ProtocolException;
 use Mnemic\Exception\ValueException;
 use Mnemic\Internal\Binary;
 use Mnemic\Protocol\Event\ConnectionClosed;
+use Mnemic\Protocol\Event\ConnectRepeated;
 use Mnemic\Protocol\Event\Event;
 use Mnemic\Protocol\Event\RequestFailed;
 use Mnemic\Protocol\Event\RouteClosed;
 use Mnemic\Protocol\Event\RowReceived;
 use Mnemic\Protocol\Event\SchemaReceived;
+use Mnemic\Protocol\Internal\ConnectRequest;
 use Mnemic\Protocol\Internal\PendingRequest;
 use Mnemic\Protocol\Schema\SchemaDecoder;
+use Mnemic\SessionParameter;
 use Mnemic\SessionState;
 
 /**
@@ -38,8 +41,10 @@ use Mnemic\SessionState;
  * succeeded, the answer grammar of each request and the order answers arrive in, the session-state byte and whether
  * any answer since the last Connect or reset reported state, a refused ResetSession, which closes the connection,
  * Pongs matched to the oldest Ping's first 64 bytes, push routing by subscription identifier and the kind its MqlOk
- * named, schema levels that never fall below one read for the bound database, SessionTerminated, and the faults that
- * end a connection.
+ * named, schema levels that never fall below one read for the bound database, the newest report of the server's group,
+ * SessionTerminated and SessionEnded, the
+ * answers a server sends only to a session that asked for them, the Connect that goes again without what its server does
+ * not know, and the faults that end a connection.
  */
 final class ClientProtocol
 {
@@ -60,14 +65,19 @@ final class ClientProtocol
     private array $queued = [];
     private ConnectionState $state = ConnectionState::Open;
     private ?MnemicException $end = null;
-    private ?SessionTerminated $terminated = null;
+    /** The notice that ended the session, which fails every later request. */
+    private SessionTerminated|SessionEnded|null $notice = null;
     private bool $authenticated = false;
     private bool $bound = false;
+    /** The features the last successful Connect asked for, a bit each. */
+    private int $features = 0;
     /** The database the last Connect-Ok bound, byte for byte as its Connect named it. */
     private ?string $dbName = null;
     private ?string $serverVersion = null;
     private int $schemaLevel = 0;
     private int $schemaFloor = 0;
+    /** The newest report of its group the server that serves the session told. */
+    private ?ServerGroup $serverGroup = null;
     private SessionState $sessionState;
     private bool $sessionDirty = false;
     /** @var array<array-key, SubscriptionKind> */
@@ -106,6 +116,15 @@ final class ClientProtocol
         return $this->dbName;
     }
 
+    /**
+     * The features the last successful Connect asked for, a `Feature` bit each: none once a server refused them and it went
+     * again without them.
+     */
+    public function features(): int
+    {
+        return $this->features;
+    }
+
     /** The server's release from the last Connect-Ok, for diagnostics only. */
     public function serverVersion(): ?string
     {
@@ -116,6 +135,15 @@ final class ClientProtocol
     public function schemaLevel(): int
     {
         return $this->schemaLevel;
+    }
+
+    /**
+     * The newest report the server that serves the session told of its group, or null when it told of none: from the
+     * Connect-Ok, and from every ServerGroup after it.
+     */
+    public function serverGroup(): ?ServerGroup
+    {
+        return $this->serverGroup;
     }
 
     /** The session state the last terminal answer reported. */
@@ -163,16 +191,22 @@ final class ClientProtocol
     }
 
     /**
-     * Queue a Connect; an empty or white-space database name opens a server-level connection. A Connect is refused for
-     * what it holds, text that is not strict UTF-8 or too long, before whether the connection ended.
+     * Queue a Connect, asking for `$features`, a `Feature` bit each, and giving the session parameters the session starts
+     * with, any of which make it a ConnectWithSessionParameters; an empty or white-space database name opens a
+     * server-level connection. One the server refuses for something it does not know goes again without it, as the event
+     * `ConnectRepeated` says. A Connect is refused for what it holds, text that is not strict UTF-8 or too long, or session
+     * parameters no server takes, before whether the connection ended.
+     *
+     * @param array<array-key, SessionParameter> $sessionParameters
      */
-    public function connect(string $dbName, string $user, #[\SensitiveParameter] string $password): int
+    public function connect(string $dbName, string $user, #[\SensitiveParameter] string $password, int $features = 0, array $sessionParameters = []): int
     {
-        $body = ClientFrames::connect(1, $dbName, $user, $password);
+        $connect = new ConnectRequest($dbName, $user, $password, $features, $sessionParameters);
+        $body = $connect->body(1);
         $this->checkSize(\strlen($body));
         $this->checkOpen();
         $requestId = $this->allocate();
-        return $this->submit(new PendingRequest($requestId, RequestKind::Connect, Opcode::Connect->value, self::withId($body, $requestId), 0, $dbName));
+        return $this->submit(new PendingRequest($requestId, RequestKind::Connect, $connect->opcode()->value, self::withId($body, $requestId), 0, $connect));
     }
 
     /** Queue a ResetSession, which returns the session to the state a successful Connect leaves. */
@@ -419,8 +453,8 @@ final class ClientProtocol
     {
         // The notice fails every later request, whatever came after it: the stream's end, a fault, the transport's
         // failure or a close.
-        if ($this->terminated !== null) {
-            throw $this->terminated->toException();
+        if ($this->notice !== null) {
+            throw $this->notice->toException();
         }
         if ($this->state === ConnectionState::Open) {
             return;
@@ -511,7 +545,7 @@ final class ClientProtocol
     private function receiveFrame(int $opcode, string $body, array &$events): void
     {
         if ($this->state === ConnectionState::Terminated) {
-            throw new ProtocolException(\sprintf('A frame with the opcode 0x%02x follows SessionTerminated.', $opcode));
+            throw new ProtocolException(\sprintf('A frame with the opcode 0x%02x follows the notice that ended the session.', $opcode));
         }
         $known = Opcode::tryFrom($opcode);
         if ($known !== null && $known->isCorrelated()) {
@@ -569,18 +603,51 @@ final class ClientProtocol
                 $this->schemaLevel = $changed->schemaLevel;
                 $events[] = $changed;
                 return;
+            case Opcode::ServerGroup:
+                $report = ServerGroup::parse($body);
+                if (!$this->asked(Feature::ServerGroup)) {
+                    throw new ProtocolException('A ServerGroup arrived on a session that did not ask for it.');
+                }
+                // A report that is not newer breaks no rule, and says nothing.
+                if ($this->serverGroup === null || $this->serverGroup->instance !== $report->instance || $this->serverGroup->number < $report->number) {
+                    $this->serverGroup = $report;
+                    $events[] = $report;
+                }
+                return;
             case Opcode::SessionTerminated:
-                $terminated = SessionTerminated::parse($body);
-                $this->terminated = $terminated;
-                $events[] = $terminated;
-                $failure = static fn(): MnemicException => $terminated->toException();
-                $this->failAll($events, $failure, $terminated->toException(), $failure);
-                $this->state = ConnectionState::Terminated;
-                $this->out = '';
+                $this->endSession(SessionTerminated::parse($body), $events);
+                return;
+            case Opcode::SessionEnded:
+                $ended = SessionEnded::parse($body);
+                if (!$this->asked(Feature::SessionEnded)) {
+                    throw new ProtocolException('A SessionEnded arrived on a session that did not ask for it.');
+                }
+                $this->endSession($ended, $events);
                 return;
             default:
                 throw new ProtocolException(\sprintf('0x%02x is no opcode a server sends.', $opcode));
         }
+    }
+
+    /**
+     * The notice of a session the server ended: every request awaiting its answer fails with it, and no frame follows it.
+     *
+     * @param list<Event> $events
+     */
+    private function endSession(SessionTerminated|SessionEnded $notice, array &$events): void
+    {
+        $this->notice = $notice;
+        $events[] = $notice;
+        $failure = static fn(): MnemicException => $notice->toException();
+        $this->failAll($events, $failure, $notice->toException(), $failure);
+        $this->state = ConnectionState::Terminated;
+        $this->out = '';
+    }
+
+    /** Whether the session's Connect, the last that succeeded, asked for a feature. */
+    private function asked(Feature $feature): bool
+    {
+        return ($this->features & $feature->value) !== 0;
     }
 
     /** Whether a push reaches a routed subscription; one its subscription's kind does not allow is malformed. */
@@ -601,20 +668,28 @@ final class ClientProtocol
      */
     private function receiveAnswer(Opcode $opcode, string $body, array &$events): void
     {
+        if ($opcode === Opcode::StatementAnnotations && !$this->asked(Feature::StatementAnnotations)) {
+            throw new ProtocolException('A StatementAnnotations arrived on a session that did not ask for it.');
+        }
         if (\strlen($body) < 4) {
             throw new ProtocolException('An answer is too short to carry a request identifier.');
         }
         $requestId = Binary::u32($body, 0);
         $request = $this->inFlight[$requestId]
             ?? throw new ProtocolException(\sprintf('An answer names request %d, which awaits no answer.', $requestId));
-        $error = $opcode === Opcode::Error ? ErrorFrame::parse($body) : null;
+        $error = $opcode === Opcode::Error ? ErrorFrame::parse($body, ($request->flags & 0x08) !== 0) : null;
         if ($requestId !== array_key_first($this->inFlight) && !(
             $error !== null && $error->errorClass === ErrorClass::ResourcePressure && $error->code === self::QUEUE_FULL
         )) {
             throw new ProtocolException(\sprintf('Request %d was answered before the requests sent ahead of it.', $requestId));
         }
         if ($error !== null) {
+            $repeated = $this->repeatConnect($request, $error);
             $this->settle($request, $error->sessionState);
+            if ($repeated !== null) {
+                $events[] = $repeated;
+                return;
+            }
             $events[] = $error;
             if ($request->kind === RequestKind::ResetSession) {
                 $this->resetFailed($error, $events);
@@ -626,10 +701,26 @@ final class ClientProtocol
         } elseif ($opcode !== Opcode::Ok) {
             throw new ProtocolException(\sprintf('A %s is answered with the opcode 0x%02x.', $request->kind->name, $opcode->value));
         } elseif ($request->kind === RequestKind::Connect) {
-            $this->connected($request, ConnectOk::parse($body), $events);
+            $asked = (($request->connect->features ?? 0) & Feature::ServerGroup->value) !== 0;
+            $this->connected($request, ConnectOk::parse($body, $asked), $events);
         } else {
             $this->reset($request, ResetOk::parse($body), $events);
         }
+    }
+
+    /**
+     * Queue, ahead of every waiting request, the Connect that goes in place of one the server refused for something it does
+     * not know; null when the refusal is the answer.
+     */
+    private function repeatConnect(PendingRequest $request, ErrorFrame $refusal): ?ConnectRepeated
+    {
+        $connect = $request->connect?->withoutRefused($refusal);
+        if ($connect === null || $this->isExhausted()) {
+            return null;
+        }
+        $requestId = $this->allocate();
+        $this->deferred->unshift(new PendingRequest($requestId, RequestKind::Connect, $connect->opcode()->value, $connect->body($requestId), 0, $connect));
+        return new ConnectRepeated($request->id, $requestId);
     }
 
     /**
@@ -637,7 +728,15 @@ final class ClientProtocol
      */
     private function receiveStatementAnswer(PendingRequest $request, Opcode $opcode, string $body, array &$events): void
     {
+        if ($request->annotated && $opcode !== Opcode::ResultEnd && $opcode !== Opcode::MqlOk) {
+            throw new ProtocolException(\sprintf('A frame with the opcode 0x%02x follows a StatementAnnotations, behind which only the answer\'s end comes.', $opcode->value));
+        }
         switch ($opcode) {
+            case Opcode::StatementAnnotations:
+                $annotations = StatementAnnotations::parse($body);
+                $request->annotated = true;
+                $events[] = $annotations;
+                return;
             case Opcode::Row:
                 $decoder = $request->decoder ?? throw new ProtocolException('A Row arrived before its ResultSchema.');
                 $events[] = new RowReceived($request->id, $decoder->decode($body, 4), \strlen($body));
@@ -689,7 +788,8 @@ final class ClientProtocol
     {
         // A Connect naming, byte for byte, the database the connection is bound to binds it again, whose level never
         // falls; any other binding starts its levels anew.
-        $again = $this->bound && $request->dbName === $this->dbName;
+        $connect = $request->connect ?? throw new \LogicException('A Connect keeps what it carries.');
+        $again = $this->bound && $connect->dbName === $this->dbName;
         if ($again && $ok->schemaLevel < $this->schemaFloor) {
             throw new ProtocolException(\sprintf(
                 'A Connect-Ok of the database already bound reports level %d, below the %d read before it.',
@@ -701,9 +801,11 @@ final class ClientProtocol
         $this->sessionState = SessionState::none();
         $this->sessionDirty = false;
         $this->authenticated = true;
-        $this->bound = !Text::isBlank($request->dbName);
-        $this->dbName = $request->dbName;
+        $this->features = $connect->features;
+        $this->bound = !Text::isBlank($connect->dbName);
+        $this->dbName = $connect->dbName;
         $this->serverVersion = $ok->serverVersion;
+        $this->serverGroup = $ok->serverGroup;
         $this->schemaLevel = $ok->schemaLevel;
         $this->schemaFloor = $again ? max($this->schemaFloor, $ok->schemaLevel) : $ok->schemaLevel;
         $events[] = $ok;

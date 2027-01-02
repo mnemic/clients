@@ -23,10 +23,12 @@ final class TlsTrust
     /**
      * The TLS options a connection to `$url` uses: none for a `tcp://` URL, which refuses any; for a `tcps://` URL the
      * options given, or the defaults, with the URL's fingerprint applied to options that give none. Options whose
-     * fingerprint names another key than the URL's, or that name authorities beside the URL's fingerprint, are refused
-     * with a `ValueException`, since each would decide alone which certificate to trust.
+     * fingerprints name other keys than the URL's, or that name authorities beside the URL's fingerprint, are refused
+     * with a `ValueException`, since each would decide alone which certificate to trust. `$told`, the 32 bytes of the
+     * fingerprint a server group names for the server, is trusted too where the application trusts by fingerprint, and
+     * is nothing where authorities decide.
      */
-    public static function resolve(ConnectionUrl $url, ?TlsOptions $options): ?TlsOptions
+    public static function resolve(ConnectionUrl $url, ?TlsOptions $options, ?string $told = null): ?TlsOptions
     {
         if (!$url->tls) {
             if ($options !== null) {
@@ -35,20 +37,22 @@ final class TlsTrust
             return null;
         }
         $options ??= new TlsOptions();
-        if ($url->fingerprint === null) {
-            return $options;
+        $named = array_map(TlsOptions::parseFingerprint(...), $url->fingerprints);
+        if ($named !== [] && $options->trusted !== [] && (array_diff($named, $options->trusted) !== [] || array_diff($options->trusted, $named) !== [])) {
+            throw new ValueException("The URL's fingerprint and the TLS options' fingerprint name different keys: give the fingerprint once, or the same one in both.");
         }
-        if ($options->fingerprintBytes !== null) {
-            if (!hash_equals(TlsOptions::parseFingerprint($url->fingerprint), $options->fingerprintBytes)) {
-                throw new ValueException("The URL's fingerprint and the TLS options' fingerprint name different keys: give the fingerprint once, or the same one in both.");
-            }
-            return $options;
-        }
-        if ($options->caFile !== null || $options->caPath !== null) {
+        if ($named !== [] && ($options->caFile !== null || $options->caPath !== null)) {
             throw new ValueException("The URL's fingerprint replaces the authorities, so its TLS options name no CA file or directory.");
         }
+        $trusted = $options->trusted === [] ? $named : $options->trusted;
+        if ($trusted === [] || ($trusted === $options->trusted && ($told === null || \in_array($told, $trusted, true)))) {
+            return $options;
+        }
+        if ($told !== null && !\in_array($told, $trusted, true)) {
+            $trusted[] = $told;
+        }
         return new TlsOptions(
-            fingerprint: $url->fingerprint,
+            fingerprint: array_map(CertificateFingerprint::canonical(...), $trusted),
             certificate: $options->certificate,
             privateKey: $options->privateKey,
             passphrase: $options->passphrase,

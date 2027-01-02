@@ -13,8 +13,9 @@ use Mnemic\Protocol\Internal\FrameFields;
 use Mnemic\Protocol\Internal\Reader;
 
 /**
- * The last frame of a connection whose session the server ended, always `Cancellation / SESSION_TERMINATED`: every
- * request still awaiting its answer, and every later one, fails with it.
+ * The last frame of a connection whose session the server ended, always `Cancellation / SESSION_TERMINATED`, or of one a
+ * server plugin ended that did not ask for SessionEnded: every request still awaiting its answer, and every later one,
+ * fails with it.
  */
 final readonly class SessionTerminated implements Push
 {

@@ -10,19 +10,23 @@ use Mnemic\CancelHandle;
 use Mnemic\ConnectionOptions;
 use Mnemic\Exception\ConnectionClosedException;
 use Mnemic\Exception\ConnectionLostException;
+use Mnemic\Exception\InvalidOperationException;
 use Mnemic\Exception\MnemicException;
 use Mnemic\Exception\TimeoutException;
+use Mnemic\Internal\Group\SentAgain;
 use Mnemic\Protocol\ChangeNotification;
 use Mnemic\Protocol\ClientProtocol;
 use Mnemic\Protocol\ConnectionState;
 use Mnemic\Protocol\ConnectOk;
 use Mnemic\Protocol\ErrorFrame;
 use Mnemic\Protocol\Event\ConnectionClosed;
+use Mnemic\Protocol\Event\ConnectRepeated;
 use Mnemic\Protocol\Event\Event;
 use Mnemic\Protocol\Event\RequestFailed;
 use Mnemic\Protocol\Event\RouteClosed;
 use Mnemic\Protocol\Event\RowReceived;
 use Mnemic\Protocol\Event\SchemaReceived;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\MqlOk;
 use Mnemic\Protocol\PluginNotification;
 use Mnemic\Protocol\Pong;
@@ -30,9 +34,16 @@ use Mnemic\Protocol\RequestKind;
 use Mnemic\Protocol\RequestOptions;
 use Mnemic\Protocol\ResetOk;
 use Mnemic\Protocol\ResultEnd;
+use Mnemic\Protocol\ServerGroup;
+use Mnemic\Protocol\StatementAnnotations;
 use Mnemic\Protocol\SubscriptionEnded;
+use Mnemic\Protocol\Text;
+use Mnemic\SessionParameter;
+use Mnemic\SessionState;
+use Mnemic\StatementAnswer;
 use Mnemic\Subscription;
 use Mnemic\Transport\Waiter;
+use Mnemic\Uuid;
 
 /**
  * One connection's I/O over its protocol core: it writes what the core queues, reads what the server sends and routes
@@ -52,6 +63,10 @@ use Mnemic\Transport\Waiter;
  */
 final class Link
 {
+    /** In how many steps the time for a Pong is counted, so that a process that stood still counts one of them and no more. */
+    private const int STEPS = 10;
+    /** How many times the time for a Pong what the system still holds of the output may add to it at most. */
+    private const int MOST_WAITS = 6;
     private const int READ_STEP = 1_048_576;
     private const int WRITE_CHUNK = 1_048_576;
 
@@ -66,10 +81,19 @@ final class Link
     /** @var \SplQueue<PingWait> */
     private readonly \SplQueue $pings;
     private bool $pumping = false;
+    /** @var list<?\Fiber<mixed, mixed, mixed, mixed>> the fiber, or none for the program itself, that runs the handler of statement answers */
+    private array $reporting = [];
     private bool $open = true;
+    private bool $closedHere = false;
     private ?MnemicException $end = null;
     private float $lastSend;
     private float $lastReceive;
+    /** The transaction of the session's own that the answers read so far named last. */
+    private ?Uuid $ownTransaction = null;
+    /** Whether a statement that awaits its answer may have ended a transaction of the session, as a `ROLLBACK` does. */
+    private bool $mayHaveEnded = false;
+    /** How often something was read. */
+    private int $heard = 0;
     private ?string $heartbeat = null;
     /** Wakes the fiber running the connection, to write what another fiber queued. */
     private readonly object $runner;
@@ -79,12 +103,43 @@ final class Link
     private array $after = [];
     private int $dispatching = 0;
     private bool $runningAfter = false;
+    /** Who is told of the server's group, or null while nobody follows it. */
+    private ?Observer $observer = null;
+    /** Whether each statement asks for its commit's outcome and names its transaction. */
+    private bool $reports;
+    /** The database bound, which a position is of. */
+    private string $database = '';
+    /** Whether a request that awaits its answer finds out whether the server still answers, and by which times, in seconds. */
+    private float $pingEvery = 0.0;
+    private float $pongWithin = 0.0;
+    /** Whether a silent server was asked by a Ping that nothing answered yet. */
+    private bool $probed = false;
+    /** The Ping it was asked by, and how long it may be silent then, in seconds. */
+    private ?PingWait $asked = null;
+    private float $patience = 0.0;
+    /** How much of the time for its Pong has passed in silence, and until when that is counted, in seconds. */
+    private float $silence = 0.0;
+    private float $countedAt = 0.0;
+    /**
+     * What the system took of the output at once, when it took no more, what it took after that, and until when some of it
+     * is likely to wait there: megabytes, on a line that may be slow.
+     */
+    private int $swallowed = 0;
+    private ?float $fullAt = null;
+    private int $drained = 0;
+    private float $leavesUntil = 0.0;
+    /** When the connection last began to await an answer. */
+    private float $awaitsSince = 0.0;
+    /** The bytes the stream took, and how many of them it takes until the Ping a silent server is asked with has left. */
+    private int $taken = 0;
+    private int $probeLeaves = 0;
 
     public function __construct(
         private readonly Socket $socket,
         public readonly ConnectionOptions $options,
     ) {
         $this->core = new ClientProtocol();
+        $this->reports = $options->reportUnknownCommitOutcomes;
         $this->waiter = $options->waiter;
         $this->pings = new \SplQueue();
         $this->runner = new \stdClass();
@@ -117,7 +172,7 @@ final class Link
      */
     public function isOpen(): bool
     {
-        return $this->open;
+        return $this->open && !$this->socket->isInherited();
     }
 
     /** Why the connection ended, when a failure ended it. */
@@ -139,21 +194,128 @@ final class Link
     }
 
     /**
-     * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read.
+     * Send a statement; unless `$read`, it is written as far as the stream takes it now and nothing is read. `$own` marks
+     * a statement a transaction or a batch sends in or around its transaction, and `$commits` is the transaction its
+     * `COMMIT` ends: on a connection that reports unknown commit outcomes, any other names a fresh transaction when it
+     * commits in one of its own. `$followedUp` marks one whose lost answer the caller asks about, and `$listed` one of a
+     * batch's list, which saves something by itself while the session holds nothing.
      *
      * @param array<array-key, mixed> $parameters
      */
-    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true): Pending
+    public function execute(string $mql, array $parameters, ?RequestOptions $options, bool $discard = false, bool $subscribe = false, bool $read = true, bool $own = false, ?Uuid $commits = null, bool $followedUp = false, bool $listed = false): Pending
     {
+        $this->refuseHandler();
+        $reports = $this->reports;
+        // A statement that finds no transaction, joined transaction or migration commits by itself. One names a transaction of
+        // its own only when no request awaits its answer, which could change what the session holds before the statement
+        // runs: the server refuses a named statement inside a transaction, which it ends. Its text never decides.
+        $holds = !$this->holdsNothing();
+        $busy = $this->core->pendingRequests() > 0;
+        $outside = $options?->maxStalenessMs === null && !$holds;
+        $this->mayHaveEnded = $this->mayHaveEnded && $busy;
+        $alone = $outside && !$busy;
+        if ($reports) {
+            $options = ($options ?? new RequestOptions())->reporting($alone && !$own ? self::freshTransaction() : null);
+        }
         $pending = new Pending($this->core->execute($mql, $parameters, $options), RequestKind::ExecuteMql);
+        $pending->declared = $options?->maxStalenessMs !== null;
+        $pending->text = $mql;
+        $byItself = $this->observer !== null && ($holds || $busy) && SentAgain::maySave([$mql]);
+        $pending->lasts = ($outside && (!$own || $listed)) || $commits !== null || $this->mayHaveEnded || ($holds && $byItself && !SentAgain::isRollback($mql));
+        $this->mayHaveEnded = $this->mayHaveEnded || $byItself;
+        $pending->followedUp = $followedUp;
+        $pending->group = $this->core->serverGroup()?->groupId;
+        $pending->database = $this->database;
+        $this->observer?->sent($pending);
+        $pending->commits = $commits ?? ($reports ? $options?->transactionId : null);
+        $pending->reportsUnanswered = $reports;
         $pending->discard = $discard;
         $pending->subscribe = $subscribe;
         return $this->track($pending, $read);
     }
 
-    public function connect(string $database, string $user, #[\SensitiveParameter] string $password): Pending
+    /**
+     * Send a Connect, which asks for every feature the core reads and, unless `$through`, to be served by this very
+     * server: otherwise it may carry the session on to the one that takes writes.
+     *
+     * @param list<SessionParameter> $sessionParameters
+     */
+    public function connect(string $database, string $user, #[\SensitiveParameter] string $password, array $sessionParameters, bool $through = false): Pending
     {
-        return $this->track(new Pending($this->core->connect($database, $user, $password), RequestKind::Connect));
+        $this->database = Text::isBlank($database) ? '' : $database;
+        $features = Feature::READ | ($through ? 0 : Feature::ServedHere->value);
+        return $this->track(new Pending($this->core->connect($database, $user, $password, $features, $sessionParameters), RequestKind::Connect));
+    }
+
+    /** Have `$observer` told, from now on, of what the connection learns of its server's group, or nobody. */
+    public function observedBy(?Observer $observer): void
+    {
+        $this->observer = $observer;
+    }
+
+    public function observer(): ?Observer
+    {
+        return $this->observer;
+    }
+
+    /**
+     * The connection is one of a pool that follows a server group: every statement asks for its commit's outcome, and one
+     * that awaits its answer sends a Ping every `$pingEvery` seconds the server is silent, whose Pong must come within
+     * `$pongWithin`.
+     */
+    public function follow(float $pingEvery, float $pongWithin): void
+    {
+        $this->reports = true;
+        $this->pingEvery = $pingEvery;
+        $this->pongWithin = $pongWithin;
+    }
+
+    /** The connection is one of its own again, as the options made it. */
+    public function unfollow(): void
+    {
+        $this->reports = $this->options->reportUnknownCommitOutcomes;
+        $this->pingEvery = $this->pongWithin = 0.0;
+        $this->probed = false;
+    }
+
+    /** Ask now whether the server still answers, when something awaits an answer of it. */
+    public function probe(?float $within = null): void
+    {
+        $within ??= $this->pongWithin;
+        if (!$this->open || $this->pongWithin <= 0.0 || ($this->probed && $within >= $this->patience) || !$this->isBusy() || $this->core->state() !== ConnectionState::Open) {
+            return;
+        }
+        $this->patience = $within;
+        $this->countedAt = $this->waiter->now();
+        $this->silence = min(0.0, $this->countedAt - $this->leavesUntil);
+        if (!$this->probed) {
+            $this->probed = true;
+            $this->probeLeaves = \PHP_INT_MAX;
+            $this->asked = $this->ping();
+            $this->probeLeaves = $this->taken + \strlen($this->out) - $this->outOffset;
+        }
+        $this->waiter->notify($this->runner);
+    }
+
+    /** A number that grows with everything read, for one who asks whether something arrived since. */
+    public function heard(): int
+    {
+        return $this->heard;
+    }
+
+    /** Read what already arrived, waiting for nothing, when nothing else runs the connection. */
+    public function readNow(): void
+    {
+        if (!$this->pumping && $this->dispatching === 0) {
+            $this->readAvailable();
+            $this->runAfter();
+        }
+    }
+
+    /** @return resource */
+    public function stream(): mixed
+    {
+        return $this->socket->stream();
     }
 
     /** Send a ResetSession; unless `$read`, it is written as far as the stream takes it now and nothing is read. */
@@ -211,12 +373,21 @@ final class Link
     public function leave(Pending $pending, ?string $why, ?float $within = null): void
     {
         $pending->discard = true;
+        $this->givenUp($pending);
         if ($why !== null) {
             $this->cancel($pending, $why, false);
         }
         if (!$pending->isSettled()) {
             $pending->leftFor = $within ?? $this->options->cancelGrace;
             $pending->graceDeadline = null;
+        }
+    }
+
+    /** The caller waits for the answer no more, whatever it will say. */
+    public function givenUp(Pending $pending): void
+    {
+        if (!$pending->isSettled()) {
+            $this->observer?->givenUp($pending);
         }
     }
 
@@ -325,6 +496,8 @@ final class Link
      */
     public function close(?MnemicException $why = null): void
     {
+        // Closed by whoever holds it, it says nothing of the server.
+        $this->closedHere = $why === null || $why instanceof ConnectionClosedException;
         if ($why !== null) {
             $this->end ??= $why;
             foreach ($this->subscriptions as $subscription) {
@@ -337,6 +510,12 @@ final class Link
         }
         $this->shut();
         $this->runAfter();
+    }
+
+    /** What a connection nothing runs waits for, until `$until`, before `flush` has it go on. */
+    public function waitsFor(float $until): StreamWait
+    {
+        return new StreamWait([$this->socket->stream()], Waiter::READ | ($this->hasOutput() ? Waiter::WRITE : 0), $until);
     }
 
     /** Hand the core's queued frames to the stream, after reading what already arrived, which may be its end. */
@@ -366,8 +545,36 @@ final class Link
         return $done();
     }
 
+    /** Whether the session holds no transaction, joined transaction or migration, as the last answer reports it. */
+    private function holdsNothing(): bool
+    {
+        return ($this->core->sessionState()->bits & (SessionState::TRANSACTION | SessionState::JOINED_TRANSACTION | SessionState::MIGRATION)) === 0;
+    }
+
+    /**
+     * The transaction the session holds, one it began, as the answers read so far name it, or null when it holds none, also
+     * when it only joined one. A `COMMIT` sent now, with no request unanswered, ends that one.
+     */
+    public function heldTransaction(): ?Uuid
+    {
+        return $this->core->sessionState()->holdsTransaction() ? $this->ownTransaction : null;
+    }
+
+    /** A random identifier, a UUID of version 4. */
+    private static function freshTransaction(): Uuid
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = \chr((\ord($bytes[6]) & 0x0F) | 0x40);
+        $bytes[8] = \chr((\ord($bytes[8]) & 0x3F) | 0x80);
+        return Uuid::fromBytes($bytes);
+    }
+
     private function track(Pending $pending, bool $read = true): Pending
     {
+        if ($this->pending === []) {
+            $this->awaitsSince = $this->waiter->now();
+            $this->probed = false;
+        }
         $this->pending[$pending->id] = $pending;
         if ($read) {
             $this->flush();
@@ -407,6 +614,9 @@ final class Link
     /** A request settled: what waits for its end runs once nothing runs the connection or routes its events. */
     private function settled(Pending $pending): void
     {
+        if ($pending->kind === RequestKind::ExecuteMql) {
+            $this->observer?->settled($pending);
+        }
         $hook = $pending->whenSettled;
         if ($hook === null) {
             return;
@@ -449,8 +659,17 @@ final class Link
         return $this->outOffset < \strlen($this->out);
     }
 
+    /** In a process forked from the one that opened it, a connection is lost: it stays its parent's, and nothing is sent on it. */
+    private function leaveToParent(): void
+    {
+        if ($this->open && $this->socket->isInherited()) {
+            $this->lost(new \RuntimeException('The connection belongs to the process this one was forked from.'));
+        }
+    }
+
     private function writeSome(): void
     {
+        $this->leaveToParent();
         while ($this->open && $this->hasOutput()) {
             try {
                 $written = $this->socket->write(substr($this->out, $this->outOffset, self::WRITE_CHUNK));
@@ -459,12 +678,29 @@ final class Link
                 return;
             }
             if ($written <= 0) {
+                $this->fullAt ??= $this->waiter->now();
                 return;
             }
+            $this->fullAt === null ? $this->swallowed += $written : $this->drained += $written;
             $this->outOffset += $written;
             $this->lastSend = $this->waiter->now();
+            if ($this->probed && $this->taken < $this->probeLeaves) {
+                // The time for its Pong runs from when the last of the Ping left.
+                $this->countedAt = $this->lastSend;
+                $this->silence = 0.0;
+            }
+            $this->taken += $written;
         }
         if (!$this->hasOutput()) {
+            if ($this->fullAt !== null) {
+                // What the system took at first goes as fast as the rest went, by an estimate that is doubled to be safe,
+                // and bounded, so that a server that died meanwhile is found out all the same.
+                $waits = 2 * $this->swallowed * ($this->lastSend - $this->fullAt) / max(1, $this->drained);
+                $this->leavesUntil = $this->lastSend + min($waits, self::MOST_WAITS * $this->pongWithin);
+                $this->silence = $this->probed ? min($this->silence, $this->lastSend - $this->leavesUntil) : 0.0;
+                $this->fullAt = null;
+            }
+            $this->swallowed = $this->drained = 0;
             $this->out = '';
             $this->outOffset = 0;
         }
@@ -472,6 +708,7 @@ final class Link
 
     private function readAvailable(): void
     {
+        $this->leaveToParent();
         $read = 0;
         while ($this->open && $read < self::READ_STEP) {
             try {
@@ -490,9 +727,15 @@ final class Link
             }
             $read += \strlen($data);
             $this->lastReceive = $this->waiter->now();
+            $this->heard++;
+            // Whatever it sent shows that the server answers. One that another took over from is asked on until its Pong comes,
+            // since what it sent may have been on its way for a while.
+            $this->probed = $this->probed && $this->patience < $this->pongWithin && $this->asked?->answeredAt === null;
+            $this->countedAt = $this->lastReceive;
+            $this->silence = min(0.0, $this->lastReceive - $this->leavesUntil);
             $this->dispatch($this->core->receiveData($data));
             if ($this->core->state() !== ConnectionState::Open) {
-                // A client that faulted, read SessionTerminated or saw its reset fail reads nothing more.
+                // A client that faulted, read the notice of its session's end or saw its reset fail reads nothing more.
                 $this->shut();
                 return;
             }
@@ -513,6 +756,8 @@ final class Link
             $heartbeat = $this->lastSend + $this->options->heartbeatInterval;
             $wake = $wake === null ? $heartbeat : min($wake, $heartbeat);
         }
+        $silent = $this->silentUntil();
+        $wake = $silent === null ? $wake : min($wake ?? $silent, $silent);
         $events = ($this->readPaused() ? 0 : Waiter::READ) | ($this->hasOutput() ? Waiter::WRITE : 0);
         $ready = $this->waiter->wait($events === 0 ? null : $this->socket->stream(), $events, $wake, $cancel, $this->runner);
         if (($ready & Waiter::WRITE) !== 0) {
@@ -521,9 +766,53 @@ final class Link
         if (($ready & Waiter::READ) !== 0) {
             $this->readAvailable();
         }
+        if ($silent !== null && $this->waiter->now() >= $silent) {
+            $this->askWhetherItAnswers();
+        }
         if ($heartbeat !== null && $this->open && $this->waiter->now() >= $heartbeat && $this->core->state() === ConnectionState::Open) {
             $this->ping();
         }
+    }
+
+    /** When a server that stays silent is next asked whether it answers, or given up, or null while nobody asks. */
+    private function silentUntil(): ?float
+    {
+        if ($this->pongWithin <= 0.0 || !$this->isBusy()) {
+            return null;
+        }
+        if (!$this->probed) {
+            return max($this->awaitsSince, $this->lastReceive) + $this->pingEvery;
+        }
+        return $this->countedAt + max(0.0, min($this->patience / self::STEPS, $this->mostSilence() - $this->silence));
+    }
+
+    /**
+     * How long the server may be silent once it was asked: longer while the Ping waits behind a statement that is being
+     * sent, which the stream takes in lumps.
+     */
+    private function mostSilence(): float
+    {
+        return $this->patience + ($this->taken < $this->probeLeaves ? $this->pingEvery : 0.0);
+    }
+
+    private function askWhetherItAnswers(): void
+    {
+        $this->readAvailable();
+        $silent = $this->silentUntil();
+        if (!$this->open || $silent === null || $this->waiter->now() < $silent) {
+            return;
+        }
+        if (!$this->probed) {
+            $this->probe();
+            return;
+        }
+        $now = $this->waiter->now();
+        $this->silence += min($now - $this->countedAt, $this->patience / self::STEPS);
+        $this->countedAt = $now;
+        if ($this->silence < $this->mostSilence() - 1e-6) {
+            return;
+        }
+        $this->close(new ConnectionLostException(\sprintf('The server answered no Ping within %.3F s while a request awaited its answer, so the connection is closed.', $this->patience)));
     }
 
     /** A heartbeat of a waiter with timers: a Ping once the connection sent nothing for the interval, when nothing runs it. */
@@ -620,6 +909,12 @@ final class Link
                 }
                 unset($this->pending[$event->requestId]);
                 $pending->terminal = $event;
+                if (($event instanceof MqlOk || $event instanceof ResultEnd) && !$event->sessionState->holdsTransaction()) {
+                    $this->ownTransaction = null;
+                } elseif ($event instanceof MqlOk && $event->txId !== null) {
+                    $this->ownTransaction = $event->txId;
+                }
+                $this->answered($pending);
                 $this->settled($pending);
                 if ($event instanceof ErrorFrame && $pending->closesOnError !== null) {
                     $error = $event->toException();
@@ -633,6 +928,18 @@ final class Link
                     $subscription = new Subscription($this, $event->subscriptionId, $event->subscriptionKind);
                     $this->subscriptions[$event->subscriptionId] = $subscription;
                     $pending->subscription = $subscription;
+                }
+            } elseif ($event instanceof StatementAnnotations) {
+                $pending = $this->pending[$event->requestId] ?? null;
+                if ($pending !== null) {
+                    $pending->annotations = $event->annotations;
+                }
+            } elseif ($event instanceof ConnectRepeated) {
+                // The Connect went again without what its server does not know: its answer is the second one's.
+                $pending = $this->pending[$event->requestId] ?? null;
+                unset($this->pending[$event->requestId]);
+                if ($pending !== null) {
+                    $this->pending[$event->repeatedAs] = $pending;
                 }
             } elseif ($event instanceof RequestFailed) {
                 $pending = $this->pending[$event->requestId] ?? null;
@@ -653,14 +960,45 @@ final class Link
                 $subscription = $this->subscriptions[$event->subscriptionId] ?? null;
                 unset($this->subscriptions[$event->subscriptionId]);
                 $subscription?->end($event->error);
+            } elseif ($event instanceof ServerGroup) {
+                $this->observer?->reported($event);
             } elseif ($event instanceof Pong) {
                 if (!$this->pings->isEmpty()) {
-                    $this->pings->dequeue()->answered($this->waiter->now());
+                    $answered = $this->pings->dequeue();
+                    $answered->answered($this->waiter->now());
+                    $this->probed = $this->probed && $answered !== $this->asked;
                 }
             } elseif ($event instanceof ConnectionClosed) {
                 $this->end ??= $event->error;
                 $this->shut();
             }
+        }
+    }
+
+    /**
+     * Refuse a request the handler of statement answers makes on the connection that calls it: its answer would wait for
+     * frames nobody reads until the handler returns.
+     */
+    private function refuseHandler(): void
+    {
+        if (\in_array(\Fiber::getCurrent(), $this->reporting, true)) {
+            throw new InvalidOperationException('The handler of statement answers cannot use the connection that calls it: note what the answer says, return, and use the connection afterwards.');
+        }
+    }
+
+    /** Tell the application of a statement's answer, before the caller that awaits it is released. */
+    private function answered(Pending $pending): void
+    {
+        if ($pending->text === null || $this->options->onStatementAnswered === null) {
+            return;
+        }
+        $this->reporting = [\Fiber::getCurrent()];
+        try {
+            ($this->options->onStatementAnswered)(new StatementAnswer($pending->text, !$pending->terminal instanceof ErrorFrame, $pending->annotations));
+        } catch (\Throwable) {
+            // What a handler throws never fails the answer.
+        } finally {
+            $this->reporting = [];
         }
     }
 
@@ -714,6 +1052,9 @@ final class Link
         }
         $this->waiter->notify($this->waiting);
         $this->waiter->notify($this->runner);
+        if (!$this->closedHere) {
+            $this->observer?->ended();
+        }
     }
 
     private function runAfter(): void

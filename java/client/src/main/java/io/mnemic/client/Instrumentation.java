@@ -20,8 +20,19 @@ public interface Instrumentation {
     /** An operation starts: a statement, or a batch as one operation. */
     Operation startOperation(OperationInfo operation);
 
-    /** A pool was created; the instruments it reports to until it closes them. */
+    /**
+     * A pool was created, or a pool with several servers opened its first connection to another of them; the instruments it
+     * reports that server's connections to until it closes them.
+     */
     PoolInstruments startPool(PoolInfo pool);
+
+    /**
+     * A pool was created; what observes the choice of a server for each of its calls. Only a pool that follows several
+     * servers reports anything to it. By default nothing observes that.
+     */
+    default @Nullable ServerGroupInstruments startServerGroup() {
+        return null;
+    }
 
     /** An operation in progress. */
     interface Operation {
@@ -67,8 +78,8 @@ public interface Instrumentation {
      * A pool, as telemetry names it.
      *
      * @param name the pool's name, {@code db.client.connection.pool.name}
-     * @param serverAddress the URL's host
-     * @param serverPort the URL's port
+     * @param serverAddress the host of the server its connections go to; a pool with several servers is one for each
+     * @param serverPort that server's port
      * @param database the database the pool's connections are bound to, empty for server-level connections
      * @param maxSize the most connections the pool holds
      * @param counts the pool's connections and waiting acquires now, read when the instruments are observed
@@ -106,5 +117,28 @@ public interface Instrumentation {
         /** The pool closed; its instruments observe nothing more. */
         @Override
         void close();
+    }
+
+    /**
+     * What a pool that follows several servers tells of its calls. No server is named, since a group's servers come and go.
+     * It is called on the threads of the calls and of the pool, several at a time.
+     */
+    interface ServerGroupInstruments {
+        /**
+         * An attempt of a call waited this long until a server fitted it, without opening the connection.
+         *
+         * @param read whether the call is a declared read
+         * @param found whether a server fitted in time
+         */
+        void serverWaited(Duration time, boolean read, boolean found);
+
+        /** A call went on at another server than its attempt before. */
+        void callMoved();
+
+        /** The pool saw another server take over the writes. */
+        void writableServerChanged();
+
+        /** A call failed without anybody knowing whether its work took effect. */
+        void outcomeUnknown();
     }
 }

@@ -5,9 +5,12 @@ package otel_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"maps"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -224,6 +227,9 @@ func TestPoolMetrics(t *testing.T) {
 	for _, scope := range rm.ScopeMetrics {
 		for _, m := range scope.Metrics {
 			seen[m.Name] = true
+			if strings.HasPrefix(m.Name, "mnemic.client.") {
+				continue
+			}
 			switch data := m.Data.(type) {
 			case metricdata.Sum[int64]:
 				for _, p := range data.DataPoints {
@@ -247,5 +253,57 @@ func TestPoolMetrics(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("no %s", name)
 		}
+	}
+}
+
+// TestServerMetrics holds what a pool measures of its servers: the names, the units and the values, and attributes that
+// name no server, database or pool, so that every pool counts in the same series.
+func TestServerMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	telemetry := mnemicotel.New(mnemicotel.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+	none := func() mnemic.PoolStats { return mnemic.PoolStats{} }
+	for i, name := range []string{"orders", "stock"} {
+		p := telemetry.Pool(mnemic.PoolInfo{Name: name, Namespace: "shop", Address: "127.0.0.1", Port: 5150 + i}, none)
+		p.ServerWaited(time.Second, false, true)
+		p.ServerWaited(2*time.Second, true, true)
+		p.ServerWaited(3*time.Second, false, false)
+		p.ServerMoved()
+		p.WritableServerChanged()
+		p.OutcomeUnknown()
+		p.Close()
+	}
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if !strings.HasPrefix(m.Name, "mnemic.client.") {
+				continue
+			}
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, p := range data.DataPoints {
+					got[m.Name+" "+p.Attributes.Encoded(attribute.DefaultEncoder())] = fmt.Sprint(p.Value, m.Unit, data.IsMonotonic)
+				}
+			case metricdata.Histogram[float64]:
+				for _, p := range data.DataPoints {
+					got[m.Name+" "+p.Attributes.Encoded(attribute.DefaultEncoder())] = fmt.Sprint(p.Count, p.Sum, m.Unit, p.Bounds)
+				}
+			}
+		}
+	}
+	const bounds = "[0.001 0.005 0.01 0.05 0.1 0.5 1 5 10]"
+	want := map[string]string{
+		"mnemic.client.server.wait_time db.system.name=mnemic,mnemic.client.access=write":                     "2 2s" + bounds,
+		"mnemic.client.server.wait_time db.system.name=mnemic,mnemic.client.access=read":                      "2 4s" + bounds,
+		"mnemic.client.server.wait_time db.system.name=mnemic,error.type=NoServer,mnemic.client.access=write": "2 6s" + bounds,
+		"mnemic.client.server.moves db.system.name=mnemic":                                                    "2{move}true",
+		"mnemic.client.server.writable_changes db.system.name=mnemic":                                         "2{change}true",
+		"mnemic.client.unknown_outcomes db.system.name=mnemic":                                                "2{call}true",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("the metrics of the servers are\n%v, want\n%v", got, want)
 	}
 }

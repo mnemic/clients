@@ -62,7 +62,9 @@ public fun Connection.queryFlow(
 
 /**
  * Runs statements as one atomic batch, by the requests page's recipe. When the coroutine is cancelled, the batch is
- * cancelled and rolled back, and nothing of it commits unless its `COMMIT` completed first.
+ * cancelled and rolled back, and nothing of it commits unless its `COMMIT` completed first. The cancellation says so
+ * also when a `COMMIT` among the statements had saved something, which stays: only [BatchOptions]' own handle and
+ * timeout end such a batch with a `BatchException` that says how far it came.
  */
 public suspend fun Connection.awaitBatch(
     statements: List<Statement>,

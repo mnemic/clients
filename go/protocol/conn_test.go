@@ -416,3 +416,61 @@ func TestRowsBeforeTheirSchemaAndAfterTheEnd(t *testing.T) {
 		t.Fatal("a row after the terminal frame names a request that awaits no answer")
 	}
 }
+
+// TestAnErrorSaysWhetherACommitIsInDoubt reads the commit outcome of an Error answering a statement that asked for it,
+// of one that did not, and of one that asked a server that does not know the flag.
+func TestAnErrorSaysWhetherACommitIsInDoubt(t *testing.T) {
+	tx := protocol.MustParseUUID("0193f2a1-7b5c-7d11-8e2a-91b7c4d05f13")
+	failure := func(t *testing.T, asks bool, frame func(id uint32) []byte) *protocol.ServerError {
+		t.Helper()
+		c := ready(t, protocol.Options{})
+		id, err := c.Execute(protocol.ExecuteMql{MQL: "INSERT", Options: protocol.RequestOptions{ReportCommitOutcome: asks}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Receive(frame(id))
+		for _, e := range c.TakeEvents() {
+			if failed, ok := e.(protocol.ErrorReceived); ok {
+				return failed.Frame.Err()
+			}
+		}
+		t.Fatalf("no Error was read, and the connection is %s: %v", c.Phase(), c.Err())
+		return nil
+	}
+	retryable := func(id uint32) []byte { return kit.Error(id, 0, protocol.ClassTransient, "WAL_FLUSH_FAILED", "failed") }
+	unknown := failure(t, true, func(id uint32) []byte { return kit.WithOutcome(retryable(id), &tx) })
+	if !unknown.OutcomeUnknown || unknown.TxID != tx || unknown.Retryable() || !unknown.Class.Retryable() {
+		t.Fatalf("a commit in doubt read as %+v, retryable %t", unknown, unknown.Retryable())
+	}
+	known := failure(t, true, func(id uint32) []byte { return kit.WithOutcome(retryable(id), nil) })
+	if known.OutcomeUnknown || known.TxID != (protocol.UUID{}) || !known.Retryable() {
+		t.Fatalf("a failure that left nothing in doubt read as %+v, retryable %t", known, known.Retryable())
+	}
+	older := failure(t, true, func(id uint32) []byte {
+		return kit.Error(id, 0, protocol.ClassUser, "MALFORMED_REQUEST", "ExecuteMql.flags")
+	})
+	if older.OutcomeUnknown || older.Code != "MALFORMED_REQUEST" {
+		t.Fatalf("a server without the flag read as %+v", older)
+	}
+}
+
+// TestAnOutcomeNobodyAskedForFaults refuses the two fields after the Error of a statement that did not set the flag.
+func TestAnOutcomeNobodyAskedForFaults(t *testing.T) {
+	c := ready(t, protocol.Options{})
+	id := execute(t, c, "INSERT")
+	c.Receive(kit.WithOutcome(kit.Error(id, 0, protocol.ClassUser, "UNIQUE_VIOLATION", "failed"), nil))
+	if category := faultOf(t, c); category != protocol.FaultBody {
+		t.Fatalf("faulted as %s", category)
+	}
+}
+
+// TestAnAllZeroTransactionIsNeverNamed refuses it before anything is sent.
+func TestAnAllZeroTransactionIsNeverNamed(t *testing.T) {
+	c := ready(t, protocol.Options{})
+	if _, err := c.Execute(protocol.ExecuteMql{MQL: "INSERT", Options: protocol.RequestOptions{TxID: &protocol.UUID{}}}); err == nil {
+		t.Fatal("a statement named the all-zero transaction")
+	}
+	if out := c.TakeOutgoing(); len(out) != 0 {
+		t.Fatalf("it wrote %x", out)
+	}
+}

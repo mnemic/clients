@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"mnemic.io/go/protocol"
@@ -51,13 +52,15 @@ func (s *Step) Conn() int {
 
 // Scenario is one scenario of sessions.json.
 type Scenario struct {
-	Name    string   `json:"name"`
-	About   string   `json:"about"`
-	Section string   `json:"section"`
-	Kind    string   `json:"kind"`
-	Gate    string   `json:"gate"`
-	Varies  []string `json:"varies"`
-	Steps   []Step   `json:"steps"`
+	Name    string `json:"name"`
+	About   string `json:"about"`
+	Section string `json:"section"`
+	Kind    string `json:"kind"`
+	Gate    string `json:"gate"`
+	// Requires names the features the scenario needs (Skip).
+	Requires []string `json:"requires"`
+	Varies   []string `json:"varies"`
+	Steps    []Step   `json:"steps"`
 }
 
 // HasRawStep reports whether a scenario has a step no conforming client writes.
@@ -81,10 +84,43 @@ type SessionsKit struct {
 	Scenarios []Scenario `json:"scenarios"`
 }
 
+// Skip skips an entry of the kit that needs a feature the client does not ask for, a name it does not know included
+// (conformance.md#features-a-client-asks-for).
+func Skip(t *testing.T, requires []string) {
+	t.Helper()
+	asked := strings.Split(protocol.FeaturesRead.String(), "|")
+	for _, name := range requires {
+		if !slices.Contains(asked, name) {
+			t.Skipf("the client does not ask for %s", name)
+		}
+	}
+}
+
+// ConnectOf is the Connect a frame's fields describe.
+func ConnectOf(tb testing.TB, fields map[string]any) protocol.ConnectRequest {
+	tb.Helper()
+	req := protocol.ConnectRequest{Database: fields["dbName"].(string), User: fields["user"].(string), Password: fields["password"].(string)}
+	if features, ok := fields["features"]; ok {
+		req.Features = protocol.Features(Number(tb, features))
+	}
+	parameters, _ := fields["parameters"].([]any)
+	for _, p := range parameters {
+		entry := p.(map[string]any)
+		req.Parameters = append(req.Parameters, protocol.SessionParameter{
+			Name: entry["name"].(string), Value: entry["value"].(string), Optional: Number(tb, entry["flags"]) == 1,
+		})
+	}
+	// They are given in the other order, since the frame orders them by name.
+	slices.Reverse(req.Parameters)
+	return req
+}
+
 // Recorder turns one connection's events into the outcomes of the kit (conformance.md#outcomes), collecting each
 // answer's rows until its end.
 type Recorder struct {
 	rows map[uint32]*answerRows
+	// annotations are the values of a StatementAnnotations, until the answer it came before.
+	annotations map[uint32]map[string]any
 }
 
 type answerRows struct {
@@ -95,11 +131,18 @@ type answerRows struct {
 // Outcomes are the outcomes the events reach, in the kit's form.
 func (r *Recorder) Outcomes(events []protocol.Event) []map[string]any {
 	if r.rows == nil {
-		r.rows = map[uint32]*answerRows{}
+		r.rows, r.annotations = map[uint32]*answerRows{}, map[uint32]map[string]any{}
 	}
 	var out []map[string]any
 	for _, event := range events {
 		if outcome := r.outcome(event); outcome != nil {
+			if id, ok := outcome["answer"].(uint32); ok && r.annotations[id] != nil {
+				// A request its connection's end failed has no answer of its own, and none of its values.
+				if _, answered := outcome["sessionState"]; answered {
+					outcome["annotations"] = r.annotations[id]
+				}
+				delete(r.annotations, id)
+			}
 			out = append(out, outcome)
 		}
 	}
@@ -123,7 +166,11 @@ func KeyJSON(k protocol.Key) any {
 func (r *Recorder) outcome(event protocol.Event) map[string]any {
 	switch e := event.(type) {
 	case protocol.ConnectOk:
-		return map[string]any{"answer": e.RequestID, "result": "connected", "schemaLevel": e.SchemaLevel, "serverVersion": e.ServerVersion}
+		out := map[string]any{"answer": e.RequestID, "result": "connected", "schemaLevel": e.SchemaLevel, "serverVersion": e.ServerVersion}
+		if e.ServerGroup != nil {
+			out["serverGroup"] = ReportJSON(e.ServerGroup)
+		}
+		return out
 	case protocol.ResetOk:
 		return map[string]any{"answer": e.RequestID, "result": "reset", "schemaLevel": e.SchemaLevel}
 	case protocol.SchemaReceived:
@@ -132,6 +179,13 @@ func (r *Recorder) outcome(event protocol.Event) map[string]any {
 		if answer := r.rows[e.RequestID]; answer != nil {
 			answer.rows = append(answer.rows, RowJSON(answer.schema, e.Row))
 		}
+	case protocol.StatementAnnotations:
+		values := map[string]any{}
+		for _, a := range e.Values {
+			kind, value := annotationJSON(a)
+			values[a.Name] = map[string]any{"type": kind, "value": value}
+		}
+		r.annotations[e.RequestID] = values
 	case protocol.ResultEnded:
 		answer := r.rows[e.End.RequestID]
 		delete(r.rows, e.End.RequestID)
@@ -189,8 +243,14 @@ func (r *Recorder) outcome(event protocol.Event) map[string]any {
 		return map[string]any{"pushed": "SubscriptionEnded", "subscriptionId": e.SubscriptionID, "errorClass": e.Class, "code": e.Code}
 	case protocol.SchemaChanged:
 		return map[string]any{"pushed": "SchemaChanged", "schemaLevel": e.SchemaLevel}
+	case protocol.ServerGroup:
+		out := ReportJSON(&e.Report)
+		out["pushed"] = "ServerGroup"
+		return out
 	case protocol.SessionTerminated:
 		return map[string]any{"terminated": true, "errorClass": e.Class, "code": e.Code}
+	case protocol.SessionEnded:
+		return map[string]any{"terminated": true, "errorClass": e.Class, "code": e.Code, "reason": e.Reason}
 	case protocol.Faulted:
 		return map[string]any{"fault": e.Err.Category.String()}
 	case protocol.StreamEnded:
@@ -215,6 +275,16 @@ func ExecuteOf(tb testing.TB, fields map[string]any) protocol.ExecuteMql {
 	if offset, ok := fields["pageOffset"]; ok && offset != nil {
 		req.Options.Page = &protocol.Page{Offset: int32(Number(tb, offset)), Limit: int32(Number(tb, fields["pageLimit"]))}
 	}
+	if flags, ok := fields["flags"]; ok {
+		req.Options.ReportCommitOutcome = Number(tb, flags)&0x08 != 0
+	}
+	if text, ok := fields["txId"].(string); ok {
+		id := protocol.MustParseUUID(text)
+		req.Options.TxID = &id
+	}
+	if staleness, ok := fields["maxStalenessMs"]; ok {
+		req.Options.Read = &protocol.DeclaredRead{MaxStalenessMs: uint32(Number(tb, staleness)), MinPosition: Number(tb, fields["minPosition"])}
+	}
 	if flags, ok := fields["flags"]; ok && int64(req.Options.Flags()) != Number(tb, flags) {
 		tb.Fatalf("the options give flags %d, the fields %v", req.Options.Flags(), flags)
 	}
@@ -227,8 +297,8 @@ func issue(tb testing.TB, core *protocol.Conn, frame *StepFrame) bool {
 	f := frame.Fields
 	var err error
 	switch protocol.Opcode(*frame.Opcode) {
-	case protocol.OpConnect:
-		_, err = core.Connect(f["dbName"].(string), f["user"].(string), f["password"].(string))
+	case protocol.OpConnect, protocol.OpConnectWithSessionParameters:
+		_, err = core.ConnectWith(ConnectOf(tb, f))
 	case protocol.OpResetSession:
 		_, err = core.Reset()
 	case protocol.OpExecuteMql:
@@ -261,7 +331,8 @@ func outcomeKey(tb testing.TB, connection int, outcome map[string]any) string {
 }
 
 // ReplayOffline replays a scenario without a raw step against the protocol core, one core per connection: each
-// send step issued as the command its fields describe and its frame compared byte for byte, each receive handed to
+// send step issued as the command its fields describe and its frame compared byte for byte, a Connect the core sends
+// on its own in place of a refused one being the next send step, which is not issued, each receive handed to
 // the core, each close ended, and after each step the outcomes the core reports compared with the expect steps that
 // follow it, in any order. It returns the send steps the client never issues, which only a CancelRequest for no
 // request awaiting its answer may be.
@@ -271,6 +342,8 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 		core     *protocol.Conn
 		recorder Recorder
 		ended    bool
+		// repeated is set while a Connect the core sent in place of a refused one waits for its send step.
+		repeated bool
 	}
 	connections := map[int]*connection{}
 	var reached, expected []string
@@ -299,8 +372,11 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 		}
 		switch {
 		case step.Send != nil:
-			c.core.TakeOutgoing()
-			if issue(t, c.core, step.Send) {
+			if !c.repeated {
+				c.core.TakeOutgoing()
+			}
+			if again := c.repeated; again || issue(t, c.core, step.Send) {
+				c.repeated = false
 				if got, want := hex.EncodeToString(c.core.TakeOutgoing()), hex.EncodeToString(step.Send.Wire(t)); got != want {
 					t.Fatalf("step %d writes\n %s\nwant\n %s", index, got, want)
 				}
@@ -316,6 +392,11 @@ func ReplayOffline(t *testing.T, scenario *Scenario) (notIssued []int) {
 			c.ended = true
 		}
 		events := c.core.TakeEvents()
+		for _, event := range events {
+			if _, ok := event.(protocol.ConnectRepeated); ok {
+				c.repeated = true
+			}
+		}
 		if c.ended {
 			continue
 		}

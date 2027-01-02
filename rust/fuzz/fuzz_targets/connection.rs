@@ -6,11 +6,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mnemic_protocol::{Connection, ExecuteMql};
+use mnemic_protocol::{Connect, Connection, ExecuteMql};
 
 fuzz_target!(|data: &[u8]| {
     let mut core = Connection::default();
-    let _ = core.connect("shop", "sa", "pw");
+    let _ = core.connect(&Connect::new("shop", "sa", "pw"));
     core.receive(&[0x0E, 0, 0, 0, 0x80, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, b'v']);
     let _ = core.execute(&ExecuteMql { mql: "FROM [A].[B]".into(), ..Default::default() });
     let _ = core.ping(b"12345678");

@@ -48,8 +48,8 @@ func FuzzServerFrame(f *testing.F) {
 		f.Add(byte(m.Opcode), kit.FromHex(f, m.Payload))
 	}
 	f.Fuzz(func(t *testing.T, opcode byte, payload []byte) {
-		for _, connectOk := range []bool{true, false} {
-			if _, err := kit.ServerFields(int(opcode), payload, connectOk); err != nil && err.Error() != "no server frame of this opcode" {
+		for _, answers := range []string{"", "Connect", kit.AnswersOutcome} {
+			if _, err := kit.ServerFields(int(opcode), payload, answers); err != nil && err.Error() != "no server frame of this opcode" {
 				requireFault(t, err)
 			}
 		}

@@ -31,6 +31,12 @@ java {
     withJavadocJar()
 }
 
+// The versions gradle.lockfile holds are the only ones a configuration resolves to (AGENTS.md says how to renew them).
+dependencyLocking {
+    lockAllConfigurations()
+    lockMode = LockMode.STRICT
+}
+
 kotlin {
     explicitApi()
     compilerOptions {

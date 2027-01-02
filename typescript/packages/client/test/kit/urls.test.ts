@@ -18,6 +18,13 @@ interface AcceptedUrl {
   readonly database: string;
   readonly serverLevel: boolean;
   readonly fingerprint: string | null;
+  readonly addresses?: readonly { readonly host: string; readonly port: number }[];
+  readonly fingerprints?: readonly string[];
+  readonly reads?: string;
+  readonly stalenessMs?: number;
+  readonly direct?: boolean;
+  readonly group?: string;
+  readonly sessionParameters?: readonly { readonly name: string; readonly value: string }[];
 }
 
 interface RefusedUrl {
@@ -37,6 +44,11 @@ describe('urls.json', () => {
       new Set([
         'scheme',
         'query',
+        'address',
+        'reads',
+        'staleness',
+        'direct',
+        'group',
         'fragment',
         'path',
         'at',
@@ -49,6 +61,7 @@ describe('urls.json', () => {
         'fingerprint',
         'duplicate',
         'tls',
+        ...(kit.accepted.some((vector) => vector.sessionParameters !== undefined) ? ['set'] : []),
       ]),
     );
   });
@@ -64,6 +77,13 @@ describe('urls.json', () => {
       database: url.database,
       serverLevel: isBlank(url.database),
       fingerprint: url.fingerprint,
+      addresses: url.addresses,
+      fingerprints: url.fingerprints,
+      reads: url.reads,
+      stalenessMs: url.stalenessMs,
+      direct: url.direct,
+      group: url.group,
+      sessionParameters: url.sessionParameters,
     }).toEqual({
       scheme: vector.scheme,
       user: vector.user,
@@ -73,6 +93,13 @@ describe('urls.json', () => {
       database: vector.database,
       serverLevel: vector.serverLevel,
       fingerprint: vector.fingerprint,
+      addresses: vector.addresses ?? [{ host: vector.host, port: vector.port }],
+      fingerprints: vector.fingerprints ?? (vector.fingerprint === null ? [] : [vector.fingerprint]),
+      reads: vector.reads ?? null,
+      stalenessMs: vector.stalenessMs ?? null,
+      direct: vector.direct ?? null,
+      group: vector.group ?? null,
+      sessionParameters: (vector.sessionParameters ?? []).map((parameter) => ({ ...parameter, optional: false })),
     });
   });
 

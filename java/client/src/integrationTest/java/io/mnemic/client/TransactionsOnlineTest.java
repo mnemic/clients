@@ -2,6 +2,7 @@
 package io.mnemic.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -184,6 +185,75 @@ class TransactionsOnlineTest {
                             .size(),
                     "nothing of the transaction committed");
             assertTrue(connection.sessionState().isEmpty());
+        }
+    }
+
+    private static Statement item(int id) {
+        return Statement.of("INSERT INTO [Java].[Items] ([Id]: " + id + ", [Name]: 'batch')");
+    }
+
+    private static List<Integer> items(Connection connection, int from) {
+        return connection
+                .execute("FROM [Java].[Items] WHERE [Id] >= " + from + " AND [Id] < " + (from + 10)
+                        + " ORDER BY [Id] SELECT [Id]")
+                .rows()
+                .stream()
+                .map(row -> row.get("Id", Integer.class))
+                .toList();
+    }
+
+    /** A failed read leaves the transaction to commit, unlike a failed write, so the COMMIT behind it must not be sent. */
+    @Test
+    void aBatchWhoseReadFailsInFrontOfItsOwnCommitSavesNothing() {
+        Statement failedRead = Statement.of("FROM [Java].[Counters] SELECT CAST('x' AS INT32) AS [N]");
+        try (Connection connection = Servers.database(database)) {
+            connection.execute("INSERT INTO [Java].[Counters] ([Id]: 900, [N]: 1)");
+            for (int round = 0; round < 20; round++) {
+                BatchException stopped = assertThrows(
+                        BatchException.class,
+                        () -> connection.batch(List.of(item(130), failedRead, Statement.of("COMMIT"))));
+                assertEquals(1, stopped.index());
+                assertEquals(List.of(), items(connection, 130), "round " + round);
+            }
+        }
+    }
+
+    @Test
+    void aBatchCancelledBehindItsOwnCommitSaysWhatItSaved() {
+        Statement slow = Statement.of("FROM SERIES 0 TO 2000000000 [s] WHERE [Value] < 0 SELECT COUNT(*) AS [N]");
+        try (Connection connection = Servers.database(database)) {
+            BatchException stopped = assertThrows(
+                    BatchException.class,
+                    () -> connection.batch(
+                            List.of(
+                                    item(110),
+                                    Statement.of("COMMIT"),
+                                    Statement.of("BEGIN TRANSACTION"),
+                                    item(111),
+                                    slow),
+                            BatchOptions.none().timeout(Duration.ofMillis(500))));
+            assertEquals(4, stopped.index());
+            assertEquals(4, stopped.outcomes().size());
+            assertInstanceOf(RequestTimeoutException.class, stopped.failure());
+            assertTrue(connection.sessionState().isEmpty());
+            assertEquals(List.of(110), items(connection, 110));
+        }
+    }
+
+    @Test
+    void aBatchMayEndItsTransactionItself() {
+        Statement commit = Statement.of("COMMIT");
+        try (Connection connection = Servers.database(database)) {
+            connection.batch(List.of(item(120), commit));
+            connection.batch(List.of(item(121), commit, item(122)));
+            connection.batch(
+                    List.of(item(123), Statement.of("ROLLBACK"), Statement.of("BEGIN TRANSACTION"), item(124)));
+            assertEquals(List.of(120, 121, 122, 124), items(connection, 120));
+            Statement create = Statement.of("CREATE COLLECTION [Java].[InABatch] WITH SCHEMA ([Id] INT32 PRIMARY KEY)");
+            Statement begin = Statement.of("BEGIN MIGRATION 1");
+            connection.batch(List.of(commit, begin, create, Statement.of("ABORT MIGRATION")));
+            connection.batch(List.of(commit, begin, create, Statement.of("COMMIT MIGRATION")));
+            assertEquals(List.of(), connection.execute("FROM [Java].[InABatch]").rows());
         }
     }
 

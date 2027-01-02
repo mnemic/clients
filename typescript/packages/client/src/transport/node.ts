@@ -5,11 +5,14 @@ import dns from 'node:dns';
 import net from 'node:net';
 import tls from 'node:tls';
 import { MnemicConnectionError } from '../errors.ts';
-import { fingerprintBytes, normalizeFingerprint, subjectPublicKeyInfoOf } from './fingerprint.ts';
-import type { TlsOptions, Transport, TransportTarget } from './transport.ts';
+import { fingerprintBytes, subjectPublicKeyInfoOf, trustedFingerprints } from './fingerprint.ts';
+import { piecesOf, type TlsOptions, type Transport, type TransportTarget } from './transport.ts';
 
 /** Bytes read and not yet taken above which the socket stops reading, so a slow consumer slows the server. */
 const READ_HIGH_WATER = 1 << 20;
+
+/** The most bytes the socket is given before those given before have left. */
+const MOST_AT_ONCE = 1 << 16;
 
 /** How long a closing client waits for the server to release the connection before it destroys the socket. */
 const CLOSE_GRACE_MS = 2_000;
@@ -21,6 +24,10 @@ class NodeTransport implements Transport {
   #ended = false;
   #error: Error | null = null;
   #wake: (() => void) | null = null;
+  /** What `write` was given and the socket was not yet, while it still has bytes to send. */
+  #waiting: Uint8Array[] = [];
+  #sending = false;
+  #sent = 0;
   readonly #closed: Promise<void>;
 
   constructor(socket: net.Socket) {
@@ -84,11 +91,42 @@ class NodeTransport implements Transport {
     if (this.#socket.destroyed || this.#socket.writableEnded) {
       return;
     }
+    this.#waiting.push(...piecesOf(chunks));
+    if (!this.#sending) {
+      this.#send();
+    }
+  }
+
+  get sent(): number {
+    return this.#sent;
+  }
+
+  /** Gives the socket what waits, one piece or as many small ones as make one, and goes on once they have left. */
+  #send(): void {
+    let bytes = 0;
+    let count = 0;
+    for (const { byteLength } of this.#waiting) {
+      if (count > 0 && bytes + byteLength > MOST_AT_ONCE) {
+        break;
+      }
+      bytes += byteLength;
+      count++;
+    }
+    this.#sending = count > 0;
+    this.#give(this.#waiting.splice(0, count), () => {
+      this.#sent += bytes;
+      if (!this.#socket.destroyed) {
+        this.#send();
+      }
+    });
+  }
+
+  #give(chunks: readonly Uint8Array[], left?: () => void): void {
     if (chunks.length > 1) {
       this.#socket.cork();
     }
-    for (const chunk of chunks) {
-      this.#socket.write(chunk);
+    for (const [at, chunk] of chunks.entries()) {
+      this.#socket.write(chunk, at === chunks.length - 1 ? left : undefined);
     }
     if (chunks.length > 1) {
       this.#socket.uncork();
@@ -98,6 +136,7 @@ class NodeTransport implements Transport {
   async close(): Promise<void> {
     const socket = this.#socket;
     if (!socket.destroyed) {
+      this.#give(this.#waiting.splice(0));
       socket.end();
       // The server reads and discards until the client's side ends, then releases the socket; give it a moment.
       const timer = setTimeout(() => socket.destroy(), CLOSE_GRACE_MS);
@@ -132,7 +171,7 @@ function tlsConnectOptions(
   target: TransportTarget,
   address: string,
   options: TlsOptions,
-  fingerprint: Uint8Array | null,
+  fingerprints: readonly Uint8Array[],
 ): tls.ConnectionOptions {
   // The certificate is checked for the URL's host, or the name the options give, whichever address the name resolved to.
   const serverName = options.serverName ?? target.host;
@@ -142,10 +181,10 @@ function tlsConnectOptions(
     minVersion: 'TLSv1.2',
     maxVersion: 'TLSv1.3',
     // A fingerprint replaces the authorities and the host name; the certificate is checked against it once the handshake completes.
-    rejectUnauthorized: fingerprint === null,
+    rejectUnauthorized: fingerprints.length === 0,
     ...(net.isIP(serverName) === 0 ? { servername: serverName } : {}),
   };
-  if (fingerprint === null) {
+  if (fingerprints.length === 0) {
     const ca = options.ca === undefined ? systemRoots() : asBuffers(options.ca);
     if (ca !== undefined) {
       connectOptions.ca = ca;
@@ -179,10 +218,11 @@ export function certificateFingerprint(certificate: Uint8Array): Uint8Array | nu
   return key === null ? null : new Uint8Array(createHash('sha256').update(key).digest());
 }
 
-/** Checks a certificate trusted by its fingerprint: the fingerprint of the certificate the server presented, and its validity period. */
-function checkFingerprint(socket: tls.TLSSocket, expected: Uint8Array): MnemicConnectionError | null {
-  const certificate = socket.getPeerCertificate(false);
-  const raw = (certificate as { raw?: Buffer }).raw;
+/**
+ * Checks the DER certificate a server presented, trusted by its fingerprint: that it is one of those the client was given, and the
+ * certificate's validity period.
+ */
+export function checkFingerprint(raw: Uint8Array | undefined, trusted: readonly Uint8Array[]): MnemicConnectionError | null {
   if (raw === undefined || raw.length === 0) {
     return new MnemicConnectionError('The server presented no certificate.', 'certificate-fingerprint-mismatch');
   }
@@ -193,9 +233,9 @@ function checkFingerprint(socket: tls.TLSSocket, expected: Uint8Array): MnemicCo
       'certificate-fingerprint-mismatch',
     );
   }
-  if (!timingSafeEqual(fingerprint, expected)) {
+  if (!trusted.some((expected) => timingSafeEqual(fingerprint, expected))) {
     return new MnemicConnectionError(
-      `The server's certificate has the fingerprint ${Buffer.from(fingerprint).toString('hex').toUpperCase()}, not the one the client was given.`,
+      `The server's certificate has the fingerprint ${Buffer.from(fingerprint).toString('hex').toUpperCase()}, not ${trusted.length === 1 ? 'the one' : 'one of those'} the client was given.`,
       'certificate-fingerprint-mismatch',
     );
   }
@@ -252,7 +292,7 @@ const ATTEMPT_DELAY = 250;
  * them opens late closed. A TLS failure there is the connection's.
  */
 export async function openNodeTransport(target: TransportTarget): Promise<Transport> {
-  const fingerprint = target.tls?.fingerprint === undefined ? null : fingerprintBytes(normalizeFingerprint(target.tls.fingerprint));
+  const fingerprints = target.tls === null ? [] : trustedFingerprints(target.tls).map(fingerprintBytes);
   // One bound covers resolving the name and trying every address it resolves to.
   const deadline = performance.now() + target.connectTimeout;
   const addresses = interleave(await addressesOf(target, deadline));
@@ -297,7 +337,7 @@ export async function openNodeTransport(target: TransportTarget): Promise<Transp
         }
         running++;
         next = setTimeout(start, ATTEMPT_DELAY);
-        openAddress(attempts, address, fingerprint, left).then(
+        openAddress(attempts, address, fingerprints, left).then(
           (transport) => {
             running--;
             if (done) {
@@ -385,12 +425,17 @@ class AddressRefused extends Error {
   }
 }
 
-function openAddress(target: TransportTarget, address: string, fingerprint: Uint8Array | null, tcpTimeout: number): Promise<Transport> {
+function openAddress(
+  target: TransportTarget,
+  address: string,
+  fingerprints: readonly Uint8Array[],
+  tcpTimeout: number,
+): Promise<Transport> {
   const where = address === target.host ? `${target.host}:${target.port}` : `${target.host}:${target.port} (${address})`;
   return new Promise<Transport>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const secure = target.tls === null ? null : tls.connect(tlsConnectOptions(target, address, target.tls, fingerprint));
+    const secure = target.tls === null ? null : tls.connect(tlsConnectOptions(target, address, target.tls, fingerprints));
     const socket: net.Socket = secure ?? net.connect({ host: address, port: target.port, noDelay: true });
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 60_000);
@@ -457,8 +502,8 @@ function openAddress(target: TransportTarget, address: string, fingerprint: Uint
       if (settled) {
         return;
       }
-      if (fingerprint !== null && secure !== null) {
-        const refusal = checkFingerprint(secure, fingerprint);
+      if (fingerprints.length > 0 && secure !== null) {
+        const refusal = checkFingerprint((secure.getPeerCertificate(false) as { raw?: Buffer }).raw, fingerprints);
         if (refusal !== null) {
           fail(refusal);
           return;

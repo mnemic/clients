@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // The entry for Cloudflare Workers, whose connections run over cloudflare:sockets. It never imports node:net, so a Workers
 // bundler resolves no Node module.
-import { connectWith, type Connection, type ConnectOptions, type RuntimeDefaults } from './client/connection.ts';
+import { connectWith } from './client/connect.ts';
+import type { Connection, ConnectOptions, RuntimeDefaults } from './client/connection.ts';
 import { createClientWith, type Client, type ClientOptions } from './client/pool.ts';
 import { openWorkersTransport } from './transport/workers.ts';
 
 export * from './api.ts';
 
-const defaults: RuntimeDefaults = { transport: openWorkersTransport, loadTelemetry: null };
+const defaults: RuntimeDefaults = { transport: openWorkersTransport, loadTelemetry: null, watches: false };
 
 /**
  * Opens one connection to a Mnemic server: `tcps://user:password@host:port/database` over TLS, which Workers validates against

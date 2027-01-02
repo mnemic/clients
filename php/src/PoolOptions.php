@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Mnemic;
 
 use Mnemic\Exception\ValueException;
+use Mnemic\Internal\Group\Timers;
 
 /**
  * How a pool sizes, checks and retires its connections, each opened with `$connection`, and the conventions'
@@ -18,8 +19,12 @@ final readonly class PoolOptions
 {
     public ConnectionOptions $connection;
 
+    /**
+     * @param ?\Closure(list<ServerInfo>): void $onServersChanged
+     */
     public function __construct(
         ?ConnectionOptions $connection = null,
+        /** The most connections the pool holds, to each server when it works with several. */
         public int $maxConnections = 16,
         /** Seconds a connection stays idle before it is closed; zero keeps idle connections. */
         public float $idleTimeout = 300.0,
@@ -39,6 +44,20 @@ final readonly class PoolOptions
         public float $closeTimeout = 30.0,
         /** The pool's `db.client.connection.pool.name`, `host:port/database` by default. */
         public ?string $name = null,
+        /**
+         * Whether a query that may read older data still reads what the pool's own calls wrote. Turn it off when many
+         * unrelated users share one pool and read more than they write.
+         */
+        public bool $ownWrites = true,
+        /** Seconds to find out what became of a transaction function's `COMMIT` whose answer was lost. */
+        public float $settleTimeout = 30.0,
+        /**
+         * Told what the pool knows of its servers whenever that changed, one call at a time and never of a view a newer
+         * one replaced. What it throws is dropped.
+         */
+        public ?\Closure $onServersChanged = null,
+        /** @internal the other times by which a pool follows several servers, for tests */
+        public ?Timers $timers = null,
     ) {
         $this->connection = $connection ?? new ConnectionOptions();
         if ($maxConnections < 1) {
@@ -49,9 +68,9 @@ final readonly class PoolOptions
                 throw new ValueException('A pool\'s idle timeout, acquire timeout and probe bypass are seconds, zero or more.');
             }
         }
-        foreach ([$healthCheckTimeout, $resetTimeout, $evictionInterval, $closeTimeout] as $seconds) {
+        foreach ([$healthCheckTimeout, $resetTimeout, $evictionInterval, $closeTimeout, $settleTimeout] as $seconds) {
             if (!($seconds > 0) || is_infinite($seconds)) {
-                throw new ValueException('A pool\'s probe, reset, eviction and close bounds are seconds above zero.');
+                throw new ValueException('A pool\'s probe, reset, eviction, close and settle bounds are seconds above zero.');
             }
         }
     }

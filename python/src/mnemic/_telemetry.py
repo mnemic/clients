@@ -7,7 +7,8 @@ named and attributed as the conventions page's telemetry section lists, by the d
 keyword as written, and `server.address` and `server.port` the server. `db.query.text` is recorded only when a
 connection asks for it. A failure sets `error.type` to the server's error class and code, `Conflict/TX_CONFLICT_FWW`,
 or to one of the page's client values, and `db.response.status_code` to the code of an error the server answered. A
-pool records the `db.client.connection.*` metrics. The instrumentation scope is the package, `mnemic`, at its release.
+pool records the `db.client.connection.*` metrics, and the `mnemic.client.*` ones of its servers. The instrumentation
+scope is the package, `mnemic`, at its release.
 
 Without the API nothing here is imported or called: a connection holds `None` and checks it once per statement.
 """
@@ -30,9 +31,11 @@ from mnemic.errors import (
     ConnectionClosedError,
     ConnectionLostError,
     InterfaceError,
+    NoServerError,
     PoolExhaustedError,
     ProtocolError,
     ServerError,
+    TransactionOutcomeUnknownError,
     TransportError,
 )
 from mnemic.protocol.schema import is_blank
@@ -94,11 +97,18 @@ def error_type(error: BaseException, *, sent: bool = True) -> str:
     it holds, for a limit or on a handle the application finished, such as a pool it closed. One refused because its
     connection had already ended, one the end kept from being written included, reports that end, as the
     `ConnectionClosedError` it failed with carries it (`ended_as`), and so does a sent one its connection's close cut
-    short; the SessionTerminated error of a terminated session is the notice's class and code.
+    short, and one of unknown outcome because its answer never came; the SessionTerminated error of a terminated session
+    is the notice's class and code.
     """
     if isinstance(error, BatchError):
         return error_type(error.error, sent=sent)
+    if isinstance(error, TransactionOutcomeUnknownError) and not error.answered and error.__cause__ is not None:
+        # The server answered nothing: the failure is the connection's.
+        return error_type(error.__cause__, sent=sent)
     if isinstance(error, ServerError):
+        if isinstance(error.__cause__, ServerError) and error.__cause__.answered:
+            # A cancellation the server answered with another class, such as a drain's `Transient`, is that error here.
+            return error_type(error.__cause__, sent=sent)
         if error.answered:
             return f"{error.error_class.mql_name}/{error.code}"
         return "Timeout" if isinstance(error, TimeoutError) else "Cancelled"
@@ -114,6 +124,8 @@ def error_type(error: BaseException, *, sent: bool = True) -> str:
         return "ProtocolFault"
     if isinstance(error, PoolExhaustedError):
         return "PoolExhausted"
+    if isinstance(error, NoServerError):
+        return "NoServer"
     if isinstance(error, ConnectionClosedError):
         return ended_as(error.__cause__)
     if isinstance(error, InterfaceError):
@@ -271,11 +283,37 @@ def _pool_instruments() -> dict[str, Any]:
             description="Time a lease held its connection.",
             explicit_bucket_boundaries_advisory=buckets,
         ),
+        "server_wait_time": meter.create_histogram(
+            "mnemic.client.server.wait_time",
+            unit="s",
+            description="Time a call waited until a server fitted it.",
+            explicit_bucket_boundaries_advisory=buckets,
+        ),
+        "moves": meter.create_counter(
+            "mnemic.client.server.moves",
+            unit="{move}",
+            description="Times a call went on at another server than its attempt before.",
+        ),
+        "writable_changes": meter.create_counter(
+            "mnemic.client.server.writable_changes",
+            unit="{change}",
+            description="Times a pool saw another server take over the writes.",
+        ),
+        "unknown_outcomes": meter.create_counter(
+            "mnemic.client.unknown_outcomes",
+            unit="{call}",
+            description="Calls that failed without anybody knowing whether their work took effect.",
+        ),
     }
 
 
+_SYSTEM: Final = {"db.system.name": "mnemic"}
+"""What every metric of a pool's servers carries. None names a server or a database: a group's servers come and go, and
+each address would be a series of its own."""
+
+
 class PoolInstrumentation:
-    """The connection metrics of one pool."""
+    """The metrics of one pool: of its connections, and of its servers."""
 
     __slots__ = ("_idle", "_instruments", "_pool", "_used")
 
@@ -311,3 +349,23 @@ class PoolInstrumentation:
 
     def closed(self, max_size: int) -> None:
         self._instruments["limit"].add(-max_size, self._pool)
+
+    def chose(self, seconds: float, reads: bool, error: NoServerError | None = None) -> None:
+        """A call that `reads` or writes waited so long until a server fitted it, or until it failed since none did."""
+        attributes = {**_SYSTEM, "mnemic.client.access": "read" if reads else "write"}
+        if error is not None:
+            attributes["error.type"] = error_type(error)
+        self._instruments["server_wait_time"].record(seconds, attributes)
+
+    def moved(self) -> None:
+        self._instruments["moves"].add(1, _SYSTEM)
+
+    def writable_changed(self) -> None:
+        self._instruments["writable_changes"].add(1, _SYSTEM)
+
+    def failed(self, error: BaseException) -> None:
+        """A call of the pool failed with `error`."""
+        if isinstance(error, BatchError):
+            error = error.error
+        if isinstance(error, TransactionOutcomeUnknownError):
+            self._instruments["unknown_outcomes"].add(1, _SYSTEM)

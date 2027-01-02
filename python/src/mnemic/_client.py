@@ -13,23 +13,36 @@ import struct
 import threading
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Final, NoReturn
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Final, NoReturn, Protocol, TypeVar
 
+from mnemic._fork import INHERITED
+from mnemic._groups.position import Position
+from mnemic._lexer import leading_word
 from mnemic._options import DEFAULT_CANCEL_ROW_BYTES, DEFAULT_MAX_UNREAD_NOTIFICATIONS
+from mnemic._secret import Secret
 from mnemic.errors import (
+    COMMIT_OUTCOME_UNKNOWN,
     CancellationError,
     ConnectionClosedError,
+    ConnectionLostError,
     ErrorClass,
     InterfaceError,
     MnemicError,
     RequestTimeoutError,
+    ServerError,
+    SessionEndedError,
+    SessionTerminatedError,
+    answers_cancellation,
+    outcome_unknown,
 )
+from mnemic.protocol.connect import FEATURES_READ, Features, SessionParameter
 from mnemic.protocol.connection import ClientProtocol, ConnectionState
 from mnemic.protocol.events import (
     Answer,
     ConnectionClosed,
+    ConnectRepeated,
     Event,
     RequestFailed,
     RouteClosed,
@@ -39,6 +52,7 @@ from mnemic.protocol.events import (
 from mnemic.protocol.frames import (
     ChangeNotification,
     ConnectOk,
+    DeclaredRead,
     ErrorFrame,
     MqlOk,
     PluginNotification,
@@ -47,10 +61,13 @@ from mnemic.protocol.frames import (
     ResetOk,
     ResultEnd,
     ResultKind,
+    SessionEnded,
     SessionTerminated,
+    StatementAnnotations,
     SubscriptionEnded,
     SubscriptionKind,
 )
+from mnemic.protocol.group import ServerGroup
 from mnemic.protocol.rows import Row
 from mnemic.protocol.schema import ResultSchema
 from mnemic.types import SessionState
@@ -60,6 +77,7 @@ __all__ = [
     "CancelReason",
     "Feed",
     "Notification",
+    "Observer",
     "Outcome",
     "OutcomeKind",
     "PendingAnswer",
@@ -71,6 +89,9 @@ Notification = ChangeNotification | PluginNotification
 
 
 _PING: Final = struct.Struct(">Q")
+
+HOLDS: Final = SessionState.TRANSACTION | SessionState.JOINED_TRANSACTION | SessionState.MIGRATION
+"""What a session holds that refuses, and ends with, a statement that names a transaction."""
 
 TERMINAL: Final = (ConnectOk, ResetOk, ResultEnd, MqlOk, ErrorFrame, RequestFailed)
 
@@ -106,9 +127,12 @@ class Outcome:
     total_count: int | None = None
     """The total count of a `ROWS` answer that asked for one."""
     statement_outcome: bool = False
+    """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
     subscription_kind: SubscriptionKind | None = None
     """The kind of the subscription `SUBSCRIBE` created: what its identifier's pushes carry."""
-    """For `ROWS`: the rows were a completed statement's outcome, such as a write's `RETURNING`, not a query's."""
+    position: str | None = None
+    """What the server's data has reached, as text to give another process that reads after it, when a server of a
+    group said so."""
 
     @classmethod
     def of_mql_ok(cls, ok: MqlOk) -> Outcome:
@@ -145,6 +169,19 @@ class Outcome:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StatementAnswer:
+    """The answer to a statement, as `on_statement_answered` receives it."""
+
+    mql: str
+    """The statement's text."""
+    succeeded: bool
+    """Whether the server answered with rows or an acknowledgement, not with an error."""
+    annotations: Mapping[str, str | int | bool]
+    """The values the server's plugins set on the answer, by name, a plugin's namespace, a dot and a name; empty, never
+    missing, when the answer carried none."""
+
+
 class CancelReason(enum.Enum):
     """Why a request was cancelled, which decides what its cancellation is reported as."""
 
@@ -161,13 +198,25 @@ class PendingAnswer:
 
     __slots__ = (
         "abandoned",
+        "annotations",
+        "collected",
+        "commits",
         "deadline",
         "done",
         "events",
         "held",
+        "inside",
+        "meets_others",
+        "mql",
+        "only_reads",
         "operation",
+        "outlasts",
+        "own",
         "reason",
+        "refused",
         "request_id",
+        "sent_at",
+        "settled_later",
         "settler",
         "terminal",
         "timer",
@@ -177,6 +226,8 @@ class PendingAnswer:
 
     def __init__(self, request_id: int) -> None:
         self.request_id = request_id
+        self.mql: str | None = None
+        """The statement's text, of an ExecuteMql."""
         self.events: deque[Answer | Pong] = deque()
         self.held = 0
         """Bytes of rows queued unread since the request was cancelled, which its connection bounds."""
@@ -184,6 +235,8 @@ class PendingAnswer:
         self.terminal: Answer | None = None
         """The terminal event once it arrived, kept also when the answer is abandoned and its events dropped."""
         self.abandoned = False
+        self.collected = False
+        """Whether the result was collected unread, whose request the client cancels, not its caller."""
         self.waiter: object = None
         """Whatever the transport parks a waiting caller on."""
         self.settler: object = None
@@ -199,6 +252,32 @@ class PendingAnswer:
         """The request's OpenTelemetry operation, when it is instrumented."""
         self.unsent = False
         """Whether the connection's end failed the request before the transport took it to write: it never ran."""
+        self.commits: uuid.UUID | None = None
+        """The transaction whose commit is of unknown outcome when the request is written and never answered, on a
+        connection that reports it: the one the request named, or a `COMMIT`'s; `None` for any other request."""
+
+        self.annotations: Mapping[str, str | int | bool] = {}
+        """The values the server's plugins set on the answer."""
+        self.sent_at = 0.0
+        """When the statement was handed over to be sent, in milliseconds of the transport's clock."""
+        self.own = False
+        """Whether it is a transaction's or a batch's own statement, its `BEGIN TRANSACTION` and `COMMIT` among them:
+        one the client sent for it, or one that found the session inside a transaction."""
+        self.inside = False
+        """Whether the session held a transaction, a joined one or a migration when it was sent, with no answer pending
+        that could tell otherwise."""
+        self.meets_others = False
+        """Whether, a `BEGIN` or a `JOIN`, it may have met a transaction or a migration of another caller: an answer was
+        pending as it was sent, and not only such as nobody waits for and leave the session holding nothing."""
+        self.refused = False
+        """Whether, a `BEGIN` or a `JOIN`, the server surely refuses it: the session held a transaction, a joined one or
+        a migration when it was sent, and nothing pending could end that."""
+        self.outlasts = False
+        """Whether it was sent inside a transaction and may save something although that is never committed."""
+        self.only_reads = False
+        """Whether it was sent as a declared read."""
+        self.settled_later = False
+        """Whether a pool asks what became of its commit when the answer does not say."""
 
     def take(self) -> Answer | Pong:
         """The answer's next event, which the caller reads, releasing what a row of it held."""
@@ -296,9 +375,11 @@ def nothing() -> None:
     return None
 
 
-def batch_cancelled() -> CancellationError:
-    return CancellationError(
-        "The batch was cancelled, so nothing was committed.",
+def batch_cancelled(nothing_committed: str, *, timeout: bool = False) -> CancellationError:
+    """The cancellation of a batch between two of its statements, or its timeout there."""
+    kind = RequestTimeoutError if timeout else CancellationError
+    return kind(
+        f"The batch {'ran past its timeout' if timeout else 'was cancelled'}, so {nothing_committed}.",
         error_class=ErrorClass.CANCELLATION,
         code="CANCELLED",
         answered=False,
@@ -339,7 +420,13 @@ class Session:
         *,
         unread_limit: int = DEFAULT_MAX_UNREAD_NOTIFICATIONS,
         cancel_row_bytes: int = DEFAULT_CANCEL_ROW_BYTES,
+        on_statement_answered: Callable[[StatementAnswer], None] | None = None,
+        report_unknown_commit_outcomes: bool = False,
     ) -> None:
+        self._report_unknown = report_unknown_commit_outcomes
+        self._on_statement_answered = on_statement_answered
+        self._annotations: dict[int, Mapping[str, str | int | bool]] = {}
+        """The values of a StatementAnnotations, until the terminal frame right behind it."""
         self.unread_limit = unread_limit
         """Notifications a subscription holds unread before the transport stops reading for it."""
         self.unread_resume = unread_limit // 4
@@ -352,7 +439,10 @@ class Session:
         """When the transport last read bytes, on its clock; a pool skips its health check right after."""
         self.answers: dict[int, PendingAnswer] = {}
         self.closed: ConnectionClosed | None = None
-        self.terminated: SessionTerminated | None = None
+        self.terminated: SessionTerminated | SessionEnded | None = None
+        self.transaction: uuid.UUID | None = None
+        """The transaction the session began and still holds, as the answers read so far name it: a `COMMIT` sent now is
+        sent into it. `None` once an answer reports none, and for one the session only joined."""
         self.abandoned: deque[int] = deque()
         """Answers a garbage-collected result no longer reads; appended from finalizers, so without a lock."""
         self._notify = notify
@@ -361,6 +451,16 @@ class Session:
         self.feeds: dict[str, Feed] = {}
         """The subscriptions made through `subscribe`, by identifier, while they last."""
         self._feed_requests: set[int] = set()
+        self._boundary: PendingAnswer | None = None
+        """The statement sent last that may change what the session holds, of those not sent alone on a session that
+        held nothing."""
+
+    @classmethod
+    def inherited(cls) -> Session:
+        """What stands for a connection's session in a child process, which refuses every request."""
+        session = cls()
+        session.receive(session.protocol.connection_lost(OSError(INHERITED)))
+        return session
 
     @property
     def usable(self) -> bool:
@@ -376,16 +476,126 @@ class Session:
         error = self.protocol.error
         raise ConnectionClosedError("The connection is closed.") from error
 
-    def connect(self, db_name: str, user: str, password: str) -> PendingAnswer:
-        return self._track(self.protocol.connect(db_name, user, password))
+    def connect(
+        self,
+        db_name: str,
+        user: str,
+        password: Secret | None,
+        parameters: Iterable[SessionParameter] = (),
+        features: Features = FEATURES_READ,
+    ) -> PendingAnswer:
+        """A Connect that asks for every answer the client reads and gives the session `parameters` to start with."""
+        text = "" if password is None else password.text
+        return self._track(self.protocol.connect(db_name, user, text, features, parameters))
 
     def reset_session(self) -> PendingAnswer:
         return self._track(self.protocol.reset_session())
 
     def execute(
-        self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
+        self,
+        mql: str,
+        parameters: Mapping[str, object] | None,
+        options: RequestOptions | None,
+        *,
+        own: bool = False,
+        commits: uuid.UUID | None = None,
     ) -> PendingAnswer:
-        return self._track(self.protocol.execute(mql, parameters, options))
+        """An ExecuteMql. `own` marks a transaction's own statement, its `BEGIN TRANSACTION`, `COMMIT` and `ROLLBACK`
+        among them, which names no transaction to commit in, and `commits` is the transaction a `COMMIT` commits."""
+        held, awaits = bool(self.protocol.session_state & HOLDS), bool(self.protocol.pending_requests)
+        if self._report_unknown:
+            options = self._asking(options, own)
+            commits = commits or (options.tx_id if options.read is None else None)
+        else:
+            commits = None
+        answer = self._track(self.protocol.execute(mql, parameters, options))
+        answer.mql = mql
+        answer.commits = commits
+        answer.inside = held and not awaits
+        answer.own = own or answer.inside
+        word = first_word(mql) if held or awaits else ""
+        # Inside a transaction its `COMMIT` saves something, and one that commits beside it, such as `GRANT`.
+        answer.outlasts = held and word != "ROLLBACK" and word not in COMMITS_NOTHING_ITSELF
+        if word in ("BEGIN", "JOIN"):
+            before = [earlier for earlier in self.answers.values() if earlier is not answer]
+            words = [first_word(earlier.mql or "ROLLBACK") for earlier in before]
+            # Any statement that fails ends a migration, one that ends a transaction only that.
+            stays = not (awaits and self.protocol.session_state & SessionState.MIGRATION)
+            answer.refused = held and stays and ENDS.isdisjoint(words)
+            answer.meets_others = not answer.refused and (
+                not all(earlier.abandoned for earlier in before) or (held and "ROLLBACK" not in words)
+            )
+        if word in BOUNDARIES and not answer.refused:
+            self._boundary = answer
+        answer.only_reads = options is not None and options.read is not None
+        return answer
+
+    @property
+    def within(self) -> bool:
+        """Whether a statement sent on a transaction now is the transaction's own for certain: one behind a `COMMIT` the
+        application wrote itself is not, whether that was answered or not."""
+        boundary = self._boundary
+        return bool(self.protocol.session_state & HOLDS) and (boundary is None or boundary.done)
+
+    def left_open(self, answer: PendingAnswer) -> bool:
+        """Whether a statement its caller stopped waiting for may leave the session in a transaction, a joined one or a
+        migration that nobody knows of: a `BEGIN` or a `JOIN`, unless the server surely refuses it, a `COMMIT`, which
+        its cancel may keep from running, and a `ROLLBACK` the server refused."""
+        word = first_word(answer.mql or "")
+        terminal = answer.terminal
+        if word == "ROLLBACK":
+            return isinstance(terminal, ErrorFrame) and bool(terminal.session_state & HOLDS)
+        if word != "COMMIT" and (word not in ("BEGIN", "JOIN") or answer.refused):
+            return False
+        return terminal is None or (isinstance(terminal, (MqlOk, ErrorFrame)) and bool(terminal.session_state & HOLDS))
+
+    def left_alone(self, answer: PendingAnswer) -> bool:
+        """Whether a `ROLLBACK` sent now surely meets only what this `BEGIN` or `JOIN` began, or what this `COMMIT` was
+        to end, and nothing of another caller on the connection: none can have held a transaction or a migration before
+        the `BEGIN`, and no other statement that changes what the session holds went out behind it or the `COMMIT`."""
+        boundary = self._boundary
+        return not answer.meets_others and (boundary is None or boundary.request_id <= answer.request_id)
+
+    def passed_on(self, ended: uuid.UUID | None) -> bool:
+        """Whether the session holds another transaction than the one a refused `COMMIT` was sent into: another caller
+        of the connection began it behind that `COMMIT`, so it is not this one's to roll back."""
+        return self.transaction is not None and self.transaction != ended
+
+    def end_for_others(self) -> list[Event]:
+        """End the connection instead of sending a `ROLLBACK` that may meet another caller's transaction, so that every
+        caller is told that the connection was lost."""
+        return self.protocol.connection_lost(
+            ConnectionAbortedError(
+                "a BEGIN or a COMMIT was cancelled while another caller's statement was under way, and a ROLLBACK "
+                "could have ended that caller's transaction, so the connection was closed"
+            )
+        )
+
+    @property
+    def joins(self) -> bool:
+        """Whether the session holds a transaction it joined, or may by the time a `JOIN` is answered."""
+        return bool(self.protocol.session_state & SessionState.JOINED_TRANSACTION) or any(
+            first_word(answer.mql or "") == "JOIN" for answer in self.answers.values()
+        )
+
+    def _asking(self, options: RequestOptions | None, own: bool) -> RequestOptions:
+        """The request's options, asking for the outcome of its commit, and naming a fresh transaction for a statement
+        sent on its own: while the session holds no transaction, joined transaction or migration, as the answer read
+        last reports it, and no request awaits its answer, which could change what the session holds before the
+        statement runs, since a named statement inside a transaction is refused and ends it. A statement's text never
+        decides."""
+        options = options or RequestOptions()
+        named = options.tx_id
+        alone = not own and not self.protocol.session_state & HOLDS and not self.protocol.pending_requests
+        # A declared read commits nothing.
+        if named is None and alone and options.read is None:
+            named = uuid.uuid4()
+        return replace(options, report_commit_outcome=True, tx_id=named)
+
+    def reports_unknown(self, always: bool) -> None:
+        """Whether each request asks for the outcome of its commit, which a pool that follows a server group does
+        whatever its options say."""
+        self._report_unknown = always
 
     def subscribe(
         self, mql: str, parameters: Mapping[str, object] | None, options: RequestOptions | None
@@ -439,13 +649,15 @@ class Session:
         """Cancel a request still answering: queue its CancelRequest and remember why.
 
         Returns whether it was cancelled now, when the transport arms the cancellation grace: an answer that does not
-        reach its terminal frame within it closes the connection.
+        reach its terminal frame within it closes the connection. A `ROLLBACK` nobody waits for any more runs all the
+        same: cancelled, it would leave the transaction open.
         """
         if answer.done or answer.reason is not None:
             return False
         answer.reason = reason
         answer.held = sum(event.size for event in answer.events if isinstance(event, RowReceived))
-        if self.usable and self.protocol.authenticated:
+        runs = reason is CancelReason.ABANDONED and first_word(answer.mql or "") == "ROLLBACK"
+        if self.usable and self.protocol.authenticated and not runs:
             self.protocol.cancel(answer.request_id)
         return True
 
@@ -467,6 +679,7 @@ class Session:
             request_id = self.abandoned.popleft()
             answer = self.answers.get(request_id)
             if answer is not None and self.abandon(answer):
+                answer.collected = True
                 cancelled.append(answer)
         return cancelled
 
@@ -489,9 +702,12 @@ class Session:
         """Route events to their answers; returns the ping waiters their Pongs resolve.
 
         A cancelled request whose unread rows pass `cancel_row_bytes` before its terminal frame ends the connection
-        here, so every request on it fails with its outcome unknown (the conventions page's cancellation).
+        here, so every request on it fails with its outcome unknown (the conventions page's cancellation). So does a
+        `ROLLBACK` nobody waits for that the server refused while the session holds what it was to end.
+
+        Whoever calls this has reported the events' statement answers first (`answered`, `report`).
         """
-        pongs = self._route(events)
+        pongs = self._route(self._behind_refused_rollback(events))
         crowded, self._past_row_bound = self._past_row_bound, None
         if crowded is not None and not crowded.done and self.usable:
             pongs.extend(
@@ -505,6 +721,37 @@ class Session:
                 )
             )
         return pongs
+
+    def _behind_refused_rollback(self, events: list[Event]) -> list[Event]:
+        """These events, and the connection's end once the server refused a `ROLLBACK` nobody waits for and the session
+        goes on holding what it was to end. Whatever succeeded behind the refusal ran inside that. The connection's end
+        takes it back, unless the session only joined the transaction, so it fails with its outcome unknown, as every
+        other request does."""
+        for place, refusal in enumerate(events):
+            if not isinstance(refusal, ErrorFrame) or not refusal.session_state & HOLDS:
+                continue
+            answer = self.answers.get(refusal.request_id)
+            if answer is None or not answer.abandoned or first_word(answer.mql or "") != "ROLLBACK":
+                continue
+            cause = ConnectionAbortedError(
+                f"the server refused a ROLLBACK with {refusal.code}, so the connection was closed"
+            )
+            ending = self.protocol.connection_lost(cause)
+            lost = ConnectionLostError(
+                f"The request ran behind a ROLLBACK that failed, so what the request did is unknown: {cause}"
+            )
+            lost.__cause__ = cause
+            return [
+                *events[: place + 1],
+                *(
+                    RequestFailed(event.request_id, lost, written=True)
+                    if isinstance(event, (MqlOk, ResultEnd, ResetOk))
+                    else event
+                    for event in events[place + 1 :]
+                ),
+                *ending,
+            ]
+        return events
 
     def _route(self, events: list[Event]) -> list[tuple[bytes, object, Pong]]:
         pongs: list[tuple[bytes, object, Pong]] = []
@@ -538,7 +785,13 @@ class Session:
                 waiter = self._ping_waiters.pop(event.echo, None)
                 if waiter is not None:
                     pongs.append((event.echo, waiter, event))
-            elif isinstance(event, SessionTerminated):
+            elif isinstance(event, ConnectRepeated):
+                # The Connect went again without what its server does not know: its answer is the second one's.
+                repeated = self.answers.pop(event.request_id, None)
+                if repeated is not None:
+                    repeated.request_id = event.repeated_as
+                    self.answers[event.repeated_as] = repeated
+            elif isinstance(event, (SessionTerminated, SessionEnded)):
                 self.terminated = event
             elif isinstance(event, ConnectionClosed):
                 self.closed = event
@@ -554,8 +807,12 @@ class Session:
             answer.done = True
             answer.terminal = event
             del self.answers[request_id]
-            if isinstance(event, RequestFailed) and not event.written:
-                answer.unsent = True
+            if isinstance(event, RequestFailed):
+                answer.unsent = not event.written
+            elif isinstance(event, (ConnectOk, ResetOk)) or not event.session_state & SessionState.TRANSACTION:
+                self.transaction = None
+            elif isinstance(event, MqlOk) and event.tx_id is not None:
+                self.transaction = event.tx_id
         if not answer.abandoned:
             answer.events.append(event)
             if answer.reason is not None and isinstance(event, RowReceived):
@@ -568,6 +825,42 @@ class Session:
             # Nobody reads an abandoned answer's events, but a transaction settling its statements waits for its end.
             self._notify(answer)
 
+    def answered(self, events: list[Event]) -> list[StatementAnswer]:
+        """The answers of statements that end within `events`, which the transport reports before `receive` lets their
+        callers see them end: none for a request that is no statement, for one whose connection ended before its answer,
+        and none at all without a handler."""
+        ended: list[StatementAnswer] = []
+        for event in events:
+            if isinstance(event, StatementAnnotations):
+                self._annotations[event.request_id] = dict(event.annotations)
+            elif isinstance(event, TERMINAL):
+                annotations = self._annotations.pop(event.request_id, None)
+                answer = self.answers.get(event.request_id)
+                if answer is not None and annotations is not None:
+                    answer.annotations = annotations
+                if (
+                    self._on_statement_answered is not None
+                    and answer is not None
+                    and answer.mql is not None
+                    and not isinstance(event, RequestFailed)
+                ):
+                    ended.append(StatementAnswer(answer.mql, not isinstance(event, ErrorFrame), annotations or {}))
+        return ended
+
+    def report(self, answers: list[StatementAnswer]) -> None:
+        """Hand the application the answers of statements. What the handler raises is dropped, but for a
+        `KeyboardInterrupt` or a `SystemExit`, which end the program: the transport lets every caller see its answer
+        end before it lets one of them go on."""
+        handler = self._on_statement_answered
+        assert handler is not None
+        for answer in answers:
+            try:
+                handler(answer)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:  # noqa: S112, a cancellation raised here would end the reading for every caller
+                continue
+
     def failure(self) -> MnemicError:
         """The error a request fails with once the connection closed under it, caused by how the connection ended."""
         if self.terminated is not None:
@@ -575,6 +868,87 @@ class Session:
         closed = ConnectionClosedError("The connection is closed.")
         closed.__cause__ = self.protocol.error
         return closed
+
+
+K_contra = TypeVar("K_contra", contravariant=True)
+
+
+class Observer(Protocol[K_contra]):
+    """What a connection tells whoever keeps it, a pool or a server's watch, without a lock of the connection's."""
+
+    def told(self, connection: K_contra, report: ServerGroup) -> None:
+        """The server told of its group, before any caller sees what came after that."""
+
+    def answered(self, connection: K_contra, answer: PendingAnswer) -> None:
+        """A statement ended, or its caller stopped reading it."""
+
+    def ended(self, connection: K_contra, error: BaseException) -> None:
+        """The connection ended, and not by the application's own close."""
+
+    def ponged(self, connection: K_contra) -> None:
+        """A Pong arrived, on a connection the event loop reads; the reader of a blocking one sees it by itself."""
+
+    def position(self, value: int, database: str) -> str | None:
+        """A position as text."""
+
+    @property
+    def dropped(self) -> deque[str]:
+        """The databases in which the rows of a statement that may have written were collected unread, by the garbage
+        collector, which may run anywhere, so it only appends."""
+
+
+def collected(abandoned: deque[int], request_id: int, dropped: deque[str] | None, database: str) -> None:
+    """A result was collected unread: note its request for abandoning, and its database for the observer when the
+    statement may have written there. It runs wherever the collector runs, so it only appends."""
+    abandoned.append(request_id)
+    if dropped is not None:
+        dropped.append(database)
+
+
+COMMITS_NOTHING_ITSELF: Final = frozenset({"FROM", "WITH", "INSERT", "UPDATE", "REPLACE", "DELETE", "SEAL", "UNSEAL"})
+"""The first words of the statements known to do all they do in their transaction. No list of the others is complete."""
+ENDS: Final = frozenset({"COMMIT", "ROLLBACK", "ABORT"})
+"""The first words of the statements that end the transaction or the migration a session holds."""
+BOUNDARIES: Final = ENDS | {"BEGIN", "JOIN"}
+"""The first words of the statements that change which transaction or migration a session holds."""
+
+
+def first_word(mql: str) -> str:
+    """A statement's first word in capitals, empty for one that begins with none."""
+    return (leading_word(mql) or "").upper()
+
+
+def dropped_of(answer: PendingAnswer, observer: Observer[Any] | None) -> deque[str] | None:
+    """Where a statement's database is noted when its rows are collected unread, if anywhere: a declared read writes
+    nothing, and what goes with its transaction is told of by the answer to its `COMMIT`."""
+    if observer is None or answer.only_reads or (answer.own and not answer.outlasts):
+        return None
+    return observer.dropped
+
+
+def declared(options: RequestOptions | None, read: DeclaredRead | None, state: SessionState) -> RequestOptions | None:
+    """The options of a statement that is a declared `read`, when there is one: outside a transaction, and unless the
+    options declare one of their own."""
+    if read is None or state & HOLDS or (options is not None and options.read is not None):
+        return options
+    return replace(options or RequestOptions(), read=read)
+
+
+def positioned(
+    answer: PendingAnswer,
+    outcome: Outcome,
+    database: str,
+    observer: Observer[Any] | None,
+    report: ServerGroup | None,
+) -> Outcome:
+    """The outcome with the position its answer told, as text: by the group the observer knows, or else by the one the
+    server told of on this very connection."""
+    value = answer.annotations.get("mnemic.position")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return outcome
+    if observer is not None:
+        return replace(outcome, position=observer.position(value, database))
+    return replace(outcome, position=None if report is None else str(Position(report.group_id, value, database)))
 
 
 def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | MqlOk:
@@ -587,16 +961,44 @@ def first_answer(answer: PendingAnswer, event: Answer | Pong) -> ResultSchema | 
 
 
 def failure(answer: PendingAnswer, event: Answer | Pong) -> MnemicError:
-    """The exception an answer's failure is reported as: a cancellation its timeout caused is a timeout."""
-    if isinstance(event, ErrorFrame):
-        if answer.reason is CancelReason.TIMEOUT and event.error_class is ErrorClass.CANCELLATION:
-            return RequestTimeoutError(
-                event.message, error_class=event.error_class, code=event.code, session_state=event.session_state
-            )
-        return event.to_exception()
-    if isinstance(event, RequestFailed):
-        return event.error
+    """The exception an answer's failure is reported as: an error that answers the request's cancellation is one, never
+    an error to retry, a cancellation its timeout caused is a timeout, and a request written and never answered to the
+    end whose commit the connection reports on is of unknown outcome, cancelled or not, however its rows are read."""
+    if isinstance(event, (ErrorFrame, RequestFailed)):
+        error = event.to_exception() if isinstance(event, ErrorFrame) else event.error
+        if (
+            isinstance(event, RequestFailed)
+            and event.written
+            and answer.commits is not None
+            # The notice that ends a session fails only requests that never ran.
+            and not isinstance(error, (SessionTerminatedError, SessionEndedError))
+        ):
+            return _unanswered(answer.commits, error)
+        if answer.reason is None or not isinstance(error, ServerError) or not answers_cancellation(error):
+            return error
+        kind = RequestTimeoutError if answer.reason is CancelReason.TIMEOUT else CancellationError
+        if type(error) is kind:
+            return error
+        cancelled = kind(
+            error.message, error_class=ErrorClass.CANCELLATION, code=error.code, session_state=error.session_state
+        )
+        cancelled.__cause__ = error
+        return cancelled
     return InterfaceError(f"The answer {type(event).__name__} was not expected here.")
+
+
+def _unanswered(tx_id: uuid.UUID, cause: MnemicError) -> MnemicError:
+    """The unknown outcome of `tx_id`'s commit, whose request was written and never answered."""
+    error = outcome_unknown(
+        "The connection ended after the request was written and before its whole answer arrived, so its transaction "
+        "may have committed.",
+        ErrorClass.CANCELLATION,
+        COMMIT_OUTCOME_UNKNOWN,
+        tx_id,
+        answered=False,
+    )
+    error.__cause__ = cause
+    return error
 
 
 def sent_failure(answer: PendingAnswer) -> MnemicError | None:

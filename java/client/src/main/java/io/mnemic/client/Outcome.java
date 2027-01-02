@@ -38,6 +38,7 @@ public final class Outcome {
     private final long totalCount;
     private final boolean statementOutcome;
     private final SessionState sessionState;
+    private final @Nullable String position;
 
     private Outcome(
             Kind kind,
@@ -50,7 +51,8 @@ public final class Outcome {
             List<Row> rows,
             long totalCount,
             boolean statementOutcome,
-            SessionState sessionState) {
+            SessionState sessionState,
+            @Nullable String position) {
         this.kind = kind;
         this.affectedCount = affectedCount;
         this.message = message;
@@ -62,9 +64,10 @@ public final class Outcome {
         this.totalCount = totalCount;
         this.statementOutcome = statementOutcome;
         this.sessionState = sessionState;
+        this.position = position;
     }
 
-    static Outcome of(Event.MqlOk ok) {
+    static Outcome of(Event.MqlOk ok, @Nullable String position) {
         return new Outcome(
                 ok.resultKind() == Event.MqlOk.AFFECTED_COUNT ? Kind.AFFECTED : Kind.DONE,
                 ok.affectedCount(),
@@ -76,10 +79,11 @@ public final class Outcome {
                 List.of(),
                 -1,
                 false,
-                ok.sessionState());
+                ok.sessionState(),
+                position);
     }
 
-    static Outcome of(ResultSchema schema, List<Row> rows, Event.ResultEnd end) {
+    static Outcome of(ResultSchema schema, List<Row> rows, Event.ResultEnd end, @Nullable String position) {
         return new Outcome(
                 Kind.ROWS,
                 0,
@@ -91,7 +95,8 @@ public final class Outcome {
                 List.copyOf(rows),
                 end.totalCount(),
                 end.statementOutcome(),
-                end.sessionState());
+                end.sessionState(),
+                position);
     }
 
     /** What the statement answered with. */
@@ -107,6 +112,14 @@ public final class Outcome {
     /** The server's message, for people; never parse it. */
     public String message() {
         return message;
+    }
+
+    /**
+     * Which writes the server's data holds at least after this answer, when it belongs to a server group and says so: give
+     * it to {@link RequestOptions.Builder#after(String)}, also in another process, to read data that has them.
+     */
+    public Optional<String> position() {
+        return Optional.ofNullable(position);
     }
 
     /** The transaction {@code BEGIN TRANSACTION} began or {@code JOIN TRANSACTION} joined. */

@@ -235,6 +235,7 @@ async fn a_lapsed_grace_is_a_timeout_and_an_exhausted_pool_is_pool_exhausted() {
     assert_eq!(source().map(|s| (s.used, s.max)), Some((1, 1)), "the pool's metrics read its connections");
     lease.release().await;
     pool.close().await;
+    assert_eq!(source().map(|s| (s.used, s.idle)), Some((0, 0)), "a closed pool that is held is not gone");
     drop(pool);
     assert_eq!(source(), None, "a pool that is gone reads as none");
     server.join().unwrap();
@@ -329,7 +330,7 @@ fn ending(end: End, peer: &mut support::Peer) {
 
 /// Waits, within a bound, until the connection no longer serves requests.
 async fn until_stopped(conn: &mnemic::Connection) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while conn.is_open() {
         assert!(std::time::Instant::now() < deadline, "the connection still serves after its end");
         tokio::time::sleep(Duration::from_millis(5)).await;

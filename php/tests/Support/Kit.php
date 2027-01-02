@@ -13,6 +13,7 @@ use Mnemic\Decimal;
 use Mnemic\Internal\Float32;
 use Mnemic\MqlType;
 use Mnemic\PinnedReference;
+use Mnemic\Protocol\Feature;
 use Mnemic\Protocol\Schema\Field;
 use Mnemic\TimeOnly;
 use Mnemic\Uuid;
@@ -56,7 +57,8 @@ final class Kit
     }
 
     /**
-     * The entries of one array of a kit file, each an object.
+     * The entries of one array of a kit file, each an object, but those whose `requires` names a feature the core does
+     * not read.
      *
      * @return list<array<string, mixed>>
      */
@@ -67,8 +69,12 @@ final class Kit
             throw new \RuntimeException(\sprintf('%s has no array %s.', $file, $member));
         }
         $result = [];
+        $read = array_column(Feature::cases(), 'name');
         foreach ($entries as $entry) {
-            $result[] = self::object($entry);
+            $entry = self::object($entry);
+            if (array_diff(array_map(self::string(...), self::list($entry['requires'] ?? [])), $read) === []) {
+                $result[] = $entry;
+            }
         }
         return $result;
     }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"mnemic.io/go/internal/group"
 )
 
 // Defaults of a PoolConfig.
@@ -19,14 +21,16 @@ const (
 	DefaultHealthCheckTimeout = 2 * time.Second
 	DefaultEvictionInterval   = time.Minute
 	DefaultResetTimeout       = 5 * time.Second
+	DefaultSettleTimeout      = 30 * time.Second
 )
 
 // PoolConfig is a pool's connection configuration and how it sizes, checks and retires its connections. A zero
 // duration takes its default.
 type PoolConfig struct {
-	// Config is how every connection of the pool connects: one server, database, user, password and TLS setup.
+	// Config is how every connection of the pool connects: its servers, database, user, password and TLS setup.
 	Config
-	// MaxConnections bounds the connections the pool holds, leased and idle together; DefaultMaxConnections when 0.
+	// MaxConnections bounds the connections the pool holds to one server, leased and idle together;
+	// DefaultMaxConnections when 0.
 	MaxConnections int
 	// IdleTimeout closes a connection idle that long; a negative value keeps idle connections.
 	IdleTimeout time.Duration
@@ -45,6 +49,19 @@ type PoolConfig struct {
 	ResetTimeout time.Duration
 	// Name is the pool's db.client.connection.pool.name, host:port/database by default.
 	Name string
+
+	// IgnoreOwnWrites keeps declared reads from waiting until their server has what this pool wrote before, for a pool
+	// many unrelated users share who read more than they write (server-groups.md#read-your-own-writes).
+	IgnoreOwnWrites bool
+	// SettleTimeout is how long RunTx asks what became of a transaction whose COMMIT got no answer, and how long
+	// TransactionOutcome repeats a question whose answer is lost; DefaultSettleTimeout when 0.
+	SettleTimeout time.Duration
+	// OnServersChanged is told what the pool knows of its servers each time that changes. The pool runs one call at a
+	// time, on a goroutine of its own, and passes over what a newer change replaced.
+	OnServersChanged func([]Server)
+
+	// times are the times the pool follows its servers by, nil for the manual's; a test sets shorter ones.
+	times *groupTimes
 }
 
 func orDefault(d, fallback time.Duration) time.Duration {
@@ -69,7 +86,7 @@ type PoolStats struct {
 	Idle, Leased, Opening, Returning int
 	// Pending is the acquires waiting for a connection.
 	Pending int
-	// MaxConnections is the pool's bound.
+	// MaxConnections is the pool's bound, for all the servers it has connections to together.
 	MaxConnections int
 }
 
@@ -91,43 +108,29 @@ var ErrPoolClosed = errors.New("mnemic: the pool is closed")
 // ErrLeaseReleased refuses a statement on a lease that was released.
 var ErrLeaseReleased = errors.New("mnemic: the lease was released; its connection belongs to the pool again")
 
-type idleConn struct {
-	c     *Conn
-	since time.Time
-}
-
-// handed is what a waiting acquire is given: a connection reserved for it, room to open one, or the pool's end.
-type handed struct {
-	c    *Conn
-	room bool
-	err  error
-}
-
-type waiter struct {
-	ch chan handed
-}
-
-// Pool holds connections of one configuration and leases each to one holder at a time, with the conventions' lease
-// guarantees (conventions.md#connection-pools): a connection whose session reported state since its last Connect or
-// reset comes back only through a ResetSession that succeeded; one given back while a request on it awaits its answer
-// is closed; a reused one is probed with a Ping unless the server spoke within the bypass window; one that faulted,
-// whose session ended or that used up its request identifiers is never leased again. Acquires that find every
-// connection leased wait in arrival order. A Pool is safe for concurrent use.
+// Pool holds connections and leases each to one holder at a time, with the conventions' lease guarantees
+// (conventions.md#connection-pools): a connection whose session reported state since its last Connect or reset comes
+// back only through a ResetSession that succeeded; one given back while a request on it awaits its answer is closed; a
+// reused one is probed with a Ping unless the server spoke within the bypass window; one that faulted, whose session
+// ended or that used up its request identifiers is never leased again. Acquires that find every connection leased wait
+// in arrival order.
+//
+// Where its servers hold the same data, a Pool follows them (server-groups.md): it holds up to MaxConnections to each,
+// sends each statement to a server that fits, and sends again what is safe to send again. A Pool is safe for concurrent
+// use.
 type Pool struct {
-	cfg       PoolConfig
-	mu        sync.Mutex
-	idle      []idleConn
-	leased    map[*Conn]time.Time
-	opening   int
-	returning int
-	waiters   []*waiter
-	closed    bool
-	drained   chan struct{}
-	stop      chan struct{}
-	closing   sync.WaitGroup
-	subs      map[*Lease]struct{}
+	cfg       *PoolConfig
+	f         *fleet
 	telemetry PoolTelemetry
+	stop      chan struct{}
+	stopped   chan struct{}
 	closeOnce sync.Once
+
+	mu     sync.Mutex
+	subs   map[*Lease]struct{}
+	closed bool
+
+	shown shownServers
 }
 
 // NewPool makes a pool for a URL with the defaults; it connects nothing until the first acquire.
@@ -147,283 +150,87 @@ func NewPoolConfig(cfg *PoolConfig) (*Pool, error) {
 	if cfg.MaxConnections < 0 {
 		return nil, errors.New("mnemic: a pool's MaxConnections is 1 or more")
 	}
-	p := &Pool{cfg: *cfg, leased: map[*Conn]time.Time{}, stop: make(chan struct{}), subs: map[*Lease]struct{}{}}
-	if p.cfg.MaxConnections == 0 {
-		p.cfg.MaxConnections = DefaultMaxConnections
+	if cfg.SettleTimeout < 0 {
+		return nil, errors.New("mnemic: a pool's SettleTimeout is more than 0, or 0 for its default")
 	}
-	p.cfg.IdleTimeout = orDefault(p.cfg.IdleTimeout, DefaultIdleTimeout)
-	p.cfg.AcquireTimeout = orDefault(p.cfg.AcquireTimeout, DefaultAcquireTimeout)
-	p.cfg.HealthCheckBypass = orDefault(p.cfg.HealthCheckBypass, DefaultHealthCheckBypass)
-	p.cfg.HealthCheckTimeout = orDefault(p.cfg.HealthCheckTimeout, DefaultHealthCheckTimeout)
-	p.cfg.EvictionInterval = orDefault(p.cfg.EvictionInterval, DefaultEvictionInterval)
-	p.cfg.ResetTimeout = orDefault(p.cfg.ResetTimeout, DefaultResetTimeout)
-	if p.cfg.Name == "" {
-		p.cfg.Name = p.cfg.Address() + "/" + p.cfg.Database
-	}
+	p := &Pool{cfg: cfg.resolved(), stop: make(chan struct{}), stopped: make(chan struct{}), subs: map[*Lease]struct{}{}}
 	if t := p.cfg.Telemetry; t != nil {
 		op := p.cfg.operation("", "")
 		p.telemetry = t.Pool(PoolInfo{Name: p.cfg.Name, Namespace: op.Namespace, Address: op.Address, Port: op.Port}, p.Stats)
+	}
+	p.f = newFleet(p.cfg, p.telemetry)
+	if p.cfg.OnServersChanged != nil {
+		p.f.changed = p.showServers
 	}
 	go p.evictLoop()
 	return p, nil
 }
 
-// Stats is a snapshot of the pool's connections.
-func (p *Pool) Stats() PoolStats {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return PoolStats{Idle: len(p.idle), Leased: len(p.leased), Opening: p.opening, Returning: p.returning, Pending: len(p.waiters), MaxConnections: p.cfg.MaxConnections}
+// resolved is a copy of the configuration with every default in place, which holds the password as Config.held does.
+func (cfg *PoolConfig) resolved() *PoolConfig {
+	own := *cfg
+	own.Config = *cfg.Config.held()
+	if own.MaxConnections == 0 {
+		own.MaxConnections = DefaultMaxConnections
+	}
+	own.IdleTimeout = orDefault(own.IdleTimeout, DefaultIdleTimeout)
+	own.AcquireTimeout = orDefault(own.AcquireTimeout, DefaultAcquireTimeout)
+	own.HealthCheckBypass = orDefault(own.HealthCheckBypass, DefaultHealthCheckBypass)
+	own.HealthCheckTimeout = orDefault(own.HealthCheckTimeout, DefaultHealthCheckTimeout)
+	own.EvictionInterval = orDefault(own.EvictionInterval, DefaultEvictionInterval)
+	own.ResetTimeout = orDefault(own.ResetTimeout, DefaultResetTimeout)
+	if own.Name == "" {
+		own.Name = own.Address() + "/" + own.Database
+	}
+	return &own
 }
 
-func (p *Pool) size() int {
-	return len(p.idle) + len(p.leased) + p.opening + p.returning
+// Stats is a snapshot of the pool's connections, to every server together.
+func (p *Pool) Stats() PoolStats {
+	stats := PoolStats{MaxConnections: p.cfg.MaxConnections}
+	if p.f == nil {
+		return stats
+	}
+	pools := p.f.allPools()
+	for _, pool := range pools {
+		pool.addTo(&stats)
+	}
+	stats.MaxConnections *= max(1, len(pools))
+	return stats
 }
 
 // Acquire leases a connection to the caller alone until it releases the lease: an idle one, probed unless the server
 // spoke recently, or a new one while the pool has room; otherwise it waits, in arrival order, up to AcquireTimeout and
-// then fails with a *PoolExhaustedError.
+// then fails with a *PoolExhaustedError. Of several servers it takes the one that takes writes, which it waits for up
+// to SelectTimeout and then fails with a *NoServerError. The lease stays on its server, and nothing that runs on it is
+// sent again.
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
-	started := time.Now()
-	first := true
-	for {
-		c, fresh, err := p.take(ctx, started, first)
-		first = false
-		if err != nil {
-			var exhausted *PoolExhaustedError
-			if errors.As(err, &exhausted) && p.telemetry != nil {
-				p.telemetry.TimedOut()
-			}
-			return nil, err
-		}
-		healthy := fresh || p.healthy(ctx, c)
-		if !healthy && ctx.Err() != nil {
-			// The caller gave up during the probe, which says nothing against the connection: it goes back idle.
-			p.giveBack(handed{c: c})
-			return nil, &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeNotSent}
-		}
-		if healthy {
-			p.mu.Lock()
-			p.leased[c] = time.Now()
-			p.mu.Unlock()
-			if p.telemetry != nil {
-				p.telemetry.Waited(time.Since(started))
-			}
-			lease := &Lease{p: p, c: c}
-			c.lease(lease)
-			return lease, nil
-		}
-		p.mu.Lock()
-		delete(p.leased, c)
-		p.discardLocked(c)
-		p.serveLocked()
-		p.mu.Unlock()
-	}
+	asks, _ := p.cfg.asks(RequestOptions{Reads: ReadsWritable})
+	return p.acquire(ctx, asks)
 }
 
-// take reserves a connection: an idle one, room to open one, or a place in the queue. Acquires queued earlier come
-// first: a new one takes no idle connection, and opens none, ahead of them.
-func (p *Pool) take(ctx context.Context, started time.Time, first bool) (*Conn, bool, error) {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, false, ErrPoolClosed
-	}
-	if err := ctx.Err(); err != nil {
-		p.mu.Unlock()
-		return nil, false, &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeNotSent}
-	}
-	if len(p.waiters) == 0 || !first {
-		if n := len(p.idle); n > 0 {
-			c := p.idle[n-1].c
-			p.idle = p.idle[:n-1]
-			p.leased[c] = time.Now()
-			p.mu.Unlock()
-			return c, false, nil
-		}
-		if p.size() < p.cfg.MaxConnections {
-			p.opening++
-			p.mu.Unlock()
-			return p.open(ctx)
-		}
-	}
-	if p.cfg.AcquireTimeout < 0 {
-		p.mu.Unlock()
-		return nil, false, p.exhausted(started)
-	}
-	w := &waiter{ch: make(chan handed, 1)}
-	p.waiters = append(p.waiters, w)
-	p.mu.Unlock()
-	timer := time.NewTimer(p.cfg.AcquireTimeout - time.Since(started))
-	defer timer.Stop()
-	var h handed
-	select {
-	case h = <-w.ch:
-	case <-timer.C:
-		if !p.withdraw(w) {
-			h = <-w.ch
-			p.giveBack(h)
-		}
-		return nil, false, p.exhausted(started)
-	case <-ctx.Done():
-		if !p.withdraw(w) {
-			h = <-w.ch
-			p.giveBack(h)
-		}
-		return nil, false, &CanceledError{Cause: context.Cause(ctx), Outcome: OutcomeNotSent}
-	}
-	switch {
-	case h.err != nil:
-		return nil, false, h.err
-	case h.room:
-		return p.open(ctx)
-	}
-	return h.c, false, nil
-}
-
-func (p *Pool) exhausted(started time.Time) error {
-	return &PoolExhaustedError{Address: p.cfg.Address(), Database: p.cfg.Database, MaxConnections: p.cfg.MaxConnections, Waited: time.Since(started)}
-}
-
-// withdraw removes a waiter that gave up, reporting false when it was already served.
-func (p *Pool) withdraw(w *waiter) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i, other := range p.waiters {
-		if other == w {
-			p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
-// giveBack returns what a waiter was served after it gave up.
-func (p *Pool) giveBack(h handed) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	switch {
-	case h.room:
-		p.opening--
-	case h.c != nil:
-		delete(p.leased, h.c)
-		if p.closed {
-			p.discardLocked(h.c)
-		} else {
-			p.idle = append(p.idle, idleConn{c: h.c, since: time.Now()})
-		}
-	}
-	p.serveLocked()
-	p.checkDrainedLocked()
-}
-
-// open connects one connection in room the pool reserved for it.
-func (p *Pool) open(ctx context.Context) (*Conn, bool, error) {
-	started := time.Now()
-	c, err := ConnectConfig(ctx, &p.cfg.Config)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.opening--
-	defer p.checkDrainedLocked()
+func (p *Pool) acquire(ctx context.Context, asks asked) (*Lease, error) {
+	l, err := p.f.lease(ctx, p.f.newCall(asks))
 	if err != nil {
-		p.serveLocked()
-		return nil, false, err
+		return nil, err
 	}
-	if p.telemetry != nil {
-		p.telemetry.Created(time.Since(started))
-	}
-	if p.closed {
-		p.discardLocked(c)
-		return nil, false, ErrPoolClosed
-	}
-	p.leased[c] = time.Now()
-	return c, true, nil
+	l.asks = asks
+	return l, nil
 }
 
-// healthy reports whether an idle connection may be leased: it is reusable, and it answers a Ping unless the server
-// spoke within the bypass window, since that frame already proves the connection alive.
-func (p *Pool) healthy(ctx context.Context, c *Conn) bool {
-	if !c.reusable() {
-		return false
+// AcquireRead leases a connection for reads, to a server that fits the Reads, Staleness and After of options, or of the
+// pool's configuration where those say nothing. The queries of the lease are declared reads, unless their own
+// RequestOptions say ReadsWritable. The lease stays on its server, and nothing that runs on it is sent again.
+func (p *Pool) AcquireRead(ctx context.Context, options RequestOptions) (*Lease, error) {
+	asks, err := p.cfg.asks(options)
+	if err != nil {
+		return nil, refused(err)
 	}
-	if p.cfg.DisableHealthCheck || (p.cfg.HealthCheckBypass > 0 && c.quietFor() < p.cfg.HealthCheckBypass) {
-		return true
-	}
-	probe, cancel := context.WithTimeout(ctx, p.cfg.HealthCheckTimeout)
-	defer cancel()
-	return c.Ping(probe) == nil
-}
-
-// serveLocked hands idle connections, or room for new ones, to the acquires waiting, in the order they came.
-func (p *Pool) serveLocked() {
-	for len(p.waiters) > 0 && !p.closed {
-		var h handed
-		if n := len(p.idle); n > 0 {
-			h.c = p.idle[n-1].c
-			p.idle = p.idle[:n-1]
-			p.leased[h.c] = time.Now()
-		} else if p.size() < p.cfg.MaxConnections {
-			// Room for one more: reserved now, so the next waiter cannot be counted into the same room.
-			p.opening++
-			h.room = true
-		} else {
-			return
-		}
-		w := p.waiters[0]
-		p.waiters = p.waiters[1:]
-		w.ch <- h
-	}
-}
-
-func (p *Pool) checkDrainedLocked() {
-	if p.drained != nil && len(p.leased)+p.opening+p.returning == 0 {
-		close(p.drained)
-		p.drained = nil
-	}
-}
-
-func (p *Pool) discardLocked(c *Conn) {
-	p.closing.Add(1)
-	go func() {
-		defer p.closing.Done()
-		_ = c.Close()
-	}()
-}
-
-// release takes a leased connection back: reset when its session holds state, closed when it cannot serve again or
-// a request on it still awaits its answer.
-func (p *Pool) release(c *Conn) {
-	p.mu.Lock()
-	since, ok := p.leased[c]
-	if !ok {
-		p.mu.Unlock()
-		return
-	}
-	delete(p.leased, c)
-	p.returning++
-	closed := p.closed
-	p.mu.Unlock()
-	if p.telemetry != nil {
-		p.telemetry.Used(time.Since(since))
-	}
-	keep := !closed && c.reusable() && !c.busy()
-	if keep && c.holdsSessionState() {
-		ctx, cancel := context.WithTimeout(context.Background(), p.cfg.ResetTimeout)
-		keep = c.Reset(ctx) == nil && c.reusable()
-		cancel()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.returning--
-	if keep && !p.closed {
-		p.idle = append(p.idle, idleConn{c: c, since: time.Now()})
-	} else {
-		p.discardLocked(c)
-	}
-	p.serveLocked()
-	p.checkDrainedLocked()
+	return p.acquire(ctx, asks)
 }
 
 func (p *Pool) evictLoop() {
+	defer close(p.stopped)
 	ticker := time.NewTicker(p.cfg.EvictionInterval)
 	defer ticker.Stop()
 	for {
@@ -431,60 +238,33 @@ func (p *Pool) evictLoop() {
 		case <-p.stop:
 			return
 		case <-ticker.C:
-			p.evict()
+			for _, pool := range p.f.allPools() {
+				pool.evict()
+			}
 		}
 	}
-}
-
-// evict closes idle connections past the idle timeout, and those whose session ended while they sat idle.
-func (p *Pool) evict() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	kept := p.idle[:0]
-	for _, entry := range p.idle {
-		expired := p.cfg.IdleTimeout > 0 && time.Since(entry.since) >= p.cfg.IdleTimeout
-		if expired || !entry.c.reusable() {
-			p.discardLocked(entry.c)
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	p.idle = kept
-	p.serveLocked()
 }
 
 // Close closes the pool: waiting acquires fail with ErrPoolClosed, idle connections close, the pool's own
-// subscriptions end quietly, and Close returns once every lease was given back and its connection closed.
+// subscriptions end quietly, a call that asks what became of a transaction ends at once with a *TxOutcomeUnknownError
+// that is also ErrPoolClosed, and Close returns once every lease was given back and its connection closed. Nothing of
+// the pool runs after it but an OnServersChanged that had begun.
 func (p *Pool) Close() error {
 	p.closeOnce.Do(func() {
-		p.mu.Lock()
-		p.closed = true
 		close(p.stop)
-		for _, w := range p.waiters {
-			w.ch <- handed{err: ErrPoolClosed}
-		}
-		p.waiters = nil
-		for _, entry := range p.idle {
-			p.discardLocked(entry.c)
-		}
-		p.idle = nil
-		subs := make([]*Lease, 0, len(p.subs))
-		for lease := range p.subs {
-			subs = append(subs, lease)
-		}
-		var drained chan struct{}
-		if len(p.leased)+p.opening+p.returning > 0 {
-			drained = make(chan struct{})
-			p.drained = drained
-		}
-		p.mu.Unlock()
-		for _, lease := range subs {
-			lease.Release()
-		}
-		if drained != nil {
-			<-drained
-		}
-		p.closing.Wait()
+		<-p.stopped
+		p.f.close(func() {
+			p.mu.Lock()
+			p.closed = true
+			subs := make([]*Lease, 0, len(p.subs))
+			for lease := range p.subs {
+				subs = append(subs, lease)
+			}
+			p.mu.Unlock()
+			for _, lease := range subs {
+				lease.Release()
+			}
+		})
 		if p.telemetry != nil {
 			p.telemetry.Close()
 		}
@@ -492,52 +272,81 @@ func (p *Pool) Close() error {
 	return nil
 }
 
-// Exec runs a statement on a leased connection and gives it back.
+// Exec runs a statement on a leased connection and gives it back. It goes to the server that takes writes, unless its
+// own RequestOptions give Reads, which make it a declared read. Where the pool follows a server group, a statement that
+// certainly had no effect, since its server changed or went away, is sent again for as long as SelectTimeout
+// (server-groups.md#what-is-sent-again), and one whose answer was lost fails with a *TxOutcomeUnknownError.
 func (p *Pool) Exec(ctx context.Context, mql string, args ...any) (Result, error) {
-	lease, err := p.Acquire(ctx)
+	result := Result{RowsAffected: -1, TotalCount: -1}
+	w, req, err := p.statement(ctx, mql, args, false)
 	if err != nil {
-		p.cfg.failedOperation(ctx, p.cfg.operation(operationName(mql), mql), err)
-		return Result{RowsAffected: -1, TotalCount: -1}, err
+		return result, err
 	}
-	defer lease.Release()
-	return lease.c.Exec(ctx, mql, args...)
+	err = w.run(ctx, func(l *Lease, asks *group.Call) (group.Attempt, error) {
+		defer l.Release()
+		var r *request
+		var err error
+		result, r, err = l.c.execCompiled(ctx, req, submitOptions{traced: true, via: l, read: p.f.bounds(asks)})
+		return attemptOf(r, err), err
+	})
+	return result, err
 }
 
 // Query runs a statement on a leased connection and streams its rows; the connection goes back to the pool once the
-// answer ended, read to its end or closed.
+// answer ended, read to its end or closed. It goes to a server as the pool's Reads say, or its own RequestOptions, and
+// is a declared read unless those say ReadsWritable. Where the pool follows a server group, Query returns once the
+// first row or the end of the answer arrived, and until then a query is sent again as Exec sends a statement again.
 func (p *Pool) Query(ctx context.Context, mql string, args ...any) (*Rows, error) {
-	lease, err := p.Acquire(ctx)
+	w, req, err := p.statement(ctx, mql, args, true)
 	if err != nil {
-		p.cfg.failedOperation(ctx, p.cfg.operation(operationName(mql), mql), err)
 		return nil, err
 	}
-	rows, err := lease.c.Query(ctx, mql, args...)
-	if err != nil {
-		lease.Release()
-		return nil, err
-	}
-	// Released from its own goroutine: the answer settles on the connection's reader, which a reset must not wait on.
-	rows.req.whenFinished(func() { go lease.Release() })
-	return rows, nil
+	var rows *Rows
+	err = w.run(ctx, func(l *Lease, asks *group.Call) (group.Attempt, error) {
+		var r *request
+		var err error
+		rows, r, err = l.c.queryCompiled(ctx, req, submitOptions{traced: true, via: l, read: p.f.bounds(asks), firstRow: l.follows})
+		if err != nil {
+			l.Release()
+			return attemptOf(r, err), err
+		}
+		// Released from its own goroutine: the answer settles on the connection's reader, which a reset must not wait on.
+		r.whenFinished(func() { go l.Release() })
+		r.whenFinished(func() {
+			r.mu.Lock()
+			_, err := r.outcome()
+			r.mu.Unlock()
+			p.f.measureOutcome(err)
+		})
+		return group.Attempt{}, nil
+	})
+	return rows, err
 }
 
 // RunTx runs work inside one transaction on a leased connection and commits it, within opts.Retry running it again
 // as the failure that decides the attempt says (conventions.md#retrying-transactions): after one of a retryable class
 // on the same lease, or on a fresh lease once its connection ended, and on a fresh lease after the connection's end
 // before COMMIT was written; a COMMIT written and not answered has an unknown outcome and is never retried.
+//
+// Where the pool follows a server group, each attempt chooses the server that takes writes anew, and a COMMIT whose
+// answer was lost is settled (server-groups.md#a-lost-commit): the server says whether it committed, so RunTx returns
+// nil when it did and runs work again when it did not. The attempts of opts.Retry are then for conflicts and a lack of
+// resources; an attempt that a change of its server ended has SelectTimeout in their place. It fails with a
+// *TxOutcomeUnknownError when nothing says so within SettleTimeout, and when ctx ends first. When ctx ends between two
+// attempts, it returns a *CanceledError and not the failure of the one before.
 func (p *Pool) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) error) error {
-	return runTx(ctx, &p.cfg.Config, opts, true, func() (*Conn, func(), error) {
-		lease, err := p.Acquire(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		return lease.c, lease.Release, nil
-	}, work, nil)
+	if _, err := beginText(opts.Isolation); err != nil {
+		return p.cfg.refuse(ctx, p.cfg.beginOperation(opts.Isolation), err)
+	}
+	return p.runTx(ctx, opts, work)
 }
 
 // Batch runs statements as one atomic batch on a leased connection; see Conn.Batch. An empty batch leases no
 // connection (conventions.md#batches): it returns its empty result at once, also on a pool the application closed or
-// one whose every connection is leased, and is measured as a batch of size 0 that succeeded.
+// one whose every connection is leased, and is measured as a batch of size 0 that succeeded. Where the pool follows a
+// server group, a batch that certainly had no effect is sent again as Exec sends a statement again. One with a statement
+// that may save something by itself, any that does not begin with FROM, WITH, INSERT, UPDATE, REPLACE, DELETE, SEAL or
+// UNSEAL, is sent again only when nothing of it was written.
 func (p *Pool) Batch(ctx context.Context, statements []BatchStatement, opts BatchOptions) ([]Result, error) {
 	if _, err := beginText(opts.Isolation); err != nil {
 		return nil, p.cfg.refuse(ctx, p.cfg.batchOperation(statements), err)
@@ -548,42 +357,51 @@ func (p *Pool) Batch(ctx context.Context, statements []BatchStatement, opts Batc
 		}
 		return []Result{}, nil
 	}
-	lease, err := p.Acquire(ctx)
-	if err != nil {
-		p.cfg.failedOperation(ctx, p.cfg.batchOperation(statements), err)
-		return nil, err
-	}
-	defer lease.Release()
-	return lease.c.Batch(ctx, statements, opts)
+	w := p.newWork(group.Statement, asked{}, func(cfg *Config) Operation { return cfg.batchOperation(statements) })
+	var results []Result
+	err := w.run(ctx, func(l *Lease, _ *group.Call) (tried group.Attempt, err error) {
+		defer l.Release()
+		results, tried, err = l.c.runBatch(ctx, statements, opts, nil)
+		return tried, err
+	})
+	return results, err
 }
 
 // Subscribe runs a SUBSCRIBE statement on a connection leased for the subscription's life: the connection stays out
 // of the pool, and goes back to it, reset, once the subscription ended. Closing the pool ends its subscriptions
-// quietly. It refuses any other statement as Conn.Subscribe does, before it leases a connection.
+// quietly. It refuses any other statement as Conn.Subscribe does, before it leases a connection. Of several servers it
+// runs on the one that takes writes, and stays there: when that server ends it, it fails, and the pool never subscribes
+// again by itself, since what happened in between would be lost without a word.
 func (p *Pool) Subscribe(ctx context.Context, mql string, args ...any) (*Subscription, error) {
 	if err := subscribeRefusal(mql); err != nil {
 		return nil, p.cfg.refuse(ctx, p.cfg.operation(operationName(mql), mql), err)
 	}
-	lease, err := p.Acquire(ctx)
-	if err != nil {
-		p.cfg.failedOperation(ctx, p.cfg.operation(operationName(mql), mql), err)
-		return nil, err
-	}
-	sub, err := lease.c.subscribe(ctx, mql, args, lease)
-	if err != nil {
-		lease.Release()
-		return nil, err
-	}
-	p.mu.Lock()
-	p.subs[lease] = struct{}{}
-	p.mu.Unlock()
-	sub.whenEnded(func() {
+	w := p.newWork(group.Statement, asked{}, statement(mql))
+	var sub *Subscription
+	err := w.run(ctx, func(l *Lease, _ *group.Call) (group.Attempt, error) {
+		made, r, err := l.c.subscribe(ctx, mql, args, l)
+		if err != nil {
+			l.Release()
+			return attemptOf(r, err), err
+		}
+		sub = made
 		p.mu.Lock()
-		delete(p.subs, lease)
+		p.subs[l] = struct{}{}
+		closed := p.closed
 		p.mu.Unlock()
-		go lease.Release()
+		sub.whenEnded(func() {
+			p.mu.Lock()
+			delete(p.subs, l)
+			p.mu.Unlock()
+			go l.Release()
+		})
+		if closed {
+			// Close went over the pool's subscriptions already.
+			l.Release()
+		}
+		return group.Attempt{}, nil
 	})
-	return sub, nil
+	return sub, err
 }
 
 // Lease is a connection leased from a pool to one holder; Release gives it back. A Lease is safe for concurrent use
@@ -593,8 +411,14 @@ func (p *Pool) Subscribe(ctx context.Context, mql string, args ...any) (*Subscri
 // with the connection it does through the lease, which runs its statements, pings and resets it and reports its
 // session, and refuses each of these once released.
 type Lease struct {
-	p        *Pool
-	c        *Conn
+	f *fleet
+	p *serverPool
+	c *Conn
+	// asks is what the lease's own queries ask of their data. held is set once the lease has its connection, and follows
+	// when the pool follows a server group.
+	asks     asked
+	held     bool
+	follows  bool
 	once     sync.Once
 	mu       sync.Mutex
 	released bool
@@ -622,7 +446,7 @@ func (l *Lease) leased() (*Conn, error) {
 func (l *Lease) conn(ctx context.Context, op func(*Config) Operation) (*Conn, error) {
 	c, err := l.leased()
 	if err != nil {
-		return nil, l.p.cfg.refuse(ctx, op(&l.p.cfg.Config), err)
+		return nil, l.f.cfg.refuse(ctx, op(&l.f.cfg.Config), err)
 	}
 	return c, nil
 }
@@ -653,7 +477,7 @@ func (l *Lease) Exec(ctx context.Context, mql string, args ...any) (Result, erro
 	if err != nil {
 		return Result{RowsAffected: -1, TotalCount: -1}, err
 	}
-	result, _, err := c.exec(ctx, mql, args, l)
+	result, _, err := c.exec(ctx, mql, args, l, false)
 	return result, err
 }
 
@@ -663,7 +487,7 @@ func (l *Lease) Query(ctx context.Context, mql string, args ...any) (*Rows, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, _, err := c.query(ctx, mql, args, l)
+	rows, _, err := c.query(ctx, mql, args, l, false)
 	return rows, err
 }
 
@@ -685,7 +509,7 @@ func (l *Lease) RunTx(ctx context.Context, opts TxOptions, work func(tx *Tx) err
 	if err != nil {
 		return err
 	}
-	return runTx(ctx, &c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, l)
+	return runTx(ctx, c.cfg, opts, false, func() (*Conn, func(), error) { return c, func() {}, nil }, work, l)
 }
 
 // Batch runs statements as one atomic batch on the leased connection; see Conn.Batch. Released while the batch runs,
@@ -695,7 +519,8 @@ func (l *Lease) Batch(ctx context.Context, statements []BatchStatement, opts Bat
 	if err != nil {
 		return nil, err
 	}
-	return c.runBatch(ctx, statements, opts, l)
+	results, _, err := c.runBatch(ctx, statements, opts, l)
+	return results, err
 }
 
 // Subscribe runs a SUBSCRIBE statement on the leased connection; releasing the lease ends the subscription.
@@ -704,7 +529,17 @@ func (l *Lease) Subscribe(ctx context.Context, mql string, args ...any) (*Subscr
 	if err != nil {
 		return nil, err
 	}
-	return c.subscribe(ctx, mql, args, l)
+	sub, _, err := c.subscribe(ctx, mql, args, l)
+	return sub, err
+}
+
+// Server is the address of the server the lease stays on; ErrLeaseReleased once the lease was released.
+func (l *Lease) Server() (ServerAddress, error) {
+	c, err := l.leased()
+	if err != nil {
+		return ServerAddress{}, err
+	}
+	return c.Server(), nil
 }
 
 // Ping proves the leased connection alive.

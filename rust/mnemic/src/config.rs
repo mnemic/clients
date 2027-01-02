@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! How to reach one server as one user: what a connection URL names, and the options no URL carries.
+//! How to reach a server, or several that hold the same data, as one user: what a connection URL names, and the options no URL carries.
 
 use std::fmt;
 use std::net::Ipv6Addr;
@@ -8,9 +8,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mnemic_protocol::{
+    Connect, Connection as Core, Features, MAX_SERVERS, SessionParameter, Uuid, order_session_parameters, same_name,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+use crate::address::{Reads, ServerAddress, group_of, staleness_ms, staleness_of};
 use crate::error::{Error, Result};
+use crate::outcome::{AnswerHandler, StatementAnswer};
 use crate::telemetry::Telemetry;
 
 /// The port a server listens on unless its operator chose another.
@@ -31,6 +36,9 @@ pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 pub const DEFAULT_CANCELLED_ROWS_BYTES: usize = 1 << 20;
 /// The bytes of rows a result holds unread before the connection stops reading the socket, by default.
 pub const DEFAULT_ROW_BUFFER_BYTES: usize = 4 << 20;
+/// How long a call may take to find a server that fits and to open a connection to it, by default
+/// (`server-groups.md#timers`).
+pub const DEFAULT_SELECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The notifications a subscription holds unread before the connection stops reading the socket, by default.
 pub const DEFAULT_SUBSCRIPTION_BUFFER: usize = 1024;
 
@@ -179,20 +187,74 @@ pub(crate) enum Trust {
     PlatformAnd(Arc<[CertificateDer<'static>]>),
 }
 
-/// How to reach one server as one user: what a connection URL names (`connection.md#urls`), and the options no URL
-/// carries. [`Config::parse`] makes one from a URL; a connection copies what it needs and never changes it.
+/// What a URL, or the options, say of several servers that hold the same data; each `None` where it says nothing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Servers {
+    pub(crate) addresses: Vec<ServerAddress>,
+    pub(crate) reads: Option<Reads>,
+    pub(crate) staleness: Option<Duration>,
+    pub(crate) direct: Option<bool>,
+    pub(crate) group: Option<Uuid>,
+}
+
+/// What whoever chose the server of a connection sets for it, beside what the application configured.
+#[derive(Clone, Debug)]
+pub(crate) struct Opening {
+    /// What its `Connect` asks for.
+    pub(crate) features: Features,
+    /// Whether it tells a [`Witness`](crate::session::Witness) what it reads.
+    pub(crate) witnessed: bool,
+    /// Whether its statements ask what became of their commits once its server told of a group.
+    pub(crate) asks_outcomes: bool,
+    /// While its server told of a group: how long a request awaits its answer before the client asks with a Ping whether
+    /// the server is there, and how long nothing may arrive then.
+    pub(crate) liveness: Option<(Duration, Duration)>,
+    /// Whether the connect timeout bounds the TLS handshake too.
+    pub(crate) together: bool,
+    /// The fingerprint the server list names for this server, trusted beside the application's.
+    pub(crate) told_fingerprint: Option<CertificateFingerprint>,
+    /// Where the queries of a single connection go, which are declared reads unless it is the server that takes writes.
+    pub(crate) reads: Reads,
+    pub(crate) staleness: Option<Duration>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self {
+            features: Features::READ,
+            witnessed: false,
+            asks_outcomes: false,
+            liveness: None,
+            together: false,
+            told_fingerprint: None,
+            reads: Reads::Writable,
+            staleness: None,
+        }
+    }
+}
+
+/// How to reach a server, or several that hold the same data, as one user: what a connection URL names
+/// (`connection.md#urls`), and the options no URL carries. [`Config::parse`] makes one from a URL; a connection copies what it needs and never changes it.
 #[derive(Clone)]
 pub struct Config {
+    /// The address a connection opens: the first one given, or the one of the server a pool chose.
     pub(crate) host: String,
     pub(crate) port: u16,
+    /// What the URL says of several servers, and what the options say of them.
+    pub(crate) url_servers: Servers,
+    pub(crate) servers: Servers,
+    pub(crate) select_timeout: Duration,
     pub(crate) database: String,
     pub(crate) user: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) tls: bool,
-    /// The fingerprint the URL's `fingerprint` parameter names.
-    pub(crate) url_fingerprint: Option<CertificateFingerprint>,
-    /// The fingerprint [`Config::with_certificate_fingerprint`] gave, which must name the URL's bytes when it names any.
-    pub(crate) fingerprint: Option<CertificateFingerprint>,
+    /// The session parameters a session starts with, the URL's `set.` parameters among them until the application gives
+    /// another of the same name.
+    pub(crate) session_parameters: Vec<SessionParameter>,
+    /// The fingerprints the URL's `fingerprint` parameter names.
+    pub(crate) url_fingerprints: Vec<CertificateFingerprint>,
+    /// The fingerprints [`Config::with_certificate_fingerprints`] gave, which must name the URL's when it names any.
+    pub(crate) fingerprints: Vec<CertificateFingerprint>,
     pub(crate) trust: Trust,
     pub(crate) client_certificate: Option<ClientCertificate>,
     pub(crate) connect_timeout: Duration,
@@ -204,6 +266,9 @@ pub struct Config {
     pub(crate) row_buffer_bytes: usize,
     pub(crate) subscription_buffer: usize,
     pub(crate) telemetry: Option<Arc<dyn Telemetry>>,
+    pub(crate) statement_answered: Option<AnswerHandler>,
+    pub(crate) unknown_commit_outcomes: bool,
+    pub(crate) opening: Opening,
 }
 
 impl fmt::Debug for Config {
@@ -211,12 +276,18 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("addresses", &self.addresses())
+            .field("reads", &self.reads())
+            .field("staleness", &self.staleness())
+            .field("direct", &self.is_direct())
+            .field("group", &self.group())
+            .field("select_timeout", &self.select_timeout)
             .field("database", &self.database)
             .field("user", &self.user)
             .field("password", &"<redacted>")
             .field("tls", &self.tls)
-            .field("url_fingerprint", &self.url_fingerprint)
-            .field("fingerprint", &self.fingerprint)
+            .field("session_parameters", &self.session_parameters.iter().map(|p| &p.name).collect::<Vec<_>>())
+            .field("certificate_fingerprints", &self.certificate_fingerprints())
             .field("trust", &self.trust)
             .field("client_certificate", &self.client_certificate.as_ref().map(|_| "<set>"))
             .field("connect_timeout", &self.connect_timeout)
@@ -228,11 +299,15 @@ impl fmt::Debug for Config {
             .field("row_buffer_bytes", &self.row_buffer_bytes)
             .field("subscription_buffer", &self.subscription_buffer)
             .field("telemetry", &self.telemetry.as_ref().map(|_| "<set>"))
-            .finish()
+            .field("statement_answered", &self.statement_answered.as_ref().map(|_| "<set>"))
+            .field("unknown_commit_outcomes", &self.unknown_commit_outcomes)
+            .finish_non_exhaustive()
     }
 }
 
-/// The refusal of a URL that breaks `rule`, named as the conformance kit's `urls.json` names it.
+/// The refusal of a URL that breaks `rule`, named as the conformance kit's `urls.json` names it. The reason quotes
+/// nothing of the URL: a `/` or a `?` in a password that was not percent-encoded puts the rest of the password where a
+/// host, a port or a parameter is read.
 fn refuse<T>(rule: &'static str, reason: impl fmt::Display) -> Result<T> {
     Err(Error::Refused(crate::error::Refusal {
         message: format!("the connection URL is refused: {reason}"),
@@ -274,7 +349,7 @@ fn host_and_port(host_port: &str) -> Result<(&str, u16)> {
             return refuse("ipv6", "its bracketed host has no closing ]");
         };
         if host.contains('%') || host.parse::<Ipv6Addr>().is_err() {
-            return refuse("ipv6", format!("[{host}] is no IPv6 address without a zone"));
+            return refuse("ipv6", "its bracketed host is no IPv6 address without a zone");
         }
         let port = match after {
             "" => None,
@@ -290,10 +365,7 @@ fn host_and_port(host_port: &str) -> Result<(&str, u16)> {
             None => (host_port, None),
         };
         if host.contains(['[', ']', '%']) {
-            return refuse(
-                "host",
-                format!("the host {host:?} holds a character a host does not; an IPv6 address goes in brackets"),
-            );
+            return refuse("host", "a host of it holds a character no host does; an IPv6 address goes in brackets");
         }
         (host, port)
     };
@@ -306,59 +378,199 @@ fn host_and_port(host_port: &str) -> Result<(&str, u16)> {
             let valid = (1..=5).contains(&text.len()) && text.bytes().all(|c| c.is_ascii_digit());
             match text.parse::<u16>() {
                 Ok(port) if valid && port >= 1 => port,
-                _ => return refuse("port", format!("the port {text:?} is not 1 to 5 digits naming 1 to 65535")),
+                _ => return refuse("port", "a port of it is not 1 to 5 digits naming 1 to 65535"),
             }
         }
     };
     Ok((host, port))
 }
 
-/// The fingerprint a URL's query names, the text after its `?`: one `fingerprint` parameter, its name in lower case,
-/// on a `tcps://` URL, whose percent-decoded value is a fingerprint. A query of anything else is refused by its rule:
-/// a parameter other than `fingerprint`, an empty one included, a second `fingerprint`, a fingerprint on a `tcp://`
-/// URL and a value the grammar refuses.
-fn query_fingerprint(query: &str, tls: bool) -> Result<CertificateFingerprint> {
-    let mut value = None;
+/// The addresses of a URL's authority after its user information, separated by commas: 1 to 64, none given twice.
+fn addresses_of(text: &str) -> Result<Vec<ServerAddress>> {
+    let mut addresses: Vec<ServerAddress> = Vec::new();
+    for part in text.split(',') {
+        let (host, port) = host_and_port(part)?;
+        let address = ServerAddress::new(host, port);
+        if addresses.len() == MAX_SERVERS {
+            return refuse("address", format!("it names more than {MAX_SERVERS} addresses"));
+        }
+        if addresses.iter().any(|known| known.same(&address)) {
+            return refuse("address", "it names an address twice");
+        }
+        addresses.push(address);
+    }
+    Ok(addresses)
+}
+
+/// What a URL's query names.
+#[derive(Default)]
+struct Query {
+    fingerprints: Vec<CertificateFingerprint>,
+    session_parameters: Vec<SessionParameter>,
+    reads: Option<Reads>,
+    staleness: Option<Duration>,
+    direct: Option<bool>,
+    group: Option<Uuid>,
+}
+
+/// The parameters a query names at most once, as written, beside those that begin with `set.`.
+const PARAMETERS: [&str; 5] = ["fingerprint", "reads", "staleness", "direct", "group"];
+
+/// What a URL's query names, the text after its `?`: the session parameters whose names follow `set.`, and each of the
+/// [`PARAMETERS`] at most once, `fingerprint` on a `tcps://` URL alone; every name as written in lower case, and only
+/// session parameters and fingerprints percent-decoded. A query of anything else is refused by its rule.
+fn read_query(query: &str, tls: bool, addresses: usize) -> Result<Query> {
+    let mut read = Query::default();
+    let mut given_parameters = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     for parameter in query.split('&') {
         let (name, given) = parameter.split_once('=').unwrap_or((parameter, ""));
-        if name != "fingerprint" {
+        if let Some(name) = name.strip_prefix("set.") {
+            if !parameter.contains('=') {
+                return refuse(
+                    "set",
+                    "its query holds a set. parameter without a value; write it as set.<name>=<value>",
+                );
+            }
+            given_parameters.push(SessionParameter::new(
+                percent_decode(name, "session parameter's name")?,
+                percent_decode(given, "session parameter's value")?,
+            ));
+            continue;
+        }
+        if !PARAMETERS.contains(&name) {
             return refuse(
                 "query",
-                "its query holds a parameter other than fingerprint, the one a connection URL takes; percent-encode a ? \
-                 in a name as %3F",
+                "its query holds a parameter that is none of fingerprint, reads, staleness, direct, group and those that \
+                 begin with set.; percent-encode a ? in a name as %3F",
             );
         }
-        if value.replace(given).is_some() {
-            return refuse("duplicate", "its query names the fingerprint more than once");
+        if seen.contains(&name) {
+            return refuse("duplicate", "its query names a parameter other than a set. one more than once");
+        }
+        seen.push(name);
+        match name {
+            "fingerprint" if !tls => {
+                return refuse(
+                    "tls",
+                    "it names a certificate fingerprint on a tcp:// URL, which has no TLS to check it",
+                );
+            }
+            "fingerprint" => read.fingerprints = read_fingerprints(given, addresses)?,
+            "reads" => match given.parse() {
+                Ok(reads) => read.reads = Some(reads),
+                Err(_) => {
+                    return refuse(
+                        "reads",
+                        "its reads is none of writable, prefer-writable, read-only, prefer-read-only and nearest",
+                    );
+                }
+            },
+            "staleness" => match staleness_of(given) {
+                Some(age) => read.staleness = Some(age),
+                None => {
+                    return refuse("staleness", "its staleness is not 1 to 9 digits and ms, s, m or h, from 1ms to 1h");
+                }
+            },
+            "direct" => match given {
+                "true" if addresses > 1 => {
+                    return refuse("direct", "its direct=true stays on one address, and it names several");
+                }
+                "true" => read.direct = Some(true),
+                "false" => read.direct = Some(false),
+                _ => return refuse("direct", "its direct is neither true nor false"),
+            },
+            _ => match group_of(given) {
+                Some(group) => read.group = Some(group),
+                None => return refuse("group", "its group is no GUID written 8-4-4-4-12, or one of zeros alone"),
+            },
         }
     }
-    if !tls {
-        return refuse("tls", "it names a certificate fingerprint on a tcp:// URL, which has no TLS to check it");
+    read.session_parameters = match order_session_parameters(&given_parameters) {
+        Ok(ordered) => ordered,
+        Err(_) => {
+            return refuse(
+                "set",
+                "its session parameters are more than 64, name one twice, or hold a name or a value no server takes",
+            );
+        }
+    };
+    Ok(read)
+}
+
+/// The fingerprints a URL's `fingerprint` names, separated by commas once decoded: one, and up to 64 different ones
+/// beside several addresses.
+fn read_fingerprints(value: &str, addresses: usize) -> Result<Vec<CertificateFingerprint>> {
+    let decoded = percent_decode(value, "fingerprint")?;
+    let mut fingerprints = Vec::new();
+    for text in decoded.split(',') {
+        let Some(bytes) = fingerprint_bytes(text) else {
+            return refuse("fingerprint", format!("its fingerprint is no fingerprint: {FINGERPRINT_GRAMMAR}"));
+        };
+        fingerprints.push(CertificateFingerprint(bytes));
     }
-    let decoded = percent_decode(value.unwrap_or_default(), "fingerprint")?;
-    match fingerprint_bytes(&decoded) {
-        Some(bytes) => Ok(CertificateFingerprint(bytes)),
-        None => refuse("fingerprint", format!("its fingerprint is no fingerprint: {FINGERPRINT_GRAMMAR}")),
+    if let Err(reason) = check_fingerprints(&fingerprints, addresses) {
+        return refuse("fingerprint", reason);
     }
+    Ok(fingerprints)
+}
+
+/// Refuses fingerprints no client takes together: several for one address, more than 64, or one twice.
+fn check_fingerprints(fingerprints: &[CertificateFingerprint], addresses: usize) -> std::result::Result<(), String> {
+    if fingerprints.len() > 1 && addresses < 2 {
+        return Err("several certificate fingerprints stand beside one address, whose server has one".to_owned());
+    }
+    if fingerprints.len() > MAX_SERVERS {
+        return Err(format!("more than {MAX_SERVERS} certificate fingerprints are given"));
+    }
+    if fingerprints.iter().enumerate().any(|(i, one)| fingerprints[..i].contains(one)) {
+        return Err("a certificate fingerprint is given twice".to_owned());
+    }
+    Ok(())
+}
+
+/// Refuses a setting the URL and an option give otherwise, as a fingerprint given twice is refused.
+fn agree<T: PartialEq>(url: Option<&T>, option: Option<&T>, what: &str) -> Result<()> {
+    match (url, option) {
+        (Some(url), Some(option)) if url != option => Err(Error::refused(format!(
+            "the URL and the options give different values of {what}: give one of them, or the same in both"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether two lists hold the same things, in any order.
+fn same_items<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| same(x, y)))
 }
 
 impl Config {
     /// Reads a connection URL by the grammar every client shares (`connection.md#urls`):
     ///
     /// ```text
-    /// tcps://user:password@host:port/database?fingerprint=<fingerprint>
+    /// tcps://user:password@host:port/database?fingerprint=<fingerprint>&set.<name>=<value>
+    /// tcps://user:password@host1:port,host2:port/database?reads=<reads>&staleness=<age>&direct=<bool>&group=<guid>
     /// ```
     ///
     /// The scheme is `tcps`, for TLS, or `tcp`, in any case; the port is 5150 when the URL names none; the host may
     /// be an IPv6 address in brackets, in any text form of RFC 4291 and without a zone; the user name, never empty,
     /// the password and the database are percent-decoded to strict UTF-8; an empty path or a lone `/` opens a
-    /// server-level connection. On a `tcps://` URL, the one query parameter `fingerprint` names the server
+    /// server-level connection. On either scheme, each query parameter `set.<name>` gives a
+    /// [session parameter](Self::with_session_parameter), both percent-decoded, and refused as the kit's rule `set` where
+    /// no server takes it. On a `tcps://` URL, the one query parameter `fingerprint` names the server
     /// certificate's [fingerprint](CertificateFingerprint), percent-decoded, which the connection trusts the server by
-    /// ([`certificate_fingerprint`](Self::certificate_fingerprint)). A fragment, a query of anything else, a second
-    /// `fingerprint`, a fingerprint the grammar refuses or on a `tcp://` URL, a second path segment, a second `@`, an
-    /// empty user name, a malformed percent-encoding, decoded text that is not UTF-8, an empty host, a bracketed host
-    /// that is no IPv6 address or names a zone, an empty `:port` and a port outside 1 to 65535 are refused, each
-    /// refusal naming its rule as the kit's `urls.json` does ([`Refusal::rule`](crate::Refusal::rule)).
+    /// ([`certificate_fingerprint`](Self::certificate_fingerprint)).
+    ///
+    /// A URL may name up to 64 addresses of servers that hold the same data, separated by commas, and then as many
+    /// fingerprints, one of which each server's certificate must have. The parameters `reads`, `staleness`, `direct` and
+    /// `group` are those of [`with_reads`](Self::with_reads), [`with_staleness`](Self::with_staleness),
+    /// [`with_direct`](Self::with_direct) and [`with_group`](Self::with_group), read as written.
+    ///
+    /// A fragment, any other parameter, one given twice or whose value its grammar refuses, a fingerprint on a `tcp://`
+    /// URL, an address given twice, a second path segment, a second `@`, an empty user name, a malformed
+    /// percent-encoding, decoded text that is not UTF-8, an empty host, a bracketed host that is no IPv6 address or
+    /// names a zone, an empty `:port` and a port outside 1 to 65535 are refused, each refusal naming its rule as the
+    /// kit's `urls.json` does ([`Refusal::rule`](crate::Refusal::rule)), and none quoting the URL.
     pub fn parse(url: &str) -> Result<Self> {
         let Some((scheme, rest)) = url.split_once("://") else {
             return refuse(
@@ -391,7 +603,7 @@ impl Config {
             Some((userinfo, host_port)) => (Some(userinfo), host_port),
             None => (None, authority),
         };
-        let (host, port) = host_and_port(host_port)?;
+        let addresses = addresses_of(host_port)?;
         let (user, password) = match userinfo {
             Some(userinfo) => {
                 let (user, password) = match userinfo.split_once(':') {
@@ -407,16 +619,29 @@ impl Config {
             None => (None, None),
         };
         let database = percent_decode(path, "database")?;
-        let url_fingerprint = query.map(|query| query_fingerprint(query, tls)).transpose()?;
+        let query = query.map_or_else(|| Ok(Query::default()), |query| read_query(query, tls, addresses.len()))?;
+        let Some(ServerAddress { host, port }) = addresses.first().cloned() else {
+            return refuse("host", "it names no host");
+        };
         Ok(Self {
-            host: host.to_owned(),
+            host,
             port,
+            url_servers: Servers {
+                addresses,
+                reads: query.reads,
+                staleness: query.staleness,
+                direct: query.direct,
+                group: query.group,
+            },
+            servers: Servers::default(),
+            select_timeout: DEFAULT_SELECT_TIMEOUT,
             database,
             user,
             password,
             tls,
-            url_fingerprint,
-            fingerprint: None,
+            session_parameters: query.session_parameters,
+            url_fingerprints: query.fingerprints,
+            fingerprints: Vec::new(),
             trust: Trust::Platform,
             client_certificate: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -428,6 +653,9 @@ impl Config {
             row_buffer_bytes: DEFAULT_ROW_BUFFER_BYTES,
             subscription_buffer: DEFAULT_SUBSCRIPTION_BUFFER,
             telemetry: None,
+            statement_answered: None,
+            unknown_commit_outcomes: false,
+            opening: Opening::default(),
         })
     }
 
@@ -437,16 +665,46 @@ impl Config {
         if self.tls { "tcps" } else { "tcp" }
     }
 
-    /// The host name, IPv4 address or IPv6 address (without brackets).
+    /// The host name, IPv4 address or IPv6 address (without brackets) of the first address.
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// The port.
+    /// The port of the first address.
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The addresses a client begins at: those [`with_addresses`](Self::with_addresses) gave, or else the URL's.
+    #[must_use]
+    pub fn addresses(&self) -> &[ServerAddress] {
+        if self.servers.addresses.is_empty() { &self.url_servers.addresses } else { &self.servers.addresses }
+    }
+
+    /// Which server a declared read goes to ([`with_reads`](Self::with_reads)).
+    #[must_use]
+    pub fn reads(&self) -> Reads {
+        self.servers.reads.or(self.url_servers.reads).unwrap_or_default()
+    }
+
+    /// How old the data of a declared read may be, `None` for current data ([`with_staleness`](Self::with_staleness)).
+    #[must_use]
+    pub fn staleness(&self) -> Option<Duration> {
+        self.servers.staleness.or(self.url_servers.staleness)
+    }
+
+    /// Whether the client stays on the one address given ([`with_direct`](Self::with_direct)).
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.servers.direct.or(self.url_servers.direct).unwrap_or_default()
+    }
+
+    /// The only server group the client accepts ([`with_group`](Self::with_group)).
+    #[must_use]
+    pub fn group(&self) -> Option<Uuid> {
+        self.servers.group.or(self.url_servers.group)
     }
 
     /// The database the URL names, as it decodes it, white space around a name included; empty or only white space for
@@ -481,6 +739,86 @@ impl Config {
         self.tls
     }
 
+    /// The configuration of a connection to the server at `address` alone, which the application's was checked for.
+    pub(crate) fn at(&self, address: &ServerAddress, opening: Opening) -> Self {
+        Self { host: address.host.clone(), port: address.port, opening, ..self.clone() }
+    }
+
+    /// Every fingerprint the certificate of the server this connection opens may have.
+    pub(crate) fn trusted_fingerprints(&self) -> Vec<CertificateFingerprint> {
+        let mut trusted = self.certificate_fingerprints().to_vec();
+        // Without one of the application's, authorities vouch for the certificates, and a told one says nothing.
+        if let Some(told) = self.opening.told_fingerprint.filter(|told| !trusted.is_empty() && !trusted.contains(told))
+        {
+            trusted.push(told);
+        }
+        trusted
+    }
+
+    /// The `Connect` the configuration sends, which asks for every feature the client reads.
+    pub(crate) fn connect(&self) -> Connect {
+        Connect {
+            parameters: self.session_parameters.clone(),
+            features: self.opening.features,
+            ..Connect::new(
+                self.database.as_str(),
+                self.user.as_deref().unwrap_or(""),
+                self.password.as_deref().unwrap_or(""),
+            )
+        }
+    }
+
+    /// Begins at these addresses, 1 to 64 of servers that hold the same data, all reached with the same user, password,
+    /// database and scheme. One that answers is enough, since a server tells the client of the others. The URL's address
+    /// must be the first of them, and a URL that names several must name the same ones.
+    #[must_use]
+    pub fn with_addresses<I>(mut self, addresses: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<ServerAddress>,
+    {
+        self.servers.addresses = addresses.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Which server a pool sends its queries to; the one that takes writes by default. A query sent elsewhere is a
+    /// *declared read*, which the server refuses when it writes ([`Reads`]). A
+    /// [statement](crate::Statement::with_reads) may ask otherwise.
+    #[must_use]
+    pub fn with_reads(mut self, reads: Reads) -> Self {
+        self.servers.reads = Some(reads);
+        self
+    }
+
+    /// How old the data of a declared read may be, from 1 ms to 1 hour in whole milliseconds. Without it a declared read
+    /// is current wherever it runs: the server waits until its data is.
+    #[must_use]
+    pub fn with_staleness(mut self, age: Duration) -> Self {
+        self.servers.staleness = Some(age);
+        self
+    }
+
+    /// Stays on the one address given, whatever group its server belongs to; off by default.
+    #[must_use]
+    pub fn with_direct(mut self, direct: bool) -> Self {
+        self.servers.direct = Some(direct);
+        self
+    }
+
+    /// Refuses the servers of any other server group than this one. Without it, a client keeps the first group it finds.
+    #[must_use]
+    pub fn with_group(mut self, group: Uuid) -> Self {
+        self.servers.group = Some(group);
+        self
+    }
+
+    /// Bounds how long a call may take to find a server that fits and to open a connection to it; 15 seconds by default.
+    #[must_use]
+    pub fn with_select_timeout(mut self, timeout: Duration) -> Self {
+        self.select_timeout = timeout;
+        self
+    }
+
     /// The same server and user, bound to `database`; empty or white space opens a server-level connection.
     #[must_use]
     pub fn with_database(mut self, database: impl Into<String>) -> Self {
@@ -496,6 +834,35 @@ impl Config {
         self
     }
 
+    /// Starts every session with this value of a session parameter, as a `SET` would give it, which `SET` overrides and a
+    /// reset, a pool's included, returns to; in place of a parameter of the same name, whose case makes no difference, the
+    /// URL's among them. A database that does not have the parameter, or refuses its value, fails the connect. It is never
+    /// a credential: `SHOW` reports its value.
+    #[must_use]
+    pub fn with_session_parameter(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with(SessionParameter::new(name, value))
+    }
+
+    /// Starts every session with this value of a session parameter as
+    /// [`with_session_parameter`](Self::with_session_parameter) does, and without it where the database does not have it
+    /// or refuses its value, or the server predates session parameters at connect.
+    #[must_use]
+    pub fn with_optional_session_parameter(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with(SessionParameter::optional(name, value))
+    }
+
+    fn with(mut self, parameter: SessionParameter) -> Self {
+        self.session_parameters.retain(|given| !same_name(&given.name, &parameter.name));
+        self.session_parameters.push(parameter);
+        self
+    }
+
+    /// The session parameters every session starts with, those of the URL's `set.` parameters among them.
+    #[must_use]
+    pub fn session_parameters(&self) -> &[SessionParameter] {
+        &self.session_parameters
+    }
+
     /// Trusts the server whose certificate has this fingerprint, in place of the chain and host-name checks
     /// (`conventions.md#certificate-fingerprints`): the client accepts the certificate whose fingerprint it is, and no
     /// other, while it lies within its validity period. A URL that names a fingerprint too must name the same bytes, in
@@ -503,16 +870,34 @@ impl Config {
     /// refused before a socket opens otherwise.
     #[must_use]
     pub fn with_certificate_fingerprint(mut self, fingerprint: CertificateFingerprint) -> Self {
-        self.fingerprint = Some(fingerprint);
+        self.fingerprints = vec![fingerprint];
+        self
+    }
+
+    /// Trusts the servers of several addresses, each of whose certificates must have one of these fingerprints, up to 64
+    /// different ones, as [`with_certificate_fingerprint`](Self::with_certificate_fingerprint) trusts one. A client given
+    /// one also trusts, for each server alone, the one a server it trusts names for it, so one is enough for a group.
+    #[must_use]
+    pub fn with_certificate_fingerprints(
+        mut self,
+        fingerprints: impl IntoIterator<Item = CertificateFingerprint>,
+    ) -> Self {
+        self.fingerprints = fingerprints.into_iter().collect();
         self
     }
 
     /// The fingerprint the connection trusts its server by: the one
     /// [`with_certificate_fingerprint`](Self::with_certificate_fingerprint) gave, or else the URL's `fingerprint`;
-    /// `None` when it trusts authorities.
+    /// `None` when it trusts authorities, and the first of several.
     #[must_use]
     pub fn certificate_fingerprint(&self) -> Option<&CertificateFingerprint> {
-        self.fingerprint.as_ref().or(self.url_fingerprint.as_ref())
+        self.certificate_fingerprints().first()
+    }
+
+    /// Every fingerprint a server's certificate may have; empty when the connection trusts authorities.
+    #[must_use]
+    pub fn certificate_fingerprints(&self) -> &[CertificateFingerprint] {
+        if self.fingerprints.is_empty() { &self.url_fingerprints } else { &self.fingerprints }
     }
 
     /// Trusts these certificate authorities in place of the operating system's trust store; a certificate fingerprint
@@ -614,14 +999,30 @@ impl Config {
         self.telemetry.as_ref()
     }
 
+    /// Hands `handler` each statement's answer as the connection reads it, before its caller sees it end, with the values
+    /// the server's plugins set on it. The statements a transaction, a batch and a subscription send are among them; one
+    /// whose connection ended before its answer is not. The connections of a pool call it side by side, each where it
+    /// reads, so it returns at once. What it panics with is dropped, and a statement it sends on the connection that calls
+    /// it is refused. In the blocking API, a call whose timeout passes stops waiting for it.
+    #[must_use]
+    pub fn with_statement_answered(mut self, handler: impl Fn(&StatementAnswer) + Send + Sync + 'static) -> Self {
+        self.statement_answered = Some(AnswerHandler(Arc::new(handler)));
+        self
+    }
+
+    /// Reports a `COMMIT`, and a statement sent on its own, that was written and never answered as an
+    /// [`Error::TransactionOutcomeUnknown`] naming the transaction that may have committed, in place of the connection's
+    /// failure, which is its cause; not by default. Every request then asks for its commit's outcome, and a statement sent
+    /// on its own names the transaction it commits in, which servers of the 1.0 releases refuse with `MALFORMED_REQUEST`.
+    /// A read is reported so too, since the client never reads a statement's text.
+    #[must_use]
+    pub fn with_unknown_commit_outcomes(mut self, report: bool) -> Self {
+        self.unknown_commit_outcomes = report;
+        self
+    }
+
     /// Refuses, before any socket opens, what the connection could not do as asked.
     pub(crate) fn check(&self) -> Result<()> {
-        if self.host.is_empty() {
-            return Err(Error::refused("the configuration names no host"));
-        }
-        if self.port == 0 {
-            return Err(Error::refused("the port lies from 1 to 65535, not 0"));
-        }
         let authorities = !matches!(self.trust, Trust::Platform);
         let fingerprint = self.certificate_fingerprint();
         if !self.tls && (authorities || fingerprint.is_some() || self.client_certificate.is_some()) {
@@ -629,14 +1030,18 @@ impl Config {
                 "TLS options were given for a tcp:// connection, which sends no TLS; use tcps://",
             ));
         }
-        if let (Some(url), Some(option)) = (&self.url_fingerprint, &self.fingerprint)
-            && url != option
-        {
+        let (url, option) = (&self.url_fingerprints, &self.fingerprints);
+        if !url.is_empty() && !option.is_empty() && !same_items(url, option, PartialEq::eq) {
+            let named =
+                |given: &[CertificateFingerprint]| given.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             return Err(Error::refused(format!(
-                "the URL's certificate fingerprint {url} and the one with_certificate_fingerprint gave, {option}, name \
-                 different keys: give one of them, or the same in both"
+                "the URL's certificate fingerprint {} and the one with_certificate_fingerprint gave, {}, name different \
+                 keys: give one of them, or the same in both",
+                named(url),
+                named(option)
             )));
         }
+        check_fingerprints(self.certificate_fingerprints(), self.addresses().len()).map_err(Error::refused)?;
         if fingerprint.is_some() && authorities {
             return Err(Error::refused(
                 "a certificate fingerprint and root certificates would each decide alone which certificate to trust: \
@@ -658,6 +1063,48 @@ impl Config {
         if self.subscription_buffer == 0 {
             return Err(Error::refused("a subscription holds at least one notification unread"));
         }
+        self.check_servers()?;
+        Core::check(&self.connect()).map_err(|e| Error::refused(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Refuses what the URL and the options say of several servers where they disagree, or where no client can do it.
+    fn check_servers(&self) -> Result<()> {
+        let (url, option) = (&self.url_servers, &self.servers);
+        agree(url.reads.as_ref(), option.reads.as_ref(), "reads")?;
+        agree(url.staleness.as_ref(), option.staleness.as_ref(), "the staleness")?;
+        agree(url.direct.as_ref(), option.direct.as_ref(), "direct")?;
+        agree(url.group.as_ref(), option.group.as_ref(), "the group")?;
+        let addresses = self.addresses();
+        addresses.iter().try_for_each(ServerAddress::check)?;
+        if addresses.len() > MAX_SERVERS {
+            return Err(Error::refused(format!("a client is given at most {MAX_SERVERS} addresses")));
+        }
+        if addresses.iter().enumerate().any(|(i, one)| addresses[..i].iter().any(|known| known.same(one))) {
+            return Err(Error::refused("an address is given twice"));
+        }
+        let agrees = match (url.addresses.as_slice(), option.addresses.as_slice()) {
+            (_, []) => true,
+            ([one], [first, ..]) => one.same(first),
+            (url, option) => same_items(url, option, ServerAddress::same),
+        };
+        if !agrees {
+            return Err(Error::refused(
+                "the URL and with_addresses give different addresses: the URL names the first of them, or the same ones",
+            ));
+        }
+        if self.is_direct() && addresses.len() > 1 {
+            return Err(Error::refused("direct stays on one address, and several are given"));
+        }
+        if self.staleness().is_some_and(|age| staleness_ms(age).is_none()) {
+            return Err(Error::refused("the staleness lies from 1 ms to 1 hour"));
+        }
+        if self.group().is_some_and(|group| group.is_nil()) {
+            return Err(Error::refused("the group is not the all-zero GUID"));
+        }
+        if self.select_timeout.is_zero() {
+            return Err(Error::refused("the time to choose a server is positive"));
+        }
         Ok(())
     }
 }
@@ -668,10 +1115,64 @@ pub(crate) fn tune(socket: &socket2::SockRef<'_>) {
     let _ = socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)));
 }
 
+/// Has the system take only as many bytes as leave soon. It would take megabytes of a long statement otherwise, and the time
+/// for a Pong would pass while they wait for a slow line. A connection asks for it once it counts its server's silence.
+pub(crate) fn hold_little_unsent(socket: &socket2::SockRef<'_>) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let _ = socket.set_tcp_notsent_lowat(128 * 1024);
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    bound_send_buffer(socket);
+}
+
+/// The bound of the other systems. macOS has `TCP_NOTSENT_LOWAT` too, but a write there does not heed it. The send buffer also
+/// holds what is on its way, so no more than its size leaves in a round trip.
+#[cfg(any(test, not(any(target_os = "android", target_os = "linux"))))]
+fn bound_send_buffer(socket: &socket2::SockRef<'_>) {
+    let _ = socket.set_send_buffer_size(128 * 1024);
+}
+
 impl FromStr for Config {
     type Err = Error;
 
     fn from_str(url: &str) -> Result<Self> {
         Self::parse(url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways to bound it, the one of this system and the one of those that have only the send buffer.
+    #[test]
+    fn the_system_takes_little_that_has_not_left() {
+        use std::io::{ErrorKind, Write};
+        let taken = |bound: &dyn Fn(&socket2::SockRef<'_>)| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket2::SockRef::from(&listener).set_recv_buffer_size(64 * 1024).unwrap();
+            let mut socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            // Its server accepts and reads nothing.
+            let _accepted = listener.accept().unwrap();
+            bound(&socket2::SockRef::from(&socket));
+            socket.set_nonblocking(true).unwrap();
+            let (piece, mut taken) = (vec![0; 64 * 1024], 0);
+            let mut full = 0;
+            while full < 20 {
+                match socket.write(&piece) {
+                    Ok(n) => (taken, full) = (taken + n, 0),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        full += 1;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            taken
+        };
+        for (way, taken) in
+            [("this system's", taken(&hold_little_unsent)), ("the send buffer", taken(&bound_send_buffer))]
+        {
+            assert!(taken < 1024 * 1024, "{way}: {taken} bytes");
+        }
     }
 }

@@ -3,9 +3,11 @@
 //! Every frame but the result schema and the row: the client frames' builders and the server frames' parsers
 //! (`connection.md`, `requests.md`, `push.md`).
 
+use crate::connect::{Connect, order_session_parameters};
 use crate::error::{ErrorClass, ProtocolError, ServerError, SessionState, ValueError};
 use crate::framing::{Opcode, encode_frame};
-use crate::params::{Parameter, decode_key};
+use crate::group::{DeclaredRead, ServerReport};
+use crate::params::{Parameter, Tag, decode_key};
 use crate::reader::{Reader, Result};
 use crate::text::is_blank;
 use crate::values::{Key, MAX_TICKS, Uuid};
@@ -24,7 +26,8 @@ pub struct Page {
     pub limit: i32,
 }
 
-/// How a statement's result is delivered (`requests.md#flags`); none changes what it computes.
+/// How a statement's result is delivered, what its failure says of a commit, which transaction it commits in, and
+/// whether it is declared to read alone (`requests.md#flags`); none changes what it computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RequestOptions {
     /// Ask the `ResultEnd` to carry the number of rows the statement returns.
@@ -33,13 +36,28 @@ pub struct RequestOptions {
     pub read_sources: bool,
     /// Ask for one page of the result.
     pub page: Option<Page>,
+    /// Ask an error answering the statement to say whether its failure left a commit in doubt, and in which
+    /// transaction. A server of the 1.0 releases refuses the statement as malformed.
+    pub report_commit_outcome: bool,
+    /// The transaction the statement commits in on its own, never the all-zero one, so the program knows it before
+    /// the commit. The server refuses it, and ends what the session holds, inside a transaction or a migration, and
+    /// one of the 1.0 releases refuses it as malformed. It identifies the commit and deduplicates nothing.
+    pub transaction_id: Option<Uuid>,
+    /// Declares that the statement only reads, and how old its data may be. The server refuses a write sent so before it
+    /// runs. It never stands beside `transaction_id`, and only a server that told of a server group reads it.
+    pub read: Option<DeclaredRead>,
 }
 
 impl RequestOptions {
     /// The flags byte of an `ExecuteMql` carrying these options.
     #[must_use]
     pub fn flags(&self) -> u8 {
-        u8::from(self.include_total_count) | u8::from(self.read_sources) << 1 | u8::from(self.page.is_some()) << 2
+        u8::from(self.include_total_count)
+            | u8::from(self.read_sources) << 1
+            | u8::from(self.page.is_some()) << 2
+            | u8::from(self.report_commit_outcome) << 3
+            | u8::from(self.transaction_id.is_some()) << 4
+            | u8::from(self.read.is_some()) << 5
     }
 }
 
@@ -63,15 +81,34 @@ fn text_u16(out: &mut Vec<u8>, text: &str, what: &str) -> std::result::Result<()
     Ok(())
 }
 
-/// A `Connect`'s body: the identifier, protocol version 1, the database name, the user name and the password.
-pub fn connect_body(id: u32, database: &str, user: &str, password: &str) -> std::result::Result<Vec<u8>, ValueError> {
-    let mut body = Vec::with_capacity(12 + database.len() + user.len() + password.len());
+/// A `Connect`'s body, or a `ConnectWithSessionParameters`' when it gives any: the identifier, protocol version 1, the
+/// database name, the user name, the password, the features and the session parameters, ordered by their names.
+pub fn connect_body(id: u32, connect: &Connect) -> std::result::Result<Vec<u8>, ValueError> {
+    let mut body = Vec::with_capacity(12 + connect.database.len() + connect.user.len() + connect.password.len());
     body.extend_from_slice(&id.to_le_bytes());
     body.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-    text_u16(&mut body, database, "the database name")?;
-    text_u16(&mut body, user, "the user name")?;
-    text_u16(&mut body, password, "the password")?;
+    text_u16(&mut body, &connect.database, "the database name")?;
+    text_u16(&mut body, &connect.user, "the user name")?;
+    text_u16(&mut body, &connect.password, "the password")?;
+    let parameters = order_session_parameters(&connect.parameters)?;
+    if !connect.features.is_empty() || !parameters.is_empty() {
+        // A plain Connect that asks for nothing is the one every client of the 1.0 releases sends.
+        body.extend_from_slice(&connect.features.bits().to_le_bytes());
+    }
+    if !parameters.is_empty() {
+        text_count(&mut body, parameters.len());
+        for parameter in &parameters {
+            body.push(u8::from(parameter.optional));
+            text_u16(&mut body, &parameter.name, "a session parameter's name")?;
+            text_u16(&mut body, &parameter.value, "a session parameter's value")?;
+        }
+    }
     Ok(body)
+}
+
+/// The number of session parameters, at most 64.
+fn text_count(out: &mut Vec<u8>, count: usize) {
+    out.extend_from_slice(&u16::try_from(count).unwrap_or(u16::MAX).to_le_bytes());
 }
 
 /// An `ExecuteMql`'s body: the identifier, the flags, the page, the text and the parameters.
@@ -88,6 +125,18 @@ pub fn execute_body(id: u32, request: &ExecuteMql) -> std::result::Result<Vec<u8
         }
         body.extend_from_slice(&page.offset.to_le_bytes());
         body.extend_from_slice(&page.limit.to_le_bytes());
+    }
+    if let Some(transaction) = request.options.transaction_id {
+        if transaction.is_nil() {
+            return Err(ValueError::new("the transaction a statement names is not the all-zero GUID"));
+        }
+        if request.options.read.is_some() {
+            return Err(ValueError::new("a declared read commits nothing, so it names no transaction"));
+        }
+        body.extend_from_slice(transaction.as_bytes());
+    }
+    if let Some(read) = request.options.read {
+        read.encode(&mut body)?;
     }
     let length = i32::try_from(request.mql.len())
         .map_err(|_| ValueError::new("the statement's text is longer than its 32-bit length holds"))?;
@@ -113,15 +162,10 @@ pub fn execute_body(id: u32, request: &ExecuteMql) -> std::result::Result<Vec<u8
     Ok(body)
 }
 
-/// Appends a whole `Connect` frame.
-pub fn encode_connect(
-    out: &mut Vec<u8>,
-    id: u32,
-    database: &str,
-    user: &str,
-    password: &str,
-) -> std::result::Result<(), ValueError> {
-    encode_frame(out, Opcode::Connect, &connect_body(id, database, user, password)?);
+/// Appends a whole `Connect` frame, or a `ConnectWithSessionParameters` when it gives any.
+pub fn encode_connect(out: &mut Vec<u8>, id: u32, connect: &Connect) -> std::result::Result<(), ValueError> {
+    let opcode = if connect.parameters.is_empty() { Opcode::Connect } else { Opcode::ConnectWithSessionParameters };
+    encode_frame(out, opcode, &connect_body(id, connect)?);
     Ok(())
 }
 
@@ -157,6 +201,8 @@ pub struct ConnectOk {
     pub protocol_version: u16,
     /// The server's release, for diagnostics only.
     pub server_version: String,
+    /// What the server tells of its server group, when the `Connect` asked and the server has one.
+    pub report: Option<ServerReport>,
 }
 
 /// The `Ok` frame answering a successful `ResetSession`.
@@ -181,13 +227,30 @@ pub struct ErrorFrame {
     pub class: ErrorClass,
     /// The stable code.
     pub code: String,
+    /// For a request that asked for it, what the failure means for a commit; `None` for any other, and for an error
+    /// that ends after its code, the answer of a server that does not know the flag or had not read the request.
+    pub commit: Option<CommitOutcome>,
+}
+
+/// What an error means for the commit of the request it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Nothing of the request committed.
+    Known,
+    /// The commit of this transaction may have taken effect.
+    InDoubt(Uuid),
 }
 
 impl ErrorFrame {
-    /// The frame as a [`ServerError`] carrying its session state.
+    /// The frame as a [`ServerError`] carrying its session state and the transaction it leaves in doubt.
     #[must_use]
     pub fn to_error(&self) -> ServerError {
-        ServerError::new(self.class, self.code.clone(), self.message.clone(), Some(self.session_state))
+        let error = ServerError::new(self.class, self.code.clone(), self.message.clone(), Some(self.session_state));
+        match self.commit {
+            Some(CommitOutcome::InDoubt(transaction)) => error.with_transaction_in_doubt(transaction),
+            Some(CommitOutcome::Known) => error.with_nothing_committed(),
+            None => error,
+        }
     }
 }
 
@@ -394,6 +457,37 @@ pub struct SessionTerminated {
     pub error: ServerError,
 }
 
+/// A `SessionEnded`: the last frame of a session a server plugin ended for a reason of its own, once it ran no request
+/// and held no transaction or migration. A server sends it only to a session that asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEnded {
+    /// The plugin's reason, a stable code such as `MAINTENANCE`.
+    pub reason: String,
+    /// Why, as `Transient / SESSION_ENDED`.
+    pub error: ServerError,
+}
+
+/// A value a server plugin set on the answer to a statement; the protocol gives no name a meaning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnnotationValue {
+    /// Text of at most 256 bytes.
+    Text(String),
+    /// An `INT64`.
+    Int(i64),
+    /// A flag.
+    Bool(bool),
+}
+
+/// A `StatementAnnotations`: the values server plugins set on a statement's answer, right before its terminal frame, at
+/// most once for a statement. A server sends it only to a session that asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementAnnotations {
+    /// The statement answered.
+    pub request_id: u32,
+    /// The 1 to 16 values, each named once: a plugin's namespace, a dot and a name of the plugin's own.
+    pub annotations: Vec<(String, AnnotationValue)>,
+}
+
 fn session_state(r: &mut Reader<'_>) -> Result<SessionState> {
     let byte = r.u8("the session state")?;
     SessionState::from_byte(byte).ok_or_else(|| r.fail(format_args!("0x{byte:02x} is no session state")))
@@ -429,8 +523,9 @@ fn schema_level(r: &mut Reader<'_>) -> Result<i32> {
 }
 
 impl ConnectOk {
-    /// Parses the body of an `Ok` frame answering a `Connect`.
-    pub fn parse(body: &[u8]) -> Result<Self> {
+    /// Parses the body of an `Ok` frame answering a `Connect`, whose layout `asked`, whether the `Connect` asked for the
+    /// server group, decides.
+    pub fn parse(body: &[u8], asked: bool) -> Result<Self> {
         let mut r = Reader::new(body, "a Connect-Ok");
         let request_id = r.u32("the request identifier")?;
         let schema_level = schema_level(&mut r)?;
@@ -441,11 +536,12 @@ impl ConnectOk {
             )));
         }
         let server_version = r.text_u16("the server version")?.to_owned();
-        r.finish()?;
         if is_blank(&server_version) {
             return Err(r.fail("its server version is empty or white space"));
         }
-        Ok(Self { request_id, schema_level, protocol_version, server_version })
+        let report = if asked && r.remaining() > 0 { Some(ServerReport::read(&mut r)?) } else { None };
+        r.finish()?;
+        Ok(Self { request_id, schema_level, protocol_version, server_version, report })
     }
 }
 
@@ -461,16 +557,24 @@ impl ResetOk {
 }
 
 impl ErrorFrame {
-    /// Parses the body of an `Error` frame.
-    pub fn parse(body: &[u8]) -> Result<Self> {
+    /// Parses the body of an `Error` frame, whose layout `asked`, whether the request it answers asked for its
+    /// commit's outcome, decides.
+    pub fn parse(body: &[u8], asked: bool) -> Result<Self> {
         let mut r = Reader::new(body, "an Error");
         let request_id = r.u32("the request identifier")?;
         let session_state = session_state(&mut r)?;
         let message = r.text_u16("the message")?.to_owned();
         let class = error_class(&mut r)?;
         let code = error_code(&mut r)?;
+        let commit = if !asked || r.remaining() == 0 {
+            None
+        } else if r.marker("the outcome")? {
+            Some(CommitOutcome::InDoubt(r.nonzero_guid("the transaction in doubt")?))
+        } else {
+            Some(CommitOutcome::Known)
+        };
         r.finish()?;
-        Ok(Self { request_id, session_state, message, class, code })
+        Ok(Self { request_id, session_state, message, class, code, commit })
     }
 }
 
@@ -624,5 +728,94 @@ impl SessionTerminated {
             return Err(r.fail(format_args!("it carries {class}/{code}, not Cancellation/SESSION_TERMINATED")));
         }
         Ok(Self { error: ServerError::new(class, code, message, None) })
+    }
+}
+
+/// Whether text is 1 to `most` of the characters `rest` takes, the first of which `first` takes.
+fn is_word(text: &str, most: usize, first: fn(u8) -> bool, rest: fn(u8) -> bool) -> bool {
+    text.len() <= most && text.bytes().next().is_some_and(first) && text.bytes().all(rest)
+}
+
+impl SessionEnded {
+    /// Parses the body of a `SessionEnded` frame, which only ever carries `Transient / SESSION_ENDED`.
+    pub fn parse(body: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(body, "a SessionEnded");
+        let n = r.u8("the reason's length")?;
+        let reason = r.text(usize::from(n), "the reason")?.to_owned();
+        if !is_word(
+            &reason,
+            64,
+            |b| b.is_ascii_uppercase(),
+            |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_',
+        ) {
+            return Err(r.fail("its reason is not 1 to 64 of the letters A to Z, digits and _ behind a letter"));
+        }
+        let message = r.text_u16("the message")?.to_owned();
+        let class = error_class(&mut r)?;
+        let code = error_code(&mut r)?;
+        r.finish()?;
+        if class != ErrorClass::Transient || code != "SESSION_ENDED" {
+            return Err(r.fail(format_args!("it carries {class}/{code}, not Transient/SESSION_ENDED")));
+        }
+        Ok(Self { reason, error: ServerError::new(class, code, message, None) })
+    }
+}
+
+impl StatementAnnotations {
+    const MAX_BODY: usize = 4_096;
+    const MAX_VALUES: u8 = 16;
+    const MAX_TEXT: usize = 256;
+
+    /// Parses the body of a `StatementAnnotations` frame.
+    pub fn parse(body: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(body, "a StatementAnnotations");
+        if body.len() > Self::MAX_BODY {
+            return Err(r.fail(format_args!("its {} bytes are more than {}", body.len(), Self::MAX_BODY)));
+        }
+        let request_id = r.u32("the request identifier")?;
+        let count = r.u8("the count")?;
+        if !(1..=Self::MAX_VALUES).contains(&count) {
+            return Err(r.fail(format_args!("its {count} values are not 1 to {}", Self::MAX_VALUES)));
+        }
+        let mut annotations: Vec<(String, AnnotationValue)> = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let n = r.u8("a value's name's length")?;
+            let name = r.text(usize::from(n), "a value's name")?.to_owned();
+            let part = |part: &str| {
+                is_word(
+                    part,
+                    63,
+                    |b| b.is_ascii_lowercase() || b == b'_',
+                    |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_',
+                )
+            };
+            if !name.split_once('.').is_some_and(|(namespace, own)| part(namespace) && part(own)) {
+                return Err(r.fail("a value's name is not a namespace, a dot and a name"));
+            }
+            if annotations.iter().any(|(known, _)| *known == name) {
+                return Err(r.fail(format_args!("it names the value {name:?} twice")));
+            }
+            let value = Self::value(&mut r)?;
+            annotations.push((name, value));
+        }
+        r.finish()?;
+        Ok(Self { request_id, annotations })
+    }
+
+    fn value(r: &mut Reader<'_>) -> Result<AnnotationValue> {
+        let tag = r.u8("a value's tag")?;
+        if tag == Tag::String.as_byte() {
+            let n = r.length_i32("a value's length")?;
+            if n > Self::MAX_TEXT {
+                return Err(r.fail(format_args!("a value's text of {n} bytes is more than {}", Self::MAX_TEXT)));
+            }
+            Ok(AnnotationValue::Text(r.text(n, "a value")?.to_owned()))
+        } else if tag == Tag::Int64.as_byte() {
+            Ok(AnnotationValue::Int(r.i64("a value")?))
+        } else if tag == Tag::Bool.as_byte() {
+            Ok(AnnotationValue::Bool(r.marker("a value")?))
+        } else {
+            Err(r.fail(format_args!("a value has the tag {tag}, which is no text, INT64 or flag")))
+        }
     }
 }
